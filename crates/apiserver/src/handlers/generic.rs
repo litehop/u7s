@@ -16,7 +16,15 @@ use crate::{
 pub struct CollectionQuery {
     #[serde(default, deserialize_with = "crate::util::deserialize_watch_bool")]
     pub watch: Option<bool>,
-    #[serde(rename = "resourceVersion")]
+    // A malformed value is rejected here and rewritten to 422 Invalid (see
+    // `rewrite_query_rejection`) for list and watch alike. Upstream answers a malformed RV on
+    // LIST with a 500 (the storage versioner's error goes through InterpretListError); u7s
+    // keeps the client-actionable 422 that upstream gives watch.
+    #[serde(
+        rename = "resourceVersion",
+        default,
+        deserialize_with = "crate::util::deserialize_query_rv"
+    )]
     pub resource_version: Option<u64>,
     #[serde(rename = "labelSelector")]
     pub label_selector: Option<String>,
@@ -5498,7 +5506,7 @@ mod collection_query_rename_tests {
     /// (full relist) rather than from the client's last-known revision.
     #[test]
     fn resource_version_camel_case_field_is_deserialized() {
-        let v = serde_json::json!({"resourceVersion": 42});
+        let v = serde_json::json!({"resourceVersion": "42"});
         let q: CollectionQuery = serde_json::from_value(v)
             .expect("resourceVersion field must deserialize without error");
         assert_eq!(

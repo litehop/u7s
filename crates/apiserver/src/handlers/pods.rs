@@ -31,7 +31,11 @@ use crate::{
 pub struct CollectionQuery {
     #[serde(default, deserialize_with = "crate::util::deserialize_watch_bool")]
     pub watch: Option<bool>,
-    #[serde(rename = "resourceVersion")]
+    #[serde(
+        rename = "resourceVersion",
+        default,
+        deserialize_with = "crate::util::deserialize_query_rv"
+    )]
     pub resource_version: Option<u64>,
     #[serde(rename = "labelSelector")]
     pub label_selector: Option<String>,

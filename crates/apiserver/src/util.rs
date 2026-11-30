@@ -368,6 +368,20 @@ where
     deserializer.deserialize_str(WatchBoolVisitor)
 }
 
+/// `?resourceVersion=` on list/watch/deletecollection: an empty value is unset, as upstream's
+/// `ListOptions` treats `""`. A plain `Option<u64>` rejects it, and some clients send it empty.
+/// Pair with `#[serde(default)]`.
+pub(crate) fn deserialize_query_rv<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    match Option::<String>::deserialize(deserializer)?.as_deref() {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
 /// The values the list/watch handlers accept for `?watch=`. The single definition shared
 /// with the authorizer, so the verb RBAC checks is the verb the handler runs.
 pub(crate) fn parse_watch_value(v: &str) -> Option<bool> {

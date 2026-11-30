@@ -12735,7 +12735,8 @@ mod tests {
     /// is compacted up to revision 50 (when given); `advance` writes configmaps first so the
     /// store's revision is past 0. Returns the status and the first JSON line of the body
     /// (null when the body stays empty, i.e. a watch that opened and is waiting).
-    async fn rv_request(
+    async fn rv_request_with(
+        method: axum::http::Method,
         path: &str,
         query: &str,
         horizon_prefix: Option<&str>,
@@ -12770,6 +12771,7 @@ mod tests {
             "https://localhost:6443".into(),
         );
         let mut req = axum::http::Request::builder()
+            .method(method)
             .uri(format!("{path}?{query}"))
             .body(axum::body::Body::empty())
             .unwrap();
@@ -12811,6 +12813,94 @@ mod tests {
                 .next()
                 .and_then(|l| serde_json::from_str(l).ok())
                 .unwrap_or(serde_json::Value::Null),
+        }
+    }
+
+    async fn rv_request(
+        path: &str,
+        query: &str,
+        horizon_prefix: Option<&str>,
+        advance: usize,
+    ) -> RvReply {
+        rv_request_with(
+            axum::http::Method::GET,
+            path,
+            query,
+            horizon_prefix,
+            advance,
+        )
+        .await
+    }
+
+    /// `resourceVersion=` (empty) is unset on every verb that reads it, as upstream's
+    /// ListOptions: some clients send it empty, and a 400/422 there breaks list/watch/delete
+    /// outright. Matrix: list, watch and deletecollection x {absent, empty, "0", valid,
+    /// malformed}; a malformed value stays a 422 Invalid Status on all three.
+    #[tokio::test]
+    async fn empty_rv_is_unset_on_list_watch_and_deletecollection() {
+        use axum::http::{Method, StatusCode};
+        let paths = [
+            "/api/v1/namespaces/default/configmaps",
+            "/api/v1/namespaces/default/pods",
+            "/api/v1/nodes",
+        ];
+        let verbs = [
+            ("list", Method::GET, ""),
+            ("watch", Method::GET, "watch=true&"),
+            ("deletecollection", Method::DELETE, ""),
+        ];
+        let cases = [
+            ("absent", "", StatusCode::OK),
+            ("empty", "resourceVersion=", StatusCode::OK),
+            ("zero", "resourceVersion=0", StatusCode::OK),
+            ("valid", "resourceVersion=2", StatusCode::OK),
+            (
+                "malformed",
+                "resourceVersion=abc",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ];
+        for path in paths {
+            for (verb, method, prefix) in &verbs {
+                for (case, rv, want) in &cases {
+                    let q = format!("{prefix}{rv}");
+                    let r = rv_request_with(method.clone(), path, &q, None, 3).await;
+                    assert_eq!(r.status, *want, "{verb} {path} rv={case}: {}", r.first_line);
+                }
+            }
+        }
+    }
+
+    /// A sendInitialEvents watch at exactly the snapshot RV is satisfied (the snapshot is at
+    /// least as fresh as asked); only a strictly newer RV is the retryable 504. An off-by-one
+    /// `>=` would make every client resuming at its latest RV loop on 504.
+    #[tokio::test]
+    async fn watch_list_at_exactly_snapshot_rv_is_accepted() {
+        for (path, _) in RV_KINDS {
+            let q = |rv: u64| {
+                format!(
+                    "watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion={rv}"
+                )
+            };
+            let list = rv_request(path, "", None, 3).await;
+            let snapshot: u64 = list.first_line["metadata"]["resourceVersion"]
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| panic!("{path}: list carries no RV: {}", list.first_line));
+            let at = rv_request(path, &q(snapshot), None, 3).await;
+            assert_eq!(
+                at.status,
+                axum::http::StatusCode::OK,
+                "{path} rv={snapshot}: {}",
+                at.first_line
+            );
+            let past = rv_request(path, &q(snapshot + 1), None, 3).await;
+            assert_eq!(
+                past.status,
+                axum::http::StatusCode::GATEWAY_TIMEOUT,
+                "{path} rv={}",
+                snapshot + 1
+            );
         }
     }
 
