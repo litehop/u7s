@@ -12660,6 +12660,71 @@ mod tests {
         assert_eq!(v["metadata"]["name"], "ci-job");
     }
 
+    /// Every collection u7s-kcm watches must send a BOOKMARK within 60s of a quiet watch
+    /// when the client sets allowWatchBookmarks=true. The HTTP client ends a watch after 5
+    /// minutes without a frame, so a kind that stays silent is killed and relisted every
+    /// 5 minutes.
+    #[tokio::test(start_paused = true)]
+    async fn quiet_watch_gets_a_bookmark_within_a_minute_for_every_kcm_watched_kind() {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+
+        let paths = [
+            "/api/v1/namespaces",
+            "/api/v1/configmaps",
+            "/api/v1/serviceaccounts",
+            "/api/v1/pods",
+            "/api/v1/nodes",
+            "/apis/batch/v1/jobs",
+        ];
+        for path in paths {
+            let store = std::sync::Arc::new(make_store());
+            let state = state::AppState::new(
+                store,
+                None,
+                std::collections::HashMap::new(),
+                "https://localhost:6443".into(),
+            );
+            let router = build_router(state);
+            let mut req = axum::http::Request::builder()
+                .uri(format!(
+                    "{path}?watch=true&allowWatchBookmarks=true&resourceVersion=0"
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(auth::UserInfo {
+                username: "admin".into(),
+                uid: String::new(),
+                groups: vec![],
+                extra: Default::default(),
+            });
+            let resp = router.oneshot(req).await.expect("router must not error");
+            assert_eq!(resp.status(), axum::http::StatusCode::OK, "{path}");
+            let mut body = resp.into_body();
+            let line = tokio::time::timeout(std::time::Duration::from_secs(61), async {
+                loop {
+                    let frame = body
+                        .frame()
+                        .await
+                        .expect("watch body ended without a bookmark")
+                        .expect("body error");
+                    let data = frame.into_data().expect("data frame");
+                    let line: serde_json::Value =
+                        serde_json::from_slice(&data).expect("watch frame must be one JSON line");
+                    if line["type"] == "BOOKMARK" {
+                        break line;
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{path}: no BOOKMARK within 61s of a quiet watch"));
+            assert!(
+                line["object"]["metadata"]["resourceVersion"].is_string(),
+                "{path}: bookmark must carry a resourceVersion to resume from"
+            );
+        }
+    }
+
     /// POST /api/v1/namespaces/default/secrets with a proto-encoded body must return 201.
     ///
     /// Regression test: the conformance client sends Secrets with
