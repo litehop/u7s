@@ -1179,6 +1179,48 @@ assert "STEP G keeps a dirty worktree even when its HEAD is at a closed PR's tip
 assert "STEP G keeps a worktree with a commit beyond the closed PR's pull-ref tip -- that commit is on no remote and no pull ref" \
   "$([ -d "$G/ai/worktrees/agent-pbeyond" ] && echo 1 || echo 0)"
 
+# Many pull refs: the verdict must cost a bounded number of git calls, not one
+# merge-base per ref (a worktree matching no closed PR scanned ~2300 refs per
+# run, ~50 min).
+B_SHA=$(git -C "$G/ai/worktrees/agent-pbeyond" rev-parse HEAD)
+git -C "$G/ai/worktrees/agent-pbeyond" commit -q --allow-empty -m "open-only tip"
+C_SHA=$(git -C "$G/ai/worktrees/agent-pbeyond" rev-parse HEAD)
+git -C "$G" push -q origin "$C_SHA:refs/pull/9001/head"
+git -C "$G" worktree add -q --detach "$G/ai/worktrees/agent-popenonly" "$B_SHA"
+git -C "$G/ai/worktrees/agent-popenonly" checkout -q -b local-popenonly
+git -C "$G" worktree add -q --detach "$G/ai/worktrees/agent-pnone" "$PR_TIP_SHA"
+git -C "$G/ai/worktrees/agent-pnone" checkout -q -b local-pnone
+git -C "$G/ai/worktrees/agent-pnone" commit -q --allow-empty -m "on no pull ref"
+git -C "$G" worktree add -q --detach "$G/ai/worktrees/agent-pbase2" "$PR_BASE_SHA"
+git -C "$G/ai/worktrees/agent-pbase2" checkout -q -b local-pbase2
+for n in $(seq 8000 8299); do
+  printf 'refs/pull/%s/head\n' "$n"
+done | while read -r ref; do
+  git -C "$G" push -q origin "$PR_TIP_SHA:$ref"
+done
+SHIM_DIR="$SANDBOX_ROOT/git-shim"
+SHIM_LOG="$SANDBOX_ROOT/git-shim.log"
+mkdir -p "$SHIM_DIR"
+cat > "$SHIM_DIR/git" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$SHIM_LOG"
+exec "$(command -v git)" "\$@"
+EOF
+chmod +x "$SHIM_DIR/git"
+: > "$SHIM_LOG"
+STUB_OPEN_OID="$C_SHA" LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$G" PATH="$SHIM_DIR:$STUB_GH_PULL:$PATH" \
+  call step_g_fix_round_worktrees >/dev/null 2>&1
+assert "STEP G issues no per-ref merge-base calls across 300 pull refs -- a per-ref ancestry loop made one unmatched worktree cost ~50 minutes" \
+  "$([ "$(grep -c 'merge-base' "$SHIM_LOG")" -eq 0 ] && echo 1 || echo 0)"
+assert "STEP G total git calls stay far below the pull-ref count -- cost must not scale with refs x worktrees" \
+  "$([ "$(wc -l < "$SHIM_LOG")" -lt 100 ] && echo 1 || echo 0)"
+assert "STEP G still reaps a worktree reachable from a closed PR when many pull refs exist" \
+  "$([ ! -d "$G/ai/worktrees/agent-pbase2" ] && echo 1 || echo 0)"
+assert "STEP G keeps a worktree reachable only from an open PR's pull ref -- open PR review state must not count as a closed-PR safety net" \
+  "$([ -d "$G/ai/worktrees/agent-popenonly" ] && echo 1 || echo 0)"
+assert "STEP G keeps a worktree on a commit no pull ref contains, even with many pull refs -- deleting it loses unpushed work" \
+  "$([ -d "$G/ai/worktrees/agent-pnone" ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # STEP H: main's audit status. A red main audit is otherwise invisible
 # (the audit is non-blocking for PRs), so the verdict and exit code are what
