@@ -172,6 +172,7 @@ assert_eq "given host-rig options are named" \
 
 # 3. The real run-all.sh refuses them under --install, before touching a VM or building.
 for flag in "--binary /x" "--profile" "--extra-node vm2" "--dual-stack" "--embedded-scheduler true" "--pki-test-lifetime 30"; do
+  # kill-scope-ok: the flag combination is rejected while parsing flags
   # shellcheck disable=SC2086
   rejection=$(bash "$REPO/scripts/conformance/run-all.sh" --install $flag 2>&1) && rc=0 || rc=$?
   if [ "$rc" -ne 0 ] && [[ "$rejection" == *"not supported with it"* || "$rejection" == *"mutually exclusive"* || "$rejection" == *"requires"* ]]; then
@@ -332,10 +333,12 @@ done
 # --kcm-mode is shared by the host rig (04-start-kcm.sh appends the trim) and --install (systemd
 # drop-in); a typo must fail before any VM is touched instead of running an untrimmed "trimmed"
 # conformance run that would be read as a pass.
+# kill-scope-ok: the invalid --kcm-mode is rejected while parsing flags
 out=$("$REPO/scripts/conformance/run-all.sh" --kcm-mode X --stack-only 2>&1 || true)
 case "$out" in *"must be R or T"*) ok "--kcm-mode rejects values other than R or T on the host rig" ;; *) bad "--kcm-mode X accepted on the host rig: $out" ;; esac
 out=$("$REPO/scripts/conformance/04-start-kcm.sh" --kcm-mode X 2>&1 || true)
 case "$out" in *"must be R or T"*) ok "04-start-kcm.sh rejects an unknown --kcm-mode before touching a VM" ;; *) bad "04-start-kcm.sh accepted --kcm-mode X: $out" ;; esac
+# kill-scope-ok: the invalid --kcm-mode is rejected while parsing flags
 out=$("$REPO/scripts/conformance/run-all.sh" --install --kcm-mode X 2>&1 || true)
 case "$out" in *"must be R or T"*) ok "--kcm-mode rejects values other than R or T" ;; *) bad "--kcm-mode X accepted: $out" ;; esac
 

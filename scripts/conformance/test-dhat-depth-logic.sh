@@ -101,6 +101,8 @@ assert_true "a valid --dhat-depth is accepted" is_valid_dhat_depth "50"
 # Real end-to-end invocation: this validation fires immediately at arg-parsing
 # time, before any build/VM step, so it's fast and safe to run for real.
 set +e
+# kill-scope-ok: the invalid depth is rejected while parsing flags
+# limactl-unreachable: flag parsing exits before any VM step
 DEPTH_INVALID_OUT="$(bash "$RUN_ALL" --profile --dhat-depth "5o" 2>&1)"
 DEPTH_INVALID_EXIT=$?
 set -e

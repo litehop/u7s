@@ -10,9 +10,20 @@
 # both this checkout's default workdir and a sibling worktree's, then runs every
 # other test that can reach those kill paths and asserts every decoy survives.
 # limactl is stubbed so a regression cannot reach a real VM either.
-# test-install-logic.sh and test-worktree-hygiene-logic.sh (~90s each) are left out: they
-# stub every kill path and survived the same decoys when run on their own.
+#
+# Re-running ~65 tests serially takes minutes, so this runs only with U7S_SCRIPT_GUARD=1
+# (the advisory nightly job). Per PR, test-script-tests-kill-scope-static-logic.sh checks the
+# same rules statically, including the real-limactl gap this test cannot see.
+#
+# Two concurrent runs from one checkout are safe: a decoy is only killed by a regression, and
+# each run signals only its own PIDs. Decoy argv embeds this checkout's path, so runs from
+# different worktrees never share a decoy.
 set -uo pipefail
+
+if [ "${U7S_SCRIPT_GUARD:-}" != 1 ]; then
+  echo "SKIP: decoy guard is advisory; set U7S_SCRIPT_GUARD=1 to run it (nightly CI does)"
+  exit 0
+fi
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$DIR/.." && pwd)"
@@ -62,7 +73,7 @@ while IFS= read -r t; do
   TESTS+=("$t")
 done < <(
   cd "$DIR" && grep -rlE 'run-all\.sh|reset\.sh|u7s-start\.sh|0[0-9][a-z]?-start-[a-z]+\.sh|worktree-hygiene\.sh' --include='test-*.sh' . \
-    | sed 's|^\./||' | grep -vxF "$(basename "$0")" | grep -vE '^test-(install|worktree-hygiene)-logic\.sh$' | sort
+    | sed 's|^\./||' | grep -vxF "$(basename "$0")" | sort
 )
 assert_true "found the tests that reach kill paths (a broken discovery would guard nothing)" [ "${#TESTS[@]}" -gt 20 ]
 

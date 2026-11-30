@@ -82,9 +82,12 @@ out=$(assert_kubelet_port_matches_vm vm-nomap 10250 2>&1) && rc=0 || rc=$?
 assert "existing VM without a mapping fails rather than passing silently" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 
 # run-all.sh rejects a stale port before building or starting anything.
+# kill-scope-ok: the port mismatch aborts before any reset or kill
+# limactl-unreachable: the mismatch is read from the temp LIMA_HOME lima.yaml, not from a VM
 out=$("$RUN_ALL" --vm vm-ok --kubelet-port 10253 --stack-only 2>&1) && rc=0 || rc=$?
 assert "run-all.sh aborts on --kubelet-port mismatch" "$([ "$rc" != 0 ] && echo "$out" | drain_grep -q 'forwards guest 10250 to host 10263' && echo 1 || echo 0)"
 
+# kill-scope-ok: the port mismatch aborts before any reset or kill
 out=$("$RUN_ALL" --vm vm-ok --kubelet-port 10263 --extra-node vm-reversed --extra-kubelet-port 10271 --stack-only 2>&1) && rc=0 || rc=$?
 assert "run-all.sh aborts on --extra-kubelet-port mismatch" "$([ "$rc" != 0 ] && echo "$out" | drain_grep -q 'vm-reversed forwards guest 10250 to host 10270' && echo 1 || echo 0)"
 

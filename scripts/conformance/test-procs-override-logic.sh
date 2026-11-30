@@ -118,6 +118,8 @@ assert "run-all.sh forwards --procs to 06-run-sonobuoy.sh" \
 #    the VM.
 # ---------------------------------------------------------------------------
 set +e
+# kill-scope-ok: the invalid --procs value is rejected while parsing flags
+# limactl-unreachable: flag parsing exits before any VM step
 PROCS_INVALID_OUT="$(bash "$RUN_ALL" --procs "4x" 2>&1)"
 PROCS_INVALID_EXIT=$?
 set -e

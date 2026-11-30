@@ -49,6 +49,8 @@ trap cleanup EXIT
 
 # Runs the real script's __call entry point, capturing stdout.
 call() {
+  # kill-scope-ok: __call runs one helper function and exits before any kill path
+  # limactl-unreachable: __call runs one helper function and never reaches limactl
   bash "$SCRIPT" __call "$@"
 }
 

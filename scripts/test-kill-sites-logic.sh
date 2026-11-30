@@ -108,6 +108,7 @@ spawn_all "$APISERVER_FMT"; AP=("$PA" "$PB" "$PC" "$PD")
 spawn_all "$SCHED_FMT"; S=("$PA" "$PB" "$PC" "$PD")
 spawn_all "$KONN_FMT"; K=("$PA" "$PB" "$PC" "$PD")
 RESET_RC=0
+# limactl-unreachable: --host-only returns before the VM teardown that calls limactl
 ( git init -q "$T" && cd "$T" && bash "$REPO/scripts/conformance/reset.sh" --host-only --workdir "$A" ) >"$T/reset.out" 2>&1 || RESET_RC=$?
 sleep 0.5
 assert_true "reset.sh --host-only exits 0 after reaping its own stack (rc=$RESET_RC)" [ "$RESET_RC" = 0 ]

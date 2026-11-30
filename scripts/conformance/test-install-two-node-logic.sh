@@ -52,6 +52,8 @@ cat > "$TMP/bin/bash" <<EOF
 printf '%s\n' "\$*" >> "$TMP/calls.log"
 EOF
 chmod +x "$TMP/bin/bash"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/limactl"
+chmod +x "$TMP/bin/limactl"
 
 : > "$TMP/calls.log"
 PATH="$TMP/bin:$PATH" "$REAL_BASH" "$DIR/run-all.sh" --install --reset --stack-only --vm vm-a --port 6444 \
