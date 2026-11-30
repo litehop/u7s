@@ -18,6 +18,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 pub const NAME: &str = "serviceaccount-controller";
+/// Upstream runs one worker.
+const WORKERS: usize = 1;
 pub const DEFAULT_SA: &str = "default";
 
 #[derive(Deserialize)]
@@ -48,7 +50,7 @@ pub fn plan(ns: Option<&NarrowNs>, sa_cached: bool) -> Action {
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
-    let (q, rx) = workqueue::queue();
+    let q = workqueue::queue();
     let namespaces = ctx.informers.namespaces();
     let q_ns = q.clone();
     namespaces.subscribe(move |ev| {
@@ -71,7 +73,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 
     let client = &ctx.client;
     let (namespaces, accounts) = (&namespaces, &accounts);
-    workqueue::run(q, rx, workqueue::RETRY, |ns| async move {
+    workqueue::run(q, WORKERS, workqueue::RETRY, |ns| async move {
         let n = namespaces.get("", &ns);
         let action = plan(n.as_deref(), accounts.get(&ns, DEFAULT_SA).is_some());
         apply(client, &ns, action).await

@@ -16,6 +16,8 @@ use politeia::HyperApiClient;
 use serde_json::{json, Map, Value};
 
 pub const NAME: &str = "root-ca-certificate-publisher-controller";
+/// Upstream runs one worker.
+const WORKERS: usize = 1;
 pub const CONFIGMAP: &str = "kube-root-ca.crt";
 const DESCRIPTION_KEY: &str = "kubernetes.io/description";
 const DESCRIPTION: &str = "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc. No other usage is guaranteed across distributions of Kubernetes clusters.";
@@ -88,7 +90,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         return Err(format!("root CA {} is empty", ctx.root_ca_file));
     }
 
-    let (q, rx) = workqueue::queue();
+    let q = workqueue::queue();
     let namespaces = ctx.informers.namespaces();
     let q_ns = q.clone();
     namespaces.subscribe(move |ev| q_ns.add(ev.object().name()));
@@ -103,7 +105,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 
     let (client, root_ca) = (&ctx.client, &root_ca);
     let (namespaces, configmaps) = (&namespaces, &configmaps);
-    workqueue::run(q, rx, workqueue::RETRY, |ns| async move {
+    workqueue::run(q, WORKERS, workqueue::RETRY, |ns| async move {
         let (n, c) = (namespaces.get("", &ns), configmaps.get(&ns, CONFIGMAP));
         let action = plan(n.as_deref(), c.as_deref(), root_ca);
         apply(client, &ns, action, root_ca).await

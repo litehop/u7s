@@ -22,6 +22,8 @@ use std::{
 };
 
 pub const NAME: &str = "ttl-after-finished-controller";
+/// Upstream default of `--concurrent-ttl-after-finished-syncs`.
+const WORKERS: usize = 5;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,7 +172,7 @@ fn now() -> Duration {
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
-    let (q, rx) = workqueue::queue();
+    let q = workqueue::queue();
     let q_jobs = q.clone();
     let jobs = ctx
         .informers
@@ -184,7 +186,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     tracing::info!("{NAME} started");
 
     let (client, jobs, q2) = (&ctx.client, &jobs, q.clone());
-    workqueue::run(q, rx, workqueue::RETRY, |key| {
+    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
         let q2: Queue = q2.clone();
         async move {
             let Some((ns, name)) = key.split_once('/') else {
