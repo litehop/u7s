@@ -74,3 +74,43 @@ impl Object for NarrowRs {
         self.metadata.key()
     }
 }
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NsStatus {
+    pub phase: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NarrowNs {
+    pub metadata: Meta,
+    pub status: Option<NsStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CmMeta {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub annotations: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct NarrowCm {
+    pub metadata: CmMeta,
+    pub data: Option<BTreeMap<String, String>>,
+}
+
+impl Object for NarrowNs {
+    fn key(&self) -> String {
+        self.metadata.key()
+    }
+}
+
+impl Object for NarrowCm {
+    fn key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.metadata.namespace.as_deref().unwrap_or(""),
+            self.metadata.name
+        )
+    }
+}

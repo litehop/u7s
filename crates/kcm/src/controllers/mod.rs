@@ -1,0 +1,41 @@
+//! One module per ported controller. To add one: write `<name>.rs` exposing
+//! `NAME` and `run(Ctx)`, then add it to `NAMES` and the match in `run`.
+
+use politeia::HyperApiClient;
+use std::sync::Arc;
+
+pub mod root_ca_cert_publisher;
+
+#[derive(Clone)]
+pub struct Ctx {
+    pub client: Arc<HyperApiClient>,
+    pub root_ca_file: String,
+}
+
+/// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
+pub const NAMES: &[&str] = &[root_ca_cert_publisher::NAME];
+
+/// Runs the named controller until it fails; a healthy controller never returns.
+pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
+    match name {
+        root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
+        _ => Err(format!("unknown controller {name:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rig removes exactly the names in this file from Go's `--controllers` and hands
+    /// them to u7s-kcm; any drift runs a controller twice or in neither process.
+    #[test]
+    fn rig_ported_list_is_exactly_what_this_binary_runs() {
+        let file = include_str!("../../../../scripts/conformance/kcm-ported-controllers.txt");
+        let mut ported: Vec<_> = file.lines().filter(|l| !l.is_empty()).collect();
+        let mut known = NAMES.to_vec();
+        ported.sort_unstable();
+        known.sort_unstable();
+        assert_eq!(ported, known);
+    }
+}

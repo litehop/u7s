@@ -53,6 +53,7 @@ VERBOSE=0
 START_KCM=0
 KCM_V=""
 KCM_MODE=""
+RUST_KCM_BINARY=""
 SIGNING_DURATION=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -69,6 +70,7 @@ while [[ $# -gt 0 ]]; do
     --with-kcm) START_KCM=1; shift ;;
     --kcm-v) KCM_V="$2"; shift 2 ;;
     --kcm-mode) KCM_MODE="$2"; shift 2 ;;
+    --rust-kcm-binary) RUST_KCM_BINARY="$2"; shift 2 ;;
     --signing-duration) SIGNING_DURATION="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -411,6 +413,7 @@ if [ -f "$CA_CERT" ]; then
     KCM_ARGS=(--vm "$VM_NAME" --port "$PORT" --workdir "$(dirname "$KUBECONFIG_PATH")")
     [ -z "$KCM_V" ] || KCM_ARGS+=(--kcm-v "$KCM_V")
     [ -z "$KCM_MODE" ] || KCM_ARGS+=(--kcm-mode "$KCM_MODE")
+    [ -z "$RUST_KCM_BINARY" ] || KCM_ARGS+=(--rust-kcm-binary "$RUST_KCM_BINARY")
     [ -z "$SIGNING_DURATION" ] || KCM_ARGS+=(--signing-duration "$SIGNING_DURATION")
     [ "$DUAL_STACK" -eq 0 ] || KCM_ARGS+=(--dual-stack)
     bash "$(dirname "$0")/04-start-kcm.sh" "${KCM_ARGS[@]}"

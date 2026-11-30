@@ -15,6 +15,7 @@ _WORKDIR_OVERRIDE=""
 _PORT_OVERRIDE=""
 KCM_V=""
 KCM_MODE=""
+RUST_KCM_BINARY=""
 SIGNING_DURATION="8760h"
 DUAL_STACK=0
 # shellcheck source=scripts/conformance/_lib.sh
@@ -27,6 +28,7 @@ while [[ $# -gt 0 ]]; do
     --port) _PORT_OVERRIDE="$2"; shift 2 ;;
     --kcm-v) KCM_V="$2"; shift 2 ;;
     --kcm-mode) KCM_MODE="$2"; shift 2 ;;
+    --rust-kcm-binary) RUST_KCM_BINARY="$2"; shift 2 ;;
     --signing-duration) SIGNING_DURATION="$2"; shift 2 ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
@@ -50,6 +52,23 @@ kcm_controllers_for_mode() {
 # END kcm_controllers_for_mode
 kcm_controllers_for_mode "$KCM_MODE"
 
+# BEGIN kcm_ported
+# stdin: the ported-controllers file. stdout: its names, comma-joined.
+kcm_ported_names() { grep -v '^[[:space:]]*\(#\|$\)' | paste -sd, -; }
+# $1 Go --controllers, $2 ported names (comma-joined). stdout: $1 with each ported name excluded.
+kcm_controllers_without_ported() {
+  local c="$1" n
+  for n in ${2//,/ }; do c="$c,-$n"; done
+  printf '%s' "$c"
+}
+# END kcm_ported
+KCM_PORTED=""
+if [ -n "$RUST_KCM_BINARY" ]; then
+  KCM_PORTED="$(kcm_ported_names < "$REPO/scripts/conformance/kcm-ported-controllers.txt")"
+  [ -n "$KCM_PORTED" ] || { echo "error: --rust-kcm-binary given but kcm-ported-controllers.txt names no controller" >&2; exit 1; }
+  KCM_CONTROLLERS="$(kcm_controllers_without_ported "$KCM_CONTROLLERS" "$KCM_PORTED")"
+fi
+
 _VM="${U7S_VM_NAME:-lima-node}"
 VM_NAME="$_VM"
 if [ -n "$_WORKDIR_OVERRIDE" ]; then
@@ -72,7 +91,13 @@ fi
 # binary basename instead (the trailing [0-9] also keeps this guard's own
 # quoted pattern text below from matching itself).
 limactl shell "$VM_NAME" bash -c \
-  "if pgrep -f 'kube-controller-manager-[0-9]' >/dev/null 2>&1; then echo 'WARNING: kube-controller-manager already running — killing and restarting' >&2; pkill -f 'kube-controller-manager-[0-9]' 2>/dev/null || true; sleep 1; fi; pkill -f 'u7s-kcm-signing-syn[c]' 2>/dev/null || true"
+  "if pgrep -f 'kube-controller-manager-[0-9]' >/dev/null 2>&1; then echo 'WARNING: kube-controller-manager already running — killing and restarting' >&2; pkill -f 'kube-controller-manager-[0-9]' 2>/dev/null || true; sleep 1; fi; pkill -f 'u7s-kcm-signing-syn[c]' 2>/dev/null || true; pkill -f '/tmp/u7s-kcm-rus[t]' 2>/dev/null || true"
+
+# A Rust KCM left by an earlier run would still own its controllers; the kill above
+# always runs so the two KCMs never both run a controller.
+if [ -n "$RUST_KCM_BINARY" ]; then
+  limactl copy "$RUST_KCM_BINARY" "${VM_NAME}:/tmp/u7s-kcm-rust"
+fi
 
 # Copy the crash supervisor onto the VM — it wraps the final binary launch
 # below so a kcm panic gets restarted (bounded exponential backoff) instead
@@ -208,6 +233,19 @@ setsid bash /tmp/kcm-supervisor.sh "\$KCM_BINARY" "\$KCM_LOG" \\
   > "\$SUPERVISOR_LOG" 2>&1 &
 
 echo "kube-controller-manager supervisor running (PID \$!, kcm log: \$KCM_LOG, supervisor log: \$SUPERVISOR_LOG)"
+
+# The Rust KCM owns exactly the controllers excluded from the Go --controllers above.
+# Own crash/marker files: the Go supervisor truncates the default ones at start.
+if [ -n "$RUST_KCM_BINARY" ]; then
+  chmod +x /tmp/u7s-kcm-rust
+  KCM_CRASH_LOG=/tmp/u7s-kcm-crashes.log KCM_CRASH_MARKER=/tmp/u7s-kcm-crashed.marker \\
+    setsid bash /tmp/kcm-supervisor.sh /tmp/u7s-kcm-rust /tmp/u7s-kcm.log \\
+    --kubeconfig="\$KUBECONFIG_FILE" \\
+    --root-ca-file="\$WORKDIR/ca-bundle.pem" \\
+    --controllers='${KCM_PORTED}' \\
+    > /tmp/u7s-kcm-supervisor.log 2>&1 &
+  echo "u7s-kcm supervisor running (PID \$!, log: /tmp/u7s-kcm.log) owning: ${KCM_PORTED}"
+fi
 EOF
 
 echo "To tail: limactl shell $VM_NAME tail -f $KCM_LOG"
