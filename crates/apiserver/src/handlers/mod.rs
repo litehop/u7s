@@ -29,6 +29,8 @@ pub mod generic;
 pub mod json_patch;
 pub(crate) mod jsonpath;
 pub(crate) mod list_items;
+#[cfg(test)]
+mod list_pagination_tests;
 pub mod metrics;
 pub mod namespaces;
 #[cfg(test)]

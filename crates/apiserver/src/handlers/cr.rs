@@ -3145,41 +3145,19 @@ pub async fn list_cr<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
-        .as_deref()
-        .map(|t| {
-            super::generic::decode_continue(
-                t,
-                state.store.current_revision(),
-                &state.continue_token_key,
-            )
-        })
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                // CR field selectors can reference arbitrary CRD-declared JSON paths that only
-                // exist after per-item conversion (see convert_cr_list_items below) — the store
-                // has no way to evaluate those against raw stored bytes, so filtering happens
-                // in-memory afterward instead (cr_matches_field_selector), same as this codebase
-                // already does for "events" in resource.rs.
-                field_selector: None,
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    // First page (no continue token yet): the fresh store revision becomes the pin for
-    // subsequent pages. Continuation page: reuse the pin decoded above, not the store's
-    // current (possibly-advanced) revision.
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
+    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
+    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
+    // those against raw stored bytes, so filtering happens in memory afterward and a page can
+    // be short.
+    let (resp, list_revision) = super::generic::list_page(
+        &state,
+        &prefix,
+        None,
+        query.limit,
+        query.continue_token.as_deref(),
+        None,
+    )
+    .await?;
 
     let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
     for obj in &resp.items {
@@ -4252,41 +4230,19 @@ pub async fn list_cr_namespaced<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
-        .as_deref()
-        .map(|t| {
-            super::generic::decode_continue(
-                t,
-                state.store.current_revision(),
-                &state.continue_token_key,
-            )
-        })
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                // CR field selectors can reference arbitrary CRD-declared JSON paths that only
-                // exist after per-item conversion (see convert_cr_list_items below) — the store
-                // has no way to evaluate those against raw stored bytes, so filtering happens
-                // in-memory afterward instead (cr_matches_field_selector), same as this codebase
-                // already does for "events" in resource.rs.
-                field_selector: None,
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    // First page (no continue token yet): the fresh store revision becomes the pin for
-    // subsequent pages. Continuation page: reuse the pin decoded above, not the store's
-    // current (possibly-advanced) revision.
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
+    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
+    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
+    // those against raw stored bytes, so filtering happens in memory afterward and a page can
+    // be short.
+    let (resp, list_revision) = super::generic::list_page(
+        &state,
+        &prefix,
+        None,
+        query.limit,
+        query.continue_token.as_deref(),
+        None,
+    )
+    .await?;
 
     let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
     for obj in &resp.items {
