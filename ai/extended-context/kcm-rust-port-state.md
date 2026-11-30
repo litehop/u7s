@@ -57,7 +57,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 
 Four Phase 1 controllers plus endpointslice, endpointslice-mirroring and endpoints
 (Phase 2) run in `u7s-kcm` on the shared registry (root-ca, serviceaccount,
-ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring; host rig,
+ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring, endpoints; host rig,
 `--rust-kcm`), each with black-box L1 tests and its upstream e2e specs. At
 most 5.8 MiB Pss_Anon at 100 pods versus about 45 MiB for the Go KCM.
 
