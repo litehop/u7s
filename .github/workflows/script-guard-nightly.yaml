@@ -1,0 +1,23 @@
+name: Script guard nightly
+
+# Advisory, never a required check: re-runs the script suite against decoy live-stack
+# processes (several minutes), which the per-PR script-tests job replaces with a static check.
+on:
+  schedule:
+    - cron: '43 4 * * *'
+  workflow_dispatch:
+
+jobs:
+  decoy-guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the script suite against live-stack decoys
+        env:
+          U7S_SCRIPT_GUARD: '1'
+        run: scripts/test-suite-does-not-kill-live-stacks-logic.sh
