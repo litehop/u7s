@@ -88,19 +88,10 @@ mod tests {
             .await
             .map(IntoResponse::into_response),
             Route::PodsInNamespace => {
-                let pods_query = crate::handlers::pods::CollectionQuery {
-                    watch: q.0.watch,
-                    resource_version: None,
-                    label_selector: None,
-                    field_selector: q.0.field_selector,
-                    send_initial_events: None,
-                    allow_watch_bookmarks: None,
-                    timeout_seconds: q.0.timeout_seconds,
-                };
                 crate::handlers::pods::list_pods(
                     st,
                     Path(("ns1".to_string(),)),
-                    Query(pods_query),
+                    q,
                     HeaderMap::new(),
                     user(),
                 )

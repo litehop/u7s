@@ -36,6 +36,8 @@ mod object_meta_write_tests;
 pub mod oidc;
 pub mod pods;
 #[cfg(test)]
+mod pods_list_tests;
+#[cfg(test)]
 mod pom_coverage_tests;
 pub mod proxy;
 #[cfg(test)]

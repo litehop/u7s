@@ -15,7 +15,10 @@ use crate::{
     },
     auth::UserInfo,
     guaranteed_update::{delete_read, Deleted, Drain, GuaranteedUpdate},
-    handlers::{field_selector::FieldSelector, generic::validate_path_segment},
+    handlers::{
+        field_selector::FieldSelector,
+        generic::{decode_continue, validate_path_segment, CollectionQuery},
+    },
     keys::{cluster_object_key, group_list_prefix, group_object_key, list_prefix, object_key},
     limit_range::parse_quantity,
     state::AppState,
@@ -26,33 +29,6 @@ use crate::{
         rfc3339_to_unix_secs, secs_to_rfc3339,
     },
 };
-
-#[derive(Deserialize)]
-pub struct CollectionQuery {
-    #[serde(default, deserialize_with = "crate::util::deserialize_watch_bool")]
-    pub watch: Option<bool>,
-    #[serde(
-        rename = "resourceVersion",
-        default,
-        deserialize_with = "crate::util::deserialize_query_rv"
-    )]
-    pub resource_version: Option<u64>,
-    #[serde(rename = "labelSelector")]
-    pub label_selector: Option<String>,
-    #[serde(rename = "fieldSelector")]
-    pub field_selector: Option<String>,
-    /// When true, the server emits existing pods as ADDED events before streaming
-    /// live changes. Used by kubelet (Kubernetes 1.27+) for efficient informer startup.
-    #[serde(rename = "sendInitialEvents")]
-    pub send_initial_events: Option<bool>,
-    /// When true, the server sends periodic BOOKMARK events. When false or absent,
-    /// bookmarks are suppressed (except the sendInitialEvents end-of-list BOOKMARK).
-    #[serde(rename = "allowWatchBookmarks")]
-    pub allow_watch_bookmarks: Option<bool>,
-    /// Server-side timeout for watch streams in seconds. See CollectionQuery::timeout_seconds.
-    #[serde(rename = "timeoutSeconds")]
-    pub timeout_seconds: Option<u64>,
-}
 
 /// Comma-joined `spec.containers[].image` for a pod, used by the list_pods debug signal so an
 /// operator can see which image(s) a pod is running without pulling the full spec.
@@ -212,6 +188,14 @@ pub(crate) async fn list_pods<S: Store>(
         .await;
     }
 
+    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
+    // response (and every later page) must report — see decode_continue's doc for why.
+    let continue_decoded = query
+        .continue_token
+        .as_deref()
+        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
+        .transpose()?;
+    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
     let list_start = std::time::Instant::now();
     let resp = state
         .store
@@ -219,11 +203,13 @@ pub(crate) async fn list_pods<S: Store>(
             &prefix,
             ListOptions {
                 field_selector: field_selector.store_selector(),
-                ..Default::default()
+                limit: query.limit,
+                continue_key,
             },
         )
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
+    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
     tracing::debug!(
         prefix = %prefix,
         item_count = resp.items.len(),
@@ -249,7 +235,7 @@ pub(crate) async fn list_pods<S: Store>(
         ListEnvelope {
             kind: "Pod",
             version: "v1",
-            revision: resp.revision,
+            revision: list_revision,
             continue_key: resp.continue_key,
             remaining_count: resp.remaining_count,
             signing_key: &state.continue_token_key,
@@ -1038,7 +1024,7 @@ pub(crate) async fn delete_collection_pods<S: Store>(
     State(state): State<AppState<S>>,
     Path((raw_ns,)): Path<(String,)>,
     Extension(user): Extension<UserInfo>,
-    Query(query): Query<super::generic::CollectionQuery>,
+    Query(query): Query<CollectionQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
@@ -2383,6 +2369,8 @@ mod watch_tests {
             resource_version: Some(42),
             label_selector: None,
             field_selector: None,
+            limit: None,
+            continue_token: None,
             send_initial_events: None,
             allow_watch_bookmarks: None,
             timeout_seconds: None,
@@ -2399,6 +2387,8 @@ mod watch_tests {
             resource_version: None,
             label_selector: None,
             field_selector: None,
+            limit: None,
+            continue_token: None,
             send_initial_events: None,
             allow_watch_bookmarks: None,
             timeout_seconds: None,
