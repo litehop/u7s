@@ -8,6 +8,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/e2e-pki-rotation/leaf-rotation.sh
 source "$HERE/leaf-rotation.sh"
+# shellcheck source=scripts/e2e-pki-rotation/rust-kcm-check.sh
+source "$HERE/rust-kcm-check.sh"
 POLL_INTERVAL=0.2
 
 PASS=0; FAIL=0
@@ -50,6 +52,18 @@ check "a restarted process (new start tick) differs from the original, so a sche
 check "one reload in the window passes" reload_window_ok 3 4
 check "no reload in the window fails, so a scheduler that never reloaded its cert is caught even if earlier iterations reloaded" \
   not reload_window_ok 4 4
+
+tls_log='INFO started
+WARN reflector: error trying to connect: invalid peer certificate: UnknownIssuer
+ERROR watch failed: received fatal alert: BadCertificate
+WARN slow request
+WARN politeia: watch on /api/v1/pods ended: TLS material was replaced; reconnect to use it'
+check "TLS/certificate ERROR and WARN lines are counted, so a rotation that breaks u7s-kcm's pooled connections fails the run" \
+  test "$(count_tls_errors <<<"$tls_log")" = 2
+check "politeia's deliberate watch restart after a swap is not counted, or every healthy rotation would fail" \
+  test "$(count_tls_errors <<<"WARN politeia: watch ended: TLS material was replaced; reconnect")" = 0
+check "unrelated warnings and a clean log count zero, so a healthy KCM is not failed" \
+  test "$(count_tls_errors <<<"INFO ok"$'\n'"WARN slow request")" = 0
 
 tries="$TMP/tries"; : >"$tries"
 third_try() { echo x >>"$tries"; [ "$(wc -l <"$tries")" -ge 3 ]; }

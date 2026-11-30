@@ -77,6 +77,8 @@ sha() { openssl dgst -sha256 -r "$1" | cut -d' ' -f1; }
 
 # shellcheck source=scripts/_kill-pattern.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../_kill-pattern.sh"
+# shellcheck source=scripts/e2e-pki-rotation/rust-kcm-check.sh
+source "$(dirname "${BASH_SOURCE[0]}")/rust-kcm-check.sh"
 
 KC=""
 WORKDIR=""
@@ -237,6 +239,7 @@ whoami_with() { # whoami_with <tag>
 }
 
 if [ -n "$VM" ]; then
+  rust_kcm_snapshot
   kcm_client before
   [ "$(cert_count <"$TMP/before.pem")" = 2 ] ||
     fail "the KCM-signed client cert carries $(cert_count <"$TMP/before.pem") certificate(s), expected leaf + intermediate"
@@ -348,6 +351,7 @@ if [ -n "$VM" ]; then
   k -n "$NS" exec "$NAME" -- /agnhost help >/dev/null || fail "kubectl exec failed after the intermediate rotation"
   k -n "$NS" logs "$NAME" >/dev/null || fail "kubectl logs failed after the intermediate rotation"
   echo "PASS: node Ready; kubelet serving cert carries the chain; exec/logs work after the intermediate rotation"
+  rust_kcm_check "after the intermediate rotation"
 fi
 
 ! grep -q "rotation failed" "$WORKDIR/apiserver.log" || fail "apiserver log reports a failed rotation"
