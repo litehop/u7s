@@ -3,7 +3,7 @@
 //!
 //! Matches upstream's `endpointslice` controller (release-1.37): the pod to endpoint mapping,
 //! slice packing, the EndpointSliceTracker, trafficDistribution hints, and the retry and
-//! batching delays. One worker syncs Services serially, where upstream runs five.
+//! batching delays, and its five concurrent workers.
 
 mod reconcile;
 mod tracker;
@@ -28,6 +28,8 @@ use tracker::Tracker;
 use types::{Service, Slice};
 
 pub const NAME: &str = "endpointslice-controller";
+/// Upstream default of `--concurrent-service-endpoint-syncs`.
+const WORKERS: usize = 5;
 const MAX_ENDPOINTS_PER_SLICE: usize = 100;
 /// A slice change re-syncs its Service no sooner than this, so the burst of events one sync
 /// causes collapses into one more sync.
@@ -127,7 +129,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         tracker: Arc::default(),
     };
 
-    let (q, rx) = workqueue::queue();
+    let q = workqueue::queue();
     let q_svc = q.clone();
     state.services.subscribe(move |ev| {
         let s = ev.object();
@@ -159,7 +161,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     };
     let (client, state) = (&ctx.client, &state);
-    let sync = workqueue::run(q, rx, RETRY, |key| async move {
+    let sync = workqueue::run(q, WORKERS, RETRY, |key| async move {
         sync_service(client, state, &key).await
     });
     tokio::select! {
@@ -345,6 +347,87 @@ mod tests {
         assert!(
             g.deletes.is_empty() && g.updates.is_empty() && g.creates.is_empty(),
             "slices another controller manages are not ours to rewrite or delete"
+        );
+    }
+
+    /// 1000 pods and 100 Services in ONE namespace, the worst case for the unindexed namespace
+    /// scan in `plan_service`. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_plan_service_1000_pods_100_services() {
+        use std::time::Instant;
+        const NS: &str = "d";
+        let services: Vec<Service> = (0..100)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "metadata": {"name": format!("s{i}"), "namespace": NS, "uid": format!("su{i}")},
+                    "spec": {"selector": {"app": format!("a{i}")}, "clusterIP": "10.0.0.1",
+                             "ipFamilies": ["IPv4"],
+                             "ports": [{"name": "p", "protocol": "TCP", "port": 80, "targetPort": 80}]},
+                }))
+                .unwrap()
+            })
+            .collect();
+        let pods: Store<Pod> = (0..1000)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "metadata": {"name": format!("p{i}"), "namespace": NS, "uid": format!("pu{i}"),
+                                 "labels": {"app": format!("a{}", i % 100), "pod-template-hash": "x"}},
+                    "spec": {"nodeName": "n1"},
+                    "status": {"phase": "Running",
+                               "podIPs": [{"ip": format!("10.1.{}.{}", i / 250, i % 250 + 1)}],
+                               "conditions": [{"type": "Ready", "status": "True"}]},
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (nodes, tracker) = (nodes(), Mutex::new(Tracker::default()));
+        let mut slices: Store<Slice> = Store::new();
+
+        let t = Instant::now();
+        let mut creates = vec![];
+        for s in &services {
+            let p = plan_service(s, &pods, &nodes, &slices, &tracker).unwrap();
+            assert_eq!(p.groups[0].creates.len(), 1);
+            let mut c = p.groups[0].creates[0].clone();
+            c.metadata.name = format!("{}-abcde", s.name());
+            c.metadata.uid = Some(format!("slice-{}", s.name()));
+            c.metadata.generation = Some(1);
+            creates.push(c);
+        }
+        let cold = t.elapsed();
+        for c in creates {
+            tracker.lock().unwrap().update(&c);
+            slices.insert(Arc::new(c));
+        }
+
+        let rounds = 10;
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for s in &services {
+                let p = plan_service(s, &pods, &nodes, &slices, &tracker).unwrap();
+                assert!(p.groups[0].creates.is_empty() && p.groups[0].updates.is_empty());
+            }
+        }
+        let steady = t.elapsed() / rounds;
+
+        let t = Instant::now();
+        for _ in 0..rounds {
+            for s in &services {
+                let sel = s.spec.selector.as_ref().unwrap();
+                let n = pods
+                    .in_namespace(NS)
+                    .filter(|p| selects(sel, p.metadata.labels.as_ref()))
+                    .count();
+                assert_eq!(n, 10);
+            }
+        }
+        let scan = t.elapsed() / rounds;
+        println!(
+            "100 Services x 1000 pods, one namespace: first sync of all {cold:?} ({:?}/svc), \
+             steady-state resync of all {steady:?} ({:?}/svc), of which pod selector scan alone {scan:?}",
+            cold / 100,
+            steady / 100
         );
     }
 
