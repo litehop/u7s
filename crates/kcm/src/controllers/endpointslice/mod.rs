@@ -5,9 +5,9 @@
 //! slice packing, the EndpointSliceTracker, trafficDistribution hints, and the retry and
 //! batching delays, and its five concurrent workers.
 
-mod reconcile;
+pub(super) mod reconcile;
 mod tracker;
-mod types;
+pub(super) mod types;
 
 use super::Ctx;
 use crate::{

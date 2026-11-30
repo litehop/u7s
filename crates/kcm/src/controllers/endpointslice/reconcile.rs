@@ -43,7 +43,7 @@ pub struct Plan {
     pub errors: Vec<String>,
 }
 
-fn pod_ready(p: &Pod) -> bool {
+pub(in crate::controllers) fn pod_ready(p: &Pod) -> bool {
     p.status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
@@ -51,7 +51,7 @@ fn pod_ready(p: &Pod) -> bool {
         .is_some_and(|c| c.status == "True")
 }
 
-fn pod_ips(p: &Pod) -> &[String] {
+pub(in crate::controllers) fn pod_ips(p: &Pod) -> &[String] {
     p.status.as_ref().map_or(&[], |s| &s.pod_ips)
 }
 
@@ -146,7 +146,7 @@ fn pod_to_endpoint(p: &Pod, node: Option<&Node>, svc: &Service, addr_type: &str)
 }
 
 /// The container port a named `targetPort` resolves to on this pod, or the number itself.
-fn find_port(p: &Pod, sp: &ServicePort) -> Option<i32> {
+pub(in crate::controllers) fn find_port(p: &Pod, sp: &ServicePort) -> Option<i32> {
     let protocol = sp.protocol.as_deref().unwrap_or("TCP");
     match sp
         .target_port
