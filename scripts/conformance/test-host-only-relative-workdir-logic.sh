@@ -90,7 +90,9 @@ B_PIDS=("${SPAWNED[@]}")
 sleep 0.3 # let the backgrounded exec -a take effect
 
 set +e
-OUT="$(cd "$WT_A" && bash "$SCRIPT" --host-only --workdir ./temp/u7s --port 6444 2>&1)"
+# kill-scope-ok: runs inside a throwaway git worktree, so ./temp/u7s is that sandbox's own workdir
+# limactl-unreachable: --host-only returns before the VM teardown that calls limactl
+OUT="$(cd "$WT_A" &&bash "$SCRIPT" --host-only --workdir ./temp/u7s --port 6444 2>&1)"
 EXIT=$?
 set -e
 
@@ -145,7 +147,8 @@ LEFTOVER_PIDS+=("$STUBBORN_PID")
 sleep 0.3
 
 set +e
-OUT="$(cd "$WT_D" && bash "$SCRIPT" --host-only --workdir ./temp/u7s 2>&1)"
+# kill-scope-ok: runs inside a throwaway git worktree, so ./temp/u7s is that sandbox's own workdir
+OUT="$(cd "$WT_D" &&bash "$SCRIPT" --host-only --workdir ./temp/u7s 2>&1)"
 EXIT=$?
 set -e
 
