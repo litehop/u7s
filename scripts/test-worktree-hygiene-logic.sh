@@ -1613,12 +1613,74 @@ J_MAIN=$(HYGIENE_BD="$J_DIR/bd" J_GC_RC=1 J_GC_LOG="$J_DIR/gc.log" J_GC_DONE="$J
   step_e_stale_findings() { echo ran-E; }
   step_f_orphaned_origin_branches() { echo ran-F; }
   step_g_fix_round_worktrees() { echo ran-G; }
+  step_k_detached_verifier_worktrees() { echo ran-K; }
   step_i_orphaned_wait_loops() { echo ran-I; }
   step_h_main_audit() { echo ran-H; }
   main --no-live-workers
 ' hygiene "$SCRIPT" 2>&1) || J_MAIN_RC=$?
 assert "STEP J: a bd gc failure exits 1 yet every other step (destructive ones before, audit after) still runs" \
-  "$(for s in A B C D E F G I H; do grep -qx "ran-$s" <<< "$J_MAIN" || exit 1; done; [ "$J_MAIN_RC" = 1 ] && echo 1 || echo 0)"
+  "$(for s in A B C D E F G K I H; do grep -qx "ran-$s" <<< "$J_MAIN" || exit 1; done; [ "$J_MAIN_RC" = 1 ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 10. STEP K -- detached-HEAD verifier worktrees. They have no branch, so
+#     STEP C/D/G never reap them and they accumulate after every verification.
+# ---------------------------------------------------------------------------
+
+BARE_K="$SANDBOX_ROOT/origin-k.git"
+git init -q --bare "$BARE_K"
+K="$SANDBOX_ROOT/step-k-repo"
+new_sandbox "$K"
+printf 'x\n' > "$K/file.txt"
+git -C "$K" add -A
+git -C "$K" commit -q -m initial
+git -C "$K" remote add origin "$BARE_K"
+git -C "$K" push -q origin main
+mkdir -p "$K/ai/worktrees"
+for id in kdone klive kdirty kuntracked koffmain kopenpr; do
+  git -C "$K" worktree add -q --detach "$K/ai/worktrees/agent-$id" main
+done
+git -C "$K" worktree add -q -b worker/agent-kbranch "$K/ai/worktrees/agent-kbranch" main
+printf 'wip\n' > "$K/ai/worktrees/agent-kdirty/file.txt"
+printf 'new\n' > "$K/ai/worktrees/agent-kuntracked/scratch.txt"
+for id in koffmain kopenpr; do
+  git -C "$K/ai/worktrees/agent-$id" config user.email test@example.com
+  git -C "$K/ai/worktrees/agent-$id" config user.name Test
+  git -C "$K/ai/worktrees/agent-$id" commit -q --allow-empty -m "$id tip"
+done
+K_OPEN_TIP=$(git -C "$K/ai/worktrees/agent-kopenpr" rev-parse HEAD)
+
+STUB_GH_K="$SANDBOX_ROOT/stub-gh-k"
+mkdir -p "$STUB_GH_K"
+cat > "$STUB_GH_K/gh" <<'EOF'
+#!/usr/bin/env bash
+printf 'some-pr %s\n' "$STUB_OPEN_OID"
+EOF
+chmod +x "$STUB_GH_K/gh"
+
+K_RC=0
+STUB_OPEN_OID="$K_OPEN_TIP" LIVE_AGENTS="klive" WORKTREE_HYGIENE_REPO_ROOT="$K" PATH="$STUB_GH_K:$PATH" \
+  call step_k_detached_verifier_worktrees >"$SANDBOX_ROOT/k.out" 2>&1 || K_RC=$?
+assert "STEP K reaps a clean detached worktree whose HEAD is on origin/main -- otherwise every verifier leaves a worktree behind forever" \
+  "$([ ! -d "$K/ai/worktrees/agent-kdone" ] && echo 1 || echo 0)"
+assert "STEP K reaps a clean detached worktree whose HEAD is only on an open PR's head -- those commits survive on the PR" \
+  "$([ ! -d "$K/ai/worktrees/agent-kopenpr" ] && echo 1 || echo 0)"
+assert "STEP K keeps a detached worktree whose agent id is live -- reaping pulls the checkout from under a running verifier" \
+  "$([ -d "$K/ai/worktrees/agent-klive" ] && echo 1 || echo 0)"
+assert "STEP K keeps a detached worktree with tracked changes and never even attempts its removal -- relying on git's refusal alone would break the day someone adds --force, and would raise a false exit-1 anomaly every tick" \
+  "$([ -d "$K/ai/worktrees/agent-kdirty" ] && ! grep -q 'agent-kdirty' "$SANDBOX_ROOT/k.out" && echo 1 || echo 0)"
+assert "STEP K keeps a detached worktree whose HEAD is on neither origin/main nor an open PR -- reaping destroys unpushed commits" \
+  "$([ -d "$K/ai/worktrees/agent-koffmain" ] && echo 1 || echo 0)"
+assert "STEP K leaves a branch-checked-out worktree alone -- branch worktrees belong to STEP C/G" \
+  "$([ -d "$K/ai/worktrees/agent-kbranch" ] && echo 1 || echo 0)"
+assert "STEP K keeps a worktree with untracked files (no --force) and returns nonzero so the mayor sees the failed remove" \
+  "$([ -d "$K/ai/worktrees/agent-kuntracked" ] && [ "$K_RC" -ne 0 ] && echo 1 || echo 0)"
+
+STUB_OPEN_OID="$K_OPEN_TIP" LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$K" PATH="$STUB_GH_K:$PATH" \
+  call step_k_detached_verifier_worktrees >/dev/null 2>&1 || true
+assert "STEP K with an empty live set (--no-live-workers) reaps the formerly live worktree -- idle ticks must not strand verifier worktrees" \
+  "$([ ! -d "$K/ai/worktrees/agent-klive" ] && echo 1 || echo 0)"
+assert "...but an empty live set still keeps the dirty worktree -- waiving liveness must not waive the uncommitted-work guard" \
+  "$([ -d "$K/ai/worktrees/agent-kdirty" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Summary
