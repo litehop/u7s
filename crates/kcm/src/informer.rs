@@ -93,32 +93,35 @@ impl<T: Object> Shared<T> {
     /// Swaps in a freshly listed store and tells subscribers what changed.
     fn replace(&self, new: Store<T>) {
         let subs = self.subs.lock().unwrap();
-        let mut store = self.store.lock().unwrap();
-        let old = std::mem::replace(&mut *store, new);
-        let send = |ev: Event<T>| subs.iter().for_each(|h| h(&ev));
-        for o in old.iter_arc() {
-            if !store.contains(o.namespace(), o.name()) {
-                send(Event::Deleted(o.clone()));
+        let mut events = Vec::new();
+        {
+            let mut store = self.store.lock().unwrap();
+            let old = std::mem::replace(&mut *store, new);
+            for o in old.iter_arc() {
+                if !store.contains(o.namespace(), o.name()) {
+                    events.push(Event::Deleted(o.clone()));
+                }
+            }
+            for n in store.iter_arc() {
+                events.push(Event::Applied {
+                    old: old.get_arc(n.namespace(), n.name()).cloned(),
+                    new: n.clone(),
+                });
             }
         }
-        for n in store.iter_arc() {
-            let prev = old.get_arc(n.namespace(), n.name()).cloned();
-            send(Event::Applied {
-                old: prev,
-                new: n.clone(),
-            });
+        for ev in &events {
+            subs.iter().for_each(|h| h(ev));
         }
     }
 
     /// Replays the cache as `Applied` events, then delivers live ones. An event landing
     /// between the replay and the registration may be delivered twice, never missed.
+    /// Handlers run with the store unlocked, so they may read the cache.
     fn subscribe(&self, h: Handler<T>) {
         let mut subs = self.subs.lock().unwrap();
-        for o in self.store.lock().unwrap().iter_arc() {
-            h(&Event::Applied {
-                old: None,
-                new: o.clone(),
-            });
+        let snapshot: Vec<_> = self.store.lock().unwrap().iter_arc().cloned().collect();
+        for new in snapshot {
+            h(&Event::Applied { old: None, new });
         }
         subs.push(h);
     }
@@ -227,7 +230,7 @@ impl<T: Object> Informer<T> {
     }
 
     /// Registers a handler for every change from now on, after replaying the cache as `Applied`
-    /// events. The handler runs on the informer task and must not block or touch this cache.
+    /// events. The handler runs on the informer task and must not block; it may read this cache.
     pub fn subscribe(&self, handler: impl Fn(&Event<T>) + Send + Sync + 'static) {
         self.shared.subscribe(Box::new(handler));
     }
@@ -622,6 +625,30 @@ mod tests {
             ],
             "objects deleted during a watch gap must still reach subscribers"
         );
+    }
+
+    #[test]
+    fn handlers_may_read_the_cache_during_relist_and_replay() {
+        let shared = Arc::new(Shared::<NarrowPod>::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let t = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                shared.replace([pod_obj("a", "1")].into_iter().collect());
+                let s = shared.clone();
+                shared.subscribe(Box::new(move |e| {
+                    let o = e.object();
+                    let _ = s.store.lock().unwrap().get(o.namespace(), o.name());
+                }));
+                shared.replace([pod_obj("a", "2")].into_iter().collect());
+                tx.send(()).unwrap();
+            }
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "a handler reading its own informer's cache must not deadlock the informer task"
+        );
+        t.join().unwrap();
     }
 
     #[test]

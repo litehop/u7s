@@ -6,20 +6,28 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
-/// Per-item exponential retry delay, as upstream's item rate limiter: 1 s doubling to 1000 s.
+/// Retry delay policy: the larger of a per-item exponential delay and an overall token bucket
+/// that spreads a burst of distinct failing keys.
 #[derive(Clone, Copy, Debug)]
 pub struct Retry {
     pub base: Duration,
     pub max: Duration,
+    /// Bucket refill rate (retries per second) and capacity.
+    pub qps: f64,
+    pub burst: f64,
 }
 
+/// Upstream `workqueue.DefaultControllerRateLimiter`: item exponential 5 ms to 1000 s, and a
+/// 10 qps / 100 burst bucket.
 pub const RETRY: Retry = Retry {
-    base: Duration::from_secs(1),
+    base: Duration::from_millis(5),
     max: Duration::from_secs(1000),
+    qps: 10.0,
+    burst: 100.0,
 };
 
 /// Consecutive failures per key; a success forgets the key, so one flaky namespace never
@@ -27,6 +35,8 @@ pub const RETRY: Retry = Retry {
 pub struct Backoffs {
     policy: Retry,
     failures: HashMap<String, u32>,
+    tokens: f64,
+    refilled: Instant,
 }
 
 impl Backoffs {
@@ -34,23 +44,43 @@ impl Backoffs {
         Backoffs {
             policy,
             failures: HashMap::new(),
+            tokens: policy.burst,
+            refilled: Instant::now(),
         }
     }
 
     /// Records a failure and returns how long to wait before the next attempt.
     pub fn failed(&mut self, key: &str) -> Duration {
+        self.failed_at(key, Instant::now())
+    }
+
+    fn failed_at(&mut self, key: &str, now: Instant) -> Duration {
         let n = self.failures.entry(key.to_owned()).or_insert(0);
-        let delay = self
+        let item = self
             .policy
             .base
             .checked_mul(1u32 << (*n).min(30))
             .map_or(self.policy.max, |d| d.min(self.policy.max));
         *n += 1;
-        delay
+
+        let elapsed = now.saturating_duration_since(self.refilled).as_secs_f64();
+        self.refilled = now;
+        self.tokens = (self.tokens + elapsed * self.policy.qps).min(self.policy.burst) - 1.0;
+        let bucket = if self.tokens < 0.0 {
+            Duration::from_secs_f64(-self.tokens / self.policy.qps)
+        } else {
+            Duration::ZERO
+        };
+        item.max(bucket)
     }
 
     pub fn succeeded(&mut self, key: &str) {
         self.failures.remove(key);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.failures.len()
     }
 }
 
@@ -120,16 +150,22 @@ mod tests {
         time::Instant,
     };
 
+    fn exponential(base: Duration, max: Duration) -> Retry {
+        Retry {
+            base,
+            max,
+            qps: 1e9,
+            burst: 1e9,
+        }
+    }
+
     fn fixed(d: Duration) -> Retry {
-        Retry { base: d, max: d }
+        exponential(d, d)
     }
 
     #[test]
     fn retry_delay_doubles_per_failure_and_caps() {
-        let mut b = Backoffs::new(Retry {
-            base: Duration::from_secs(1),
-            max: Duration::from_secs(10),
-        });
+        let mut b = Backoffs::new(exponential(Duration::from_secs(1), Duration::from_secs(10)));
         let got: Vec<_> = (0..6).map(|_| b.failed("k").as_secs()).collect();
         assert_eq!(
             got,
@@ -149,6 +185,12 @@ mod tests {
     #[test]
     fn retry_backoff_is_per_item_and_resets_on_success() {
         let mut b = Backoffs::new(RETRY);
+        assert_eq!(
+            b.failed("a"),
+            Duration::from_millis(5),
+            "first retry must be quick, as upstream"
+        );
+        b.succeeded("a");
         b.failed("a");
         b.failed("a");
         assert_eq!(
@@ -174,10 +216,7 @@ mod tests {
         let task = tokio::spawn(run(
             q,
             rx,
-            Retry {
-                base: Duration::from_millis(100),
-                max: Duration::from_millis(400),
-            },
+            exponential(Duration::from_millis(100), Duration::from_millis(400)),
             move |_| {
                 let (l, q2) = (l.clone(), q2.clone());
                 async move {
