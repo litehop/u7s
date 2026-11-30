@@ -1948,6 +1948,35 @@ assert "an id followed by mayor-tick.sh does not yield a bogus id" \
   "$([ "$(call extract_bead_ids "${B}abc1 mayor-tick.sh ${B}def2" | tr '\n' ' ')" = "${B}abc1 ${B}def2 " ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# 26. A hung gh is bounded by the watchdog. Unbounded, one hung
+#     `gh pr list --head` stalled a tick (and every later tick) for 41+
+#     minutes; and a timeout read as "no PR" would raise a false stale
+#     no-pr-for-branch anomaly (exit 30) against a branch whose PR exists.
+# ---------------------------------------------------------------------------
+
+STUB_HUNG_BIN="$WORKDIR/stub-hung-bin"
+mkdir -p "$STUB_HUNG_BIN"
+cat > "$STUB_HUNG_BIN/gh" <<'GHEOF'
+#!/usr/bin/env bash
+if [[ " $* " == *" --head "* ]]; then sleep 120; fi
+printf '[]'
+GHEOF
+printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_HUNG_BIN/bd"
+chmod +x "$STUB_HUNG_BIN/gh" "$STUB_HUNG_BIN/bd"
+
+HUNG_START=$SECONDS
+MAYOR_TICK_GH_TIMEOUT=2 run_full_tick "$STUB_HUNG_BIN" "" "hung-agent" ""
+HUNG_ELAPSED=$((SECONDS - HUNG_START))
+assert "a hung gh must not stall every later tick: the tick finishes shortly after the cap, not after the 120s hang" \
+  "$([ "$HUNG_ELAPSED" -lt 30 ] && echo 1 || echo 0)"
+assert "a gh timeout lands in queue_warnings so the mayor sees which command was skipped" \
+  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout" and (.command | contains("--head worker/agent-hung-agent")))] | length' "$TICK_STATE")" -ge 1 ] && echo 1 || echo 0)"
+assert "a timed-out PR lookup is unknown, not 'no PR': no false no-pr-for-branch anomaly or exit 30 for a branch whose PR may exist" \
+  "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+assert "the timeout is logged with the mayor-tick: prefix naming the command" \
+  "$(printf '%s' "$TICK_OUT" | drain_grep -q "mayor-tick: WARNING 'gh pr list --head worker/agent-hung-agent" && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""

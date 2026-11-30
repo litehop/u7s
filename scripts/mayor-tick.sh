@@ -82,6 +82,45 @@ run_cmd() {
 }
 
 # ---------------------------------------------------------------------------
+# Bounded gh. Shadows the binary so every call site is capped without per-site
+# plumbing (and run_cmd's dry-run text stays `gh pr merge N`). A hung gh once
+# stalled a tick, and every later tick, for 41+ minutes. macOS has no
+# timeout(1), so this mirrors bead-premise-check.sh: job control gives gh its
+# own process group and the watchdog TERMs the whole group. On timeout it
+# returns 124 and appends the command to GH_TIMEOUT_LOG (callers run it inside
+# $(...), so a shell variable would be lost). Callers MUST treat 124 as
+# "unknown", never as "no PR / no reviews".
+# ---------------------------------------------------------------------------
+GH_CAP="${MAYOR_TICK_GH_TIMEOUT:-60}"
+GH_TIMEOUT_LOG="${GH_TIMEOUT_LOG:-/dev/null}"
+gh() (
+  local wpid dog rc=0
+  set -m
+  command gh "$@" &
+  wpid=$!
+  ( sleep "$GH_CAP"; kill -TERM -- "-$wpid" 2>/dev/null ) >/dev/null 2>&1 &
+  dog=$!
+  { wait "$wpid" || rc=$?; } 2>/dev/null
+  kill -TERM -- "-$dog" 2>/dev/null || true
+  { wait "$dog" || true; } 2>/dev/null
+  if [ "$rc" -eq 143 ]; then
+    printf 'gh %s\n' "$*" >> "$GH_TIMEOUT_LOG"
+    return 124
+  fi
+  return "$rc"
+)
+
+# Surface this tick's gh timeouts: a log line each, plus a queue_warnings entry.
+report_gh_timeouts() {
+  local cmd
+  [ -s "$GH_TIMEOUT_LOG" ] || return 0
+  while IFS= read -r cmd; do
+    echo "mayor-tick: WARNING '$cmd' timed out after ${GH_CAP}s; item skipped this tick" >&2
+    QUEUE_WARNINGS+=("$(jq -nc --arg cmd "$cmd" --argjson cap "$GH_CAP" '{reason:"gh-timeout", command:$cmd, cap_seconds:$cap}')")
+  done < "$GH_TIMEOUT_LOG"
+}
+
+# ---------------------------------------------------------------------------
 # Pure helpers (unit-tested directly via `__call`).
 # ---------------------------------------------------------------------------
 
@@ -509,7 +548,13 @@ splice_dashboard_section() {
 
 dashboard_open_prs() {
   local json count
-  json=$(gh pr list --state open --json number,title,headRefName,mergeStateStatus 2>/dev/null || echo '[]')
+  local rc=0
+  json=$(gh pr list --state open --json number,title,headRefName,mergeStateStatus 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 124 ]; then
+    printf 'Unknown (gh timed out).'
+    return
+  fi
+  [ "$rc" -eq 0 ] || json='[]'
   count=$(printf '%s' "$json" | jq 'length' 2>/dev/null || echo 0)
   if [ "$count" -eq 0 ]; then
     printf 'None open.'
@@ -602,7 +647,7 @@ WORKTREE_STALE_COUNT=0  # subset of WORKTREE_ANOMALIES old enough to escalate th
 # always surfaced in PENDING_NON_PR_REVIEWS for the mayor to confirm by
 # hand instead of silently sitting undrained with no visibility.
 process_review_queue() {
-  local f dtype dref queued_at prnum submitted_at reviews_json latest route bucket payload marker_epoch
+  local f dtype dref queued_at prnum submitted_at reviews_json latest route bucket payload marker_epoch rc
   for f in "$QUEUE_DIR"/*.md; do
     [ -e "$f" ] || continue
     dtype=$(frontmatter_field "$f" deliverable_type)
@@ -618,7 +663,14 @@ process_review_queue() {
       pr)
         prnum="$payload"
         if [ -n "$prnum" ]; then
-          reviews_json=$(gh pr view "$prnum" --json reviews --jq '.reviews' 2>/dev/null || echo '[]')
+          rc=0
+          reviews_json=$(gh pr view "$prnum" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
+          if [ "$rc" -eq 124 ]; then
+            # Unknown review state: keep queued, don't surface a dispatch.
+            QUEUE_FILES_REMAINING+=("$f")
+            continue
+          fi
+          [ "$rc" -eq 0 ] || reviews_json='[]'
           latest=$(latest_reviewer_review "$reviews_json")
           submitted_at=$(printf '%s' "$latest" | jq -r '.submittedAt // empty' 2>/dev/null || true)
           if queue_is_drained "$queued_at" "$submitted_at"; then
@@ -660,8 +712,10 @@ process_review_queue() {
 # SubagentStop hook that feeds the queue never fires for the mayor's own
 # top-level turn), so gating them here would just wedge them forever.
 gate_and_merge_prs() {
-  local prs_json n pr mss pending failed is_draft reviews_json latest body verdict
-  prs_json=$(gh pr list --state open --json number,headRefName,mergeStateStatus,statusCheckRollup,isDraft 2>/dev/null || echo '[]')
+  local prs_json n pr mss pending failed is_draft reviews_json latest body verdict rc=0
+  prs_json=$(gh pr list --state open --json number,headRefName,mergeStateStatus,statusCheckRollup,isDraft 2>/dev/null) || rc=$?
+  [ "$rc" -ne 124 ] || return 0
+  [ "$rc" -eq 0 ] || prs_json='[]'
   for n in $(printf '%s' "$prs_json" | jq -r '.[] | select(.headRefName | startswith("worker/agent-")) | .number' 2>/dev/null || true); do
     pr=$(printf '%s' "$prs_json" | jq -c --argjson n "$n" '.[] | select(.number==$n)')
     mss=$(printf '%s' "$pr" | jq -r '.mergeStateStatus')
@@ -677,7 +731,10 @@ gate_and_merge_prs() {
       continue
     fi
 
-    reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null || echo '[]')
+    rc=0
+    reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || continue
+    [ "$rc" -eq 0 ] || reviews_json='[]'
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick: PR #$n not enqueued: no critical-reviewer review"
@@ -688,7 +745,7 @@ gate_and_merge_prs() {
     verdict=$(parse_verdict "$body")
     case "$verdict" in
       LGTM|LGTM-with-suggestions)
-        run_cmd gh pr merge "$n"
+        run_cmd gh pr merge "$n" || [ $? -eq 124 ]  # timeout is warned, not fatal; the PR is retried next tick
         ;;
       *)
         echo "mayor-tick: PR #$n not enqueued: latest critical-reviewer verdict is '${verdict:-unparseable}', not LGTM"
@@ -837,12 +894,17 @@ close_beads_of_merged_prs() {
   BEAD_HOLD_FLOOR=$(date -u -v-"${BEAD_CLOSE_LOOKBACK_DAYS}"d +%Y-%m-%dT%H:%M:%SZ 2>/dev/null \
     || date -u -d "$BEAD_CLOSE_LOOKBACK_DAYS days ago" +%Y-%m-%dT%H:%M:%SZ)
   BEAD_CLOSE_HOLD=0
+  local rc=0
   prs_json=$(gh pr list --state merged --search "merged:>=$since" --limit "$limit" \
-    --json number,title,mergeCommit,mergedAt 2>/dev/null || echo '[]')
+    --json number,title,mergeCommit,mergedAt 2>/dev/null) || rc=$?
+  [ "$rc" -ne 124 ] || return 0  # cursor stays at $prior; rescanned next tick
+  [ "$rc" -eq 0 ] || prs_json='[]'
   if [ "$(printf '%s' "$prs_json" | jq 'length' 2>/dev/null || echo 0)" -ge "$limit" ]; then
     limit="$BEAD_CLOSE_RETRY_LIMIT"
     prs_json=$(gh pr list --state merged --search "merged:>=$since" --limit "$limit" \
-      --json number,title,mergeCommit,mergedAt 2>/dev/null || echo '[]')
+      --json number,title,mergeCommit,mergedAt 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || return 0
+    [ "$rc" -eq 0 ] || prs_json='[]'
   fi
   BEAD_LIST_OK=1
   INPROGRESS_BEADS_JSON=$(bd list --status in_progress --limit 0 --json 2>/dev/null) || BEAD_LIST_OK=0
@@ -916,7 +978,7 @@ check_bd_ready() {
 # fail-toward-surfacing bias elsewhere (e.g. is_valid_queued_at), rather
 # than silently assuming an unknown worker is fine.
 check_worktree_anomalies() {
-  local path branch count
+  local path branch count rc
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     [ "$path" = "$REPO_ROOT" ] && continue
@@ -925,7 +987,10 @@ check_worktree_anomalies() {
       worker/agent-*) ;;
       *) continue ;;
     esac
-    count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null || echo 0)
+    rc=0
+    count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || continue  # unknown, not "no PR"
+    [ "$rc" -eq 0 ] || count=0
     if [ "${count:-0}" -eq 0 ]; then
       if is_live_agent_branch "$branch" "$LIVE_AGENTS"; then
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch-in-flight"}')")
@@ -1005,9 +1070,11 @@ surface_pending_review() {
 # the noclobber write below (_write_file_contents_if_absent) then lets only
 # the first one through instead of both writing distinct duplicate files.
 reconcile_missing_queue_entries() {
-  local prs_json n url is_draft reviews_json latest verdict body submitted_at commits_json queued_at qfile
+  local prs_json n url is_draft reviews_json latest verdict body submitted_at commits_json queued_at qfile rc=0
   prs_json=$(gh pr list --state open --json number,url,headRefName,isDraft --jq \
-    '[.[] | select(.headRefName | startswith("worker/agent-"))]' 2>/dev/null || echo '[]')
+    '[.[] | select(.headRefName | startswith("worker/agent-"))]' 2>/dev/null) || rc=$?
+  [ "$rc" -ne 124 ] || return 0
+  [ "$rc" -eq 0 ] || prs_json='[]'
 
   for n in $(printf '%s' "$prs_json" | jq -r '.[].number' 2>/dev/null || true); do
     url=$(printf '%s' "$prs_json" | jq -r --argjson n "$n" '.[] | select(.number==$n) | .url')
@@ -1019,7 +1086,10 @@ reconcile_missing_queue_entries() {
 
     pr_already_queued "$url" && continue
 
-    reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null || echo '[]')
+    rc=0
+    reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || continue
+    [ "$rc" -eq 0 ] || reviews_json='[]'
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick reconcile: PR #$n ($url) has no review-queue entry and no critical-reviewer review -- synthesizing pending_reviews entry" >&2
@@ -1032,7 +1102,10 @@ reconcile_missing_queue_entries() {
     verdict_is_blocking "$verdict" || continue  # LGTM/LGTM-with-suggestions -- nothing to self-heal
 
     submitted_at=$(printf '%s' "$latest" | jq -r '.submittedAt // empty')
-    commits_json=$(gh pr view "$n" --json commits --jq '.commits' 2>/dev/null || echo '[]')
+    rc=0
+    commits_json=$(gh pr view "$n" --json commits --jq '.commits' 2>/dev/null) || rc=$?
+    [ "$rc" -ne 124 ] || continue
+    [ "$rc" -eq 0 ] || commits_json='[]'
     has_commit_after "$commits_json" "$submitted_at" || continue  # blocking verdict but nothing changed since -- nothing for a reviewer to look at yet
 
     queued_at=$(date -u +%Y-%m-%dT%H-%M-%SZ)
@@ -1059,6 +1132,7 @@ main() {
     esac
   done
 
+  GH_TIMEOUT_LOG=$(mktemp)
   sync_checkout_to_main
   process_review_queue
   reconcile_missing_queue_entries
@@ -1068,6 +1142,8 @@ main() {
   check_bd_ready
   check_worktree_anomalies
   refresh_dashboard
+  report_gh_timeouts
+  rm -f "$GH_TIMEOUT_LOG"
 
   local bd_ready_count=${#BD_READY_IDS[@]}
   # PENDING_REVIEW_PRS is included here (not just QUEUE_FILES_REMAINING)
