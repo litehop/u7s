@@ -122,6 +122,17 @@ Pod projection.
   e2e does not assert. Pod, Node and Service projections are the unions of
   pod-gc and endpoint needs.
 
+## Phase 2a: endpointslice-controller
+
+`controllers/endpointslice/` ports upstream's reconciler (release-1.37). Deviations:
+
+- Key-order packing, not `PopAny`; one serial worker (upstream five); no 15-retry drop; no
+  `last-change-trigger-time`.
+- `topology-mode: Auto` allocates no hints, even with `trafficDistribution`.
+- Updates GET the live slice, replace the owned fields, PUT at the cached resourceVersion.
+
+`mod upstream` in `reconcile.rs` replays release-1.37 vectors by content.
+
 ## Open and needs-data
 
 - Bytes/pod at scale: unmeasured on the registry.

@@ -50,7 +50,7 @@ pub struct Cond {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct PodStatus {
+pub struct NarrowPodStatus {
     pub phase: Option<String>,
     pub conditions: Option<Vec<Cond>>,
 }
@@ -58,7 +58,7 @@ pub struct PodStatus {
 #[derive(Clone, Debug, Deserialize)]
 pub struct NarrowPod {
     pub metadata: Meta,
-    pub status: Option<PodStatus>,
+    pub status: Option<NarrowPodStatus>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -96,68 +96,162 @@ pub struct NarrowCm {
     pub data: Option<BTreeMap<String, String>>,
 }
 
-/// The pod fields pod-gc reads; everything else is dropped at decode time.
+/// Shared projection of `/api/v1/pods`: the union of what every controller reads. The registry
+/// holds one shape per resource, so a controller that needs another field adds it here.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GcPodMeta {
+pub struct PodMeta {
     pub name: String,
     pub namespace: Option<String>,
     pub uid: Option<String>,
     pub generation: Option<i64>,
     pub creation_timestamp: Option<String>,
     pub deletion_timestamp: Option<String>,
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+/// A container port that has a name: the only ones a Service `targetPort` can refer to.
+#[derive(Clone, Debug)]
+pub struct NamedPort {
+    pub name: String,
+    pub port: i32,
+    pub protocol: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPort {
+    name: Option<String>,
+    container_port: i32,
+    protocol: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawContainer {
+    ports: Option<Vec<RawPort>>,
+    restart_policy: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPodSpec {
+    node_name: Option<String>,
+    hostname: Option<String>,
+    subdomain: Option<String>,
+    containers: Option<Vec<RawContainer>>,
+    init_containers: Option<Vec<RawContainer>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(from = "RawPodSpec")]
+pub struct PodSpec {
+    pub node_name: Option<String>,
+    pub hostname: Option<String>,
+    pub subdomain: Option<String>,
+    /// Containers' named ports, then sidecars' (init containers with restartPolicy Always), in
+    /// spec order: the lookup order of a Service's named `targetPort`.
+    pub named_ports: Vec<NamedPort>,
+}
+
+impl From<RawPodSpec> for PodSpec {
+    fn from(r: RawPodSpec) -> Self {
+        let sidecars = r
+            .init_containers
+            .into_iter()
+            .flatten()
+            .filter(|c| c.restart_policy.as_deref() == Some("Always"));
+        let named_ports = r
+            .containers
+            .into_iter()
+            .flatten()
+            .chain(sidecars)
+            .flat_map(|c| c.ports.into_iter().flatten())
+            .filter_map(|p| {
+                Some(NamedPort {
+                    name: p.name.filter(|n| !n.is_empty())?,
+                    port: p.container_port,
+                    protocol: p.protocol.unwrap_or_else(|| "TCP".into()),
+                })
+            })
+            .collect();
+        PodSpec {
+            node_name: r.node_name,
+            hostname: r.hostname,
+            subdomain: r.subdomain,
+            named_ports,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawPodIp {
+    ip: String,
+}
+
+fn pod_ips<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let raw: Option<Vec<RawPodIp>> = Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().flatten().map(|p| p.ip).collect())
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GcPodSpec {
-    pub node_name: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct GcPodStatus {
+pub struct PodStatus {
     pub phase: Option<String>,
     pub reason: Option<String>,
     pub conditions: Option<Vec<Cond>>,
+    #[serde(default, rename = "podIPs", deserialize_with = "pod_ips")]
+    pub pod_ips: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct GcPod {
-    pub metadata: GcPodMeta,
-    pub spec: Option<GcPodSpec>,
-    pub status: Option<GcPodStatus>,
+pub struct Pod {
+    pub metadata: PodMeta,
+    pub spec: Option<PodSpec>,
+    pub status: Option<PodStatus>,
 }
 
-namespaced_object!(NarrowPod, NarrowRs, NarrowNs, NarrowCm, GcPod);
+impl Object for Pod {
+    fn namespace(&self) -> &str {
+        self.metadata.namespace.as_deref().unwrap_or("")
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
 
+namespaced_object!(NarrowPod, NarrowRs, NarrowNs, NarrowCm);
+
+/// Shared projection of `/api/v1/nodes`.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Taint {
     pub key: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct GcNodeSpec {
+pub struct NodeSpec {
     pub taints: Option<Vec<Taint>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct GcNodeStatus {
+pub struct NodeStatus {
     pub conditions: Option<Vec<Cond>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct GcNodeMeta {
+pub struct NodeMeta {
     pub name: String,
+    pub labels: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct GcNode {
-    pub metadata: GcNodeMeta,
-    pub spec: Option<GcNodeSpec>,
-    pub status: Option<GcNodeStatus>,
+pub struct Node {
+    pub metadata: NodeMeta,
+    pub spec: Option<NodeSpec>,
+    pub status: Option<NodeStatus>,
 }
 
-impl Object for GcNode {
+impl Object for Node {
     fn namespace(&self) -> &str {
         ""
     }
