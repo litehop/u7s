@@ -43,6 +43,7 @@ pub struct EndpointsMeta {
     #[serde(default, deserialize_with = "annotations")]
     pub annotations: Annotations,
     pub deletion_timestamp: Option<String>,
+    pub resource_version: Option<String>,
 }
 
 /// What a slice endpoint keeps of an address's `targetRef`.

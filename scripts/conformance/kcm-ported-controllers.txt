@@ -1,3 +1,4 @@
+endpoints-controller
 endpointslice-controller
 pod-garbage-collector-controller
 root-ca-certificate-publisher-controller

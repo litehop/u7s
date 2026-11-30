@@ -6,7 +6,7 @@
 //! propagation, the EndpointSliceTracker, and its five concurrent workers.
 
 mod reconcile;
-mod types;
+pub(super) mod types;
 
 use super::{
     endpointslice::{tracker::Tracker, types::Service, types::Slice},

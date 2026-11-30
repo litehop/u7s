@@ -26,7 +26,6 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | KCM anon, shipped (idle / WordPress / 50-pod burst) | 40.2 / 41.9 / 45.2 |
 | KCM anon, trimmed `--controllers` (idle / WordPress) | 31.7 / 33.4 |
 | KCM file-backed PSS (73 MiB binary) | 9 loaded, 50 idle |
-| Run-to-run noise | about 3 |
 | Rewrite-only residual after flags | 10-22 |
 
 Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
@@ -35,9 +34,7 @@ unmeasured).
 
 ## Phase plan
 
-Order is by coverage (breakage is loud) and risk (stateless, small,
-deterministic), with the heavy shared-Pod consumers last so the duplicate Go
-Pod cache lives as short a time as possible.
+Order: coverage, then risk, heavy shared-Pod consumers last.
 
 | Phase | Controllers | Why here |
 |---|---|---|
@@ -58,9 +55,9 @@ Pod cache lives as short a time as possible.
 
 ## Phase 1 outcome (2026-11-30)
 
-Four Phase 1 controllers plus endpointslice and endpointslice-mirroring
+Four Phase 1 controllers plus endpointslice, endpointslice-mirroring and endpoints
 (Phase 2) run in `u7s-kcm` on the shared registry (root-ca, serviceaccount,
-ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring; host rig,
+ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring, endpoints; host rig,
 `--rust-kcm`), each with black-box L1 tests and its upstream e2e specs. At
 most 5.8 MiB Pss_Anon at 100 pods versus about 45 MiB for the Go KCM.
 
@@ -106,9 +103,6 @@ Pod projection.
   (`slow_consumer_converges` asserts this path); a shorter one resumes from the
   stored resourceVersion. Handlers run with the store unlocked and may read the
   cache. A late subscriber gets the cache replayed.
-- Relist rule: only a 410 ERROR frame, an HTTP 410 or an undecodable event
-  relists; clean EOF, idle timeout and other errors resume from the stored
-  resourceVersion.
 - Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
   exponential 5 ms to 1000 s (reset on success, entry dropped) and a 10 qps /
   100 burst bucket, taking the larger delay.
@@ -140,6 +134,14 @@ Slice shapes and Tracker. The apiserver seeds `default/kubernetes` with
 namespace, name, uid; updates GET the live slice, replace owned fields and keep
 its finalizers; no 15-retry drop. Pss_Anon, one start per cell: idle 5288, 100
 pods 5296, restart with 100 pods 5736-5780 kB (Endpoints informer added).
+
+## Phase 2c: endpoints-controller
+
+`controllers/endpoint/`; Go's name is `endpoints-controller`. Reads the
+mirroring `Endpoints` shape (the registry allows one per resource). Deviations:
+no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
+value, not hash; updates GET and PUT the live object. Pss_Anon kB, 100 pods:
+idle 3632 / 5048; via watch 5916 / 5052; restart 4492 / 6020 / 5028.
 
 ## Open and needs-data
 
