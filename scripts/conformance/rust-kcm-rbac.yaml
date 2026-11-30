@@ -12,7 +12,7 @@ rules:
   # endpointslice-controller
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
-    verbs: ["create", "update", "delete"]
+    verbs: ["get", "create", "update", "delete"]
   # pod-garbage-collector-controller
   - apiGroups: [""]
     resources: ["pods"]
