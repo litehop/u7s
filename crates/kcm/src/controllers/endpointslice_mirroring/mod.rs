@@ -26,7 +26,7 @@ use std::{
 };
 use types::Endpoints;
 
-pub const NAME: &str = "endpointslicemirroring-controller";
+pub const NAME: &str = "endpointslice-mirroring-controller";
 /// Upstream default of `--mirroring-concurrent-service-endpoint-syncs`.
 const WORKERS: usize = 5;
 /// Upstream default of `--mirroring-max-endpoints-per-subset`.
