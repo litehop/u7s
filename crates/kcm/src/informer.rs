@@ -362,11 +362,7 @@ async fn run<T: Object>(
             }
         };
 
-        let gone = match (&res, st.end) {
-            (_, Some(End::Gone)) => true,
-            (Err(e), _) => is_gone_error(e),
-            _ => false,
-        };
+        let gone = needs_relist(&res, st.end);
         let failed = res.is_err() || st.end.is_some();
         let delay = after_watch(&mut backoff, failed, st.progressed, opened.elapsed());
         if gone {
@@ -404,6 +400,16 @@ fn after_watch(
         backoff.reset();
     }
     (failed || !(progressed || healthy_close)).then(|| backoff.next_delay())
+}
+
+/// Only an expired resourceVersion forces a relist; a clean close or an idle-timeout
+/// error keeps the resume point.
+fn needs_relist<E: std::fmt::Display>(res: &Result<(), E>, end: Option<End>) -> bool {
+    match (res, end) {
+        (_, Some(End::Gone)) => true,
+        (Err(e), _) => is_gone_error(e),
+        _ => false,
+    }
 }
 
 /// politeia reports a non-2xx watch response as `watch returned HTTP <status>`.
@@ -562,6 +568,22 @@ mod tests {
         b.next_with(0.0);
         let d = after_watch(&mut b, true, true, Duration::from_secs(5)).unwrap();
         assert!(d <= Duration::from_millis(200), "got {d:?}");
+    }
+
+    #[test]
+    fn idle_timeout_and_clean_close_resume_instead_of_relisting() {
+        let idle: Result<(), String> = Err("watch stream idle timeout after 300s".into());
+        assert!(
+            !needs_relist(&idle, None),
+            "a quiet watch killed by the client idle timeout must resume from its last RV, not relist every kind"
+        );
+        assert!(!needs_relist::<String>(&Ok(()), None));
+        assert!(!needs_relist(&idle, Some(End::Bad)));
+        assert!(needs_relist::<String>(&Ok(()), Some(End::Gone)));
+        assert!(needs_relist(
+            &Err("watch returned HTTP 410 Gone".to_string()),
+            None
+        ));
     }
 
     #[test]
