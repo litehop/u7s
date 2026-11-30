@@ -31,7 +31,7 @@ ALLOW=(
   'worktree-hygiene.sh::^[[:space:]]*if \[\[ "\$before" =~ \$lead_re \]\] && \[\[ "\$rest" == \*"pgrep -f"\*::substring test over a ps command line; no pgrep issued'
   'worktree-hygiene.sh::local re=.*pgrep -f::regex over a wait loop command line; no pgrep issued'
   'conformance/reset.sh::sudo pkill -f (kubelet|kube-controller-manager|.u7s-kcm-rus\[t\].|sonobuoy)::fixed process names inside the guest VM, no path'
-  'conformance/reset.sh::pkill -f .\[(k|s)\]::fixed bracketed process names inside the guest VM, no path'
+  'conformance/reset.sh::pkill -f .\[(k|s|u)\]::fixed bracketed process names inside the guest VM, no path'
   'conformance/lima-unrig.sh::pkill -f "\[(k|u)\]::fixed bracketed process names inside the guest VM, no host workdir path'
   'conformance/test-lima-unrig-logic.sh::pkill -f::asserts on lima-unrig.sh'"'"'s guest-VM pkill text via a fake limactl; issues no pkill of its own'
   'conformance/04-start-kcm.sh::kube-controller-manager-\[0-9\]::fixed binary-name pattern inside the guest VM, no path'

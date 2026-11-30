@@ -202,6 +202,8 @@ wipe_guest_state() {
     systemctl stop kubelet 2>/dev/null || true
     pkill -f '[k]cm-supervisor' || true
     pkill -f '[k]ube-controller-manager' || true
+    pkill -f '[u]7s-kcm-rust' || true
+    pkill -f '[u]7s-kcm-signing-sync' || true
     pkill -f '[s]onobuoy' || true
     if command -v crictl >/dev/null 2>&1; then crictl rmp -fa >/dev/null 2>&1 || true; fi
     rm -rf /var/lib/cni/networks /run/flannel/subnet.env
