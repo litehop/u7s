@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
-use u7s_kcm::controllers::root_ca_cert_publisher::{CONFIGMAP, NAME};
+use u7s_kcm::controllers::root_ca_cert_publisher::{apply, Action, CONFIGMAP, NAME};
 
 const WITHIN: Duration = Duration::from_secs(30);
 
@@ -185,6 +185,34 @@ async fn edited_configmap_is_restored_so_pods_never_trust_a_wrong_ca() {
         |c| holds_root_ca(&ca)(c) && has_description(c),
     )
     .await;
+}
+
+/// The apiserver seeds the ConfigMap at namespace creation, so a controller whose cache has not
+/// seen it yet plans a create and loses with 409. `apply` must turn that into a patch right away;
+/// otherwise the wrong CA stays until the retry backoff, and forever if the cache never catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_losing_to_an_existing_configmap_patches_it_instead_of_backing_off() {
+    let api = Apiserver::start("rootca-409").await;
+    let admin = api.admin();
+    create_ns(&admin, "raced").await;
+    patch_cm(
+        &admin,
+        "raced",
+        json!({"data": {"ca.crt": "wrong", "junk": "1"}}),
+    )
+    .await;
+    let ca = root_ca(&api);
+
+    apply(&admin.0, "raced", Action::Create, &ca)
+        .await
+        .expect("a 409 on create means the ConfigMap exists; it must be reconciled, not failed");
+
+    let cm = get_cm(&admin, "raced").await.unwrap();
+    assert_eq!(
+        cm["data"]["ca.crt"], ca,
+        "pods in the namespace would verify the apiserver against the wrong CA"
+    );
+    assert!(has_description(&cm));
 }
 
 #[test]

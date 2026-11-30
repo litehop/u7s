@@ -127,7 +127,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     Err("work queue closed".into())
 }
 
-async fn apply(
+pub async fn apply(
     client: &HyperApiClient,
     ns: &str,
     action: Action,
