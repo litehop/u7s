@@ -1608,6 +1608,7 @@ J_MAIN=$(HYGIENE_BD="$J_DIR/bd" J_GC_RC=1 J_GC_LOG="$J_DIR/gc.log" J_GC_DONE="$J
   source "$1"
   step_a_orphaned_processes() { echo ran-A; }
   step_b_prune_worktrees() { echo ran-B; }
+  step_l_merged_fix_round_worktrees() { echo ran-L; }
   step_c_stale_worker_branches() { echo ran-C; }
   step_d_gone_upstream_branches() { echo ran-D; }
   step_e_stale_findings() { echo ran-E; }
@@ -1619,7 +1620,7 @@ J_MAIN=$(HYGIENE_BD="$J_DIR/bd" J_GC_RC=1 J_GC_LOG="$J_DIR/gc.log" J_GC_DONE="$J
   main --no-live-workers
 ' hygiene "$SCRIPT" 2>&1) || J_MAIN_RC=$?
 assert "STEP J: a bd gc failure exits 1 yet every other step (destructive ones before, audit after) still runs" \
-  "$(for s in A B C D E F G K I H; do grep -qx "ran-$s" <<< "$J_MAIN" || exit 1; done; [ "$J_MAIN_RC" = 1 ] && echo 1 || echo 0)"
+  "$(for s in A B L C D E F G K I H; do grep -qx "ran-$s" <<< "$J_MAIN" || exit 1; done; [ "$J_MAIN_RC" = 1 ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 10. STEP K -- detached-HEAD verifier worktrees. They have no branch, so
@@ -1721,6 +1722,61 @@ assert "STEP K keeps worktrees mid-rebase (rebase-merge/ and rebase-apply/) -- r
   "$([ -d "$K/ai/worktrees/agent-kmrebase" ] && [ -d "$K/ai/worktrees/agent-kmapply" ] && echo 1 || echo 0)"
 assert "STEP K keeps worktrees mid-cherry-pick (CHERRY_PICK_HEAD) and mid-merge (MERGE_HEAD)" \
   "$([ -d "$K/ai/worktrees/agent-kmcherry" ] && [ -d "$K/ai/worktrees/agent-kmmerge" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 11. STEP L -- fix-round worktrees on their own worker/agent-<id> branch.
+#     Their branch never has a PR, so without STEP L the worktree (and with it
+#     the branch, which STEP C skips while checked out) lives forever.
+# ---------------------------------------------------------------------------
+
+BARE_L="$SANDBOX_ROOT/origin-l.git"
+git init -q --bare "$BARE_L"
+LR="$SANDBOX_ROOT/step-l-repo"
+new_sandbox "$LR"
+printf 'x\n' > "$LR/file.txt"
+git -C "$LR" add -A
+git -C "$LR" commit -q -m initial
+git -C "$LR" remote add origin "$BARE_L"
+git -C "$LR" push -q origin main
+mkdir -p "$LR/ai/worktrees"
+for id in lmerged llive ldirty lunmerged lopen lmid; do
+  git -C "$LR" worktree add -q -b "worker/agent-$id" "$LR/ai/worktrees/agent-$id" main
+done
+printf 'new\n' > "$LR/ai/worktrees/agent-ldirty/scratch.txt"
+git -C "$LR/ai/worktrees/agent-lunmerged" config user.email test@example.com
+git -C "$LR/ai/worktrees/agent-lunmerged" config user.name Test
+printf 'work\n' > "$LR/ai/worktrees/agent-lunmerged/work.txt"
+git -C "$LR/ai/worktrees/agent-lunmerged" add -A
+git -C "$LR/ai/worktrees/agent-lunmerged" commit -q -m "unmerged work"
+touch_marker "$LR/ai/worktrees/agent-lmid" MERGE_HEAD
+git -C "$LR" commit -q --allow-empty -m "main advances"
+git -C "$LR" push -q origin main
+git -C "$LR" worktree add -q -b worker/agent-lfresh "$LR/ai/worktrees/agent-lfresh" main
+
+STUB_GH_L="$SANDBOX_ROOT/stub-gh-l"
+mkdir -p "$STUB_GH_L"
+printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\n' > "$STUB_GH_L/gh"
+chmod +x "$STUB_GH_L/gh"
+
+L_RC=0
+LIVE_AGENTS="agent-llive" WORKTREE_HYGIENE_REPO_ROOT="$LR" PATH="$STUB_GH_L:$PATH" \
+  call step_l_merged_fix_round_worktrees >"$SANDBOX_ROOT/l.out" 2>&1 || L_RC=$?
+LIVE_AGENTS="agent-llive" WORKTREE_HYGIENE_REPO_ROOT="$LR" PATH="$STUB_GH_L:$PATH" \
+  call step_c_stale_worker_branches >/dev/null 2>&1 || true
+assert "STEP L then STEP C reap a merged fix-round worktree AND its branch in one run -- otherwise every fix round strands a worktree and a no-pr-for-branch tick anomaly" \
+  "$([ "$L_RC" = 0 ] && [ ! -d "$LR/ai/worktrees/agent-lmerged" ] && ! git -C "$LR" rev-parse -q --verify refs/heads/worker/agent-lmerged >/dev/null && echo 1 || echo 0)"
+assert "STEP L keeps a live worker's worktree even though its branch is merged -- reaping pulls the checkout from under a running worker" \
+  "$([ -d "$LR/ai/worktrees/agent-llive" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worktree with untracked files -- scratch work is not recoverable from git" \
+  "$([ -d "$LR/ai/worktrees/agent-ldirty" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worktree whose branch has commits not in origin/main -- reaping then branch-deleting loses unmerged work" \
+  "$([ -d "$LR/ai/worktrees/agent-lunmerged" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worktree whose branch has an open PR -- STEP C deleting that branch would auto-close the PR" \
+  "$([ -d "$LR/ai/worktrees/agent-lopen" ] && git -C "$LR" rev-parse -q --verify refs/heads/worker/agent-lopen >/dev/null && echo 1 || echo 0)"
+assert "STEP L keeps a worktree stopped mid-merge -- removal destroys the in-progress operation state" \
+  "$([ -d "$LR/ai/worktrees/agent-lmid" ] && echo 1 || echo 0)"
+assert "STEP L keeps a branch sitting exactly at origin/main -- it looks identical to a worker spawned a moment ago" \
+  "$([ -d "$LR/ai/worktrees/agent-lfresh" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Summary
