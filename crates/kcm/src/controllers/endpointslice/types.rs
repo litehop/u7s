@@ -13,7 +13,7 @@ pub const ANNOTATION_TOPOLOGY_MODE: &str = "service.kubernetes.io/topology-mode"
 pub const ANNOTATION_TOPOLOGY_AWARE_HINTS: &str = "service.kubernetes.io/topology-aware-hints";
 
 /// A list or map the server may send as `null`, which is not the same as absent to serde.
-fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(in crate::controllers) fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de> + Default,

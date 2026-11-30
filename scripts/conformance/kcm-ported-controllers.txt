@@ -3,3 +3,4 @@ pod-garbage-collector-controller
 root-ca-certificate-publisher-controller
 serviceaccount-controller
 ttl-after-finished-controller
+endpointslicemirroring-controller
