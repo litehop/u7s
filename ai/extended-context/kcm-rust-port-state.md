@@ -127,7 +127,7 @@ re-measure at thousands once Phase 3 widens the Pod projection.
 
 `controllers/endpointslice/` ports upstream's reconciler (release-1.37). Deviations:
 
-- Key-order packing, not `PopAny`; one serial worker (upstream five); no 15-retry drop; no
+- Key-order packing, not `PopAny`; no 15-retry drop; no
   `last-change-trigger-time`.
 - `topology-mode: Auto` allocates no hints, even with `trafficDistribution`.
 - Updates GET the live slice, replace the owned fields, PUT at the cached resourceVersion.
