@@ -32,8 +32,8 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | Run-to-run noise | about 3 |
 | Rewrite-only residual after flags | 10-22 |
 
-Targets: u7s-kcm at most 8 MiB Pss_Anon at idle and with 100 stabilized pods
-(operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
+Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
+restart with 100 pods present (operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
 unmeasured).
 
 ## Phase plan
@@ -53,46 +53,47 @@ Pod cache lives as short a time as possible.
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 ## Phase 0 re-measure
 
-- 2026-11-28, three stages, SHA f85b2873, lima-node-4, 3 interleaved runs:
-  PASS, R−T idle / WordPress / 50-pod burst 9.57 / 10.46 / 8.28 MiB; R
-  42.81 / 45.22 / 45.99 vs T 33.24 / 34.76 / 37.71. Artefact
-  `docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`. Burst: 3 samples after
-  a 60 s settle; 871d58e7 took 20 after a 45 s warm-up, so its 45.2 is not
-  comparable.
-- The 35.99 cap is WordPress-only; T WordPress 34.76 is under it.
-- 2026-11-27, two stages, SHA 474d89af: R−T 8.12 / 9.14, R 42.99 / 45.13 vs T
-  34.87 / 35.99.
-- Client stack: C (hardened).
-- #2284 adds seat pools.
-
+- 2026-11-28, SHA f85b2873, 3 interleaved runs: PASS, R−T idle / WordPress /
+  50-pod burst 9.57 / 10.46 / 8.28 MiB; R 42.81 / 45.22 / 45.99 vs T 33.24 /
+  34.76 / 37.71. Artefact `docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`.
+  The 35.99 cap is WordPress-only. Burst samples differ from 871d58e7's (60 s
+  settle vs 45 s warm-up), so 45.2 is not comparable.
+- Client stack: C (hardened); #2284 adds seat pools.
 
 ## Phase 1 outcome (2026-11-30)
 
-All four controllers run in `u7s-kcm` (host rig, `--rust-kcm`), each with
-black-box L1 tests and its upstream e2e specs. Fixed cost history, Pss_Anon
-idle: 22.8 MiB (Phase 1a, eight 2 MiB per-thread glibc arenas from tokio's
-worker-per-vCPU default) -> current_thread runtime plus one blocking thread ->
-10.5 MiB with 100 pods (private informers, each LIST page held three times:
-body, lossy `String`, `Value`).
+Four Phase 1 controllers plus endpointslice (Phase 2a) run in `u7s-kcm` on the
+shared registry (root-ca, serviceaccount, ttl-after-finished, pod-gc,
+endpointslice; host rig, `--rust-kcm`), each with
+black-box L1 tests and its upstream e2e specs. At most 5 MiB Pss_Anon at 100
+pods versus about 45 MiB for the Go KCM.
 
-Registry PR, lima-node, same VM, builds swapped back to back, Pss_Anon kB,
-2 process starts per cell (3 identical samples each), 1 thread:
+Memory traps (each cost real MiB):
+
+- The multi-thread tokio runtime costs about 18 MiB of glibc per-thread
+  arenas (22.8 MiB idle in Phase 1a); use `current_thread`.
+- Blocking-pool DNS threads each cost a 2 MiB arena;
+  `max_blocking_threads(1)` caps it, and politeia 0.4 connection reuse
+  reduces lookups.
+- Restarting into a populated cluster is the worst case: the old main hit
+  10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
+  `serde_json::Value` and glibc keeps the high-water mark. Always measure the
+  restart-with-100-pods cell.
+- Restart-to-restart variance is about ±1.5 MiB: use at least 2 process
+  starts per cell and do not read sub-MiB idle deltas.
+
+Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
+cell:
 
 | Build | Idle | 0 to 100 pods via watch | Restart with 100 pods present |
 |---|---|---|---|
 | main (`f6d5a5aa`) | 5228 / 5496 | 5228 / 5556 | 11900 / 10848 |
 | registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
 
-The restart cell is the one that matters: main's `decode_page` builds a
-`Value` tree per LIST page and glibc keeps the high-water mark; the registry
-parses pages straight into narrow objects. Start-to-start idle spread (glibc
-layout) is about 1.6 MiB on the registry. Restart is `run-all.sh --stack-only
---keep-store`, which restarts the whole stack with the pods kept.
-
-100 pods = 10 Deployments x 10 pause replicas across 10 namespaces, Running
-and quiet for 60 s. Both are under the 8 MiB gate. The per-pod cost is now
-too small to see at 100 pods; re-measure at thousands once Phase 3 widens the
-Pod projection.
+Restart is `run-all.sh --stack-only --keep-store`. 100 pods = 10 Deployments x
+10 pause replicas across 10 namespaces, Running and quiet for 60 s. Both are
+under the 8 MiB gate. Per-pod cost is too small to see at 100 pods;
+re-measure at thousands once Phase 3 widens the Pod projection.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
