@@ -122,6 +122,19 @@ Pod projection.
   e2e does not assert. Pod, Node and Service projections are the unions of
   pod-gc and endpoint needs.
 
+## Phase 2a: endpointslice-controller
+
+`controllers/endpointslice/` ports upstream's controller and reconciler (release-1.37) onto the
+registry: Services, Pods, Nodes and EndpointSlices. Pod and Node are the shared projections in
+`narrow.rs`. Differences from upstream:
+
+- Endpoints are packed in key order, not `PopAny` order, so plans are deterministic.
+- One serial worker, not five; the retry budget (15 tries) is not enforced.
+- No `last-change-trigger-time` annotation; `topology-mode: Auto` allocates no hints (what
+  upstream produces without zones). `trafficDistribution` hints are ported.
+- Slice updates are full PUTs of the cached projection: fields outside it (managedFields) are not
+  echoed back; the apiserver keeps creationTimestamp (checked live).
+
 ## Open and needs-data
 
 - Bytes/pod at scale: unmeasured on the registry.

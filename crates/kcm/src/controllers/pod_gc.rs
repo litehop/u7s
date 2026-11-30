@@ -8,7 +8,7 @@
 use super::Ctx;
 use crate::{
     informer::Config,
-    narrow::{GcNode, GcPod},
+    narrow::{Node, Pod},
     store::Store,
 };
 use hyper::{Method, StatusCode};
@@ -35,25 +35,25 @@ pub struct Delete {
     pub status_patch: Option<Value>,
 }
 
-fn phase(p: &GcPod) -> &str {
+fn phase(p: &Pod) -> &str {
     p.status
         .as_ref()
         .and_then(|s| s.phase.as_deref())
         .unwrap_or("")
 }
 
-fn node_name(p: &GcPod) -> &str {
+fn node_name(p: &Pod) -> &str {
     p.spec
         .as_ref()
         .and_then(|s| s.node_name.as_deref())
         .unwrap_or("")
 }
 
-fn is_terminated(p: &GcPod) -> bool {
+fn is_terminated(p: &Pod) -> bool {
     !matches!(phase(p), "Pending" | "Running" | "Unknown")
 }
 
-fn is_evicted(p: &GcPod) -> bool {
+fn is_evicted(p: &Pod) -> bool {
     phase(p) == "Failed"
         && p.status
             .as_ref()
@@ -61,12 +61,12 @@ fn is_evicted(p: &GcPod) -> bool {
             .is_some_and(|r| r == "Evicted")
 }
 
-fn is_terminating(p: &GcPod) -> bool {
+fn is_terminating(p: &Pod) -> bool {
     p.metadata.deletion_timestamp.is_some()
 }
 
 /// Evicted pods first (so controller-made terminated pods outlive them), then oldest first.
-fn oldest_first(pods: &mut [&GcPod]) {
+fn oldest_first(pods: &mut [&Pod]) {
     pods.sort_by(|a, b| {
         (
             !is_evicted(a),
@@ -81,7 +81,7 @@ fn oldest_first(pods: &mut [&GcPod]) {
     });
 }
 
-fn node_is_out_of_service(n: &GcNode) -> bool {
+fn node_is_out_of_service(n: &Node) -> bool {
     let ready = n
         .status
         .as_ref()
@@ -96,7 +96,7 @@ fn node_is_out_of_service(n: &GcNode) -> bool {
 }
 
 /// `cond` is (reason, message) of a DisruptionTarget condition to record.
-fn status_patch(p: &GcPod, cond: Option<(&str, &str)>, now: &str) -> Option<Value> {
+fn status_patch(p: &Pod, cond: Option<(&str, &str)>, now: &str) -> Option<Value> {
     if matches!(phase(p), "Succeeded" | "Failed") {
         return None;
     }
@@ -129,7 +129,7 @@ fn status_patch(p: &GcPod, cond: Option<(&str, &str)>, now: &str) -> Option<Valu
 }
 
 /// Node names that pods are bound to but the node cache does not hold.
-pub fn missing_nodes(pods: &Store<GcPod>, nodes: &Store<GcNode>) -> HashSet<String> {
+pub fn missing_nodes(pods: &Store<Pod>, nodes: &Store<Node>) -> HashSet<String> {
     pods.iter()
         .map(node_name)
         .filter(|n| !n.is_empty() && !nodes.contains("", n))
@@ -139,15 +139,15 @@ pub fn missing_nodes(pods: &Store<GcPod>, nodes: &Store<GcNode>) -> HashSet<Stri
 
 /// Everything one pass deletes. `deleted_nodes` are nodes confirmed gone by GET.
 pub fn plan(
-    pods: &Store<GcPod>,
-    nodes: &Store<GcNode>,
+    pods: &Store<Pod>,
+    nodes: &Store<Node>,
     threshold: i32,
     deleted_nodes: &HashSet<String>,
     now: &str,
 ) -> Vec<Delete> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    let mut push = |p: &GcPod, cond: Option<(&str, &str)>| {
+    let mut push = |p: &Pod, cond: Option<(&str, &str)>| {
         let namespace = p.metadata.namespace.clone().unwrap_or_default();
         if seen.insert((namespace.clone(), p.metadata.name.clone())) {
             out.push(Delete {
@@ -159,7 +159,7 @@ pub fn plan(
     };
 
     if threshold > 0 {
-        let mut terminated: Vec<&GcPod> = pods.iter().filter(|p| is_terminated(p)).collect();
+        let mut terminated: Vec<&Pod> = pods.iter().filter(|p| is_terminated(p)).collect();
         let excess = terminated.len().saturating_sub(threshold as usize);
         if excess > 0 {
             oldest_first(&mut terminated);
@@ -169,7 +169,7 @@ pub fn plan(
         }
     }
 
-    let mut stranded: Vec<&GcPod> = pods
+    let mut stranded: Vec<&Pod> = pods
         .iter()
         .filter(|p| is_terminating(p))
         .filter(|p| {
@@ -248,10 +248,8 @@ fn rfc3339_now() -> String {
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
-    let pods = ctx.informers.informer::<GcPod>(Config::new("/api/v1/pods"));
-    let nodes = ctx
-        .informers
-        .informer::<GcNode>(Config::new("/api/v1/nodes"));
+    let pods = ctx.informers.informer::<Pod>(Config::new("/api/v1/pods"));
+    let nodes = ctx.informers.informer::<Node>(Config::new("/api/v1/nodes"));
     pods.wait_synced().await;
     nodes.wait_synced().await;
     tracing::info!("{NAME} started");
@@ -325,7 +323,7 @@ async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String>
 mod tests {
     use super::*;
 
-    fn pod(name: &str, phase: &str, node: &str, created: &str, terminating: bool) -> GcPod {
+    fn pod(name: &str, phase: &str, node: &str, created: &str, terminating: bool) -> Pod {
         serde_json::from_value(json!({
             "metadata": {
                 "name": name, "namespace": "d", "uid": format!("uid-{name}"), "generation": 2,
@@ -338,7 +336,7 @@ mod tests {
         .unwrap()
     }
 
-    fn node(name: &str, ready: bool, tainted: bool) -> GcNode {
+    fn node(name: &str, ready: bool, tainted: bool) -> Node {
         let taints = if tainted {
             json!([{"key": OUT_OF_SERVICE_TAINT, "effect": "NoExecute"}])
         } else {
@@ -358,7 +356,7 @@ mod tests {
 
     #[test]
     fn terminated_pods_over_threshold_are_deleted_oldest_first() {
-        let pods: Store<GcPod> = [
+        let pods: Store<Pod> = [
             pod("new", "Succeeded", "n1", "2026-01-03T00:00:00Z", false),
             pod("old", "Failed", "n1", "2026-01-01T00:00:00Z", false),
             pod("mid", "Succeeded", "n1", "2026-01-02T00:00:00Z", false),
@@ -366,7 +364,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
+        let nodes: Store<Node> = [node("n1", true, false)].into_iter().collect();
         let d = plan(&pods, &nodes, 1, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
@@ -384,13 +382,13 @@ mod tests {
     fn evicted_pods_go_before_older_terminated_pods() {
         let mut evicted = pod("evicted", "Failed", "n1", "2026-01-09T00:00:00Z", false);
         evicted.status.as_mut().unwrap().reason = Some("Evicted".into());
-        let pods: Store<GcPod> = [
+        let pods: Store<Pod> = [
             pod("older", "Succeeded", "n1", "2026-01-01T00:00:00Z", false),
             evicted,
         ]
         .into_iter()
         .collect();
-        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
+        let nodes: Store<Node> = [node("n1", true, false)].into_iter().collect();
         let d = plan(&pods, &nodes, 1, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
@@ -401,13 +399,13 @@ mod tests {
 
     #[test]
     fn pod_on_deleted_node_is_failed_then_deleted_but_live_node_pod_is_kept() {
-        let pods: Store<GcPod> = [
+        let pods: Store<Pod> = [
             pod("orphan", "Running", "gone", "2026-01-01T00:00:00Z", false),
             pod("live", "Running", "n1", "2026-01-01T00:00:00Z", false),
         ]
         .into_iter()
         .collect();
-        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
+        let nodes: Store<Node> = [node("n1", true, false)].into_iter().collect();
         let gone = HashSet::from(["gone".to_owned()]);
         let d = plan(&pods, &nodes, 100, &gone, "2026-02-02T00:00:00Z");
         assert_eq!(
@@ -427,7 +425,7 @@ mod tests {
 
     #[test]
     fn terminal_orphan_is_deleted_without_a_status_patch() {
-        let pods: Store<GcPod> = [pod(
+        let pods: Store<Pod> = [pod(
             "done",
             "Succeeded",
             "gone",
@@ -446,7 +444,7 @@ mod tests {
 
     #[test]
     fn unscheduled_terminating_pod_is_deleted_but_unscheduled_live_pod_is_kept() {
-        let pods: Store<GcPod> = [
+        let pods: Store<Pod> = [
             pod("stuck", "Pending", "", "2026-01-01T00:00:00Z", true),
             pod("waiting", "Pending", "", "2026-01-01T00:00:00Z", false),
         ]
@@ -462,7 +460,7 @@ mod tests {
 
     #[test]
     fn terminating_pod_on_not_ready_out_of_service_node_is_deleted_only_with_both() {
-        let pods: Store<GcPod> = [
+        let pods: Store<Pod> = [
             pod("a", "Running", "oos", "2026-01-01T00:00:00Z", true),
             pod(
                 "b",
@@ -482,7 +480,7 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let nodes: Store<GcNode> = [
+        let nodes: Store<Node> = [
             node("oos", false, true),
             node("ready-tainted", true, true),
             node("down-untainted", false, false),
@@ -499,7 +497,7 @@ mod tests {
 
     #[test]
     fn pod_matched_by_two_rules_is_deleted_once() {
-        let pods: Store<GcPod> = [pod("both", "Failed", "gone", "2026-01-01T00:00:00Z", false)]
+        let pods: Store<Pod> = [pod("both", "Failed", "gone", "2026-01-01T00:00:00Z", false)]
             .into_iter()
             .collect();
         let gone = HashSet::from(["gone".to_owned()]);

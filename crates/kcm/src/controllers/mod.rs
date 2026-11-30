@@ -5,6 +5,7 @@ use crate::registry::Registry;
 use politeia::HyperApiClient;
 use std::sync::Arc;
 
+pub mod endpointslice;
 pub mod pod_gc;
 pub mod root_ca_cert_publisher;
 pub mod serviceaccount;
@@ -21,6 +22,7 @@ pub struct Ctx {
 
 /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
 pub const NAMES: &[&str] = &[
+    endpointslice::NAME,
     pod_gc::NAME,
     root_ca_cert_publisher::NAME,
     serviceaccount::NAME,
@@ -30,6 +32,7 @@ pub const NAMES: &[&str] = &[
 /// Runs the named controller until it fails; a healthy controller never returns.
 pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
     match name {
+        endpointslice::NAME => endpointslice::run(ctx).await,
         pod_gc::NAME => pod_gc::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
         serviceaccount::NAME => serviceaccount::run(ctx).await,
