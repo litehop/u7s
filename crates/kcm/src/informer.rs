@@ -506,12 +506,14 @@ fn after_watch(
 }
 
 /// Consecutive watches that end without progress before the resume point is abandoned. With
-/// the default 0.8s..30s backoff, six failures span ~50s: a real outage (apiserver restart,
+/// the default 0.8s..30s backoff, twenty failures span ~8 min: a real outage (apiserver restart,
 /// network blip) is over by then and keeps its cheap resume, while a resourceVersion the
-/// server keeps rejecting with something other than 410 is dropped. The backoff is not reset
-/// by the relist, so a server that rejects everything is retried at most once per ~6 delays
+/// server keeps rejecting with something other than 410 is dropped. Upstream never relists
+/// on repeated failure, so this is only a safety net and stays long enough that an apiserver
+/// outage does not make every informer relist at once on recovery. The backoff is not reset
+/// by the relist, so a server that rejects everything is retried at most once per ~20 delays
 /// of up to 30s each, never in a relist storm.
-const MAX_STUCK_WATCHES: u32 = 6;
+const MAX_STUCK_WATCHES: u32 = 20;
 
 struct Step {
     relist: bool,
