@@ -18,11 +18,7 @@ pub type ApiClient = Arc<HyperApiClient>;
 
 #[cfg(test)]
 pub(crate) fn fixed_client(connector: tokio_rustls::TlsConnector, server: String) -> ApiClient {
-    Arc::new(HyperApiClient {
-        server,
-        connector: connector.into(),
-        bearer: None,
-    })
+    Arc::new(HyperApiClient::new(server, connector.into(), None))
 }
 
 /// The scheduler's watch/schedule loop as a callable library function — see
@@ -12765,8 +12761,9 @@ mod tests {
             .expect("bind listener");
         let port = listener.local_addr().unwrap().port();
 
-        // Counts distinct TLS connections handled — HyperApiClient opens a
-        // fresh connection per request, so this is exactly the DELETE count.
+        // Counts distinct TLS connections handled — the mock replies with
+        // `Connection: close`, so each request gets its own connection and
+        // this is exactly the DELETE count.
         let requests_seen = Arc::new(AtomicUsize::new(0));
         let requests_seen_srv = requests_seen.clone();
         tokio::spawn(async move {
