@@ -155,8 +155,9 @@ Work is NOT done until:
 Evidence: nothing may depend on a gitignored file being present. Put the PASS
 lines, counts, measured numbers and trimmed kubectl output inline in the PR
 body or bead notes; conclusions in `ai/findings/` or `docs/`; commit reusable
-artefacts. Additionally `cp -R` run archives worth keeping (baseline or
-full-suite runs, timing data, a flake's only reproduction) and their `.tar.gz`
-into `<MAYOR_CHECKOUT>/temp/e2e/` before ending; mention the path only as "raw
+artefacts. Additionally run `scripts/evacuate-e2e-archive.sh temp/e2e/<run-dir>
+temp/e2e/<run-dir>.tar.gz` on run archives worth keeping (baseline or
+full-suite runs, timing data, a flake's only reproduction); it copies into
+`<MAYOR_CHECKOUT>/temp/e2e/` before ending; mention the path only as "raw
 archive, if still present". This is the only sanctioned write to the mayor
-checkout (gitignored path, Bash `cp` only).
+checkout (gitignored path, that script only).
