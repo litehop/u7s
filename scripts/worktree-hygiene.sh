@@ -97,6 +97,8 @@
 #   tag archive/<bead>-findings (pushed to origin); if that fails the branch
 #   is kept.
 # STEP G: reap fix-round worktrees on non-worker branch names (see below).
+# STEP K: reap clean detached-HEAD verifier worktrees whose HEAD is on
+#   origin/main or an open PR's head and whose agent-id is not live (see below).
 # STEP I: kill `until|while ... pgrep -f "<pattern>"` wait loops whose pattern matches
 #   nothing but wait loops (they match themselves and never exit). Only
 #   shell `-c` loops older than 10 minutes with no limactl/ssh/exec involvement
@@ -113,7 +115,7 @@
 #
 # Exit codes (OR-able bits, plus the refusal code):
 #   0 = clean tick, nothing found.
-#   1 = an anomaly for the mayor to look at (STEP A kill-verify failure, STEP G
+#   1 = an anomaly for the mayor to look at (STEP A kill-verify failure, STEP G/K
 #       could not remove a worktree/branch, STEP J `bd gc`/export failure or
 #       export-hash mismatch).
 #   2 = refusal: missing/conflicting --live-agents / --no-live-workers (no
@@ -889,6 +891,48 @@ step_g_fix_round_worktrees() {
 }
 
 # ---------------------------------------------------------------------------
+# STEP K -- finished verifier worktrees on a detached HEAD.
+#
+# A verifier checks out a PR head with `git checkout --detach FETCH_HEAD`, so
+# its worktree has no branch: STEP C/D never see it and STEP G skips it. Reaped
+# once the worker is gone: agent-id not live, no tracked changes, and HEAD an
+# ancestor of origin/main or of an open PR's head (the commits survive there).
+# `git worktree remove` is never forced, so untracked files keep a worktree
+# (reported, exit 1).
+# ---------------------------------------------------------------------------
+
+head_reachable_from_main_or_open_pr() {
+  local sha="$1" oid
+  git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" origin/main 2>/dev/null && return 0
+  while IFS= read -r oid; do
+    [ -n "$oid" ] || continue
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$oid" 2>/dev/null && return 0
+  done <<<"$OPEN_PR_OIDS"
+  return 1
+}
+
+step_k_detached_verifier_worktrees() {
+  local path agent_id sha rc=0
+  load_open_prs || return 1
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    agent_id=$(agent_id_from_worktree_path "$path" || true)
+    [ -n "$agent_id" ] || continue
+    agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
+    [ "$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" = HEAD ] || continue
+    [ -z "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
+    sha=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
+    head_reachable_from_main_or_open_pr "$sha" || continue
+    echo "worktree-hygiene: STEP K: removing detached-HEAD worktree $path (HEAD $sha reachable from origin/main or an open PR)"
+    if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
+      echo "worktree-hygiene: STEP K could not remove $path (locked or untracked files?); keeping it" >&2
+      rc=1
+    fi
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree / {print $2}')
+  return "$rc"
+}
+
+# ---------------------------------------------------------------------------
 # STEP H -- main's cargo-audit status (read-only).
 # ---------------------------------------------------------------------------
 AUDIT_FAILING_RC=4
@@ -1199,6 +1243,7 @@ main() {
   step_e_stale_findings
   step_f_orphaned_origin_branches
   step_g_fix_round_worktrees || rc=1
+  step_k_detached_verifier_worktrees || rc=1
   step_i_orphaned_wait_loops
   step_j_bd_gc || rc=1
   local audit_rc=0
