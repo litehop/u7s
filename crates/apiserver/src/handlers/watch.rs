@@ -1097,6 +1097,18 @@ async fn watch_generic_impl<S: Store>(
         }
     }
 
+    // A plain watch from a future RV just waits for the store to reach it, as upstream's
+    // cacher does. With sendInitialEvents the snapshot must be at least that fresh, which
+    // upstream answers with a retryable 504 once its wait expires.
+    if let Some((_, snapshot_rv)) = &initial_items {
+        if from_revision > *snapshot_rv {
+            return Err(Status::too_large_resource_version(
+                from_revision,
+                *snapshot_rv,
+            ));
+        }
+    }
+
     // When sendInitialEvents is active, the list snapshot was taken at list_rv.
     // The ring buffer replay must start from list_rv (not from_revision) so that
     // any write that raced between the list and the watch subscribe is replayed

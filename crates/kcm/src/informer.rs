@@ -3,7 +3,9 @@
 //! Lifecycle: paged LIST -> WATCH from the list's resourceVersion. A dropped
 //! watch resumes from the last resourceVersion seen (events, bookmarks); only
 //! HTTP 410 or an in-stream 410 ERROR (compaction, lagging consumer) forces a
-//! relist. Every failure is retried with exponential backoff plus jitter.
+//! relist at once, and so do `MAX_STUCK_WATCHES` consecutive watches without
+//! progress (a resourceVersion rejected with anything but 410). Every failure
+//! is retried with exponential backoff plus jitter.
 //! A relist briefly holds the old and new stores at once.
 //!
 //! Subscribers are plain callbacks run inline on the informer's task, so fan-out
@@ -403,6 +405,7 @@ async fn run<T: Object>(
     synced: watch::Sender<bool>,
 ) {
     let mut backoff = Backoff::new(cfg.backoff_initial, cfg.backoff_max);
+    let mut stuck = 0u32;
     let mut rv: Option<String> = None;
     loop {
         let from = match rv.take() {
@@ -453,9 +456,18 @@ async fn run<T: Object>(
             }
         };
 
-        let gone = needs_relist(&res, st.end);
         let failed = res.is_err() || st.end.is_some();
-        let delay = after_watch(&mut backoff, failed, st.progressed, opened.elapsed());
+        let Step {
+            relist: gone,
+            delay,
+        } = after_watch_end(
+            &mut backoff,
+            &mut stuck,
+            &res,
+            st.end,
+            st.progressed,
+            opened.elapsed(),
+        );
         if gone {
             stats.gone.fetch_add(1, Relaxed);
             rv = None;
@@ -491,6 +503,47 @@ fn after_watch(
         backoff.reset();
     }
     (failed || !(progressed || healthy_close)).then(|| backoff.next_delay())
+}
+
+/// Consecutive watches that end without progress before the resume point is abandoned. With
+/// the default 0.8s..30s backoff, six failures span ~50s: a real outage (apiserver restart,
+/// network blip) is over by then and keeps its cheap resume, while a resourceVersion the
+/// server keeps rejecting with something other than 410 is dropped. The backoff is not reset
+/// by the relist, so a server that rejects everything is retried at most once per ~6 delays
+/// of up to 30s each, never in a relist storm.
+const MAX_STUCK_WATCHES: u32 = 6;
+
+struct Step {
+    relist: bool,
+    delay: Option<Duration>,
+}
+
+/// What to do after a watch ends: relist (an expired RV, or `MAX_STUCK_WATCHES` backed-off
+/// watches in a row without progress) and how long to sleep first.
+fn after_watch_end<E: std::fmt::Display>(
+    backoff: &mut Backoff,
+    stuck: &mut u32,
+    res: &Result<(), E>,
+    end: Option<End>,
+    progressed: bool,
+    lived: Duration,
+) -> Step {
+    let failed = res.is_err() || end.is_some();
+    let delay = after_watch(backoff, failed, progressed, lived);
+    let mut relist = needs_relist(res, end);
+    *stuck = if delay.is_some() && !progressed {
+        *stuck + 1
+    } else {
+        0
+    };
+    if *stuck >= MAX_STUCK_WATCHES {
+        tracing::warn!("{MAX_STUCK_WATCHES} watches in a row made no progress; relisting");
+        relist = true;
+    }
+    if relist {
+        *stuck = 0;
+    }
+    Step { relist, delay }
 }
 
 /// Only an expired resourceVersion forces a relist; a clean close or an idle-timeout
@@ -790,6 +843,113 @@ mod tests {
             &Err("watch returned HTTP 410 Gone".to_string()),
             None
         ));
+    }
+
+    /// Scripted server: answers 422 (not 410) to the stale RV "5" and serves RV "100".
+    /// Drives `after_watch_end` exactly as `run` does and returns how many watches were
+    /// opened on the stale RV before the informer relisted, and whether it then converged.
+    fn drive_against_rejected_rv(clean_closes_between: bool) -> (u32, bool) {
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
+        let mut stuck = 0;
+        let mut rv = Some("5".to_string());
+        let mut stale_watches = 0;
+        for _ in 0..50 {
+            let Some(cur) = rv.clone() else {
+                let res: Result<(), String> = Ok(());
+                let step =
+                    after_watch_end(&mut backoff, &mut stuck, &res, None, true, Duration::ZERO);
+                assert!(!step.relist);
+                return (stale_watches, true);
+            };
+            assert_eq!(cur, "5");
+            stale_watches += 1;
+            let res: Result<(), String> =
+                Err("watch returned HTTP 422 Unprocessable Entity".into());
+            let step = after_watch_end(&mut backoff, &mut stuck, &res, None, false, Duration::ZERO);
+            if clean_closes_between {
+                let quiet: Result<(), String> = Ok(());
+                after_watch_end(
+                    &mut backoff,
+                    &mut stuck,
+                    &quiet,
+                    None,
+                    false,
+                    Duration::from_secs(300),
+                );
+            }
+            if step.relist {
+                rv = None;
+            }
+        }
+        (stale_watches, false)
+    }
+
+    #[test]
+    fn rv_rejected_with_a_non_410_error_is_dropped_after_bounded_retries_and_relists() {
+        let (stale, converged) = drive_against_rejected_rv(false);
+        assert!(
+            converged,
+            "an informer stuck on an RV the server rejects with 422 must relist, or its cache goes stale forever"
+        );
+        assert_eq!(
+            stale, MAX_STUCK_WATCHES,
+            "the bound is what keeps a real outage on a cheap resume while capping the stuck case"
+        );
+    }
+
+    #[test]
+    fn a_transient_outage_shorter_than_the_bound_keeps_its_resume_point() {
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
+        let mut stuck = 0;
+        let down: Result<(), String> = Err("connect refused".into());
+        for i in 1..MAX_STUCK_WATCHES {
+            let step =
+                after_watch_end(&mut backoff, &mut stuck, &down, None, false, Duration::ZERO);
+            assert!(!step.relist, "failure {i} of an outage must not relist: a restart would relist every kind at once");
+        }
+        let up = after_watch_end::<String>(
+            &mut backoff,
+            &mut stuck,
+            &Ok(()),
+            None,
+            true,
+            Duration::from_secs(1),
+        );
+        assert!(!up.relist);
+        for _ in 1..MAX_STUCK_WATCHES {
+            let step =
+                after_watch_end(&mut backoff, &mut stuck, &down, None, false, Duration::ZERO);
+            assert!(!step.relist, "progress must reset the failure count");
+        }
+    }
+
+    #[test]
+    fn quiet_closes_never_count_toward_the_bound() {
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
+        let mut stuck = 0;
+        for _ in 0..50 {
+            let step = after_watch_end::<String>(
+                &mut backoff,
+                &mut stuck,
+                &Ok(()),
+                None,
+                false,
+                Duration::from_secs(300),
+            );
+            assert!(
+                !step.relist && step.delay.is_none(),
+                "idle server timeouts must resume without relist or backoff"
+            );
+        }
+    }
+
+    #[test]
+    fn a_healthy_quiet_close_between_failures_proves_the_rv_and_resets_the_count() {
+        let (stale, converged) = drive_against_rejected_rv(true);
+        assert!(
+            !converged && stale == 50,
+            "a healthy close between failures proves the RV is accepted, so the count restarts and no relist happens; got {stale}"
+        );
     }
 
     #[test]

@@ -490,6 +490,33 @@ impl Status {
         )
     }
 
+    /// Upstream's `NewTooLargeResourceVersionError`: 504 Timeout with a
+    /// `ResourceVersionTooLarge` cause and a retry hint, for a request that needs data at a
+    /// resourceVersion this server has not reached.
+    pub fn too_large_resource_version(requested: u64, current: u64) -> StatusError {
+        StatusError(
+            StatusCode::GATEWAY_TIMEOUT,
+            Status {
+                kind: "Status",
+                api_version: "v1",
+                status: "Failure",
+                message: format!(
+                    "Timeout: Too large resource version: {requested}, current: {current}"
+                ),
+                reason: "Timeout",
+                code: 504,
+                metadata: None,
+                details: Some(Box::new(serde_json::json!({
+                    "retryAfterSeconds": 1,
+                    "causes": [{
+                        "reason": "ResourceVersionTooLarge",
+                        "message": "Too large resource version"
+                    }]
+                }))),
+            },
+        )
+    }
+
     /// 410 Gone — the resource existed but was permanently deleted.
     ///
     /// Informers (client-go reflector) distinguish 410 Gone from 404 Not Found:

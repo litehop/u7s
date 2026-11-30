@@ -287,6 +287,47 @@ pub fn parse_resource_version(rv: Option<&str>) -> Result<Option<u64>, crate::st
     }
 }
 
+const QUERY_REJECTION_PREFIX: &str = "Failed to deserialize query string: ";
+
+/// Turns axum's plain-text 400 for an undecodable query string into a Status body, so clients
+/// see a code and reason they can act on. A malformed `resourceVersion` becomes 422 Invalid
+/// (upstream's `InterpretWatchError` of the storage versioner's `InvalidError`); any other
+/// malformed parameter stays 400 BadRequest.
+pub async fn query_rejection_as_status(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let query = req.uri().query().unwrap_or("").to_owned();
+    let resp = next.run(req).await;
+    let is_text = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.starts_with("text/plain"));
+    if resp.status() != StatusCode::BAD_REQUEST || !is_text {
+        return resp;
+    }
+    let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 4096).await else {
+        return Status::bad_request("invalid query string".into()).into_response();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let Some(err) = text.strip_prefix(QUERY_REJECTION_PREFIX) else {
+        return (StatusCode::BAD_REQUEST, text.into_owned()).into_response();
+    };
+    if err.starts_with("resourceVersion") {
+        let raw = url::form_urlencoded::parse(query.as_bytes())
+            .find_map(|(k, v)| (k == "resourceVersion").then(|| v.into_owned()))
+            .unwrap_or_default();
+        let reason = err.rsplit(": ").next().unwrap_or(err);
+        return Status::unprocessable_entity(format!(
+            "resourceVersion: Invalid value: \"{raw}\": {reason}"
+        ))
+        .into_response();
+    }
+    Status::bad_request(err.to_string()).into_response()
+}
+
 /// Deserializes a `watch` query parameter, accepting `1`/`0` as aliases for `true`/`false`.
 ///
 /// kubectl and client-go historically send `?watch=1` in some code paths, and it's a
