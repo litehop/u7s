@@ -9,6 +9,10 @@ metadata:
   labels:
     u7s.io/conformance-rig-only: "true"
 rules:
+  # endpoints-controller
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["get", "create", "update", "delete"]
   # endpointslice-controller
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]

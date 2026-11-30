@@ -62,9 +62,9 @@ Pod cache lives as short a time as possible.
 
 ## Phase 1 outcome (2026-11-30)
 
-Four Phase 1 controllers plus endpointslice (Phase 2a) run in `u7s-kcm` on the
-shared registry (root-ca, serviceaccount, ttl-after-finished, pod-gc,
-endpointslice; host rig, `--rust-kcm`), each with
+Four Phase 1 controllers plus endpointslice and endpoints (Phase 2) run in
+`u7s-kcm` on the shared registry (root-ca, serviceaccount, ttl-after-finished,
+pod-gc, endpointslice, endpoints; host rig, `--rust-kcm`), each with
 black-box L1 tests and its upstream e2e specs. At most 5 MiB Pss_Anon at 100
 pods versus about 45 MiB for the Go KCM.
 
@@ -79,8 +79,7 @@ Memory traps (each cost real MiB):
   10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
   `serde_json::Value` and glibc keeps the high-water mark. Always measure the
   restart-with-100-pods cell.
-- Restart-to-restart variance is about ±1.5 MiB: use at least 2 process
-  starts per cell and do not read sub-MiB idle deltas.
+- Restart-to-restart variance is about ±1.5 MiB: use at least 2 starts per cell.
 
 Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
 cell:
@@ -91,9 +90,8 @@ cell:
 | registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
 
 Restart is `run-all.sh --stack-only --keep-store`. 100 pods = 10 Deployments x
-10 pause replicas across 10 namespaces, Running and quiet for 60 s. Both are
-under the 8 MiB gate. Per-pod cost is too small to see at 100 pods;
-re-measure at thousands once Phase 3 widens the Pod projection.
+10 pause replicas across 10 namespaces, Running and quiet for 60 s. Per-pod
+cost is invisible at 100 pods; re-measure at thousands in Phase 3.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -117,11 +115,8 @@ re-measure at thousands once Phase 3 widens the Pod projection.
 - Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
   exponential 5 ms to 1000 s (reset on success, entry dropped) and a 10 qps /
   100 burst bucket, taking the larger delay.
-- Order: endpointslice (with the EndpointSlice tracker), then endpoint, then
-  mirroring. Verification is a pure `desired = f(service, pods, nodes)`
-  function plus L1 plus `--focus`; replay corpora only for behaviour upstream
-  e2e does not assert. Pod, Node and Service projections are the unions of
-  pod-gc and endpoint needs.
+- Verification: a pure `desired = f(service, pods, nodes)` function, L1 and
+  `--focus`; replay corpora only where upstream e2e is silent.
 
 ## Phase 2a: endpointslice-controller
 
@@ -134,6 +129,13 @@ re-measure at thousands once Phase 3 widens the Pod projection.
 
 `mod upstream` in `reconcile.rs` replays release-1.37 vectors by content.
 
+## Phase 2b: endpoints-controller
+
+`controllers/endpoint/` is `endpoints-controller`. Deviations: no `last-change-trigger-time`, 15-retry drop
+or Events; subsets are ordered by value, not hash; updates GET and PUT the live
+object. Pss_Anon kB, 100 pods: idle 3632 / 5048; via watch 5916 / 5052; restart
+4492 / 6020 / 5028. Mirroring reuses `endpoint::types::Endpoints`.
+
 ## Open and needs-data
 
 - Bytes/pod at scale: unmeasured on the registry.
@@ -142,8 +144,8 @@ re-measure at thousands once Phase 3 widens the Pod projection.
   `--controllers`; run-meta records `kcm_ported_controllers`.
 - Embedded-in-apiserver alternative: re-measure each phase end; raise to the
   operator if the estimated saving is at least 4 MiB.
-- Wedged-but-alive controller detection: `mayor-n6njd`.
-- Nightly multi-node job: `mayor-iv2yg`, deferred until the ship gate.
+- Wedged controller detection: `mayor-n6njd`; nightly multi-node job
+  `mayor-iv2yg`, deferred.
 
 ## Kubelet
 
