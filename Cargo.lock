@@ -2083,7 +2083,7 @@ dependencies = [
 [[package]]
 name = "politeia"
 version = "0.3.2"
-source = "git+https://github.com/litehop/politeia?tag=v0.3.2#c1264ac6ac9f2ba5f150613772f686687850f66d"
+source = "git+https://github.com/litehop/politeia?tag=v0.3.2#ad8fecedd0fcd3d5164fff226e838fa027f53278"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
