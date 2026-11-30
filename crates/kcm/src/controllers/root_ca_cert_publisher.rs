@@ -7,7 +7,7 @@
 
 use super::Ctx;
 use crate::{
-    informer::{Config, Event, Informer},
+    informer::{Config, Object},
     narrow::{NarrowCm, NarrowNs},
     workqueue,
 };
@@ -89,22 +89,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     }
 
     let (q, rx) = workqueue::queue();
+    let namespaces = ctx.informers.namespaces();
     let q_ns = q.clone();
-    let namespaces = Informer::<NarrowNs>::spawn(
-        ctx.client.clone(),
-        Config::new("/api/v1/namespaces"),
-        move |ev| match ev {
-            Event::Applied(k) | Event::Deleted(k) => q_ns.add(k.trim_start_matches('/')),
-        },
-    );
-    let q_cm = q.clone();
+    namespaces.subscribe(move |ev| q_ns.add(ev.object().name()));
     let mut cfg = Config::new("/api/v1/configmaps");
     cfg.field_selector = Some(format!("metadata.name={CONFIGMAP}"));
-    let configmaps = Informer::<NarrowCm>::spawn(ctx.client.clone(), cfg, move |ev| match ev {
-        Event::Applied(k) | Event::Deleted(k) => {
-            q_cm.add(k.split_once('/').map_or(k.as_str(), |(ns, _)| ns))
-        }
-    });
+    let configmaps = ctx.informers.informer::<NarrowCm>(cfg);
+    let q_cm = q.clone();
+    configmaps.subscribe(move |ev| q_cm.add(ev.object().namespace()));
     namespaces.wait_synced().await;
     configmaps.wait_synced().await;
     tracing::info!("{NAME} started");
@@ -112,15 +104,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let (client, root_ca) = (&ctx.client, &root_ca);
     let (namespaces, configmaps) = (&namespaces, &configmaps);
     workqueue::run(q, rx, workqueue::RETRY, |ns| async move {
-        let action = namespaces.with(|n| {
-            configmaps.with(|c| {
-                plan(
-                    n.get(&format!("/{ns}")),
-                    c.get(&format!("{ns}/{CONFIGMAP}")),
-                    root_ca,
-                )
-            })
-        });
+        let (n, c) = (namespaces.get("", &ns), configmaps.get(&ns, CONFIGMAP));
+        let action = plan(n.as_deref(), c.as_deref(), root_ca);
         apply(client, &ns, action, root_ca).await
     })
     .await;

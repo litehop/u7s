@@ -7,8 +7,9 @@
 
 use super::Ctx;
 use crate::{
-    informer::{Config, Informer, Map},
+    informer::Config,
     narrow::{GcNode, GcPod},
+    store::Store,
 };
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
@@ -128,18 +129,18 @@ fn status_patch(p: &GcPod, cond: Option<(&str, &str)>, now: &str) -> Option<Valu
 }
 
 /// Node names that pods are bound to but the node cache does not hold.
-pub fn missing_nodes(pods: &Map<GcPod>, nodes: &Map<GcNode>) -> HashSet<String> {
-    pods.values()
+pub fn missing_nodes(pods: &Store<GcPod>, nodes: &Store<GcNode>) -> HashSet<String> {
+    pods.iter()
         .map(node_name)
-        .filter(|n| !n.is_empty() && !nodes.contains_key(&format!("/{n}")))
+        .filter(|n| !n.is_empty() && !nodes.contains("", n))
         .map(str::to_owned)
         .collect()
 }
 
 /// Everything one pass deletes. `deleted_nodes` are nodes confirmed gone by GET.
 pub fn plan(
-    pods: &Map<GcPod>,
-    nodes: &Map<GcNode>,
+    pods: &Store<GcPod>,
+    nodes: &Store<GcNode>,
     threshold: i32,
     deleted_nodes: &HashSet<String>,
     now: &str,
@@ -158,7 +159,7 @@ pub fn plan(
     };
 
     if threshold > 0 {
-        let mut terminated: Vec<&GcPod> = pods.values().filter(|p| is_terminated(p)).collect();
+        let mut terminated: Vec<&GcPod> = pods.iter().filter(|p| is_terminated(p)).collect();
         let excess = terminated.len().saturating_sub(threshold as usize);
         if excess > 0 {
             oldest_first(&mut terminated);
@@ -169,11 +170,11 @@ pub fn plan(
     }
 
     let mut stranded: Vec<&GcPod> = pods
-        .values()
+        .iter()
         .filter(|p| is_terminating(p))
         .filter(|p| {
             nodes
-                .get(&format!("/{}", node_name(p)))
+                .get("", node_name(p))
                 .is_some_and(node_is_out_of_service)
         })
         .collect();
@@ -182,13 +183,13 @@ pub fn plan(
         push(p, None);
     }
 
-    for p in pods.values() {
+    for p in pods.iter() {
         if deleted_nodes.contains(node_name(p)) {
             push(p, Some(("DeletionByPodGC", "PodGC: node no longer exists")));
         }
     }
 
-    for p in pods.values() {
+    for p in pods.iter() {
         if is_terminating(p) && node_name(p).is_empty() {
             push(p, None);
         }
@@ -247,8 +248,10 @@ fn rfc3339_now() -> String {
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
-    let pods = Informer::<GcPod>::spawn(ctx.client.clone(), Config::new("/api/v1/pods"), |_| {});
-    let nodes = Informer::<GcNode>::spawn(ctx.client.clone(), Config::new("/api/v1/nodes"), |_| {});
+    let pods = ctx.informers.informer::<GcPod>(Config::new("/api/v1/pods"));
+    let nodes = ctx
+        .informers
+        .informer::<GcNode>(Config::new("/api/v1/nodes"));
     pods.wait_synced().await;
     nodes.wait_synced().await;
     tracing::info!("{NAME} started");
@@ -322,14 +325,8 @@ async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String>
 mod tests {
     use super::*;
 
-    fn pod(
-        name: &str,
-        phase: &str,
-        node: &str,
-        created: &str,
-        terminating: bool,
-    ) -> (String, GcPod) {
-        let p: GcPod = serde_json::from_value(json!({
+    fn pod(name: &str, phase: &str, node: &str, created: &str, terminating: bool) -> GcPod {
+        serde_json::from_value(json!({
             "metadata": {
                 "name": name, "namespace": "d", "uid": format!("uid-{name}"), "generation": 2,
                 "creationTimestamp": created,
@@ -338,23 +335,21 @@ mod tests {
             "spec": {"nodeName": node},
             "status": {"phase": phase},
         }))
-        .unwrap();
-        (format!("d/{name}"), p)
+        .unwrap()
     }
 
-    fn node(name: &str, ready: bool, tainted: bool) -> (String, GcNode) {
+    fn node(name: &str, ready: bool, tainted: bool) -> GcNode {
         let taints = if tainted {
             json!([{"key": OUT_OF_SERVICE_TAINT, "effect": "NoExecute"}])
         } else {
             json!([])
         };
-        let n = serde_json::from_value(json!({
+        serde_json::from_value(json!({
             "metadata": {"name": name},
             "spec": {"taints": taints},
             "status": {"conditions": [{"type": "Ready", "status": if ready {"True"} else {"False"}}]},
         }))
-        .unwrap();
-        (format!("/{name}"), n)
+        .unwrap()
     }
 
     fn names(d: &[Delete]) -> Vec<&str> {
@@ -363,14 +358,15 @@ mod tests {
 
     #[test]
     fn terminated_pods_over_threshold_are_deleted_oldest_first() {
-        let pods: Map<GcPod> = [
+        let pods: Store<GcPod> = [
             pod("new", "Succeeded", "n1", "2026-01-03T00:00:00Z", false),
             pod("old", "Failed", "n1", "2026-01-01T00:00:00Z", false),
             pod("mid", "Succeeded", "n1", "2026-01-02T00:00:00Z", false),
             pod("run", "Running", "n1", "2025-01-01T00:00:00Z", false),
         ]
-        .into();
-        let nodes: Map<GcNode> = [node("n1", true, false)].into();
+        .into_iter()
+        .collect();
+        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
         let d = plan(&pods, &nodes, 1, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
@@ -387,13 +383,14 @@ mod tests {
     #[test]
     fn evicted_pods_go_before_older_terminated_pods() {
         let mut evicted = pod("evicted", "Failed", "n1", "2026-01-09T00:00:00Z", false);
-        evicted.1.status.as_mut().unwrap().reason = Some("Evicted".into());
-        let pods: Map<GcPod> = [
+        evicted.status.as_mut().unwrap().reason = Some("Evicted".into());
+        let pods: Store<GcPod> = [
             pod("older", "Succeeded", "n1", "2026-01-01T00:00:00Z", false),
             evicted,
         ]
-        .into();
-        let nodes: Map<GcNode> = [node("n1", true, false)].into();
+        .into_iter()
+        .collect();
+        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
         let d = plan(&pods, &nodes, 1, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
@@ -404,12 +401,13 @@ mod tests {
 
     #[test]
     fn pod_on_deleted_node_is_failed_then_deleted_but_live_node_pod_is_kept() {
-        let pods: Map<GcPod> = [
+        let pods: Store<GcPod> = [
             pod("orphan", "Running", "gone", "2026-01-01T00:00:00Z", false),
             pod("live", "Running", "n1", "2026-01-01T00:00:00Z", false),
         ]
-        .into();
-        let nodes: Map<GcNode> = [node("n1", true, false)].into();
+        .into_iter()
+        .collect();
+        let nodes: Store<GcNode> = [node("n1", true, false)].into_iter().collect();
         let gone = HashSet::from(["gone".to_owned()]);
         let d = plan(&pods, &nodes, 100, &gone, "2026-02-02T00:00:00Z");
         assert_eq!(
@@ -429,16 +427,17 @@ mod tests {
 
     #[test]
     fn terminal_orphan_is_deleted_without_a_status_patch() {
-        let pods: Map<GcPod> = [pod(
+        let pods: Store<GcPod> = [pod(
             "done",
             "Succeeded",
             "gone",
             "2026-01-01T00:00:00Z",
             false,
         )]
-        .into();
+        .into_iter()
+        .collect();
         let gone = HashSet::from(["gone".to_owned()]);
-        let d = plan(&pods, &Map::new(), 100, &gone, "t");
+        let d = plan(&pods, &Store::new(), 100, &gone, "t");
         assert_eq!(
             d[0].status_patch, None,
             "a Succeeded pod must not be rewritten to Failed"
@@ -447,12 +446,13 @@ mod tests {
 
     #[test]
     fn unscheduled_terminating_pod_is_deleted_but_unscheduled_live_pod_is_kept() {
-        let pods: Map<GcPod> = [
+        let pods: Store<GcPod> = [
             pod("stuck", "Pending", "", "2026-01-01T00:00:00Z", true),
             pod("waiting", "Pending", "", "2026-01-01T00:00:00Z", false),
         ]
-        .into();
-        let d = plan(&pods, &Map::new(), 100, &HashSet::new(), "t");
+        .into_iter()
+        .collect();
+        let d = plan(&pods, &Store::new(), 100, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
             ["stuck"],
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn terminating_pod_on_not_ready_out_of_service_node_is_deleted_only_with_both() {
-        let pods: Map<GcPod> = [
+        let pods: Store<GcPod> = [
             pod("a", "Running", "oos", "2026-01-01T00:00:00Z", true),
             pod(
                 "b",
@@ -480,13 +480,15 @@ mod tests {
             ),
             pod("d", "Running", "oos", "2026-01-01T00:00:00Z", false),
         ]
-        .into();
-        let nodes: Map<GcNode> = [
+        .into_iter()
+        .collect();
+        let nodes: Store<GcNode> = [
             node("oos", false, true),
             node("ready-tainted", true, true),
             node("down-untainted", false, false),
         ]
-        .into();
+        .into_iter()
+        .collect();
         let d = plan(&pods, &nodes, 100, &HashSet::new(), "t");
         assert_eq!(
             names(&d),
@@ -497,11 +499,12 @@ mod tests {
 
     #[test]
     fn pod_matched_by_two_rules_is_deleted_once() {
-        let pods: Map<GcPod> =
-            [pod("both", "Failed", "gone", "2026-01-01T00:00:00Z", false)].into();
+        let pods: Store<GcPod> = [pod("both", "Failed", "gone", "2026-01-01T00:00:00Z", false)]
+            .into_iter()
+            .collect();
         let gone = HashSet::from(["gone".to_owned()]);
-        assert_eq!(plan(&pods, &Map::new(), 0, &gone, "t").len(), 1);
-        assert_eq!(plan(&pods, &Map::new(), 1, &gone, "t").len(), 1);
+        assert_eq!(plan(&pods, &Store::new(), 0, &gone, "t").len(), 1);
+        assert_eq!(plan(&pods, &Store::new(), 1, &gone, "t").len(), 1);
     }
 
     #[test]

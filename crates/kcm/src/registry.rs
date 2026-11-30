@@ -1,0 +1,79 @@
+//! One informer per watched resource, shared by every controller that asks for it.
+//!
+//! A resource is its list path plus field selector. The first request spawns the
+//! informer; later requests get the same one, so the apiserver sees one LIST and one
+//! WATCH however many controllers read it. A resource has exactly one cached shape:
+//! controllers needing different fields of the same resource must share a projection
+//! holding the union, and asking for a second shape is a bug that fails loudly.
+
+use crate::{
+    informer::{Config, Informer, Object},
+    narrow::NarrowNs,
+};
+use politeia::HyperApiClient;
+use std::{
+    any::{type_name, Any},
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+
+struct Entry {
+    shape: &'static str,
+    informer: Box<dyn Any + Send + Sync>,
+}
+
+pub struct Registry {
+    client: Arc<HyperApiClient>,
+    informers: Mutex<HashMap<String, Entry>>,
+}
+
+impl Registry {
+    pub fn new(client: Arc<HyperApiClient>) -> Self {
+        Registry {
+            client,
+            informers: Mutex::default(),
+        }
+    }
+
+    /// The shared informer for `cfg`'s resource, started on first use. Must run inside the
+    /// runtime that will drive it.
+    pub fn informer<T: Object>(&self, cfg: Config) -> Arc<Informer<T>> {
+        let key = cfg.url_base();
+        let mut all = self.informers.lock().unwrap();
+        let Some(e) = all.get(&key) else {
+            let inf = Arc::new(Informer::<T>::spawn(self.client.clone(), cfg));
+            all.insert(
+                key,
+                Entry {
+                    shape: type_name::<T>(),
+                    informer: Box::new(inf.clone()),
+                },
+            );
+            return inf;
+        };
+        let (found, shape) = (
+            e.informer.downcast_ref::<Arc<Informer<T>>>().cloned(),
+            e.shape,
+        );
+        drop(all);
+        found.unwrap_or_else(|| {
+            panic!(
+                "{key} is already cached as {shape}, not {}: share one projection per resource",
+                type_name::<T>()
+            )
+        })
+    }
+
+    pub fn namespaces(&self) -> Arc<Informer<NarrowNs>> {
+        self.informer(Config::new("/api/v1/namespaces"))
+    }
+
+    /// How many distinct informers (and so watches) this process runs.
+    pub fn len(&self) -> usize {
+        self.informers.lock().unwrap().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}

@@ -1,6 +1,7 @@
 //! One module per ported controller. To add one: write `<name>.rs` exposing
 //! `NAME` and `run(Ctx)`, then add it to `NAMES` and the match in `run`.
 
+use crate::registry::Registry;
 use politeia::HyperApiClient;
 use std::sync::Arc;
 
@@ -12,6 +13,8 @@ pub mod ttl_after_finished;
 #[derive(Clone)]
 pub struct Ctx {
     pub client: Arc<HyperApiClient>,
+    /// Caches shared by all controllers; a controller never starts its own informer.
+    pub informers: Arc<Registry>,
     pub root_ca_file: String,
     pub terminated_pod_gc_threshold: i32,
 }

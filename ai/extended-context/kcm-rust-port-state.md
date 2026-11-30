@@ -1,15 +1,14 @@
 ---
-as_of: 2026-11-26
+as_of: 2026-11-30
 kind: initiative-state
 ---
 
 # KCM Rust port state
 
-**AS OF 2026-11-26.** Decision record:
+**AS OF 2026-11-30.** Decision record:
 `docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 0 harness
-and trim validation are done. Original design:
-`git show 900097c6:ai/findings/2026-11-24-mayor-w9xt5-kcm-port-phase2-design.md`.
-Decision table D1-D8, memory gate, verification protocol and trim validation:
+and trim validation are done; Phase 1 is done and runs on the shared informer
+registry. Decision table D1-D8, memory gate, verification protocol and trim validation:
 `kcm-rust-port-gates.md`.
 
 ## Operator decision (2026-11-25) and what follows
@@ -33,8 +32,9 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | Run-to-run noise | about 3 |
 | Rewrite-only residual after flags | 10-22 |
 
-Unmeasured targets: Rust fixed cost at most 8; Pod cache at most N
-bytes/pod (provisionally 1024).
+Targets: u7s-kcm at most 8 MiB Pss_Anon at idle and with 100 stabilized pods
+(operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
+unmeasured).
 
 ## Phase plan
 
@@ -46,7 +46,7 @@ Pod cache lives as short a time as possible.
 |---|---|---|
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
-| 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; shadow mode applies |
+| 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
 | 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam; namespace, garbage-collector, node-lifecycle stay Go | race-sensitive, mostly integration-only coverage |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
@@ -66,14 +66,65 @@ Pod cache lives as short a time as possible.
 - #2284 adds seat pools.
 
 
+## Phase 1 outcome (2026-11-30)
+
+All four controllers run in `u7s-kcm` (host rig, `--rust-kcm`), each with
+black-box L1 tests and its upstream e2e specs. Fixed cost history, Pss_Anon
+idle: 22.8 MiB (Phase 1a, eight 2 MiB per-thread glibc arenas from tokio's
+worker-per-vCPU default) -> current_thread runtime plus one blocking thread ->
+10.5 MiB with 100 pods (private informers, each LIST page held three times:
+body, lossy `String`, `Value`).
+
+Registry PR, lima-node, same VM, builds swapped back to back, Pss_Anon kB,
+2 process starts per cell (3 identical samples each), 1 thread:
+
+| Build | Idle | 0 to 100 pods via watch | Restart with 100 pods present |
+|---|---|---|---|
+| main (`f6d5a5aa`) | 5228 / 5496 | 5228 / 5556 | 11900 / 10848 |
+| registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
+
+The restart cell is the one that matters: main's `decode_page` builds a
+`Value` tree per LIST page and glibc keeps the high-water mark; the registry
+parses pages straight into narrow objects. Start-to-start idle spread (glibc
+layout) is about 1.6 MiB on the registry. Restart is `run-all.sh --stack-only
+--keep-store`, which restarts the whole stack with the pods kept.
+
+100 pods = 10 Deployments x 10 pause replicas across 10 namespaces, Running
+and quiet for 60 s. Both are under the 8 MiB gate. The per-pod cost is now
+too small to see at 100 pods; re-measure at thousands once Phase 3 widens the
+Pod projection.
+
+## Phase 2 decisions (operator, 2026-11-30)
+
+- One informer per resource (list path plus field selector), shared by every
+  controller through `Registry` (`crates/kcm/src/registry.rs`); no controller
+  owns a private informer. A resource has one cached shape: controllers needing
+  different fields share a projection holding the union, and asking for a
+  second shape panics at startup.
+- Objects are `Arc<T>` in a namespace-partitioned `Store`; a namespace lookup
+  is one map hit. Events carry the replaced object (`Applied{old,new}`), so
+  endpointslice can resync the Services a pod's old labels matched.
+- Fan-out is inline callbacks on the informer task: no threads, no buffers. A
+  handler must only queue a key; a slow one stalls that informer's watch. A
+  stall past the server's retained history recovers via the 410 relist
+  (`slow_consumer_converges` asserts this path); a shorter one resumes from the
+  stored resourceVersion. Handlers run with the store unlocked and may read the
+  cache. A late subscriber gets the cache replayed.
+- Relist rule: only a 410 ERROR frame, an HTTP 410 or an undecodable event
+  relists; clean EOF, idle timeout and other errors resume from the stored
+  resourceVersion.
+- Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
+  exponential 5 ms to 1000 s (reset on success, entry dropped) and a 10 qps /
+  100 burst bucket, taking the larger delay.
+- Order: endpointslice (with the EndpointSlice tracker), then endpoint, then
+  mirroring. Verification is a pure `desired = f(service, pods, nodes)`
+  function plus L1 plus `--focus`; replay corpora only for behaviour upstream
+  e2e does not assert. Pod, Node and Service projections are the unions of
+  pod-gc and endpoint needs.
+
 ## Open and needs-data
 
-- Rust fixed cost: 22.8 MiB Pss_Anon idle (target 8, missed), measured in
-  Phase 1a on lima-node-3 (8 vCPU, host rig, `run-all.sh --rust-kcm`) with the
-  root-ca-certificate-publisher-controller only. About 18 MiB is eight 2 MiB
-  glibc per-thread malloc arenas from tokio's one-worker-per-vCPU default; not
-  yet tuned. Go KCM on the same VM: 45.3 MiB alone, 44.5 MiB with that
-  controller removed. Bytes/pod: unmeasured.
+- Bytes/pod at scale: unmeasured on the registry.
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
   `--controllers`; run-meta records `kcm_ported_controllers`.
@@ -88,5 +139,5 @@ Not decided. The Phase 1 audit judged a Rust kubelet not viable absent new
 evidence: about 139k non-test LOC, no Rust prior art for the real CRI path,
 and it would forfeit the unmodified-kubelet conformance-oracle role. Revisit
 after the capacity benchmark data (`mayor-jedol`); the reduced-gate
-conformance prerequisite is `mayor-omxmp`. Audit:
-`git show 900097c6:ai/findings/2026-09-16-mayor-vc844-kubelet-kcm-rust-eval.md`.
+conformance prerequisite is `mayor-omxmp`. Provenance: commit
+`900097c6`.

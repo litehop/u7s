@@ -8,7 +8,8 @@
 
 use super::Ctx;
 use crate::{
-    informer::{Config, Event, Informer, Object},
+    informer::{Config, Event, Object},
+    narrow::namespaced_object,
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
@@ -59,15 +60,7 @@ pub struct NarrowJob {
     pub status: Option<JobStatus>,
 }
 
-impl Object for NarrowJob {
-    fn key(&self) -> String {
-        format!(
-            "{}/{}",
-            self.metadata.namespace.as_deref().unwrap_or(""),
-            self.metadata.name
-        )
-    }
-}
+namespaced_object!(NarrowJob);
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
@@ -183,14 +176,14 @@ fn now() -> Duration {
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let (q, rx) = workqueue::queue();
     let q_jobs = q.clone();
-    let jobs = Informer::<NarrowJob>::spawn(
-        ctx.client.clone(),
-        Config::new("/apis/batch/v1/jobs"),
-        move |ev| match ev {
-            Event::Applied(k) => q_jobs.add(k),
-            Event::Deleted(_) => {}
-        },
-    );
+    let jobs = ctx
+        .informers
+        .informer::<NarrowJob>(Config::new("/apis/batch/v1/jobs"));
+    jobs.subscribe(move |ev| {
+        if let Event::Applied { new, .. } = ev {
+            q_jobs.add(format!("{}/{}", new.namespace(), new.name()));
+        }
+    });
     jobs.wait_synced().await;
     tracing::info!("{NAME} started");
 
@@ -201,9 +194,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             let Some((ns, name)) = key.split_once('/') else {
                 return Err(format!("bad key {key:?}"));
             };
-            let cached = jobs.with(|m| m.get(&key).cloned());
+            let cached = jobs.get(ns, name);
             let path = format!("/apis/batch/v1/namespaces/{ns}/jobs/{name}");
-            match process(cached.as_ref(), now(), || fetch(client, &path)).await? {
+            match process(cached.as_deref(), now(), || fetch(client, &path)).await? {
                 Outcome::Nothing => Ok(()),
                 Outcome::Wait(d) => {
                     q2.add_after(key, d);

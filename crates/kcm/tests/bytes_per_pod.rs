@@ -11,10 +11,7 @@ use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
-use u7s_kcm::{
-    informer::{decode_page, Map},
-    narrow::NarrowPod,
-};
+use u7s_kcm::{informer::decode_page, narrow::NarrowPod, store::Store};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -92,7 +89,7 @@ fn pod(i: usize) -> serde_json::Value {
 fn cached_pod_fits_kcm_per_pod_budget() {
     const PODS: usize = 5000;
     let base = LIVE.load(Relaxed);
-    let mut m: Map<NarrowPod> = Map::new();
+    let mut m: Store<NarrowPod> = Store::new();
     for page in 0..PODS / 500 {
         let items: Vec<_> = (page * 500..(page + 1) * 500).map(pod).collect();
         let body = serde_json::json!({"metadata": {"resourceVersion": "9999"}, "items": items})
