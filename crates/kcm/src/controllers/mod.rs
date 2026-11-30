@@ -4,20 +4,23 @@
 use politeia::HyperApiClient;
 use std::sync::Arc;
 
+pub mod pod_gc;
 pub mod root_ca_cert_publisher;
 
 #[derive(Clone)]
 pub struct Ctx {
     pub client: Arc<HyperApiClient>,
     pub root_ca_file: String,
+    pub terminated_pod_gc_threshold: i32,
 }
 
 /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
-pub const NAMES: &[&str] = &[root_ca_cert_publisher::NAME];
+pub const NAMES: &[&str] = &[pod_gc::NAME, root_ca_cert_publisher::NAME];
 
 /// Runs the named controller until it fails; a healthy controller never returns.
 pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
     match name {
+        pod_gc::NAME => pod_gc::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
         _ => Err(format!("unknown controller {name:?}")),
     }

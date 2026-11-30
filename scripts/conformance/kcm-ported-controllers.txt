@@ -1,1 +1,2 @@
+pod-garbage-collector-controller
 root-ca-certificate-publisher-controller

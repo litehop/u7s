@@ -9,6 +9,16 @@ metadata:
   labels:
     u7s.io/conformance-rig-only: "true"
 rules:
+  # pod-garbage-collector-controller
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["delete"]
+  - apiGroups: [""]
+    resources: ["pods/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get"]
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]
