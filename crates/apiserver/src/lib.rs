@@ -12725,6 +12725,213 @@ mod tests {
         }
     }
 
+    struct RvReply {
+        status: axum::http::StatusCode,
+        retry_after: Option<String>,
+        first_line: serde_json::Value,
+    }
+
+    /// GET `path?query` through the real router on a fresh store whose `horizon_prefix` shard
+    /// is compacted up to revision 50 (when given); `advance` writes configmaps first so the
+    /// store's revision is past 0. Returns the status and the first JSON line of the body
+    /// (null when the body stays empty, i.e. a watch that opened and is waiting).
+    async fn rv_request(
+        path: &str,
+        query: &str,
+        horizon_prefix: Option<&str>,
+        advance: usize,
+    ) -> RvReply {
+        use http_body_util::BodyExt as _;
+        use tower::ServiceExt as _;
+        let store = std::sync::Arc::new(make_store());
+        for i in 0..advance {
+            store
+                .put(
+                    &format!("/registry/configmaps/default/c{i}"),
+                    bytes::Bytes::from(
+                        serde_json::to_vec(&serde_json::json!({
+                            "apiVersion": "v1", "kind": "ConfigMap",
+                            "metadata": {"name": format!("c{i}"), "namespace": "default"}
+                        }))
+                        .unwrap(),
+                    ),
+                    Some(0),
+                )
+                .await
+                .unwrap();
+        }
+        if let Some(prefix) = horizon_prefix {
+            store.set_compaction_horizon_for_test(prefix, 50);
+        }
+        let state = state::AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let mut req = axum::http::Request::builder()
+            .uri(format!("{path}?{query}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(auth::UserInfo {
+            username: "admin".into(),
+            uid: String::new(),
+            groups: vec![],
+            extra: Default::default(),
+        });
+        let resp = build_router(state).oneshot(req).await.expect("router");
+        let status = resp.status();
+        let retry_after = resp
+            .headers()
+            .get("retry-after")
+            .map(|v| v.to_str().unwrap().to_string());
+        let mut body = resp.into_body();
+        let line = tokio::time::timeout(std::time::Duration::from_millis(300), async {
+            let mut buf = Vec::new();
+            while let Some(Ok(frame)) = body.frame().await {
+                if let Ok(d) = frame.into_data() {
+                    buf.extend_from_slice(&d);
+                    if buf.contains(&b'\n')
+                        || serde_json::from_slice::<serde_json::Value>(&buf).is_ok()
+                    {
+                        break;
+                    }
+                }
+            }
+            buf
+        })
+        .await
+        .unwrap_or_default();
+        let text = String::from_utf8_lossy(&line);
+        RvReply {
+            status,
+            retry_after,
+            first_line: text
+                .lines()
+                .next()
+                .and_then(|l| serde_json::from_str(l).ok())
+                .unwrap_or(serde_json::Value::Null),
+        }
+    }
+
+    const RV_KINDS: [(&str, &str); 3] = [
+        ("/api/v1/configmaps", "/registry/configmaps/"),
+        ("/api/v1/pods", "/registry/pods/"),
+        ("/api/v1/nodes", "/registry/nodes/"),
+    ];
+
+    /// A watch resumed below the compaction horizon must be an HTTP 410 Status with reason
+    /// Expired, as upstream's `NewResourceExpired`: the informer relists only on 410.
+    #[tokio::test]
+    async fn watch_from_compacted_rv_is_410_expired() {
+        for (path, prefix) in RV_KINDS {
+            let r = rv_request(path, "watch=true&resourceVersion=10", Some(prefix), 0).await;
+            assert_eq!(r.status, axum::http::StatusCode::GONE, "{path}");
+            assert_eq!(r.first_line["reason"], "Expired", "{path}");
+            assert_eq!(r.first_line["code"], 410, "{path}");
+        }
+    }
+
+    /// A plain watch from a future RV opens and waits, as upstream's cacher (it only waits
+    /// for freshness when sendInitialEvents is set); an error here would turn a client's
+    /// optimistic resume into a retry loop.
+    #[tokio::test]
+    async fn watch_from_future_rv_opens_and_waits() {
+        for (path, _) in RV_KINDS {
+            let r = rv_request(path, "watch=true&resourceVersion=99999999", None, 0).await;
+            assert_eq!(r.status, axum::http::StatusCode::OK, "{path}");
+            assert!(r.first_line.is_null(), "{path}: {}", r.first_line);
+        }
+    }
+
+    /// sendInitialEvents needs a snapshot at least as fresh as the requested RV; a future RV is
+    /// upstream's retryable 504 Timeout with a ResourceVersionTooLarge cause, never a snapshot
+    /// served as if it satisfied the RV.
+    #[tokio::test]
+    async fn watch_list_from_future_rv_is_504_too_large() {
+        for (path, _) in RV_KINDS {
+            let r = rv_request(
+                path,
+                "watch=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan&resourceVersion=99999999",
+                None,
+                0,
+            )
+            .await;
+            assert_eq!(r.status, axum::http::StatusCode::GATEWAY_TIMEOUT, "{path}");
+            assert_eq!(r.first_line["reason"], "Timeout", "{path}");
+            assert_eq!(
+                r.first_line["details"]["causes"][0]["reason"], "ResourceVersionTooLarge",
+                "{path}"
+            );
+            assert_eq!(r.retry_after.as_deref(), Some("1"), "{path}");
+        }
+    }
+
+    /// A malformed resourceVersion is a Status the client can decode (422 Invalid, upstream's
+    /// `InterpretWatchError` of the versioner's `InvalidError`), not axum's plain-text 400.
+    #[tokio::test]
+    async fn malformed_rv_is_a_422_invalid_status_on_watch_and_list() {
+        for (path, _) in RV_KINDS {
+            for q in [
+                "watch=true&resourceVersion=abc",
+                "watch=true&resourceVersion=-5",
+                "resourceVersion=abc",
+            ] {
+                let r = rv_request(path, q, None, 0).await;
+                assert_eq!(
+                    r.status,
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "{path}?{q}"
+                );
+                assert_eq!(r.first_line["kind"], "Status", "{path}?{q}");
+                assert_eq!(r.first_line["reason"], "Invalid", "{path}?{q}");
+                assert!(
+                    r.first_line["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("resourceVersion: Invalid value"),
+                    "{path}?{q}: {}",
+                    r.first_line
+                );
+            }
+        }
+    }
+
+    /// Another malformed parameter stays a 400 BadRequest Status, not plain text.
+    #[tokio::test]
+    async fn malformed_non_rv_query_is_a_400_status() {
+        let r = rv_request("/api/v1/pods", "limit=abc", None, 0).await;
+        assert_eq!(r.status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(r.first_line["reason"], "BadRequest");
+    }
+
+    /// resourceVersion "0" means "any": a fresh watch, never an error, even with a horizon.
+    #[tokio::test]
+    async fn watch_from_rv_zero_opens() {
+        for (path, _) in RV_KINDS {
+            let r = rv_request(path, "watch=true&resourceVersion=0", None, 0).await;
+            assert_eq!(r.status, axum::http::StatusCode::OK, "{path}");
+            assert!(r.first_line.is_null(), "{path}: {}", r.first_line);
+        }
+    }
+
+    /// Revisions are one global sequence, as etcd's: an RV minted by another resource type is a
+    /// valid resume point here, and it is judged against this type's own compaction horizon.
+    #[tokio::test]
+    async fn rv_from_another_resource_type_is_judged_by_this_types_horizon() {
+        let ok = rv_request("/api/v1/pods", "watch=true&resourceVersion=3", None, 5).await;
+        assert_eq!(ok.status, axum::http::StatusCode::OK);
+        let old = rv_request(
+            "/api/v1/pods",
+            "watch=true&resourceVersion=3",
+            Some("/registry/pods/"),
+            5,
+        )
+        .await;
+        assert_eq!(old.status, axum::http::StatusCode::GONE);
+        assert_eq!(old.first_line["reason"], "Expired");
+    }
+
     /// POST /api/v1/namespaces/default/secrets with a proto-encoded body must return 201.
     ///
     /// Regression test: the conformance client sends Secrets with
