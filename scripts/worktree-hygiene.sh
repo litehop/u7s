@@ -841,13 +841,16 @@ load_pull_ref_tips() {
 # branch, not just the commits. A tip missing locally fails the ancestry
 # check, so the worktree is kept.
 reachable_from_closed_pr() {
-  local sha="$1" tip
-  while IFS= read -r tip; do
-    [ -n "$tip" ] || continue
-    grep -qxF "$tip" <<<"$OPEN_PR_OIDS" && continue
-    git -C "$REPO_ROOT" merge-base --is-ancestor "$sha" "$tip" 2>/dev/null && return 0
-  done <<<"$PULL_REF_TIPS"
-  return 1
+  local sha="$1" tips
+  tips=$(grep -vxFf <(printf '%s\n' "$OPEN_PR_OIDS") <<<"$PULL_REF_TIPS" |
+    git -C "$REPO_ROOT" cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null |
+    awk '$2 == "commit" {print "^" $1}' || true)
+  [ -n "$tips" ] || return 1
+  # rev-list prints `sha` only if no tip reaches it; a git failure must read
+  # as "not reachable", never as empty output.
+  local outside
+  outside=$({ echo "$sha"; echo "$tips"; } | git -C "$REPO_ROOT" rev-list -n1 --stdin 2>/dev/null) || return 1
+  [ -z "$outside" ]
 }
 
 step_g_fix_round_worktrees() {
