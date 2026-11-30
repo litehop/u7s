@@ -3,12 +3,14 @@
 //! queued again, so the sync always sees the latest state.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, task::AbortHandle};
+use tokio::{sync::Notify, task::AbortHandle};
 
 /// Retry delay policy: the larger of a per-item exponential delay and an overall token bucket
 /// that spreads a burst of distinct failing keys.
@@ -84,34 +86,67 @@ impl Backoffs {
     }
 }
 
-#[derive(Clone)]
-pub struct Queue {
-    tx: mpsc::UnboundedSender<String>,
-    waiting: Arc<Mutex<HashSet<String>>>,
-    timers: Arc<Mutex<HashMap<String, (Instant, AbortHandle)>>>,
+#[derive(Default)]
+struct State {
+    ready: VecDeque<String>,
+    /// Keys that need a sync: queued, or re-added while being processed.
+    dirty: HashSet<String>,
+    processing: HashSet<String>,
 }
 
-pub struct Receiver {
-    rx: mpsc::UnboundedReceiver<String>,
+#[derive(Default)]
+struct Inner {
+    state: Mutex<State>,
+    wake: Notify,
+    timers: Mutex<HashMap<String, (Instant, AbortHandle)>>,
 }
 
-pub fn queue() -> (Queue, Receiver) {
-    let (tx, rx) = mpsc::unbounded_channel();
-    (
-        Queue {
-            tx,
-            waiting: Arc::default(),
-            timers: Arc::default(),
-        },
-        Receiver { rx },
-    )
+/// client-go's `workqueue` semantics: a key is queued at most once, and a key being processed
+/// is never handed to a second worker; a re-add meanwhile is replayed once by `done`.
+#[derive(Clone, Default)]
+pub struct Queue(Arc<Inner>);
+
+pub fn queue() -> Queue {
+    Queue::default()
 }
 
 impl Queue {
     pub fn add(&self, key: impl Into<String>) {
         let key = key.into();
-        if self.waiting.lock().unwrap().insert(key.clone()) {
-            let _ = self.tx.send(key);
+        let mut s = self.0.state.lock().unwrap();
+        if !s.dirty.insert(key.clone()) || s.processing.contains(&key) {
+            return;
+        }
+        s.ready.push_back(key);
+        drop(s);
+        self.0.wake.notify_one();
+    }
+
+    async fn get(&self) -> String {
+        loop {
+            let notified = self.0.wake.notified();
+            {
+                let mut s = self.0.state.lock().unwrap();
+                if let Some(key) = s.ready.pop_front() {
+                    s.dirty.remove(&key);
+                    s.processing.insert(key.clone());
+                    if !s.ready.is_empty() {
+                        self.0.wake.notify_one();
+                    }
+                    return key;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    fn done(&self, key: &str) {
+        let mut s = self.0.state.lock().unwrap();
+        s.processing.remove(key);
+        if s.dirty.contains(key) {
+            s.ready.push_back(key.to_owned());
+            drop(s);
+            self.0.wake.notify_one();
         }
     }
 
@@ -119,7 +154,7 @@ impl Queue {
     /// timer, so repeated updates of one object do not stack sleepers.
     pub fn add_after(&self, key: String, delay: Duration) {
         let ready = Instant::now() + delay;
-        let mut timers = self.timers.lock().unwrap();
+        let mut timers = self.0.timers.lock().unwrap();
         if timers.get(&key).is_some_and(|(r, _)| *r <= ready) {
             return;
         }
@@ -127,38 +162,63 @@ impl Queue {
         let k = key.clone();
         let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            q.timers.lock().unwrap().remove(&k);
-            q.add(k);
+            q.fire(k, ready);
         });
         if let Some((_, old)) = timers.insert(key, (ready, task.abort_handle())) {
             old.abort();
         }
     }
 
+    /// A timer that was replaced while waking must not untrack or pre-empt its replacement.
+    fn fire(&self, key: String, ready: Instant) {
+        let mut timers = self.0.timers.lock().unwrap();
+        if timers.get(&key).is_some_and(|(r, _)| *r == ready) {
+            timers.remove(&key);
+            drop(timers);
+            self.add(key);
+        }
+    }
+
     #[cfg(test)]
     fn pending_timers(&self) -> usize {
-        self.timers.lock().unwrap().len()
+        self.0.timers.lock().unwrap().len()
     }
 }
 
-/// Syncs keys one at a time; a failed key is retried with a per-key exponential delay.
-pub async fn run<F, Fut>(q: Queue, mut rx: Receiver, retry: Retry, sync: F)
+/// Syncs keys with `workers` concurrent workers on the calling task, never the same key twice
+/// at once; a failed key is retried with a per-key exponential delay. Never returns.
+pub async fn run<F, Fut>(q: Queue, workers: usize, retry: Retry, sync: F)
 where
-    F: Fn(String) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    F: Fn(String) -> Fut + Sync,
+    Fut: Future<Output = Result<(), String>> + Send,
 {
-    let mut backoffs = Backoffs::new(retry);
-    while let Some(key) = rx.rx.recv().await {
-        q.waiting.lock().unwrap().remove(&key);
-        match sync(key.clone()).await {
-            Ok(()) => backoffs.succeeded(&key),
-            Err(e) => {
-                let delay = backoffs.failed(&key);
-                tracing::warn!("sync {key} failed, retrying in {delay:?}: {e}");
-                q.add_after(key, delay);
+    let backoffs = Mutex::new(Backoffs::new(retry));
+    let worker = || async {
+        loop {
+            let key = q.get().await;
+            match sync(key.clone()).await {
+                Ok(()) => backoffs.lock().unwrap().succeeded(&key),
+                Err(e) => {
+                    let delay = backoffs.lock().unwrap().failed(&key);
+                    tracing::warn!("sync {key} failed, retrying in {delay:?}: {e}");
+                    q.add_after(key.clone(), delay);
+                }
             }
+            q.done(&key);
         }
-    }
+        #[allow(unreachable_code)]
+        ()
+    };
+    let mut all: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = (0..workers.max(1))
+        .map(|_| Box::pin(worker()) as _)
+        .collect();
+    std::future::poll_fn(|cx| {
+        for w in &mut all {
+            let _ = w.as_mut().poll(cx);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -228,13 +288,13 @@ mod tests {
 
     #[tokio::test]
     async fn run_loop_backs_off_failures_and_forgets_them_on_success() {
-        let (q, rx) = queue();
+        let q = queue();
         q.add("ns");
         let log = Arc::new(Mutex::new(vec![]));
         let (l, q2) = (log.clone(), q.clone());
         let task = tokio::spawn(run(
             q,
-            rx,
+            1,
             exponential(Duration::from_millis(100), Duration::from_millis(400)),
             move |_| {
                 let (l, q2) = (l.clone(), q2.clone());
@@ -272,14 +332,14 @@ mod tests {
 
     #[tokio::test]
     async fn keys_added_while_waiting_collapse_into_one_sync() {
-        let (q, rx) = queue();
+        let q = queue();
         for _ in 0..5 {
             q.add("ns-a");
         }
         q.add("ns-b");
         let seen = Arc::new(Mutex::new(vec![]));
         let s = seen.clone();
-        let task = tokio::spawn(run(q, rx, fixed(Duration::from_secs(2)), move |k| {
+        let task = tokio::spawn(run(q, 1, fixed(Duration::from_secs(2)), move |k| {
             let s = s.clone();
             async move {
                 s.lock().unwrap().push(k);
@@ -297,11 +357,11 @@ mod tests {
 
     #[tokio::test]
     async fn key_added_during_its_own_sync_is_synced_again() {
-        let (q, rx) = queue();
+        let q = queue();
         q.add("ns");
         let runs = Arc::new(AtomicUsize::new(0));
         let (r, q2) = (runs.clone(), q.clone());
-        let task = tokio::spawn(run(q, rx, fixed(Duration::ZERO), move |_| {
+        let task = tokio::spawn(run(q, 1, fixed(Duration::ZERO), move |_| {
             let (r, q2) = (r.clone(), q2.clone());
             async move {
                 if r.fetch_add(1, SeqCst) == 0 {
@@ -321,11 +381,11 @@ mod tests {
 
     #[tokio::test]
     async fn failed_key_is_retried() {
-        let (q, rx) = queue();
+        let q = queue();
         q.add("ns");
         let runs = Arc::new(AtomicUsize::new(0));
         let r = runs.clone();
-        let task = tokio::spawn(run(q, rx, fixed(Duration::from_millis(50)), move |_| {
+        let task = tokio::spawn(run(q, 1, fixed(Duration::from_millis(50)), move |_| {
             let r = r.clone();
             async move {
                 if r.fetch_add(1, SeqCst) == 0 {
@@ -346,7 +406,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_add_after_keeps_one_timer_per_key_at_the_earliest_time() {
-        let (q, mut rx) = queue();
+        let q = queue();
         for _ in 0..50 {
             q.add_after("job".into(), Duration::from_secs(3600));
         }
@@ -368,11 +428,118 @@ mod tests {
             2,
             "a later deadline must not push it back"
         );
-        let got = tokio::time::timeout(Duration::from_secs(2), rx.rx.recv())
+        let got = tokio::time::timeout(Duration::from_secs(2), q.get())
             .await
             .expect("the earliest deadline must still fire");
-        assert_eq!(got.as_deref(), Some("job"));
+        assert_eq!(got, "job");
         assert_eq!(q.pending_timers(), 1, "a fired timer is forgotten");
+    }
+
+    #[tokio::test]
+    async fn slow_sync_of_one_key_does_not_delay_other_keys() {
+        let q = queue();
+        q.add("slow");
+        q.add("fast");
+        let done = Arc::new(Mutex::new(vec![]));
+        let d = done.clone();
+        let task = tokio::spawn(run(q, 2, fixed(Duration::ZERO), move |k| {
+            let d = d.clone();
+            async move {
+                if k == "slow" {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                }
+                d.lock().unwrap().push(k);
+                Ok(())
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert_eq!(
+            *done.lock().unwrap(),
+            vec!["fast"],
+            "one hung apiserver request must not stall every other Service"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_key_is_never_synced_by_two_workers_and_a_mid_sync_add_runs_exactly_once_more() {
+        let q = queue();
+        q.add("svc");
+        let (active, peak, runs) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (a, p, r, q2) = (active.clone(), peak.clone(), runs.clone(), q.clone());
+        let task = tokio::spawn(run(q, 5, fixed(Duration::ZERO), move |_| {
+            let (a, p, r, q2) = (a.clone(), p.clone(), r.clone(), q2.clone());
+            async move {
+                p.fetch_max(a.fetch_add(1, SeqCst) + 1, SeqCst);
+                if r.fetch_add(1, SeqCst) == 0 {
+                    q2.add("svc");
+                    q2.add("svc");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                a.fetch_sub(1, SeqCst);
+                Ok(())
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        task.abort();
+        assert_eq!(
+            peak.load(SeqCst),
+            1,
+            "two workers on one Service would race creating the same slices"
+        );
+        assert_eq!(
+            runs.load(SeqCst),
+            2,
+            "re-adds during a sync collapse into one more sync after it finishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn distinct_keys_sync_concurrently_up_to_the_worker_count() {
+        let q = queue();
+        for i in 0..8 {
+            q.add(format!("k{i}"));
+        }
+        let (active, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (a, p) = (active.clone(), peak.clone());
+        let task = tokio::spawn(run(q, 3, fixed(Duration::ZERO), move |_| {
+            let (a, p) = (a.clone(), p.clone());
+            async move {
+                p.fetch_max(a.fetch_add(1, SeqCst) + 1, SeqCst);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                a.fetch_sub(1, SeqCst);
+                Ok(())
+            }
+        }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        task.abort();
+        assert_eq!(
+            peak.load(SeqCst),
+            3,
+            "the configured worker count is the concurrency bound"
+        );
+    }
+
+    #[tokio::test]
+    async fn superseded_timer_must_not_untrack_or_fire_for_its_replacement() {
+        let q = queue();
+        q.add_after("k".into(), Duration::from_secs(3600));
+        let old_ready = q.0.timers.lock().unwrap()["k"].0;
+        q.add_after("k".into(), Duration::from_secs(1800));
+        q.fire("k".into(), old_ready);
+        assert_eq!(
+            q.pending_timers(),
+            1,
+            "a stale wake-up must leave the live timer tracked or a later add_after stacks a duplicate"
+        );
+        assert!(
+            q.0.state.lock().unwrap().ready.is_empty(),
+            "a stale wake-up must not enqueue the key ahead of its replacement's deadline"
+        );
     }
 
     #[test]
