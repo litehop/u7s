@@ -15,7 +15,7 @@ use crate::{
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{
     future::Future,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -130,10 +130,7 @@ pub fn verdict(job: &NarrowJob, now: Duration) -> Result<Verdict, String> {
 pub enum Outcome {
     Nothing,
     Wait(Duration),
-    Delete {
-        uid: String,
-        resource_version: String,
-    },
+    Delete { uid: String },
 }
 
 /// `fetch` reads the live Job (None if gone). The cache can lag behind a TTL edit, so an expiry
@@ -162,7 +159,6 @@ where
         Verdict::Wait(d) => Outcome::Wait(d),
         Verdict::Expired => Outcome::Delete {
             uid: fresh.metadata.uid.unwrap_or_default(),
-            resource_version: fresh.metadata.resource_version.unwrap_or_default(),
         },
     })
 }
@@ -202,10 +198,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
                     q2.add_after(key, d);
                     Ok(())
                 }
-                Outcome::Delete {
-                    uid,
-                    resource_version,
-                } => delete(client, &path, &uid, &resource_version).await,
+                Outcome::Delete { uid } => delete(client, &path, &uid).await,
             }
         }
     })
@@ -229,19 +222,18 @@ async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<NarrowJob>,
         .map_err(|e| format!("GET {path}: {e}"))
 }
 
-/// Foreground so the Job's pods are removed before the Job disappears. The preconditions make the
-/// delete fail (and the retry re-evaluate) if the Job was replaced or edited since it was read.
-async fn delete(
-    client: &HyperApiClient,
-    path: &str,
-    uid: &str,
-    resource_version: &str,
-) -> Result<(), String> {
-    let opts = json!({
+/// Foreground so the Job's pods are removed before the Job disappears. The UID precondition makes
+/// the delete fail if the Job was replaced since it was read; edits are guarded by the live GET.
+fn delete_options(uid: &str) -> Value {
+    json!({
         "apiVersion": "v1", "kind": "DeleteOptions",
         "propagationPolicy": "Foreground",
-        "preconditions": {"uid": uid, "resourceVersion": resource_version},
-    });
+        "preconditions": {"uid": uid},
+    })
+}
+
+async fn delete(client: &HyperApiClient, path: &str, uid: &str) -> Result<(), String> {
+    let opts = delete_options(uid);
     let (st, body) = client
         .request(Method::DELETE, path, Some(opts.to_string()))
         .await
@@ -360,18 +352,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_expiry_deletes_with_the_live_uid_and_resource_version() {
+    async fn confirmed_expiry_deletes_with_the_live_uid() {
         let stale = job(Some(0), Some(("Complete", "True", Some(FINISHED))));
         let mut live = stale.clone();
         live.metadata.uid = Some("u2".into());
-        live.metadata.resource_version = Some("9".into());
         assert_eq!(
             run_process(&stale, Some(live), at(FINISHED_SECS)).await,
-            Outcome::Delete {
-                uid: "u2".into(),
-                resource_version: "9".into()
-            },
-            "preconditions must come from the live Job, not the cache snapshot"
+            Outcome::Delete { uid: "u2".into() },
+            "the precondition must come from the live Job, not the cache snapshot"
+        );
+    }
+
+    #[test]
+    fn delete_options_are_foreground_with_a_uid_only_precondition() {
+        assert_eq!(
+            delete_options("u2"),
+            json!({
+                "apiVersion": "v1", "kind": "DeleteOptions",
+                "propagationPolicy": "Foreground",
+                "preconditions": {"uid": "u2"},
+            }),
+            "Foreground keeps pods until the Job goes; an RV precondition would 409 on every status update after the GET"
         );
     }
 

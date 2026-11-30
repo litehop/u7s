@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::{sync::mpsc, task::AbortHandle};
 
 /// Retry delay policy: the larger of a per-item exponential delay and an overall token bucket
 /// that spreads a burst of distinct failing keys.
@@ -88,6 +88,7 @@ impl Backoffs {
 pub struct Queue {
     tx: mpsc::UnboundedSender<String>,
     waiting: Arc<Mutex<HashSet<String>>>,
+    timers: Arc<Mutex<HashMap<String, (Instant, AbortHandle)>>>,
 }
 
 pub struct Receiver {
@@ -100,6 +101,7 @@ pub fn queue() -> (Queue, Receiver) {
         Queue {
             tx,
             waiting: Arc::default(),
+            timers: Arc::default(),
         },
         Receiver { rx },
     )
@@ -113,12 +115,29 @@ impl Queue {
         }
     }
 
+    /// At most one timer per key: a later request is dropped, an earlier one replaces the pending
+    /// timer, so repeated updates of one object do not stack sleepers.
     pub fn add_after(&self, key: String, delay: Duration) {
+        let ready = Instant::now() + delay;
+        let mut timers = self.timers.lock().unwrap();
+        if timers.get(&key).is_some_and(|(r, _)| *r <= ready) {
+            return;
+        }
         let q = self.clone();
-        tokio::spawn(async move {
+        let k = key.clone();
+        let task = tokio::spawn(async move {
             tokio::time::sleep(delay).await;
-            q.add(key);
+            q.timers.lock().unwrap().remove(&k);
+            q.add(k);
         });
+        if let Some((_, old)) = timers.insert(key, (ready, task.abort_handle())) {
+            old.abort();
+        }
+    }
+
+    #[cfg(test)]
+    fn pending_timers(&self) -> usize {
+        self.timers.lock().unwrap().len()
     }
 }
 
@@ -323,6 +342,37 @@ mod tests {
             2,
             "a transient API error must not leave a namespace without its CA ConfigMap"
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_add_after_keeps_one_timer_per_key_at_the_earliest_time() {
+        let (q, mut rx) = queue();
+        for _ in 0..50 {
+            q.add_after("job".into(), Duration::from_secs(3600));
+        }
+        q.add_after("other".into(), Duration::from_secs(3600));
+        assert_eq!(
+            q.pending_timers(),
+            2,
+            "every post-finish Job update must not stack another sleeper task"
+        );
+        q.add_after("job".into(), Duration::from_millis(50));
+        assert_eq!(
+            q.pending_timers(),
+            2,
+            "an earlier deadline replaces the timer"
+        );
+        q.add_after("job".into(), Duration::from_secs(3600));
+        assert_eq!(
+            q.pending_timers(),
+            2,
+            "a later deadline must not push it back"
+        );
+        let got = tokio::time::timeout(Duration::from_secs(2), rx.rx.recv())
+            .await
+            .expect("the earliest deadline must still fire");
+        assert_eq!(got.as_deref(), Some("job"));
+        assert_eq!(q.pending_timers(), 1, "a fired timer is forgotten");
     }
 
     #[test]
