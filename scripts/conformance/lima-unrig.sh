@@ -27,12 +27,21 @@ done
 [ -n "$VM_NAME" ] || { echo "usage: $0 --vm <name> [--check]" >&2; exit 2; }
 
 if [ "$CHECK" = 1 ]; then
-  if limactl shell "$VM_NAME" sudo test -e /etc/systemd/system/kubelet.service.d/u7s.conf; then
-    echo "error: rig kubelet drop-in /etc/systemd/system/kubelet.service.d/u7s.conf is present on $VM_NAME;" >&2
-    echo "       its ExecStart= overrides install.sh's kubelet. Run scripts/conformance/lima-install-test.sh (a reboot re-creates the drop-in)." >&2
-    exit 1
-  fi
-  exit 0
+  # A limactl failure (stopped/missing VM) must not read as "drop-in absent": only the
+  # sentinels the remote shell prints count, and anything else is "could not check" (exit 3).
+  rc=0
+  out="$(limactl shell "$VM_NAME" sudo sh -c \
+    'if test -e /etc/systemd/system/kubelet.service.d/u7s.conf; then echo U7S_DROPIN_PRESENT; else echo U7S_DROPIN_ABSENT; fi')" || rc=$?
+  case "$rc:$out" in
+    0:*U7S_DROPIN_PRESENT*)
+      echo "error: rig kubelet drop-in /etc/systemd/system/kubelet.service.d/u7s.conf is present on $VM_NAME;" >&2
+      echo "       its ExecStart= overrides install.sh's kubelet. Run scripts/conformance/lima-install-test.sh (a reboot re-creates the drop-in)." >&2
+      exit 1 ;;
+    0:*U7S_DROPIN_ABSENT*) exit 0 ;;
+    *)
+      echo "error: could not check for the rig kubelet drop-in on $VM_NAME (limactl exit $rc, no verdict); is the VM running?" >&2
+      exit 3 ;;
+  esac
 fi
 
 limactl shell "$VM_NAME" sudo bash -c '

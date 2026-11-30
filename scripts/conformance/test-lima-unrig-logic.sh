@@ -13,12 +13,13 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
-# Fake limactl: logs args; `sudo test -e` fails/succeeds per $TMP/dropin.
+# Fake limactl: logs args; the drop-in probe prints a verdict per $TMP/dropin; $TMP/lima-fails makes every call error.
 cat > "$TMP/bin/limactl" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TMP/calls"
+[ ! -e "$TMP/lima-fails" ] || { echo "limactl: instance is not running" >&2; exit 1; }
 case "\$*" in
-  *"sudo test -e"*) [ -e "$TMP/dropin" ] ;;
+  *"test -e"*) if [ -e "$TMP/dropin" ]; then echo U7S_DROPIN_PRESENT; else echo U7S_DROPIN_ABSENT; fi ;;
 esac
 EOF
 chmod +x "$TMP/bin/limactl"
@@ -73,9 +74,17 @@ rm "$TMP/dropin"
 run "$DIR/lima-unrig.sh" --vm vm-x --check
 assert "--check passes on a clean VM" "$([ "$rc" = 0 ] && echo 1 || echo 0)"
 
+touch "$TMP/lima-fails"
+run "$DIR/lima-unrig.sh" --vm vm-x --check
+assert "--check fails closed with a distinct exit 3 when limactl errors (stopped VM must not read as a clean VM)" \
+  "$([ "$rc" = 3 ] && echo 1 || echo 0)"
+assert "--check says it could not check, rather than staying silent" \
+  "$(grep -q 'could not check' "$TMP/err" && echo 1 || echo 0)"
+rm "$TMP/lima-fails"
+
 # Entry point: unrig, then guard, then install.sh with the passed args.
 run "$DIR/lima-install-test.sh" --vm vm-x -- --tarball /h/t.tgz
-u=$(line_of 'daemon-reload'); c=$(line_of 'sudo test -e'); i=$(line_of 'install.sh --tarball /h/t.tgz')
+u=$(line_of 'daemon-reload'); c=$(line_of 'test -e'); i=$(line_of 'install.sh --tarball /h/t.tgz')
 assert "install entry point unrigs automatically, no manual step" "$([ -n "$u" ] && echo 1 || echo 0)"
 assert "order is unrig, guard, install.sh (guard must see the post-unrig state)" \
   "$([ -n "$u" ] && [ -n "$c" ] && [ -n "$i" ] && [ "$u" -lt "$c" ] && [ "$c" -lt "$i" ] && echo 1 || echo 0)"
