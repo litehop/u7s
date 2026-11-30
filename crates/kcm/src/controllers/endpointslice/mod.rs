@@ -6,7 +6,7 @@
 //! batching delays, and its five concurrent workers.
 
 pub(super) mod reconcile;
-mod tracker;
+pub(super) mod tracker;
 pub(super) mod types;
 
 use super::Ctx;

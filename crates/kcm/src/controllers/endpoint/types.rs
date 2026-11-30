@@ -1,9 +1,8 @@
-//! The Endpoints object: what the cache holds (`Endpoints`) and what the controller writes
-//! (`Subset` and its parts).
+//! What the controller writes: subsets and their parts. The cached Endpoints is the shape
+//! `endpointslice_mirroring` registers; `from_cached` maps its subsets onto these.
 
-use crate::informer::Object;
+use super::super::endpointslice_mirroring::types as cached;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
 where
@@ -74,30 +73,37 @@ pub struct Subset {
     pub ports: Vec<Port>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Meta {
-    pub name: String,
-    pub namespace: Option<String>,
-    pub resource_version: Option<String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub labels: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "nullable")]
-    pub annotations: BTreeMap<String, String>,
+fn address(a: &cached::Address) -> Address {
+    let r = a.target_ref.as_ref();
+    Address {
+        ip: a.ip.clone(),
+        hostname: Some(a.hostname.clone()).filter(|h| !h.is_empty()),
+        node_name: a.node_name.clone(),
+        target_ref: r.map(|r| ObjectRef {
+            kind: r.kind.clone().unwrap_or_default(),
+            namespace: r.namespace.clone().unwrap_or_default(),
+            name: r.name.clone().unwrap_or_default(),
+            uid: r.uid.clone().unwrap_or_default(),
+        }),
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct Endpoints {
-    pub metadata: Meta,
-    #[serde(default, deserialize_with = "nullable")]
-    pub subsets: Vec<Subset>,
-}
-
-impl Object for Endpoints {
-    fn namespace(&self) -> &str {
-        self.metadata.namespace.as_deref().unwrap_or("")
-    }
-    fn name(&self) -> &str {
-        &self.metadata.name
-    }
+pub fn from_cached(subsets: &[cached::Subset]) -> Vec<Subset> {
+    subsets
+        .iter()
+        .map(|s| Subset {
+            addresses: s.addresses.iter().map(address).collect(),
+            not_ready_addresses: s.not_ready_addresses.iter().map(address).collect(),
+            ports: s
+                .ports
+                .iter()
+                .map(|p| Port {
+                    name: p.name.clone(),
+                    port: p.port,
+                    protocol: p.protocol.clone(),
+                    app_protocol: p.app_protocol.clone(),
+                })
+                .collect(),
+        })
+        .collect()
 }

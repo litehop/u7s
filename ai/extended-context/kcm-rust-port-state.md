@@ -13,11 +13,8 @@ registry. Decision table D1-D8, memory gate, verification protocol and trim vali
 
 ## Operator decision (2026-11-25) and what follows
 
-Operator: no high-risk KCM operations; start small with a scalable design;
-verify locally; deliver to releases or `install.sh` only once verification
-shows a performance benefit and conformance parity, and not soon. The mapping
-below is the mayor's reading of it. The gates and phases below are the local
-verification regime, not a shipping plan.
+Operator wording and the mapping to D1-D8: `kcm-rust-port-gates.md`. The gates
+and phases here are a local verification regime, not a shipping plan.
 
 Ship gate: measured benefit versus the shipped Go KCM and full 2-node
 conformance. Until then nothing ships in `install.sh` or releases.
@@ -29,7 +26,6 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | KCM anon, shipped (idle / WordPress / 50-pod burst) | 40.2 / 41.9 / 45.2 |
 | KCM anon, trimmed `--controllers` (idle / WordPress) | 31.7 / 33.4 |
 | KCM file-backed PSS (73 MiB binary) | 9 loaded, 50 idle |
-| Run-to-run noise | about 3 |
 | Rewrite-only residual after flags | 10-22 |
 
 Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
@@ -38,9 +34,7 @@ unmeasured).
 
 ## Phase plan
 
-Order is by coverage (breakage is loud) and risk (stateless, small,
-deterministic), with the heavy shared-Pod consumers last so the duplicate Go
-Pod cache lives as short a time as possible.
+Order: coverage, then risk, heavy shared-Pod consumers last.
 
 | Phase | Controllers | Why here |
 |---|---|---|
@@ -54,19 +48,18 @@ Pod cache lives as short a time as possible.
 ## Phase 0 re-measure
 
 - 2026-11-28, SHA f85b2873, 3 interleaved runs: PASS, R−T idle / WordPress /
-  50-pod burst 9.57 / 10.46 / 8.28 MiB; R 42.81 / 45.22 / 45.99 vs T 33.24 /
-  34.76 / 37.71. Artefact `docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`.
-  The 35.99 cap is WordPress-only. Burst samples differ from 871d58e7's (60 s
-  settle vs 45 s warm-up), so 45.2 is not comparable.
+  50-pod burst 9.57 / 10.46 / 8.28 MiB. Artefact
+  `docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`. The 35.99 cap is
+  WordPress-only; burst samples (60 s settle) are not comparable with 45.2.
 - Client stack: C (hardened); #2284 adds seat pools.
 
 ## Phase 1 outcome (2026-11-30)
 
-Four Phase 1 controllers plus endpointslice and endpoints (Phase 2) run in
-`u7s-kcm` on the shared registry (root-ca, serviceaccount, ttl-after-finished,
-pod-gc, endpointslice, endpoints; host rig, `--rust-kcm`), each with
-black-box L1 tests and its upstream e2e specs. At most 5 MiB Pss_Anon at 100
-pods versus about 45 MiB for the Go KCM.
+Four Phase 1 controllers plus endpointslice, endpointslice-mirroring and endpoints
+(Phase 2) run in `u7s-kcm` on the shared registry (root-ca, serviceaccount,
+ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring; host rig,
+`--rust-kcm`), each with black-box L1 tests and its upstream e2e specs. At
+most 5.8 MiB Pss_Anon at 100 pods versus about 45 MiB for the Go KCM.
 
 Memory traps (each cost real MiB):
 
@@ -79,7 +72,7 @@ Memory traps (each cost real MiB):
   10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
   `serde_json::Value` and glibc keeps the high-water mark. Always measure the
   restart-with-100-pods cell.
-- Restart-to-restart variance is about ±1.5 MiB: use at least 2 starts per cell.
+- Restart variance is about ±1.5 MiB: use at least 2 starts per cell.
 
 Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
 cell:
@@ -90,8 +83,9 @@ cell:
 | registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
 
 Restart is `run-all.sh --stack-only --keep-store`. 100 pods = 10 Deployments x
-10 pause replicas across 10 namespaces, Running and quiet for 60 s. Per-pod
-cost is invisible at 100 pods; re-measure at thousands in Phase 3.
+10 replicas across 10 namespaces, Running and quiet for 60 s. Per-pod cost is
+too small to see at 100 pods; re-measure at thousands once Phase 3 widens the
+Pod projection.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -109,14 +103,14 @@ cost is invisible at 100 pods; re-measure at thousands in Phase 3.
   (`slow_consumer_converges` asserts this path); a shorter one resumes from the
   stored resourceVersion. Handlers run with the store unlocked and may read the
   cache. A late subscriber gets the cache replayed.
-- Relist rule: only a 410 ERROR frame, an HTTP 410 or an undecodable event
-  relists; clean EOF, idle timeout and other errors resume from the stored
-  resourceVersion.
 - Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
   exponential 5 ms to 1000 s (reset on success, entry dropped) and a 10 qps /
   100 burst bucket, taking the larger delay.
-- Verification: a pure `desired = f(service, pods, nodes)` function, L1 and
-  `--focus`; replay corpora only where upstream e2e is silent.
+- Order: endpointslice (with the EndpointSlice tracker), then endpoint, then
+  mirroring. Verification is a pure `desired = f(service, pods, nodes)`
+  function plus L1 plus `--focus`; replay corpora only for behaviour upstream
+  e2e does not assert. Pod, Node and Service projections are the unions of
+  pod-gc and endpoint needs.
 
 ## Phase 2a: endpointslice-controller
 
@@ -129,12 +123,25 @@ cost is invisible at 100 pods; re-measure at thousands in Phase 3.
 
 `mod upstream` in `reconcile.rs` replays release-1.37 vectors by content.
 
-## Phase 2b: endpoints-controller
+## Phase 2b: endpointslice-mirroring-controller
 
-`controllers/endpoint/` is `endpoints-controller`. Deviations: no `last-change-trigger-time`, 15-retry drop
-or Events; subsets are ordered by value, not hash; updates GET and PUT the live
-object. Pss_Anon kB, 100 pods: idle 3632 / 5048; via watch 5916 / 5052; restart
-4492 / 6020 / 5028. Mirroring reuses `endpoint::types::Endpoints`.
+`controllers/endpointslice_mirroring/`; Go's name is
+`endpointslice-mirroring-controller`, and the managed-by value
+`endpointslicemirroring-controller.k8s.io`. Reuses endpointslice's Service and
+Slice shapes and Tracker. The apiserver seeds `default/kubernetes` with
+`skip-mirror: true`. Deviations: subsets repack and endpoints keep key order
+(upstream hashes); no Warning events (logged); `targetRef` keeps kind,
+namespace, name, uid; updates GET the live slice, replace owned fields and keep
+its finalizers; no 15-retry drop. Pss_Anon, one start per cell: idle 5288, 100
+pods 5296, restart with 100 pods 5736-5780 kB (Endpoints informer added).
+
+## Phase 2c: endpoints-controller
+
+`controllers/endpoint/`; Go's name is `endpoints-controller`. Reads the
+mirroring `Endpoints` shape (the registry allows one per resource). Deviations:
+no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
+value, not hash; updates GET and PUT the live object. Pss_Anon kB, 100 pods:
+idle 3632 / 5048; via watch 5916 / 5052; restart 4492 / 6020 / 5028.
 
 ## Open and needs-data
 
@@ -144,14 +151,12 @@ object. Pss_Anon kB, 100 pods: idle 3632 / 5048; via watch 5916 / 5052; restart
   `--controllers`; run-meta records `kcm_ported_controllers`.
 - Embedded-in-apiserver alternative: re-measure each phase end; raise to the
   operator if the estimated saving is at least 4 MiB.
-- Wedged controller detection: `mayor-n6njd`; nightly multi-node job
-  `mayor-iv2yg`, deferred.
+- Wedged-but-alive controller detection: `mayor-n6njd`.
+- Nightly multi-node job: `mayor-iv2yg`, deferred until the ship gate.
 
 ## Kubelet
 
 Not decided. The Phase 1 audit judged a Rust kubelet not viable absent new
-evidence: about 139k non-test LOC, no Rust prior art for the real CRI path,
-and it would forfeit the unmodified-kubelet conformance-oracle role. Revisit
-after the capacity benchmark data (`mayor-jedol`); the reduced-gate
-conformance prerequisite is `mayor-omxmp`. Provenance: commit
-`900097c6`.
+evidence (about 139k LOC, no Rust CRI prior art, loses the conformance-oracle
+role). Revisit after `mayor-jedol`; reduced-gate prerequisite `mayor-omxmp`.
+Provenance: `900097c6`.

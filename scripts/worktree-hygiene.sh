@@ -99,6 +99,8 @@
 # STEP G: reap fix-round worktrees on non-worker branch names (see below).
 # STEP K: reap clean detached-HEAD verifier worktrees whose HEAD is on
 #   origin/main or an open PR's head and whose agent-id is not live (see below).
+# STEP L: reap clean worker/agent-<id> worktrees (fix-round workers) whose branch
+#   is a strict ancestor of origin/main, so STEP C can delete the branch (see below).
 # STEP I: kill `until|while ... pgrep -f "<pattern>"` wait loops whose pattern matches
 #   nothing but wait loops (they match themselves and never exit). Only
 #   shell `-c` loops older than 10 minutes with no limactl/ssh/exec involvement
@@ -115,7 +117,7 @@
 #
 # Exit codes (OR-able bits, plus the refusal code):
 #   0 = clean tick, nothing found.
-#   1 = an anomaly for the mayor to look at (STEP A kill-verify failure, STEP G/K
+#   1 = an anomaly for the mayor to look at (STEP A kill-verify failure, STEP G/K/L
 #       could not remove a worktree/branch, STEP J `bd gc`/export failure or
 #       export-hash mismatch).
 #   2 = refusal: missing/conflicting --live-agents / --no-live-workers (no
@@ -911,6 +913,18 @@ head_reachable_from_main_or_open_pr() {
   return 1
 }
 
+# True (exit 0) iff the worktree is stopped mid-rebase/merge/cherry-pick. Such
+# a worktree reads as a detached HEAD, and removing it destroys the operation
+# state (the todo list, conflict resolutions) that no ref preserves.
+worktree_op_in_progress() {
+  local path="$1" marker gitpath
+  for marker in rebase-merge rebase-apply CHERRY_PICK_HEAD MERGE_HEAD; do
+    gitpath=$(git -C "$path" rev-parse --path-format=absolute --git-path "$marker" 2>/dev/null) || return 0
+    [ -e "$gitpath" ] && return 0
+  done
+  return 1
+}
+
 step_k_detached_verifier_worktrees() {
   local path agent_id sha rc=0
   load_open_prs || return 1
@@ -920,6 +934,7 @@ step_k_detached_verifier_worktrees() {
     [ -n "$agent_id" ] || continue
     agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
     [ "$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" = HEAD ] || continue
+    worktree_op_in_progress "$path" && continue
     [ -z "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
     sha=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
     head_reachable_from_main_or_open_pr "$sha" || continue
@@ -1181,6 +1196,52 @@ step_j_bd_gc() {
   echo "worktree-hygiene: STEP J: bd gc ok, export unchanged (sha256 $before); store ${before_kb:-?}K -> ${after_kb:-?}K"
 }
 
+# ---------------------------------------------------------------------------
+# STEP L -- merged fix-round worktrees on their own worker/agent-<id> branch.
+#
+# A fix-round worker gets its own worker/agent-<id> branch but pushes via
+# HEAD:<pr-branch>, so that branch never has a PR; STEP C skips it while it is
+# checked out. Runs before STEP C so C deletes the branch in the same run.
+# Reaped once the worker is gone: agent-id not live, tree clean (tracked and
+# untracked), no open PR for the branch or its HEAD, not mid-rebase/merge, and
+# the branch a strict ancestor of origin/main. Ancestor-only (squash-merged
+# commits are not detected): such a branch stays for STEP G or the mayor. A
+# branch AT origin/main is kept -- it is indistinguishable from a worker that
+# has just been spawned.
+# ---------------------------------------------------------------------------
+
+step_l_merged_fix_round_worktrees() {
+  local path agent_id branch tip main_tip rc=0
+  run_cmd git -C "$REPO_ROOT" fetch origin main || true
+  load_open_prs || return 1
+  main_tip=$(git -C "$REPO_ROOT" rev-parse --verify -q origin/main) || return 0
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    agent_id=$(agent_id_from_worktree_path "$path" || true)
+    [ -n "$agent_id" ] || continue
+    agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
+    branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    case "$branch" in
+      worker/agent-*) ;;
+      *) continue ;;
+    esac
+    is_live_agent_branch "$branch" "$LIVE_AGENTS" && continue
+    has_open_pr "$branch" "$OPEN_PR_BRANCHES" && continue
+    worktree_op_in_progress "$path" && continue
+    [ -z "$(git -C "$path" status --porcelain 2>/dev/null)" ] || continue
+    tip=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
+    [ "$tip" != "$main_tip" ] || continue
+    has_open_pr "$tip" "$OPEN_PR_OIDS" && continue
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" "$main_tip" 2>/dev/null || continue
+    echo "worktree-hygiene: STEP L: removing merged fix-round worktree $path (branch $branch is an ancestor of origin/main)"
+    if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
+      echo "worktree-hygiene: STEP L could not remove $path (locked?); keeping it" >&2
+      rc=1
+    fi
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree / {print $2}')
+  return "$rc"
+}
+
 main() {
   local live_agents_provided=0 no_live_workers=0
   while [ "$#" -gt 0 ]; do
@@ -1238,6 +1299,7 @@ main() {
   local rc=0
   step_a_orphaned_processes || rc=1
   step_b_prune_worktrees
+  step_l_merged_fix_round_worktrees || rc=1
   step_c_stale_worker_branches
   step_d_gone_upstream_branches
   step_e_stale_findings

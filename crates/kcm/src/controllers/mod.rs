@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 pub mod endpoint;
 pub mod endpointslice;
+pub mod endpointslice_mirroring;
 pub mod pod_gc;
 pub mod root_ca_cert_publisher;
 pub mod serviceaccount;
@@ -25,6 +26,7 @@ pub struct Ctx {
 pub const NAMES: &[&str] = &[
     endpoint::NAME,
     endpointslice::NAME,
+    endpointslice_mirroring::NAME,
     pod_gc::NAME,
     root_ca_cert_publisher::NAME,
     serviceaccount::NAME,
@@ -36,6 +38,7 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
     match name {
         endpoint::NAME => endpoint::run(ctx).await,
         endpointslice::NAME => endpointslice::run(ctx).await,
+        endpointslice_mirroring::NAME => endpointslice_mirroring::run(ctx).await,
         pod_gc::NAME => pod_gc::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
         serviceaccount::NAME => serviceaccount::run(ctx).await,

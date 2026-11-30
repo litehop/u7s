@@ -16,6 +16,7 @@ mod build;
 mod tests;
 mod types;
 
+use super::endpointslice_mirroring::types::Endpoints;
 use super::{endpointslice::reconcile as slices, Ctx};
 use crate::{
     informer::{Config, Event, Informer},
@@ -30,15 +31,12 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::mpsc;
-use types::Endpoints;
 
 use super::endpointslice::types::Service;
 
-pub const NAME: &str = "endpoint-controller";
+pub const NAME: &str = "endpoints-controller";
 /// Upstream default of `--concurrent-endpoint-syncs`.
 const WORKERS: usize = 5;
-/// Set on the object a leader-election lock lives in; it has no Service and must not be deleted.
-const LEADER_ELECTION_ANNOTATION: &str = "control-plane.alpha.kubernetes.io/leader";
 
 struct State {
     services: Arc<Informer<Service>>,
@@ -92,11 +90,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 
     for key in state.endpoints.with(|eps| {
         eps.iter()
-            .filter(|e| {
-                !e.metadata
-                    .annotations
-                    .contains_key(LEADER_ELECTION_ANNOTATION)
-            })
+            .filter(|e| !e.metadata.annotations.leader_election)
             .map(|e| {
                 format!(
                     "{}/{}",

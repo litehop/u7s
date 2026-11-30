@@ -13,7 +13,7 @@ rules:
   - apiGroups: [""]
     resources: ["endpoints"]
     verbs: ["get", "create", "update", "delete"]
-  # endpointslice-controller
+  # endpointslice-controller, endpointslice-mirroring-controller
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
     verbs: ["get", "create", "update", "delete"]

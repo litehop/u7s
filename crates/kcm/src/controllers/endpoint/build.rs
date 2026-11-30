@@ -5,7 +5,8 @@
 //! FNV hash of Go's `spew` dump of each; here they are ordered by value, which is as arbitrary
 //! and deterministic.
 
-use super::types::{Address, Endpoints, ObjectRef, Port, Subset};
+use super::types::{from_cached, Address, ObjectRef, Port, Subset};
+use crate::controllers::endpointslice_mirroring::types::Endpoints;
 use crate::{
     controllers::endpointslice::{
         reconcile::{find_port, pod_ips, pod_ready},
@@ -265,10 +266,15 @@ fn labels_correct(ep: &BTreeMap<String, String>, svc: &BTreeMap<String, String>)
 /// capacity is never up to date: it must carry the truncation annotation, so it is rewritten
 /// on every sync.
 pub fn up_to_date(current: &Endpoints, svc: &Service, desired: &[Subset]) -> bool {
-    repack(current.subsets.clone()) == desired
+    let cur = from_cached(&current.subsets);
+    repack(cur.clone()) == desired
         && labels_correct(&current.metadata.labels, &svc.metadata.labels)
-        && address_count(&current.subsets) <= MAX_CAPACITY
-        && !current.metadata.annotations.contains_key(OVER_CAPACITY)
+        && address_count(&cur) <= MAX_CAPACITY
+        && !current
+            .metadata
+            .annotations
+            .mirrored
+            .contains_key(OVER_CAPACITY)
 }
 
 /// The object to write: `live` (an existing Endpoints, so other writers' fields survive) or a

@@ -1,6 +1,9 @@
 use super::build::*;
 use super::types::*;
-use crate::{controllers::endpointslice::types::Service, narrow::Pod};
+use crate::{
+    controllers::{endpointslice::types::Service, endpointslice_mirroring::types::Endpoints},
+    narrow::Pod,
+};
 use serde_json::{json, Value};
 
 fn svc(v: Value) -> Service {
