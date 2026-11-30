@@ -206,7 +206,7 @@ async fn politeia_http_410_watch_error_is_recognised_as_gone() {
 
 /// An outage longer than the stuck-watch bound must end in a relist: if `run` ever stops
 /// feeding failed watches into the bound, an informer stuck on a resume point the server keeps
-/// rejecting (anything but 410) serves a stale cache forever.
+/// failing (5xx, 429, transport errors) serves a stale cache forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outage_past_the_stuck_watch_bound_relists() {
     let (api, admin, proxy) = rig("stuck").await;
@@ -221,7 +221,10 @@ async fn outage_past_the_stuck_watch_bound_relists() {
 
     proxy.block(true);
     proxy.sever();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let deadline = tokio::time::Instant::now() + CONVERGE;
+    while inf.stats().lists.load(Relaxed) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(
         inf.stats().lists.load(Relaxed) >= 2,
         "a long watch outage never triggered a relist: {:?}",
