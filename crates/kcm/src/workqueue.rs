@@ -5,7 +5,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
     task::Poll,
     time::{Duration, Instant},
@@ -189,8 +188,8 @@ impl Queue {
 /// at once; a failed key is retried with a per-key exponential delay. Never returns.
 pub async fn run<F, Fut>(q: Queue, workers: usize, retry: Retry, sync: F)
 where
-    F: Fn(String) -> Fut + Sync,
-    Fut: Future<Output = Result<(), String>> + Send,
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
 {
     let backoffs = Mutex::new(Backoffs::new(retry));
     let worker = || async {
@@ -209,9 +208,7 @@ where
         #[allow(unreachable_code)]
         ()
     };
-    let mut all: Vec<Pin<Box<dyn Future<Output = ()> + Send + '_>>> = (0..workers.max(1))
-        .map(|_| Box::pin(worker()) as _)
-        .collect();
+    let mut all: Vec<_> = (0..workers.max(1)).map(|_| Box::pin(worker())).collect();
     std::future::poll_fn(|cx| {
         for w in &mut all {
             let _ = w.as_mut().poll(cx);
