@@ -119,7 +119,7 @@ teardown_vm() {
       # stderr is left visible so a real sudo/permission regression shows up.
       limactl shell "$vm" sudo pkill -f kubelet                || true
       limactl shell "$vm" sudo pkill -f kube-controller-manager || true
-      limactl shell "$vm" sudo pkill -f '/tmp/u7s-kcm-rus[t]'   || true
+      limactl shell "$vm" sudo pkill -f 'u7s-kcm-rus[t]'        || true
       limactl shell "$vm" sudo pkill -f sonobuoy                || true
     else
       echo "[reset] $vm VM exists but is not running (status: $vm_status) — skipping in-VM kill"
