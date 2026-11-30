@@ -911,6 +911,18 @@ head_reachable_from_main_or_open_pr() {
   return 1
 }
 
+# True (exit 0) iff the worktree is stopped mid-rebase/merge/cherry-pick. Such
+# a worktree reads as a detached HEAD, and removing it destroys the operation
+# state (the todo list, conflict resolutions) that no ref preserves.
+worktree_op_in_progress() {
+  local path="$1" marker gitpath
+  for marker in rebase-merge rebase-apply CHERRY_PICK_HEAD MERGE_HEAD; do
+    gitpath=$(git -C "$path" rev-parse --path-format=absolute --git-path "$marker" 2>/dev/null) || return 0
+    [ -e "$gitpath" ] && return 0
+  done
+  return 1
+}
+
 step_k_detached_verifier_worktrees() {
   local path agent_id sha rc=0
   load_open_prs || return 1
@@ -920,6 +932,7 @@ step_k_detached_verifier_worktrees() {
     [ -n "$agent_id" ] || continue
     agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
     [ "$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)" = HEAD ] || continue
+    worktree_op_in_progress "$path" && continue
     [ -z "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
     sha=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
     head_reachable_from_main_or_open_pr "$sha" || continue

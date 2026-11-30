@@ -1682,6 +1682,46 @@ assert "STEP K with an empty live set (--no-live-workers) reaps the formerly liv
 assert "...but an empty live set still keeps the dirty worktree -- waiving liveness must not waive the uncommitted-work guard" \
   "$([ -d "$K/ai/worktrees/agent-kdirty" ] && echo 1 || echo 0)"
 
+# STEP K hardening: gh failure, live-id spellings, mid-operation worktrees.
+for id in kgh kfa kfb kmrebase kmapply kmcherry kmmerge; do
+  git -C "$K" worktree add -q --detach "$K/ai/worktrees/agent-$id" main
+done
+touch_marker() {  # <worktree> <marker>
+  local gd
+  gd=$(git -C "$1" rev-parse --absolute-git-dir)
+  case "$2" in
+    rebase-merge|rebase-apply) mkdir "$gd/$2" ;;
+    *) printf 'deadbeef\n' > "$gd/$2" ;;
+  esac
+}
+touch_marker "$K/ai/worktrees/agent-kmrebase" rebase-merge
+touch_marker "$K/ai/worktrees/agent-kmapply" rebase-apply
+touch_marker "$K/ai/worktrees/agent-kmcherry" CHERRY_PICK_HEAD
+touch_marker "$K/ai/worktrees/agent-kmmerge" MERGE_HEAD
+
+STUB_GH_FAIL="$SANDBOX_ROOT/stub-gh-fail"
+mkdir -p "$STUB_GH_FAIL"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_GH_FAIL/gh"
+chmod +x "$STUB_GH_FAIL/gh"
+K_GH_RC=0
+LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$K" PATH="$STUB_GH_FAIL:$PATH" \
+  call step_k_detached_verifier_worktrees >/dev/null 2>&1 || K_GH_RC=$?
+assert "STEP K returns 1 and removes nothing when the open-PR query fails -- an empty PR list must never be read as 'no open PRs'" \
+  "$([ "$K_GH_RC" = 1 ] && [ -d "$K/ai/worktrees/agent-kgh" ] && [ -d "$K/ai/worktrees/agent-kfa" ] && echo 1 || echo 0)"
+
+LIVE_AGENTS="agent-kfa,worker/agent-kfb" WORKTREE_HYGIENE_REPO_ROOT="$K" PATH="$STUB_GH_K:$PATH" STUB_OPEN_OID="$K_OPEN_TIP" \
+  call step_k_detached_verifier_worktrees >/dev/null 2>&1 || true
+assert "STEP K protects a live id given as agent-<hex> -- the mayor passes ids in either spelling" \
+  "$([ -d "$K/ai/worktrees/agent-kfa" ] && echo 1 || echo 0)"
+assert "STEP K protects a live id given as worker/agent-<hex>" \
+  "$([ -d "$K/ai/worktrees/agent-kfb" ] && echo 1 || echo 0)"
+assert "...while a non-live clean detached worktree in the same run is still reaped (the live checks above are not vacuous)" \
+  "$([ ! -d "$K/ai/worktrees/agent-kgh" ] && echo 1 || echo 0)"
+assert "STEP K keeps worktrees mid-rebase (rebase-merge/ and rebase-apply/) -- removing them destroys the in-progress rebase state" \
+  "$([ -d "$K/ai/worktrees/agent-kmrebase" ] && [ -d "$K/ai/worktrees/agent-kmapply" ] && echo 1 || echo 0)"
+assert "STEP K keeps worktrees mid-cherry-pick (CHERRY_PICK_HEAD) and mid-merge (MERGE_HEAD)" \
+  "$([ -d "$K/ai/worktrees/agent-kmcherry" ] && [ -d "$K/ai/worktrees/agent-kmmerge" ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
