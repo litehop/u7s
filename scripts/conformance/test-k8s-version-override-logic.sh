@@ -99,8 +99,16 @@ assert "--k8s-version 1.35.9 does NOT emit the default's v1.37.3 tag" \
 #    it isn't rejected as "Unknown argument" (the failure mode before this
 #    fix, and the one a stray typo in a future refactor would reproduce).
 # ---------------------------------------------------------------------------
+# run-all.sh really runs its reset step here. Without a temp --workdir that step defaults to
+# $PWD/temp/u7s and kills the live stack of whichever worktree runs the suite; the limactl stub
+# keeps it off the real VMs.
+RA_TMP="$(mktemp -d)"
+trap 'rm -rf "$RA_TMP"' EXIT
+mkdir -p "$RA_TMP/bin"
+printf '#!/bin/sh\nexit 0\n' > "$RA_TMP/bin/limactl"
+chmod +x "$RA_TMP/bin/limactl"
 set +e
-K8S_VERSION_OUT="$(bash "$RUN_ALL" --k8s-version 1.35.9 --stack-only --binary /nonexistent 2>&1)"
+K8S_VERSION_OUT="$(PATH="$RA_TMP/bin:$PATH" bash "$RUN_ALL" --k8s-version 1.35.9 --stack-only --binary /nonexistent --workdir "$RA_TMP/wd" 2>&1)"
 set -e
 assert "run-all.sh does not reject --k8s-version as an unknown argument" \
   "$(printf '%s' "$K8S_VERSION_OUT" | drain_grep -qF -- 'Unknown argument: --k8s-version' && echo 0 || echo 1)"
