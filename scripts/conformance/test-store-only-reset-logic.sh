@@ -83,6 +83,11 @@ if [[ "$guest" == *"crictl rmp -fa"* ]]; then
 else
   bad "--store-only left pod sandboxes in the guest; old pods would outlive the empty store"
 fi
+if [[ "$guest" == *"[u]7s-kcm-rust"* && "$guest" == *"[u]7s-kcm-signing-sync"* ]]; then
+  ok "--store-only kills the Rust KCM, not just its supervisor, so it cannot write against the wiped store"
+else
+  bad "--store-only leaves /tmp/u7s-kcm-rust running after its supervisor is killed: $guest"
+fi
 if [[ "$guest" == *"rm -rf /var/lib/cni/networks /run/flannel/subnet.env"* && "$guest" == *"ip link delete flannel.1"* && "$guest" == *"ip link delete cni0"* ]]; then
   ok "--store-only clears CNI IPAM, flannel subnet.env and the cni0/flannel.1 links so a new --pod-cidr cannot hand pods addresses from the old range"
 else

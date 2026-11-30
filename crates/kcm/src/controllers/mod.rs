@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub mod pod_gc;
 pub mod root_ca_cert_publisher;
+pub mod serviceaccount;
 pub mod ttl_after_finished;
 
 #[derive(Clone)]
@@ -19,6 +20,7 @@ pub struct Ctx {
 pub const NAMES: &[&str] = &[
     pod_gc::NAME,
     root_ca_cert_publisher::NAME,
+    serviceaccount::NAME,
     ttl_after_finished::NAME,
 ];
 
@@ -27,6 +29,7 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
     match name {
         pod_gc::NAME => pod_gc::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
+        serviceaccount::NAME => serviceaccount::run(ctx).await,
         ttl_after_finished::NAME => ttl_after_finished::run(ctx).await,
         _ => Err(format!("unknown controller {name:?}")),
     }
