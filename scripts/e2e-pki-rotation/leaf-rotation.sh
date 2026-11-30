@@ -81,6 +81,8 @@ reload_window_ok() { [ "$(($2 - $1))" -ge 1 ]; }
 
 # shellcheck source=scripts/_kill-pattern.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../_kill-pattern.sh"
+# shellcheck source=scripts/e2e-pki-rotation/rust-kcm-check.sh
+source "$(dirname "${BASH_SOURCE[0]}")/rust-kcm-check.sh"
 
 KC=""
 WORKDIR=""
@@ -238,6 +240,7 @@ if [ -n "$VM" ]; then
   [ -n "$KCM_PID" ] || fail "no kube-controller-manager process in $VM"
   KCM_START="$(kcm_start "$KCM_PID")"
   echo "kcm pid $KCM_PID started $KCM_START"
+  rust_kcm_snapshot
   # Until its CSR is approved and signed the kubelet serves a self-signed cert.
   poll 180 kubelet_cert_from_ca ||
     fail "the kubelet's serving cert never chained to the cluster CA (still self-signed, or a static file?)"
@@ -316,6 +319,7 @@ for i in $(seq 1 "$ITERATIONS"); do
       k -n "$NS" create deployment "$NAME" --image="$IMAGE" -- /agnhost pause >/dev/null
       poll 120 scheduled || fail "iteration $i: KCM did not create, or the scheduler did not place, a Deployment's pod"
       echo "PASS[$i]: KCM and scheduler still serve new work"
+      rust_kcm_check "iteration $i"
       [ "$(kcm_pid)" = "$KCM_PID" ] && [ "$(kcm_start "$KCM_PID")" = "$KCM_START" ] ||
         fail "iteration $i: KCM was restarted (pid $KCM_PID, started $KCM_START)"
     fi
