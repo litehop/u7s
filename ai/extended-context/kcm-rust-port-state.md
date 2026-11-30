@@ -71,8 +71,7 @@ Memory traps (each cost real MiB):
 - Restarting into a populated cluster is the worst case: the old main hit
   10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
   `serde_json::Value` and glibc keeps the high-water mark. Always measure the
-  restart-with-100-pods cell.
-- Restart variance is about ±1.5 MiB: use at least 2 starts per cell.
+  restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB).
 
 Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
 cell:
@@ -132,16 +131,19 @@ Slice shapes and Tracker. The apiserver seeds `default/kubernetes` with
 `skip-mirror: true`. Deviations: subsets repack and endpoints keep key order
 (upstream hashes); no Warning events (logged); `targetRef` keeps kind,
 namespace, name, uid; updates GET the live slice, replace owned fields and keep
-its finalizers; no 15-retry drop. Pss_Anon, one start per cell: idle 5288, 100
-pods 5296, restart with 100 pods 5736-5780 kB (Endpoints informer added).
+its finalizers; no 15-retry drop.
 
 ## Phase 2c: endpoints-controller
 
 `controllers/endpoint/`; Go's name is `endpoints-controller`. Reads the
 mirroring `Endpoints` shape (the registry allows one per resource). Deviations:
 no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
-value, not hash; updates GET and PUT the live object. Pss_Anon kB, 100 pods:
-idle 3632 / 5048; via watch 5916 / 5052; restart 4492 / 6020 / 5028.
+value, not hash; updates GET and PUT the live object.
+
+Phase 2 gate, met (7 controllers, shared Endpoints informer, `632f318a`,
+lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
+restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192. D8 (full
+2-node suite) awaits an operator decision.
 
 ## Open and needs-data
 
