@@ -17,7 +17,7 @@ use u7s_store::{ListOptions, Store};
 use crate::{auth::UserInfo, state::AppState, status::Status};
 
 use super::field_selector::FieldSelector;
-use super::generic::{decode_continue, parse_label_selector, CollectionQuery};
+use super::generic::{list_page, parse_label_selector, CollectionQuery};
 use super::json_patch::{CreateQuery, PatchQuery, ReplaceQuery};
 use super::list_items::{ListEnvelope, ListFilter, ListFormat};
 use super::resource::{
@@ -128,46 +128,26 @@ pub(crate) async fn core_list_resource<S: Store>(
             .await
             .map(IntoResponse::into_response);
         }
-        // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-        // response (and every later page) must report — see decode_continue's doc for why.
-        let continue_decoded = query
-            .continue_token
-            .as_deref()
-            .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
-            .transpose()?;
-        let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-        let list_start = std::time::Instant::now();
-        let resp = state
-            .store
-            .list(
-                &prefix,
-                ListOptions {
-                    field_selector: field_selector.store_selector(),
-                    limit: query.limit,
-                    continue_key,
-                },
-            )
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-        tracing::debug!(
-            prefix = %prefix,
-            item_count = resp.items.len(),
-            elapsed_ms = list_start.elapsed().as_millis() as u64,
-            "list: query completed"
-        );
-        let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
-
         let label_pairs: Vec<super::generic::LabelSelectorTerm> = query
             .label_selector
             .as_deref()
             .map(parse_label_selector)
             .transpose()?
             .unwrap_or_default();
+        let filter = ListFilter::new("", "pods", &label_pairs, &field_selector, None);
+        let (resp, list_revision) = list_page(
+            &state,
+            &prefix,
+            field_selector.store_selector(),
+            query.limit,
+            query.continue_token.as_deref(),
+            Some(&|o| Ok(filter.select(&o.value)?.is_some())),
+        )
+        .await?;
 
         // `kubectl get pods -A` sends the same Accept: application/json;as=Table;... header
         // as `kubectl get pods -n <ns>`; without a Table response kubectl falls back to
         // printing only NAME/AGE instead of the usual READY/STATUS/RESTARTS/AGE columns.
-        let filter = ListFilter::new("", "pods", &label_pairs, &field_selector, None);
         let format = ListFormat::negotiate(accept, pom, table, "", "v1", "Pod");
         return filter.respond(
             format,

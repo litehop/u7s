@@ -26,10 +26,10 @@ use crate::{
 use super::field_selector::FieldSelector;
 use super::generic::{
     apply_delete_policy, apply_label_selector, check_clusterrole_escalation, check_crb_escalation,
-    check_rb_escalation, check_role_escalation, clear_create_status, decode_continue,
-    generate_name, lookup, parse_label_selector, pin_server_owned_metadata, resolve_valid_name,
-    stamp_metadata, store_err, validate_path_segment, wants_generate_name, CollectionQuery,
-    LabelSelectorTerm, MAX_GENERATE_NAME_CREATE_ATTEMPTS, RBAC_GROUP,
+    check_rb_escalation, check_role_escalation, clear_create_status, generate_name, list_page,
+    lookup, parse_label_selector, pin_server_owned_metadata, resolve_valid_name, stamp_metadata,
+    store_err, validate_path_segment, wants_generate_name, CollectionQuery, LabelSelectorTerm,
+    MAX_GENERATE_NAME_CREATE_ATTEMPTS, RBAC_GROUP,
 };
 use super::json_patch::{
     apply_field_validation, apply_json_patch, detect_patch_type, is_dry_run_header,
@@ -163,38 +163,6 @@ pub(crate) async fn list_resource<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
-        .as_deref()
-        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-    let list_start = std::time::Instant::now();
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    tracing::debug!(
-        prefix = %prefix,
-        item_count = resp.items.len(),
-        elapsed_ms = list_start.elapsed().as_millis() as u64,
-        "list: query completed"
-    );
-    // First page (no continue token yet): the fresh store revision becomes the pin for
-    // subsequent pages. Continuation page: reuse the pin decoded above, not the store's
-    // current (possibly-advanced) revision.
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
-
     let label_pairs: Vec<LabelSelectorTerm> = query
         .label_selector
         .as_deref()
@@ -203,6 +171,15 @@ pub(crate) async fn list_resource<S: Store>(
         .unwrap_or_default();
 
     let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
+    let (resp, list_revision) = list_page(
+        &state,
+        &prefix,
+        field_selector.store_selector(),
+        query.limit,
+        query.continue_token.as_deref(),
+        Some(&|o| Ok(filter.select(&o.value)?.is_some())),
+    )
+    .await?;
     let format = ListFormat::negotiate(accept, pom, table, &group, &version, &meta.kind);
     filter.respond(
         format,
@@ -3228,38 +3205,6 @@ pub(crate) async fn list_namespaced_resource<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
-        .as_deref()
-        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-    let list_start = std::time::Instant::now();
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    tracing::debug!(
-        prefix = %prefix,
-        item_count = resp.items.len(),
-        elapsed_ms = list_start.elapsed().as_millis() as u64,
-        "list: query completed"
-    );
-    // First page (no continue token yet): the fresh store revision becomes the pin for
-    // subsequent pages. Continuation page: reuse the pin decoded above, not the store's
-    // current (possibly-advanced) revision.
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
-
     let label_pairs: Vec<LabelSelectorTerm> = query
         .label_selector
         .as_deref()
@@ -3268,6 +3213,15 @@ pub(crate) async fn list_namespaced_resource<S: Store>(
         .unwrap_or_default();
 
     let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
+    let (resp, list_revision) = list_page(
+        &state,
+        &prefix,
+        field_selector.store_selector(),
+        query.limit,
+        query.continue_token.as_deref(),
+        Some(&|o| Ok(filter.select(&o.value)?.is_some())),
+    )
+    .await?;
     let format = ListFormat::negotiate(accept, pom, table, &group, &version, &meta.kind);
     filter.respond(
         format,

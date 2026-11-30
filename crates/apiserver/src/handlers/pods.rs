@@ -17,7 +17,7 @@ use crate::{
     guaranteed_update::{delete_read, Deleted, Drain, GuaranteedUpdate},
     handlers::{
         field_selector::FieldSelector,
-        generic::{decode_continue, validate_path_segment, CollectionQuery},
+        generic::{list_page, validate_path_segment, CollectionQuery},
     },
     keys::{cluster_object_key, group_list_prefix, group_object_key, list_prefix, object_key},
     limit_range::parse_quantity,
@@ -188,35 +188,6 @@ pub(crate) async fn list_pods<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
-        .as_deref()
-        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-    let list_start = std::time::Instant::now();
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
-    tracing::debug!(
-        prefix = %prefix,
-        item_count = resp.items.len(),
-        elapsed_ms = list_start.elapsed().as_millis() as u64,
-        "list: query completed"
-    );
-
     let label_pairs: Vec<super::generic::LabelSelectorTerm> = query
         .label_selector
         .as_deref()
@@ -227,6 +198,17 @@ pub(crate) async fn list_pods<S: Store>(
     let on_item = tracing::enabled!(target: "u7s::apiserver::pod_lifecycle", tracing::Level::DEBUG)
         .then_some(log_pod_list_entry as fn(&serde_json::Value));
     let filter = ListFilter::new("", "pods", &label_pairs, &field_selector, on_item);
+    let page_filter = ListFilter::new("", "pods", &label_pairs, &field_selector, None);
+    let (resp, list_revision) = list_page(
+        &state,
+        &prefix,
+        field_selector.store_selector(),
+        query.limit,
+        query.continue_token.as_deref(),
+        Some(&|o| Ok(page_filter.select(&o.value)?.is_some())),
+    )
+    .await?;
+
     // Table when as=Table;v=v1 or v=v1beta1 is requested (anything else was rejected above).
     let format = ListFormat::negotiate(accept, pom, table, "", "v1", "Pod");
     filter.respond(

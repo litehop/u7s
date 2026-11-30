@@ -968,6 +968,114 @@ pub(crate) fn decode_continue(
     Ok((key, revision))
 }
 
+/// Post-store item predicate for `list_page`.
+pub(crate) type PageFilter<'a> =
+    dyn Fn(&u7s_store::StoreObject) -> Result<bool, crate::status::StatusError> + Sync + 'a;
+
+/// One page of a collection LIST: decode the continue token, list from the store, pin the
+/// resourceVersion. Every paginated list path goes through here, so the guard on the token's
+/// key lives in exactly one place.
+///
+/// A token's key must lie inside `prefix` (the empty key of a restart token is the start of
+/// any list): otherwise a token minted for another namespace would silently restart this one
+/// at its top, or return an empty page. Upstream encodes the key relative to the prefix, so an
+/// out-of-range key is unrepresentable there and a malformed one is 400 `invalid continue
+/// token: ...` (storage/continue.go `DecodeContinue`, storage/interfaces.go
+/// `ValidateListOptions`); u7s signs absolute keys, so it checks the range and answers the same
+/// 400.
+///
+/// `keep` is the post-store selector (labels, fields the store cannot evaluate). With `keep`
+/// and a `limit`, the page is filled with `limit` matching items by fetching further store
+/// pages, as etcd3 `GetList` does (`appendChunk` stops only when `limit` matches are held);
+/// the continue key is the last examined item and `remaining_count` is unset, since matches
+/// among the unexamined tail are unknown.
+///
+/// Returns the page and the resourceVersion the response must report.
+pub(crate) async fn list_page<S: Store>(
+    state: &AppState<S>,
+    prefix: &str,
+    field_selector: Option<u7s_store::FieldSelector>,
+    limit: Option<u64>,
+    continue_token: Option<&str>,
+    keep: Option<&PageFilter<'_>>,
+) -> Result<(u7s_store::ListResponse, u64), crate::status::StatusError> {
+    let decoded = continue_token
+        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
+        .transpose()?;
+    if let Some((key, _)) = &decoded {
+        if !key.is_empty() && !key.starts_with(prefix) {
+            return Err(Status::bad_request(
+                "invalid continue token: continue key is not within the requested range"
+                    .to_string(),
+            ));
+        }
+    }
+    let pinned_revision = decoded.as_ref().map(|(_, rv)| *rv);
+    let mut continue_key = decoded.map(|(k, _)| k);
+
+    let list_start = std::time::Instant::now();
+    let fill = keep.zip(limit.filter(|n| *n > 0));
+    let mut kept: Vec<u7s_store::StoreObject> = Vec::new();
+    let mut first_revision = None;
+    let resp = loop {
+        let mut resp = state
+            .store
+            .list(
+                prefix,
+                u7s_store::ListOptions {
+                    field_selector: field_selector.clone(),
+                    limit,
+                    continue_key: continue_key.take(),
+                },
+            )
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let Some((keep, limit)) = fill else {
+            break resp;
+        };
+        first_revision.get_or_insert(resp.revision);
+        let limit = limit as usize;
+        let next_page = resp.continue_key.take();
+        let mut examined_last = None;
+        let mut full_mid_page = false;
+        for obj in std::mem::take(&mut resp.items) {
+            if kept.len() >= limit {
+                full_mid_page = true;
+                break;
+            }
+            examined_last = Some(obj.key.clone());
+            if keep(&obj)? {
+                kept.push(obj);
+            }
+        }
+        let more = if full_mid_page {
+            examined_last
+        } else {
+            next_page
+        };
+        if kept.len() < limit && more.is_some() {
+            continue_key = more;
+            continue;
+        }
+        break u7s_store::ListResponse {
+            items: std::mem::take(&mut kept),
+            revision: first_revision.unwrap_or(resp.revision),
+            continue_key: more,
+            remaining_count: None,
+        };
+    };
+    tracing::debug!(
+        prefix = %prefix,
+        item_count = resp.items.len(),
+        elapsed_ms = list_start.elapsed().as_millis() as u64,
+        "list: query completed"
+    );
+    // First page: the fresh store revision becomes the pin for later pages. Continuation page:
+    // the pin decoded from the token, not the store's current (possibly advanced) revision.
+    let revision = pinned_revision.unwrap_or(resp.revision);
+    Ok((resp, revision))
+}
+
 /// The `metadata` envelope of a Kubernetes List response.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

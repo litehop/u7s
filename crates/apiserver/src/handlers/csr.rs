@@ -26,7 +26,7 @@ use serde::Deserialize;
 use x509_cert::der::Decode as _;
 use x509_cert::request::CertReq;
 
-use u7s_store::{ListOptions, Store, StoreError};
+use u7s_store::{Store, StoreError};
 
 use crate::{
     admission::{run_mutating_webhooks, run_validating_webhooks, AdmissionContext},
@@ -34,9 +34,9 @@ use crate::{
     handlers::{
         field_selector::FieldSelector,
         generic::{
-            apply_label_selector, build_list_response, decode_continue, generate_name, lookup,
-            parse_label_selector, resolve_valid_name, stamp_metadata, validate_path_segment,
-            wants_generate_name, CollectionQuery, MAX_GENERATE_NAME_CREATE_ATTEMPTS,
+            build_list_response, generate_name, list_page, lookup, parse_label_selector,
+            resolve_valid_name, stamp_metadata, validate_path_segment, wants_generate_name,
+            CollectionQuery, MAX_GENERATE_NAME_CREATE_ATTEMPTS,
         },
         json_patch::is_dry_run_header,
         watch::{fetch_initial_events, watch_generic, WatchConfig},
@@ -395,43 +395,37 @@ pub async fn list_csr<S: Store>(
         .await;
     }
 
-    // Decode BEFORE listing: on a continuation request this pins the resourceVersion this
-    // response (and every later page) must report — see decode_continue's doc for why.
-    let continue_decoded = query
-        .continue_token
+    let label_terms = query
+        .label_selector
         .as_deref()
-        .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
-        .transpose()?;
-    let continue_key = continue_decoded.as_ref().map(|(k, _)| k.clone());
-
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                limit: query.limit,
-                continue_key,
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-    let list_revision = continue_decoded.map(|(_, rv)| rv).unwrap_or(resp.revision);
+        .map(parse_label_selector)
+        .transpose()?
+        .unwrap_or_default();
+    let selected = |v: &serde_json::Value| {
+        field_selector.matches(v) && super::generic::item_matches_label_terms(v, &label_terms)
+    };
+    let (resp, list_revision) = list_page(
+        &state,
+        &prefix,
+        field_selector.store_selector(),
+        query.limit,
+        query.continue_token.as_deref(),
+        Some(&|o| {
+            let v: serde_json::Value =
+                serde_json::from_slice(&o.value).map_err(|e| Status::internal(e.to_string()))?;
+            Ok(selected(&v))
+        }),
+    )
+    .await?;
 
     let mut items = Vec::with_capacity(resp.items.len());
     for obj in &resp.items {
         let v: serde_json::Value =
             serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
+        if selected(&v) {
+            items.push(v);
+        }
     }
-    let items = field_selector.filter(items);
-
-    let items = if let Some(ref sel) = query.label_selector {
-        let pairs = parse_label_selector(sel)?;
-        apply_label_selector(items, &pairs)
-    } else {
-        items
-    };
 
     if super::table::wants_table(accept) {
         let continue_token = resp.continue_key.map(|key| {
