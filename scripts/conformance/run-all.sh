@@ -19,12 +19,15 @@
 #                                  [--extra-node <vm>] [--extra-kubelet-port <N>]
 #                                  [--embedded-scheduler <true|false>]
 #                                  [--service-cidr <cidr>[,<cidr>]] [--pod-cidr <ipv4-cidr>]
-#                                  [--kcm-mode R|T]
+#                                  [--kcm-mode R|T] [--rust-kcm]
 #
 #   --kcm-mode  R = shipped KCM, T = trimmed --controllers (kcm-mode.sh). With --install it is applied
 #                after bring-up and before sonobuoy; on the host rig 04-start-kcm.sh starts KCM
 #                trimmed. The effective flag lands in the run archive as kcm-mode.txt and
 #                run-meta. Default: shipped KCM, untouched.
+#   --rust-kcm  Host rig only. Builds u7s-kcm for the VM and runs it beside the Go KCM; it owns the
+#                controllers named in kcm-ported-controllers.txt, which Go's --controllers excludes.
+#                The list lands in run-meta as kcm_ported_controllers (empty = pure Go). Not for --install.
 #   --install    Release sign-off path: instead of the host rig, build an arm64 tarball
 #                from this checkout, run the real scripts/install.sh on the VM, tunnel
 #                the VM's apiserver to 127.0.0.1:<--port>, apply the rig-only add-ons
@@ -285,6 +288,7 @@ EMBEDDED_SCHEDULER=""
 SERVICE_CIDR=""
 POD_CIDR=""
 KCM_MODE=""
+RUST_KCM=0
 INSTALL=0
 
 while [[ $# -gt 0 ]]; do
@@ -322,6 +326,7 @@ while [[ $# -gt 0 ]]; do
     --pod-cidr) POD_CIDR="$2"; shift 2 ;;
     --install) INSTALL=1; shift ;;
     --kcm-mode) KCM_MODE="$2"; shift 2 ;;
+    --rust-kcm) RUST_KCM=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 1 ;;
   esac
 done
@@ -456,7 +461,7 @@ if [ "$INSTALL" -eq 1 ]; then
     "--dhat-depth=$DHAT_DEPTH" "--pki-test-lifetime=$PKI_TEST_LIFETIME" \
     "--pki-test-sa-rotation=$PKI_TEST_SA_ROTATION" "--pki-test-intermediate=$PKI_TEST_INTERMEDIATE" \
     "--embedded-scheduler=$EMBEDDED_SCHEDULER" "--service-cidr=$SERVICE_CIDR" "--pod-cidr=$POD_CIDR" \
-    "--sample-interval=$SAMPLE_INTERVAL" | paste -sd' ' -)
+    "--sample-interval=$SAMPLE_INTERVAL" "--rust-kcm=$([ "$RUST_KCM" -eq 1 ] && echo 1)" | paste -sd' ' -)
   if [ -n "$_INSTALL_BAD" ]; then
     echo "error: --install runs the real install.sh on the VM; host-rig option(s) not supported with it: $_INSTALL_BAD" >&2
     exit 1
@@ -583,6 +588,13 @@ else
   bash "$DIR/01-build.sh"
 fi
 
+_RUST_KCM_ARG=""
+if [ "$RUST_KCM" -eq 1 ]; then
+  banner "Step 1b/6: Build u7s-kcm for the VM"
+  RUST_KCM_BINARY="$(bash "$DIR/01b-build-kcm.sh")"
+  _RUST_KCM_ARG="--rust-kcm-binary $RUST_KCM_BINARY"
+fi
+
 DHAT_HEAP_FILE=""
 DHAT_HEAP_MISMATCH=0
 SONOBUOY_RC=0
@@ -663,8 +675,12 @@ kubectl --kubeconfig="$KUBECONFIG" apply -f "$REPO/scripts/conformance/manifests
 # lima-start.sh starts KCM itself (--with-kcm): the kubelet joins through a CSR that only
 # KCM approves and signs.
 banner "Steps 3-4/6: Start lima VM + kube-controller-manager, join kubelet"
+if [ "$RUST_KCM" -eq 1 ]; then
+  # The Rust KCM authenticates as system:kube-controller-manager, which cannot write ConfigMaps.
+  kubectl --kubeconfig="$KUBECONFIG" apply -f "$REPO/scripts/conformance/rust-kcm-rbac.yaml"
+fi
 # shellcheck disable=SC2086
-bash "$DIR/lima-start.sh" --with-kcm ${_PORT_ARG} ${_KUBELET_PORT_ARG} ${_KONNECTIVITY_SERVER_PORT_ARG} ${_WORKDIR_ARG} ${_NETWORK_ARG} ${_VERBOSE_ARG} ${_DUAL_STACK_ARG} ${_KCM_V_ARG} ${_KCM_SIGNING_ARG} ${_KCM_MODE_ARG}
+bash "$DIR/lima-start.sh" --with-kcm ${_PORT_ARG} ${_KUBELET_PORT_ARG} ${_KONNECTIVITY_SERVER_PORT_ARG} ${_WORKDIR_ARG} ${_NETWORK_ARG} ${_VERBOSE_ARG} ${_DUAL_STACK_ARG} ${_KCM_V_ARG} ${_KCM_SIGNING_ARG} ${_KCM_MODE_ARG} ${_RUST_KCM_ARG}
 
 # Label every rig-only add-on (metrics-server and external-snapshotter applied above,
 # kube-network-policies by lima-start.sh) exactly as install-bringup.sh does.
@@ -810,6 +826,10 @@ else
     [ "$PROFILE" -eq 1 ] && [ -n "$DHAT_DEPTH" ] && _DHAT_DEPTH_PROV_ARG="--dhat-depth $DHAT_DEPTH"
     # shellcheck disable=SC2086
     bash "$DIR/write-build-provenance.sh" --run-dir "$RUN_DIR" --vm "${U7S_VM_NAME:-lima-node}" ${_EXTRA_NODE_ARG} ${_PROFILE_PROV_ARG} ${_DHAT_DEPTH_PROV_ARG} --argv-json "$ARGV_JSON"
+    echo "kcm_ported_controllers=$([ "$RUST_KCM" -eq 1 ] && grep -v '^[[:space:]]*\(#\|$\)' "$DIR/kcm-ported-controllers.txt" | paste -sd, - || true)" >> "$RUN_DIR/run-meta"
+    if [ "$RUST_KCM" -eq 1 ]; then
+      limactl shell "${U7S_VM_NAME:-lima-node}" sudo cat /tmp/u7s-kcm.log > "$RUN_DIR/u7s-kcm.log" 2>/dev/null || true
+    fi
     if [ -n "$KCM_MODE" ]; then
       echo "kcm_mode=$KCM_MODE" >> "$RUN_DIR/run-meta"
       printf 'kcm_mode=%s\nkcm_controllers_flag=%s\n' "$KCM_MODE" \

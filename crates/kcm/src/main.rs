@@ -1,0 +1,80 @@
+//! u7s-kcm --kubeconfig <path> --root-ca-file <path> --controllers <name>[,<name>...]
+//!
+//! Runs the named controllers; any controller failing ends the process so the
+//! supervisor restarts it. Names are upstream KCM controller names.
+
+use std::sync::Arc;
+use u7s_kcm::controllers::{self, Ctx};
+
+fn flags() -> Result<(String, String, Vec<String>), String> {
+    let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let (k, v) = match a.split_once('=') {
+            Some((k, v)) => (k.to_owned(), v.to_owned()),
+            None => (a.clone(), args.next().ok_or(format!("{a} needs a value"))?),
+        };
+        match k.as_str() {
+            "--kubeconfig" => kubeconfig = Some(v),
+            "--root-ca-file" => root_ca = Some(v),
+            "--controllers" => {
+                names = Some(v.split(',').map(str::to_owned).collect::<Vec<_>>());
+            }
+            _ => return Err(format!("unknown flag {k}")),
+        }
+    }
+    let names = names.ok_or("--controllers is required")?;
+    if let Some(bad) = names
+        .iter()
+        .find(|n| !controllers::NAMES.contains(&n.as_str()))
+    {
+        return Err(format!(
+            "unknown controller {bad:?}; known: {}",
+            controllers::NAMES.join(",")
+        ));
+    }
+    Ok((
+        kubeconfig.ok_or("--kubeconfig is required")?,
+        root_ca.ok_or("--root-ca-file is required")?,
+        names,
+    ))
+}
+
+// Single-threaded: controllers are I/O-bound, and every extra worker thread gets its own glibc
+// malloc arena (~2 MiB resident each, measured), which dominated the idle footprint.
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
+    let (kubeconfig, root_ca_file, names) = flags().unwrap_or_else(|e| {
+        eprintln!("u7s-kcm: {e}");
+        std::process::exit(2);
+    });
+    let client = Arc::new(
+        politeia::kubeconfig_client(&kubeconfig).unwrap_or_else(|e| {
+            eprintln!("u7s-kcm: kubeconfig {kubeconfig}: {e:#}");
+            std::process::exit(1);
+        }),
+    );
+    let ctx = Ctx {
+        client,
+        root_ca_file,
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for name in names {
+        let ctx = ctx.clone();
+        set.spawn(async move { (name.clone(), controllers::run(&name, ctx).await) });
+    }
+    if let Some(done) = set.join_next().await {
+        match done {
+            Ok((name, Err(e))) => tracing::error!("controller {name} stopped: {e}"),
+            Ok((name, Ok(()))) => tracing::error!("controller {name} returned"),
+            Err(e) => tracing::error!("controller task failed: {e}"),
+        }
+    }
+    std::process::exit(1);
+}

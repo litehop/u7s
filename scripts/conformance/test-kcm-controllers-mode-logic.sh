@@ -29,6 +29,24 @@ if [ "$KCM_CONTROLLERS" = "$BASE" ]; then ok "mode R leaves --controllers untrim
 KCM_CONTROLLERS="$BASE"; kcm_controllers_for_mode ""
 if [ "$KCM_CONTROLLERS" = "$BASE" ]; then ok "no mode leaves --controllers untrimmed"; else bad "empty mode gave '$KCM_CONTROLLERS'"; fi
 
+eval "$(sed -n '/^# BEGIN kcm_ported$/,/^# END kcm_ported$/p' "$DIR/04-start-kcm.sh")"
+declare -F kcm_controllers_without_ported >/dev/null || { echo "FAIL: kcm_ported helpers not found in 04-start-kcm.sh"; exit 1; }
+
+got="$(kcm_controllers_without_ported "$BASE" "a-controller,b-controller")"
+if [ "$got" = "$BASE,-a-controller,-b-controller" ]; then ok "ported controllers are excluded from Go's --controllers"; else bad "ported exclusion gave '$got'"; fi
+
+got="$(printf '# comment\n\na-controller\n  \nb-controller\n' | kcm_ported_names)"
+if [ "$got" = "a-controller,b-controller" ]; then ok "ported file: comments and blanks skipped, names comma-joined"; else bad "ported names gave '$got'"; fi
+
+got="$(printf '' | kcm_ported_names)" || true
+if [ -z "$got" ]; then ok "empty ported file is pure Go (no names)"; else bad "empty ported file gave '$got'"; fi
+
+# Go and Rust must never both run a controller: Go's added exclusions are exactly Rust's names.
+ported="$(kcm_ported_names < "$DIR/kcm-ported-controllers.txt")"
+go_flag="$(kcm_controllers_without_ported "$BASE" "$ported")"
+excluded="${go_flag#"$BASE"}"
+if [ -n "$ported" ] && [ "$excluded" = ",-${ported//,/,-}" ]; then ok "Go's added exclusions equal the Rust list from the shipped ported file"; else bad "exclusions '$excluded' vs ported '$ported'"; fi
+
 echo ""
 echo "kcm-controllers-mode logic: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

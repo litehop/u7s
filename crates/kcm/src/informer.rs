@@ -81,15 +81,25 @@ fn random_unit() -> f64 {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub path: String,
+    pub field_selector: Option<String>,
     pub page_limit: u32,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
 }
 
 impl Config {
+    /// `path?` plus the field selector, ready for more query parameters.
+    fn url_base(&self) -> String {
+        match &self.field_selector {
+            Some(s) => format!("{}?fieldSelector={}&", self.path, enc(s)),
+            None => format!("{}?", self.path),
+        }
+    }
+
     pub fn new(path: impl Into<String>) -> Self {
         Config {
             path: path.into(),
+            field_selector: None,
             page_limit: 500,
             backoff_initial: Duration::from_millis(800),
             backoff_max: Duration::from_secs(30),
@@ -242,11 +252,11 @@ async fn list<T: Object>(
     let mut cont = String::new();
     loop {
         let url = if cont.is_empty() {
-            format!("{}?limit={}", cfg.path, cfg.page_limit)
+            format!("{}limit={}", cfg.url_base(), cfg.page_limit)
         } else {
             format!(
-                "{}?limit={}&continue={}",
-                cfg.path,
+                "{}limit={}&continue={}",
+                cfg.url_base(),
                 cfg.page_limit,
                 enc(&cont)
             )
@@ -326,8 +336,8 @@ async fn run<T: Object>(
         stats.watches.fetch_add(1, Relaxed);
         let opened = std::time::Instant::now();
         let url = format!(
-            "{}?watch=true&allowWatchBookmarks=true&resourceVersion={}",
-            cfg.path,
+            "{}watch=true&allowWatchBookmarks=true&resourceVersion={}",
+            cfg.url_base(),
             enc(&from)
         );
         let cancel = Notify::new();
@@ -560,6 +570,18 @@ mod tests {
         assert!(!is_gone_error(
             &"watch returned HTTP 500 Internal Server Error"
         ));
+    }
+
+    #[test]
+    fn field_selector_is_encoded_into_list_and_watch_urls() {
+        let mut c = Config::new("/api/v1/configmaps");
+        assert_eq!(c.url_base(), "/api/v1/configmaps?");
+        c.field_selector = Some("metadata.name=kube-root-ca.crt".into());
+        assert_eq!(
+            c.url_base(),
+            "/api/v1/configmaps?fieldSelector=metadata.name%3Dkube-root-ca.crt&",
+            "an unencoded '=' would split the selector and cache every ConfigMap"
+        );
     }
 
     #[test]

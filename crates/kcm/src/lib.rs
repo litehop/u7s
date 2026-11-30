@@ -1,4 +1,6 @@
-//! Local-only Rust KCM building blocks. Not wired into install.sh or releases.
+//! Local-only Rust KCM. Not wired into install.sh or releases.
 
+pub mod controllers;
 pub mod informer;
 pub mod narrow;
+pub mod workqueue;
