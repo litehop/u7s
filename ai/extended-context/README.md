@@ -23,6 +23,7 @@ Each file should be structured like an AI Skill: front matter describing scope, 
 | [kcm-rust-port-state.md](kcm-rust-port-state.md) | KCM Rust port initiative as of 2026-11-28: Phase 0 gate PASS and numbers, phase plan and per-controller ordering, open items with beads, kubelet status (undecided). Decision: `docs/decisions/kcm-rust-port-local-first-separate-process.md` |
 | [kcm-rust-port-gates.md](kcm-rust-port-gates.md) | KCM Rust port gates as of 2026-11-28: operator decision table D1-D8, per-phase memory gate, sonobuoy verification protocol, trim validation |
 | [conformance-vm-state-automation.md](conformance-vm-state-automation.md) | Conformance VM lifecycle owned by `run-all.sh`: install/rig state markers, auto-teardown rules, wait-loop and `--focus` conventions |
+| [mayor-worker-operational-lessons.md](mayor-worker-operational-lessons.md) | Mayor/worker workflow lessons: background waits, `run-all.sh` output and `reset.sh` hazards, review and agent-status pitfalls, politeia pin flow |
 | [e2e-focus-conformance-image-pull-postmortem-2026-08-25.md](e2e-focus-conformance-image-pull-postmortem-2026-08-25.md) | Postmortem: `e2e-focus.yaml` CI timeouts caused by CDN edge-cache misses on infrequently-pulled conformance-image tags, not a code regression |
 
 ## Frontmatter convention
