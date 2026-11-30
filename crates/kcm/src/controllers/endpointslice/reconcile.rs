@@ -1208,4 +1208,475 @@ mod tests {
         let back: Slice = serde_json::from_value(body).unwrap();
         assert_eq!(back, p.groups[0].creates[0]);
     }
+
+    /// Inputs and expected outputs lifted from upstream's release-1.37 tests. Upstream drains
+    /// endpoints in map order, so these compare slice-length multisets, write counts and
+    /// endpoint sets rather than which slice holds which endpoint.
+    mod upstream {
+        use super::*;
+
+        fn unready(i: usize) -> Pod {
+            pod(
+                i,
+                json!({"status": {"conditions": [{"type": "Ready", "status": "False"}]}}),
+            )
+        }
+
+        fn slice_of(name: &str, svc: &Service, pods: &[&Pod]) -> Slice {
+            let mut s = new_slice(svc, endpoint_ports(svc, pods[0]), IPV4);
+            s.metadata.generate_name.clear();
+            s.metadata.name = name.into();
+            s.metadata.uid = Some(format!("{name}-uid"));
+            s.endpoints = pods
+                .iter()
+                .map(|p| pod_to_endpoint(p, None, svc, IPV4))
+                .collect();
+            s
+        }
+
+        fn sorted_lengths(slices: &[Slice]) -> Vec<usize> {
+            let mut l: Vec<_> = slices.iter().map(|s| s.endpoints.len()).collect();
+            l.sort();
+            l
+        }
+
+        fn counts(p: &Plan) -> (usize, usize, usize) {
+            let g = &p.groups[0];
+            (g.creates.len(), g.updates.len(), g.deletes.len())
+        }
+
+        fn all_pods_once(slices: &[Slice], n: usize) {
+            let total: usize = slices.iter().map(|s| s.endpoints.len()).sum();
+            assert_eq!(
+                (total, endpoint_names(slices).len()),
+                (n, n),
+                "every pod must be an endpoint exactly once, or kube-proxy drops or double-routes it"
+            );
+        }
+
+        /// TestReconcileEndpointSlicesSomePreexisting
+        #[test]
+        fn some_preexisting_slices_fill_one_and_create_one() {
+            let svc = service(json!({}));
+            let pods: Vec<_> = (0..250)
+                .map(|i| {
+                    if i % 3 != 0 {
+                        pod(i, json!({}))
+                    } else {
+                        unready(i)
+                    }
+                })
+                .collect();
+            let pick = |from: usize| -> Vec<&Pod> {
+                (from..pods.len() - 4)
+                    .step_by(4)
+                    .map(|i| &pods[i])
+                    .collect()
+            };
+            let existing = [
+                slice_of("svc-1", &svc, &pick(1)),
+                slice_of("svc-2", &svc, &pick(3)),
+            ];
+            let p = run(&svc, &pods, &existing, &nodes(None));
+            assert_eq!(
+                counts(&p),
+                (1, 1, 0),
+                "one create and one update, nothing else"
+            );
+            let after = applied(&p, &existing);
+            assert_eq!(sorted_lengths(&after), [61, 89, 100]);
+            all_pods_once(&after, 250);
+        }
+
+        /// TestReconcileEndpointSlicesSomePreexistingWorseAllocation
+        #[test]
+        fn leftovers_become_a_new_slice_rather_than_rewriting_two_existing_ones() {
+            let svc = service(json!({}));
+            let pods: Vec<_> = (0..300)
+                .map(|i| {
+                    if i % 3 != 0 {
+                        pod(i, json!({}))
+                    } else {
+                        unready(i)
+                    }
+                })
+                .collect();
+            let pick = |from: usize| -> Vec<&Pod> {
+                (from..pods.len() - 4)
+                    .step_by(4)
+                    .map(|i| &pods[i])
+                    .collect()
+            };
+            let existing = [
+                slice_of("svc-1", &svc, &pick(1)),
+                slice_of("svc-2", &svc, &pick(3)),
+            ];
+            let p = run(&svc, &pods, &existing, &nodes(None));
+            assert_eq!(counts(&p), (2, 0, 0), "two creates minimise writes");
+            let after = applied(&p, &existing);
+            assert_eq!(sorted_lengths(&after), [52, 74, 74, 100]);
+            all_pods_once(&after, 300);
+        }
+
+        /// TestReconcileEndpointSlicesRecycling
+        #[test]
+        fn a_port_change_repacks_ten_sparse_slices_into_three_full_ones() {
+            let svc = service(json!({}));
+            let pods: Vec<_> = (0..300)
+                .map(|i| {
+                    if i % 3 != 0 {
+                        pod(i, json!({}))
+                    } else {
+                        unready(i)
+                    }
+                })
+                .collect();
+            let existing: Vec<_> = pods
+                .chunks(30)
+                .enumerate()
+                .map(|(n, c)| slice_of(&format!("svc-{n}"), &svc, &c.iter().collect::<Vec<_>>()))
+                .collect();
+            let idle = run(&svc, &pods, &existing, &nodes(None));
+            assert_eq!(
+                counts(&idle),
+                (0, 0, 0),
+                "an accounted-for service is not repacked"
+            );
+
+            let moved = service(
+                json!({"spec": {"ports": [{"name": "http", "protocol": "TCP", "port": 80, "targetPort": 81}]}}),
+            );
+            let p = run(&moved, &pods, &existing, &nodes(None));
+            assert_eq!(counts(&p), (0, 3, 7), "three updates and seven deletes");
+            let after = applied(&p, &existing);
+            assert_eq!(sorted_lengths(&after), [100, 100, 100]);
+            all_pods_once(&after, 300);
+        }
+
+        /// TestReconcileEndpointSlicesUpdatePacking
+        #[test]
+        fn new_endpoints_join_the_slice_that_ends_up_fullest_even_when_both_are_rewritten() {
+            let svc = service(json!({}));
+            let first: Vec<_> = (0..80).map(|i| pod(i, json!({}))).collect();
+            let second: Vec<_> = (100..120).map(|i| pod(i, json!({}))).collect();
+            let existing = [
+                slice_of("svc-1", &svc, &first.iter().collect::<Vec<_>>()),
+                slice_of("svc-2", &svc, &second.iter().collect::<Vec<_>>()),
+            ];
+            let mut pods: Vec<Pod> = (0..80)
+                .chain(100..120)
+                .enumerate()
+                .map(|(idx, i)| {
+                    if idx % 10 == 0 {
+                        unready(i)
+                    } else {
+                        pod(i, json!({}))
+                    }
+                })
+                .collect();
+            pods.extend((200..215).map(|i| pod(i, json!({}))));
+            let p = run(&svc, &pods, &existing, &nodes(None));
+            assert_eq!(counts(&p), (0, 2, 0));
+            let after = applied(&p, &existing);
+            assert_eq!(sorted_lengths(&after), [20, 95]);
+            all_pods_once(&after, 115);
+        }
+
+        /// TestReconcileEmpty
+        #[test]
+        fn a_service_without_pods_gets_one_empty_placeholder_slice() {
+            let p = run(&service(json!({})), &[], &[], &nodes(None));
+            let c = &p.groups[0].creates;
+            assert_eq!(c.len(), 1);
+            assert!(c[0].ports.is_empty() && c[0].endpoints.is_empty());
+            assert_eq!(c[0].metadata.labels[LABEL_SERVICE_NAME], "svc");
+            assert!(c[0].metadata.generate_name.starts_with("svc"));
+        }
+
+        /// TestReconcileHeadlessServiceNoPorts
+        #[test]
+        fn a_headless_service_without_ports_does_not_churn_when_the_api_returns_null_ports() {
+            let svc = service(json!({"spec": {"clusterIP": "None", "ports": []}}));
+            let pods = [pod(1, json!({}))];
+            let first = run(&svc, &pods, &[], &nodes(None));
+            let mut created = applied(&first, &[]);
+            let mut wire: Value = serde_json::from_str(&created[0].body()).unwrap();
+            wire["ports"] = Value::Null;
+            created[0] = serde_json::from_value(wire).unwrap();
+            let again = run(&svc, &pods, &created, &nodes(None));
+            assert_eq!(
+                counts(&again),
+                (0, 0, 0),
+                "rewriting a no-port slice on every sync would loop forever against the watch"
+            );
+        }
+
+        /// TestReconcile1Pod: dual-stack, address normalisation, reserved Service labels.
+        #[test]
+        fn a_dual_stack_pod_lands_in_one_slice_per_family_with_normalised_addresses() {
+            let svc = service(json!({"spec": {
+                "clusterIP": "10.0.0.10", "ipFamilies": ["IPv4", "IPv6"]}}));
+            let p = pod(
+                1,
+                json!({"status": {"podIPs": [{"ip": "1.2.3.4"},
+                                             {"ip": "1234::5678:0000:0000:9abc:def0"}]}}),
+            );
+            let plan = run(&svc, &[p], &[], &nodes(None));
+            let by_type = |t: &str| -> Vec<&Slice> {
+                plan.groups
+                    .iter()
+                    .flat_map(|g| &g.creates)
+                    .filter(|s| s.address_type == t)
+                    .collect()
+            };
+            assert_eq!(by_type("IPv4")[0].endpoints[0].addresses, ["1.2.3.4"]);
+            assert_eq!(
+                by_type("IPv6")[0].endpoints[0].addresses,
+                ["1234::5678:0:0:9abc:def0"],
+                "consumers compare addresses as strings"
+            );
+            assert!(!by_type("IPv4")[0]
+                .metadata
+                .labels
+                .contains_key(LABEL_HEADLESS));
+        }
+
+        /// TestReconcile1Pod "ipv4-bad-labels", "no-family-service".
+        #[test]
+        fn a_service_cannot_override_the_reserved_slice_labels() {
+            let svc = service(json!({
+                "metadata": {"labels": {LABEL_SERVICE_NAME: "bad", LABEL_MANAGED_BY: "actor",
+                                        LABEL_HEADLESS: "invalid", "foo": "bar"}},
+                "spec": {"clusterIP": "", "ipFamilies": []}}));
+            let p = run(&svc, &[pod(1, json!({}))], &[], &nodes(None));
+            let s = &p.groups[0].creates[0];
+            assert_eq!(s.address_type, "IPv4");
+            let want: BTreeMap<String, String> = [
+                (LABEL_MANAGED_BY, CONTROLLER_NAME),
+                (LABEL_SERVICE_NAME, "svc"),
+                (LABEL_HEADLESS, ""),
+                ("foo", "bar"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+            assert_eq!(s.metadata.labels, want);
+        }
+
+        /// TestSupportedServiceAddressType: services without ipFamilies follow the clusterIP.
+        #[test]
+        fn a_service_without_families_follows_its_cluster_ip_family() {
+            let v6 = service(json!({"spec": {"clusterIP": "2000::1", "ipFamilies": []}}));
+            let p = pod(
+                1,
+                json!({"status": {"podIPs": [{"ip": "1.2.3.4"}, {"ip": "2000::5"}]}}),
+            );
+            let plan = run(&v6, &[p], &[], &nodes(None));
+            assert_eq!(plan.groups.len(), 1);
+            assert_eq!(plan.groups[0].creates[0].address_type, "IPv6");
+            assert_eq!(
+                plan.groups[0].creates[0].endpoints[0].addresses,
+                ["2000::5"]
+            );
+        }
+
+        /// TestPodToEndpoint: the ready/serving/terminating matrix.
+        #[test]
+        fn conditions_distinguish_ready_serving_and_terminating() {
+            let ts = json!({"metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"}});
+            let cases = [
+                ("ready", pod(1, json!({})), false, (true, true, false)),
+                (
+                    "ready, publishNotReady",
+                    pod(1, json!({})),
+                    true,
+                    (true, true, false),
+                ),
+                ("unready", unready(1), false, (false, false, false)),
+                (
+                    "unready, publishNotReady",
+                    unready(1),
+                    true,
+                    (true, false, false),
+                ),
+                (
+                    "ready terminating",
+                    pod(1, ts.clone()),
+                    false,
+                    (false, true, true),
+                ),
+                (
+                    "unready terminating",
+                    pod(1, {
+                        let mut t = ts.clone();
+                        merge(
+                            &mut t,
+                            json!({"status": {"conditions": [{"type": "Ready", "status": "False"}]}}),
+                        );
+                        t
+                    }),
+                    false,
+                    (false, false, true),
+                ),
+            ];
+            for (name, p, publish, (ready, serving, terminating)) in cases {
+                let svc = service(json!({"spec": {"publishNotReadyAddresses": publish}}));
+                let e = pod_to_endpoint(&p, None, &svc, IPV4);
+                let c = e.conditions.unwrap();
+                assert_eq!(
+                    (c.ready, c.serving, c.terminating),
+                    (Some(ready), Some(serving), Some(terminating)),
+                    "{name}: a wrong condition either blackholes traffic or breaks draining"
+                );
+            }
+        }
+
+        /// controller_utils_test TestShouldPodBeInEndpoints. Upstream ignores restartPolicy:
+        /// "Failed pod with Always RestartPolicy" is excluded too.
+        #[test]
+        fn finished_pods_and_pods_without_ips_are_excluded_whatever_their_restart_policy() {
+            let phase = |p: &str| json!({"status": {"phase": p}});
+            let no_ip = json!({"status": {"podIPs": []}});
+            let cases = [
+                ("failed", phase("Failed"), false),
+                ("succeeded", phase("Succeeded"), false),
+                ("no ips", no_ip, false),
+                ("pending", phase("Pending"), true),
+                ("unknown", phase("Unknown"), true),
+                ("running", phase("Running"), true),
+                (
+                    "terminating (includeTerminating=true)",
+                    json!({"metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"}}),
+                    true,
+                ),
+            ];
+            for (name, extra, want) in cases {
+                assert_eq!(should_be_in_endpoints(&pod(1, extra)), want, "{name}");
+            }
+        }
+
+        /// Test_hintsEnabled
+        #[test]
+        fn only_auto_requests_topology_hints_and_the_deprecated_key_wins() {
+            let cases: [(&[(&str, &str)], bool); 9] = [
+                (&[], false),
+                (&[("topology-hints", "enabled")], false),
+                (&[(ANNOTATION_TOPOLOGY_AWARE_HINTS, "aUto")], false),
+                (&[(ANNOTATION_TOPOLOGY_AWARE_HINTS, "auto")], true),
+                (&[(ANNOTATION_TOPOLOGY_MODE, "Auto")], true),
+                (&[(ANNOTATION_TOPOLOGY_MODE, "disabled")], false),
+                (&[(ANNOTATION_TOPOLOGY_MODE, "enabled")], false),
+                (
+                    &[
+                        (ANNOTATION_TOPOLOGY_MODE, "disabled"),
+                        (ANNOTATION_TOPOLOGY_AWARE_HINTS, "auto"),
+                    ],
+                    true,
+                ),
+                (
+                    &[
+                        (ANNOTATION_TOPOLOGY_MODE, "auto"),
+                        (ANNOTATION_TOPOLOGY_AWARE_HINTS, "disabled"),
+                    ],
+                    false,
+                ),
+            ];
+            for (ann, want) in cases {
+                let a: BTreeMap<_, _> = ann.iter().copied().collect();
+                let svc = service(json!({"metadata": {"annotations": a}}));
+                assert_eq!(svc.metadata.topology_hints_requested, want, "{ann:?}");
+            }
+        }
+
+        fn zoned_nodes() -> Store<Node> {
+            (0..3)
+                .map(|i| {
+                    serde_json::from_value(json!({"metadata": {
+                        "name": format!("node-{i}"),
+                        "labels": {LABEL_ZONE: format!("zone-{}", (b'a' + i as u8) as char)}}}))
+                    .unwrap()
+                })
+                .collect()
+        }
+
+        /// TestReconcile_TrafficDistribution: pods 0 on node-0; 1-3 on node-1; 4-5 on node-2.
+        fn zone_hint_counts(svc: &Service, node_hints: bool) -> BTreeMap<String, usize> {
+            let pods: Vec<_> = [0, 1, 1, 1, 2, 2]
+                .iter()
+                .enumerate()
+                .map(|(i, n)| pod(i, json!({"spec": {"nodeName": format!("node-{n}")}})))
+                .collect();
+            let p = run(svc, &pods, &[], &zoned_nodes());
+            let mut by_zone = BTreeMap::new();
+            let mut by_node = BTreeMap::new();
+            for e in p.groups[0].creates.iter().flat_map(|s| &s.endpoints) {
+                let h = e.hints.clone().unwrap_or_default();
+                let zone = h
+                    .for_zones
+                    .first()
+                    .map(|z| z.name.clone())
+                    .unwrap_or_default();
+                assert_eq!(!h.for_nodes.is_empty(), node_hints && !zone.is_empty());
+                *by_zone.entry(zone).or_default() += 1;
+                *by_node
+                    .entry(
+                        h.for_nodes
+                            .first()
+                            .map(|n| n.name.clone())
+                            .unwrap_or_default(),
+                    )
+                    .or_default() += 1usize;
+            }
+            if node_hints {
+                let want: BTreeMap<String, usize> = [("node-0", 1), ("node-1", 3), ("node-2", 2)]
+                    .into_iter()
+                    .map(|(k, v)| (k.to_owned(), v))
+                    .collect();
+                assert_eq!(by_node, want);
+            }
+            by_zone
+        }
+
+        fn zones(v: &[(&str, usize)]) -> BTreeMap<String, usize> {
+            v.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect()
+        }
+
+        #[test]
+        fn prefer_close_hints_every_endpoint_for_its_own_zone() {
+            let svc = service(json!({"spec": {"trafficDistribution": "PreferClose"},
+                "metadata": {"annotations": {ANNOTATION_TOPOLOGY_AWARE_HINTS: "Disabled"}}}));
+            assert_eq!(
+                zone_hint_counts(&svc, false),
+                zones(&[("zone-a", 1), ("zone-b", 3), ("zone-c", 2)])
+            );
+        }
+
+        #[test]
+        fn prefer_same_node_hints_zone_and_node() {
+            let svc = service(json!({"spec": {"trafficDistribution": "PreferSameNode"},
+                "metadata": {"annotations": {ANNOTATION_TOPOLOGY_AWARE_HINTS: "Disabled"}}}));
+            assert_eq!(
+                zone_hint_counts(&svc, true),
+                zones(&[("zone-a", 1), ("zone-b", 3), ("zone-c", 2)])
+            );
+        }
+
+        #[test]
+        fn no_distribution_and_no_annotation_means_no_hints() {
+            assert_eq!(
+                zone_hint_counts(&service(json!({})), false),
+                zones(&[("", 6)])
+            );
+        }
+
+        /// Upstream's "PreferClose, topologyAnnotation=Auto" case gives precedence to the
+        /// annotation and allocates 2/2/2 hints with zone and CPU accounting. This port allocates
+        /// none for Auto, which is what upstream does without zones.
+        #[test]
+        fn auto_annotation_beats_traffic_distribution_but_allocates_no_hints() {
+            let svc = service(json!({"spec": {"trafficDistribution": "PreferClose"},
+                "metadata": {"annotations": {ANNOTATION_TOPOLOGY_AWARE_HINTS: "Auto"}}}));
+            assert_eq!(zone_hint_counts(&svc, false), zones(&[("", 6)]));
+        }
+    }
 }

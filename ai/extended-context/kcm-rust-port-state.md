@@ -124,16 +124,14 @@ Pod projection.
 
 ## Phase 2a: endpointslice-controller
 
-`controllers/endpointslice/` ports upstream's controller and reconciler (release-1.37) onto the
-registry: Services, Pods, Nodes and EndpointSlices. Pod and Node are the shared projections in
-`narrow.rs`. Differences from upstream:
+`controllers/endpointslice/` ports upstream's reconciler (release-1.37). Deviations:
 
-- Endpoints are packed in key order, not `PopAny` order, so plans are deterministic.
-- One serial worker, not five; the retry budget (15 tries) is not enforced.
-- No `last-change-trigger-time` annotation; `topology-mode: Auto` allocates no hints (what
-  upstream produces without zones). `trafficDistribution` hints are ported.
-- Slice updates are full PUTs of the cached projection: fields outside it (managedFields) are not
-  echoed back; the apiserver keeps creationTimestamp (checked live).
+- Key-order packing, not `PopAny`; one serial worker (upstream five); no 15-retry drop; no
+  `last-change-trigger-time`.
+- `topology-mode: Auto` allocates no hints, even with `trafficDistribution`.
+- Updates GET the live slice, replace the owned fields, PUT at the cached resourceVersion.
+
+`mod upstream` in `reconcile.rs` replays release-1.37 vectors by content.
 
 ## Open and needs-data
 

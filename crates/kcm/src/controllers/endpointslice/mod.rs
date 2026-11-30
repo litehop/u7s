@@ -230,8 +230,15 @@ async fn apply_group(
     }
     for s in &g.updates {
         let path = format!("{base}/{}", s.metadata.name);
+        let (st, live) = client
+            .request(Method::GET, &path, None)
+            .await
+            .map_err(|e| format!("get {path}: {e:#}"))?;
+        if !st.is_success() {
+            return Err(format!("get {path}: HTTP {st}: {live}"));
+        }
         let (st, body) = client
-            .request(Method::PUT, &path, Some(s.body()))
+            .request(Method::PUT, &path, Some(s.update_body(&live)?))
             .await
             .map_err(|e| format!("update {path}: {e:#}"))?;
         if !st.is_success() {

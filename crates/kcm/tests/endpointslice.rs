@@ -454,3 +454,50 @@ async fn publish_not_ready_addresses_keeps_unready_pods_ready_and_a_selectorless
         "selector-less Services belong to the user or the mirroring controller"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn updating_a_slice_keeps_the_finalizers_and_annotations_other_writers_put_on_it() {
+    let api = Apiserver::start("eps-clobber").await;
+    let admin = api.admin();
+    create_node(&admin, "n1").await;
+    create_service(&admin, "web", json!({"app": "web"}), json!({})).await;
+    create_pod(&admin, "web-1", json!({"app": "web"}), "10.1.0.1", true).await;
+    let _kcm = Kcm::start(&api);
+
+    eventually(
+        "slice never listed the pod",
+        Duration::from_secs(30),
+        async || !endpoints_of(&admin, "web").await.is_empty(),
+    )
+    .await;
+    let name = slices_of(&admin, "web").await[0]["metadata"]["name"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    ok(
+        &admin,
+        Method::PATCH,
+        &format!("{SLICES}/{name}"),
+        Some(json!({"metadata": {
+            "finalizers": ["example.com/hold"],
+            "annotations": {"example.com/note": "keep"},
+        }})),
+        "application/merge-patch+json",
+    )
+    .await;
+
+    set_status(&admin, "web-1", "10.1.0.1", false).await;
+    eventually(
+        "the controller never rewrote the slice for the readiness change",
+        Duration::from_secs(30),
+        async || endpoints_of(&admin, "web").await[0].1["ready"] == json!(false),
+    )
+    .await;
+    let s = &slices_of(&admin, "web").await[0];
+    assert_eq!(
+        s["metadata"]["finalizers"],
+        json!(["example.com/hold"]),
+        "an update that rewrote the whole object would drop another controller's finalizer"
+    );
+    assert_eq!(s["metadata"]["annotations"]["example.com/note"], "keep");
+}

@@ -282,4 +282,71 @@ impl Slice {
         v["kind"] = json!("EndpointSlice");
         Value::to_string(&v)
     }
+
+    /// The update request body: the `live` object with only what this controller owns replaced
+    /// (endpoints, ports, addressType, labels). Finalizers, annotations and anything else other
+    /// writers put on the slice survive. The resourceVersion stays the planned slice's, so a
+    /// write based on a stale cache conflicts and retries instead of overwriting newer state.
+    pub fn update_body(&self, live: &str) -> Result<String, String> {
+        let mut live: Value =
+            serde_json::from_str(live).map_err(|e| format!("decoding live slice: {e}"))?;
+        let planned: Value = serde_json::from_str(&self.body()).expect("body is JSON");
+        for k in ["endpoints", "ports", "addressType"] {
+            live[k] = planned[k].clone();
+        }
+        live["metadata"]["labels"] = planned["metadata"]["labels"].clone();
+        if let Some(rv) = planned["metadata"].get("resourceVersion") {
+            live["metadata"]["resourceVersion"] = rv.clone();
+        }
+        Ok(live.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_keeps_finalizers_and_annotations_other_writers_put_on_the_slice() {
+        let live = json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {
+                "name": "s-abc", "namespace": "d", "resourceVersion": "9",
+                "labels": {"stale": "1"},
+                "annotations": {"foreign.io/note": "keep"},
+                "finalizers": ["foreign.io/hold"],
+            },
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": ["10.0.0.9"]}],
+            "ports": [],
+        });
+        let mut planned: Slice = serde_json::from_value(json!({
+            "metadata": {"name": "s-abc", "namespace": "d", "resourceVersion": "7",
+                         "labels": {LABEL_SERVICE_NAME: "s"}},
+            "addressType": "IPv4",
+            "endpoints": [{"addresses": ["10.0.0.1"]}],
+            "ports": [{"port": 80}],
+        }))
+        .unwrap();
+        planned.metadata.annotations.clear();
+
+        let out: Value =
+            serde_json::from_str(&planned.update_body(&live.to_string()).unwrap()).unwrap();
+        assert_eq!(
+            out["metadata"]["finalizers"],
+            json!(["foreign.io/hold"]),
+            "a full PUT of the projection would drop the finalizer and unblock deletion early"
+        );
+        assert_eq!(
+            out["metadata"]["annotations"],
+            json!({"foreign.io/note": "keep"})
+        );
+        assert_eq!(out["endpoints"], json!([{"addresses": ["10.0.0.1"]}]));
+        assert_eq!(out["ports"], json!([{"port": 80}]));
+        assert_eq!(out["metadata"]["labels"], json!({LABEL_SERVICE_NAME: "s"}));
+        assert_eq!(
+            out["metadata"]["resourceVersion"], "7",
+            "the cache's version is what makes a stale plan conflict"
+        );
+    }
 }
