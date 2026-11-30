@@ -32,8 +32,8 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | Run-to-run noise | about 3 |
 | Rewrite-only residual after flags | 10-22 |
 
-Targets: u7s-kcm at most 8 MiB Pss_Anon at idle and with 100 stabilized pods
-(operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
+Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
+restart with 100 pods present (operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
 unmeasured).
 
 ## Phase plan
@@ -62,8 +62,9 @@ Pod cache lives as short a time as possible.
 
 ## Phase 1 outcome (2026-11-30)
 
-Five controllers run in `u7s-kcm` on the shared registry (root-ca, serviceaccount,
-ttl-after-finished, pod-gc, endpointslice; host rig, `--rust-kcm`), each with
+Four Phase 1 controllers plus endpointslice (Phase 2a) run in `u7s-kcm` on the
+shared registry (root-ca, serviceaccount, ttl-after-finished, pod-gc,
+endpointslice; host rig, `--rust-kcm`), each with
 black-box L1 tests and its upstream e2e specs. At most 5 MiB Pss_Anon at 100
 pods versus about 45 MiB for the Go KCM.
 

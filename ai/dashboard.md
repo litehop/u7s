@@ -21,7 +21,7 @@ updated: 2026-11-30T21:55 JST
 - **KCM:** Phase 1 done (root-ca #2335, ttl #2336, pod-gc #2338, serviceaccount #2337); shared registry #2345; endpointslice #2349; ttl parity #2348. **5 controllers, ≤ 5 MiB at 100 pods; Go KCM ~45 MiB.** Phase 0 closed.
 - **Client:** politeia 0.4 connection reuse + timeouts #2342; watch bookmark/resume tests #2344; bad-RV 504/422 + informer relist bound #2350; rotation tests #2343.
 - **Other:** boon → jsonschema #2325; node slice GET #2328; tick gh timeouts #2334 #2339; hygiene STEP G #2333; script suite no longer kills live stacks #2346; CI cost #2347.
-- Lessons: `ai/extended-context/kcm-rust-port-state.md` + bd memories.
+- Lessons: `ai/extended-context/kcm-rust-port-state.md`, `ai/extended-context/mayor-worker-operational-lessons.md` + bd memories.
 
 <!-- BEGIN AUTO: open-prs -->
 None open.
