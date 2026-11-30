@@ -41,7 +41,7 @@ impl Queue {
         }
     }
 
-    fn add_after(&self, key: String, delay: Duration) {
+    pub fn add_after(&self, key: String, delay: Duration) {
         let q = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
