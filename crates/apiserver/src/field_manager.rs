@@ -1214,7 +1214,11 @@ pub(crate) async fn resolve_field_manager(
         req.headers_mut()
             .insert(FORCE_HEADER, axum::http::HeaderValue::from_static("true"));
     }
-    next.run(req).await
+    let resp = next.run(req).await;
+    if resp.status() == axum::http::StatusCode::BAD_REQUEST {
+        return Box::pin(crate::util::rewrite_query_rejection(&query, resp)).await;
+    }
+    resp
 }
 
 #[cfg(test)]

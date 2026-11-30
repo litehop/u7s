@@ -293,19 +293,21 @@ const QUERY_REJECTION_PREFIX: &str = "Failed to deserialize query string: ";
 /// see a code and reason they can act on. A malformed `resourceVersion` becomes 422 Invalid
 /// (upstream's `InterpretWatchError` of the storage versioner's `InvalidError`); any other
 /// malformed parameter stays 400 BadRequest.
-pub async fn query_rejection_as_status(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
+///
+/// Called from the field-manager middleware rather than a layer of its own: every extra
+/// middleware future adds frames to every request, and worker stacks are small. Callers
+/// should `Box::pin` it so its body-buffering locals stay off the hot path.
+pub async fn rewrite_query_rejection(
+    query: &[(String, String)],
+    resp: axum::response::Response,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let query = req.uri().query().unwrap_or("").to_owned();
-    let resp = next.run(req).await;
     let is_text = resp
         .headers()
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("text/plain"));
-    if resp.status() != StatusCode::BAD_REQUEST || !is_text {
+    if !is_text {
         return resp;
     }
     let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 4096).await else {
@@ -316,8 +318,9 @@ pub async fn query_rejection_as_status(
         return (StatusCode::BAD_REQUEST, text.into_owned()).into_response();
     };
     if err.starts_with("resourceVersion") {
-        let raw = url::form_urlencoded::parse(query.as_bytes())
-            .find_map(|(k, v)| (k == "resourceVersion").then(|| v.into_owned()))
+        let raw = query
+            .iter()
+            .find_map(|(k, v)| (k == "resourceVersion").then_some(v.as_str()))
             .unwrap_or_default();
         let reason = err.rsplit(": ").next().unwrap_or(err);
         return Status::unprocessable_entity(format!(

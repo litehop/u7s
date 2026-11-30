@@ -1497,7 +1497,6 @@ fn build_routes(state: AppState) -> Router {
                 .patch(handlers::status::patch_namespaced_resource_status),
         )
         .fallback(fallback_handler)
-        .layer(axum::middleware::from_fn(util::query_rejection_as_status))
         .layer(axum::middleware::from_fn(
             field_manager::resolve_field_manager,
         ))
