@@ -3261,9 +3261,14 @@ pub async fn reconcile_kubernetes_endpointslice(store: &SqliteStore) -> bool {
     ep_port_nums.sort();
     eps_port_nums.sort();
 
-    if ep_addrs == eps_addrs && ep_port_nums == eps_port_nums {
+    // Like upstream's reconciler, own the label every cycle: a store seeded before the label
+    // existed would otherwise get a mirrored slice next to the apiserver-managed one.
+    const SKIP_MIRROR: &str = "endpointslice.kubernetes.io/skip-mirror";
+    let labelled = ep["metadata"]["labels"][SKIP_MIRROR] == "true";
+    if labelled && ep_addrs == eps_addrs && ep_port_nums == eps_port_nums {
         return true;
     }
+    ep["metadata"]["labels"][SKIP_MIRROR] = "true".into();
 
     // Update Endpoints subsets to match EndpointSlice addresses and ports.
     let target_addr_objects: Vec<serde_json::Value> = eps_addrs
@@ -8621,6 +8626,55 @@ mod tests {
             revision_after_first, revision_after_second,
             "second reconcile must not write to the store when Endpoints already matches \
              EndpointSlice — spurious writes generate MODIFIED watch events every 5 seconds"
+        );
+    }
+
+    /// A store seeded before the skip-mirror label existed has addresses already in sync, so only
+    /// the label check can trigger the write; without it the mirroring controller would create a
+    /// second slice for default/kubernetes alongside the apiserver-managed one.
+    #[tokio::test]
+    async fn reconcile_kubernetes_endpointslice_restores_skip_mirror_label_on_a_pre_label_store() {
+        use bytes::Bytes;
+        use u7s_store::Store;
+
+        let store = make_store();
+        seed_namespaces(&store)
+            .await
+            .expect("namespaces must be seeded first");
+        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+            .await
+            .expect("seed must not fail");
+        let ep_key = keys::object_key("endpoints", "default", "kubernetes");
+        let get = |key: String| {
+            let store = &store;
+            async move {
+                let o = store.get(&key).await.unwrap().unwrap();
+                (
+                    serde_json::from_slice::<serde_json::Value>(&o.value).unwrap(),
+                    o.revision,
+                )
+            }
+        };
+
+        let (mut ep, _) = get(ep_key.clone()).await;
+        ep["metadata"]["labels"] = serde_json::Value::Null;
+        ep["subsets"][0]["ports"][0]["port"] = 6443.into();
+        store
+            .put(&ep_key, Bytes::from(ep.to_string()), None)
+            .await
+            .unwrap();
+        assert!(reconcile_kubernetes_endpointslice(&store).await);
+        let (ep, revision) = get(ep_key.clone()).await;
+        assert_eq!(
+            ep["metadata"]["labels"]["endpointslice.kubernetes.io/skip-mirror"], "true",
+            "Endpoints without skip-mirror would be mirrored into a duplicate slice"
+        );
+
+        assert!(reconcile_kubernetes_endpointslice(&store).await);
+        assert_eq!(
+            get(ep_key).await.1,
+            revision,
+            "once labelled and in sync the reconciler must stop writing"
         );
     }
 

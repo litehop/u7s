@@ -2,10 +2,11 @@
 //!
 //! Lifecycle: paged LIST -> WATCH from the list's resourceVersion. A dropped
 //! watch resumes from the last resourceVersion seen (events, bookmarks); only
-//! HTTP 410 or an in-stream 410 ERROR (compaction, lagging consumer) forces a
-//! relist at once, and so do `MAX_STUCK_WATCHES` consecutive watches without
-//! progress (a resourceVersion rejected with anything but 410). Every failure
-//! is retried with exponential backoff plus jitter.
+//! 4xx (410 expired RV, or any non-429 rejection) or an in-stream 410 ERROR
+//! (compaction, lagging consumer) forces a relist at once, and so do
+//! `MAX_STUCK_WATCHES` consecutive outage-class failures (transport error, 429,
+//! 5xx) without progress, as in client-go's reflector. Every failure is retried
+//! with exponential backoff plus jitter.
 //! A relist briefly holds the old and new stores at once.
 //!
 //! Subscribers are plain callbacks run inline on the informer's task, so fan-out
@@ -505,21 +506,21 @@ fn after_watch(
     (failed || !(progressed || healthy_close)).then(|| backoff.next_delay())
 }
 
-/// Consecutive watches that end without progress before the resume point is abandoned. With
-/// the default 0.8s..30s backoff, six failures span ~50s: a real outage (apiserver restart,
-/// network blip) is over by then and keeps its cheap resume, while a resourceVersion the
-/// server keeps rejecting with something other than 410 is dropped. The backoff is not reset
-/// by the relist, so a server that rejects everything is retried at most once per ~6 delays
-/// of up to 30s each, never in a relist storm.
-const MAX_STUCK_WATCHES: u32 = 6;
+/// Consecutive outage-class watch failures (transport error, 429, 5xx) before the resume point
+/// is abandoned. client-go's reflector likewise retries the watch without relisting only for
+/// connection-refused, 429 and 5xx; every other watch error ends ListAndWatch and relists
+/// (see `needs_relist`). Twenty failures at the default 0.8s..30s backoff span ~8 min, long
+/// enough that an apiserver restart does not make every informer relist at once on recovery.
+/// The backoff is not reset by the relist, so a failing server is never hit by a relist storm.
+const MAX_STUCK_WATCHES: u32 = 20;
 
 struct Step {
     relist: bool,
     delay: Option<Duration>,
 }
 
-/// What to do after a watch ends: relist (an expired RV, or `MAX_STUCK_WATCHES` backed-off
-/// watches in a row without progress) and how long to sleep first.
+/// What to do after a watch ends: relist (an expired or rejected RV, or `MAX_STUCK_WATCHES`
+/// outage-class failures in a row without progress) and how long to sleep first.
 fn after_watch_end<E: std::fmt::Display>(
     backoff: &mut Backoff,
     stuck: &mut u32,
@@ -531,13 +532,13 @@ fn after_watch_end<E: std::fmt::Display>(
     let failed = res.is_err() || end.is_some();
     let delay = after_watch(backoff, failed, progressed, lived);
     let mut relist = needs_relist(res, end);
-    *stuck = if delay.is_some() && !progressed {
+    *stuck = if is_outage(res, end) && !progressed {
         *stuck + 1
     } else {
         0
     };
     if *stuck >= MAX_STUCK_WATCHES {
-        tracing::warn!("{MAX_STUCK_WATCHES} watches in a row made no progress; relisting");
+        tracing::warn!("{MAX_STUCK_WATCHES} watch failures in a row made no progress; relisting");
         relist = true;
     }
     if relist {
@@ -546,14 +547,31 @@ fn after_watch_end<E: std::fmt::Display>(
     Step { relist, delay }
 }
 
-/// Only an expired resourceVersion forces a relist; a clean close or an idle-timeout
-/// error keeps the resume point.
+/// An expired RV (410) or a watch the server rejects with any other non-429 4xx forces a
+/// relist at once, as in client-go; a clean close, idle timeout, transport error, 429 or 5xx
+/// keeps the resume point.
 fn needs_relist<E: std::fmt::Display>(res: &Result<(), E>, end: Option<End>) -> bool {
     match (res, end) {
         (_, Some(End::Gone)) => true,
-        (Err(e), _) => is_gone_error(e),
+        (Err(e), _) => matches!(http_status(e), Some(s) if (400..500).contains(&s) && s != 429),
         _ => false,
     }
+}
+
+/// A watch failure that says nothing about the resume point: the server is unreachable or
+/// overloaded. A clean end and the client idle timeout (a quiet resource) are not failures.
+fn is_outage<E: std::fmt::Display>(res: &Result<(), E>, end: Option<End>) -> bool {
+    match (res, end) {
+        (_, Some(End::Bad)) => true,
+        (Err(e), _) => !format!("{e:#}").contains("idle timeout") && !needs_relist(res, end),
+        _ => false,
+    }
+}
+
+fn http_status(e: &impl std::fmt::Display) -> Option<u16> {
+    let s = format!("{e:#}");
+    let rest = s.split("HTTP ").nth(1)?;
+    rest.get(..3)?.parse().ok()
 }
 
 /// politeia reports a non-2xx watch response as `watch returned HTTP <status>`.
@@ -845,10 +863,10 @@ mod tests {
         ));
     }
 
-    /// Scripted server: answers 422 (not 410) to the stale RV "5" and serves RV "100".
+    /// Scripted server: answers `status_line` to the stale RV "5" and serves RV "100".
     /// Drives `after_watch_end` exactly as `run` does and returns how many watches were
     /// opened on the stale RV before the informer relisted, and whether it then converged.
-    fn drive_against_rejected_rv(clean_closes_between: bool) -> (u32, bool) {
+    fn drive_against_rejected_rv(status_line: &str, clean_closes_between: bool) -> (u32, bool) {
         let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
         let mut stuck = 0;
         let mut rv = Some("5".to_string());
@@ -863,8 +881,7 @@ mod tests {
             };
             assert_eq!(cur, "5");
             stale_watches += 1;
-            let res: Result<(), String> =
-                Err("watch returned HTTP 422 Unprocessable Entity".into());
+            let res: Result<(), String> = Err(format!("watch returned HTTP {status_line}"));
             let step = after_watch_end(&mut backoff, &mut stuck, &res, None, false, Duration::ZERO);
             if clean_closes_between {
                 let quiet: Result<(), String> = Ok(());
@@ -885,16 +902,52 @@ mod tests {
     }
 
     #[test]
-    fn rv_rejected_with_a_non_410_error_is_dropped_after_bounded_retries_and_relists() {
-        let (stale, converged) = drive_against_rejected_rv(false);
+    fn rv_rejected_with_a_non_410_4xx_relists_on_the_first_failure() {
+        let (stale, converged) = drive_against_rejected_rv("422 Unprocessable Entity", false);
         assert!(
             converged,
             "an informer stuck on an RV the server rejects with 422 must relist, or its cache goes stale forever"
         );
         assert_eq!(
-            stale, MAX_STUCK_WATCHES,
-            "the bound is what keeps a real outage on a cheap resume while capping the stuck case"
+            stale, 1,
+            "client-go relists on any non-outage watch error at once"
         );
+    }
+
+    #[test]
+    fn outage_class_failures_relist_only_at_the_bound() {
+        for status in ["429 Too Many Requests", "503 Service Unavailable"] {
+            let (stale, converged) = drive_against_rejected_rv(status, false);
+            assert!(
+                converged,
+                "{status}: an outage that outlasts the bound must relist"
+            );
+            assert_eq!(
+                stale, MAX_STUCK_WATCHES,
+                "{status}: a restart shorter than the bound must keep its resume point, or every informer relists at once"
+            );
+        }
+    }
+
+    #[test]
+    fn clean_watch_ends_never_advance_the_stuck_counter() {
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
+        let mut stuck = 0;
+        for _ in 0..(2 * MAX_STUCK_WATCHES) {
+            let step = after_watch_end::<String>(
+                &mut backoff,
+                &mut stuck,
+                &Ok(()),
+                None,
+                false,
+                Duration::ZERO,
+            );
+            assert!(
+                !step.relist,
+                "a quiet resource whose watch the server closes must not relist"
+            );
+        }
+        assert_eq!(stuck, 0);
     }
 
     #[test]
@@ -945,7 +998,7 @@ mod tests {
 
     #[test]
     fn a_healthy_quiet_close_between_failures_proves_the_rv_and_resets_the_count() {
-        let (stale, converged) = drive_against_rejected_rv(true);
+        let (stale, converged) = drive_against_rejected_rv("503 Service Unavailable", true);
         assert!(
             !converged && stale == 50,
             "a healthy close between failures proves the RV is accepted, so the count restarts and no relist happens; got {stale}"

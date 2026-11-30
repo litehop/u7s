@@ -203,3 +203,34 @@ async fn politeia_http_410_watch_error_is_recognised_as_gone() {
         "politeia's 410 error no longer matches the informer's relist trigger: {err:#}"
     );
 }
+
+/// An outage longer than the stuck-watch bound must end in a relist: if `run` ever stops
+/// feeding failed watches into the bound, an informer stuck on a resume point the server keeps
+/// failing (5xx, 429, transport errors) serves a stale cache forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outage_past_the_stuck_watch_bound_relists() {
+    let (api, admin, proxy) = rig("stuck").await;
+    admin.create_cm("seed", 10).await;
+    let mut c = cfg();
+    c.backoff_initial = Duration::from_millis(10);
+    c.backoff_max = Duration::from_millis(20);
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), c);
+    inf.wait_synced().await;
+    converge(&inf, &admin, CONVERGE).await;
+    assert_eq!(inf.stats().lists.load(Relaxed), 1);
+
+    proxy.block(true);
+    proxy.sever();
+    let deadline = tokio::time::Instant::now() + CONVERGE;
+    while inf.stats().lists.load(Relaxed) < 2 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        inf.stats().lists.load(Relaxed) >= 2,
+        "a long watch outage never triggered a relist: {:?}",
+        inf.stats()
+    );
+    proxy.block(false);
+    admin.create_cm("after", 10).await;
+    converge(&inf, &admin, CONVERGE).await;
+}
