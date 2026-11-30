@@ -525,6 +525,25 @@ mod tests {
     }
 
     #[test]
+    fn the_production_per_subset_cutoff_is_1000_and_drops_the_overflow() {
+        use crate::controllers::endpointslice_mirroring::MAX_ENDPOINTS_PER_SUBSET as MAX;
+        assert_eq!(
+            MAX, 1000,
+            "upstream mirrors at most 1000 addresses per subset; a larger value makes the apiserver reject the slice"
+        );
+        let ep = endpoints(json!({"subsets": [{
+            "addresses": addrs(MAX + 1), "ports": one_port(),
+        }]}));
+        let p = plan(&ep, &[], MAX);
+        assert_eq!(
+            p.creates[0].endpoints.len(),
+            1000,
+            "an Endpoints with 1001 addresses must still mirror, truncated, not fail"
+        );
+        assert_eq!(p.over_limit_addresses, 1);
+    }
+
+    #[test]
     fn invalid_ips_are_skipped_without_blocking_the_rest_and_ipv6_gets_its_own_slice() {
         let ep = endpoints(json!({"subsets": [{
             "addresses": [{"ip": "nope"}, {"ip": "10.0.0.1"}, {"ip": "fd00::1"}, {"ip": "::ffff:10.0.0.9"}],
