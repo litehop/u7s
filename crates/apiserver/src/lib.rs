@@ -8645,12 +8645,6 @@ mod tests {
             .await
             .expect("seed must not fail");
         let ep_key = keys::object_key("endpoints", "default", "kubernetes");
-        let eps_key = keys::group_object_key(
-            "discovery.k8s.io",
-            "endpointslices",
-            Some("default"),
-            "kubernetes",
-        );
         let get = |key: String| {
             let store = &store;
             async move {
@@ -8664,17 +8658,11 @@ mod tests {
 
         let (mut ep, _) = get(ep_key.clone()).await;
         ep["metadata"]["labels"] = serde_json::Value::Null;
+        ep["subsets"][0]["ports"][0]["port"] = 6443.into();
         store
             .put(&ep_key, Bytes::from(ep.to_string()), None)
             .await
             .unwrap();
-        let (mut eps, _) = get(eps_key.clone()).await;
-        eps["ports"] = serde_json::json!([{ "name": "https", "port": 443, "protocol": "TCP" }]);
-        store
-            .put(&eps_key, Bytes::from(eps.to_string()), None)
-            .await
-            .unwrap();
-
         assert!(reconcile_kubernetes_endpointslice(&store).await);
         let (ep, revision) = get(ep_key.clone()).await;
         assert_eq!(
