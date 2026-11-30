@@ -114,3 +114,78 @@ impl Object for NarrowCm {
         )
     }
 }
+
+/// The pod fields pod-gc reads; everything else is dropped at decode time.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcPodMeta {
+    pub name: String,
+    pub namespace: Option<String>,
+    pub uid: Option<String>,
+    pub generation: Option<i64>,
+    pub creation_timestamp: Option<String>,
+    pub deletion_timestamp: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GcPodSpec {
+    pub node_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GcPodStatus {
+    pub phase: Option<String>,
+    pub reason: Option<String>,
+    pub conditions: Option<Vec<Cond>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GcPod {
+    pub metadata: GcPodMeta,
+    pub spec: Option<GcPodSpec>,
+    pub status: Option<GcPodStatus>,
+}
+
+impl Object for GcPod {
+    fn key(&self) -> String {
+        format!(
+            "{}/{}",
+            self.metadata.namespace.as_deref().unwrap_or(""),
+            self.metadata.name
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Taint {
+    pub key: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GcNodeSpec {
+    pub taints: Option<Vec<Taint>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GcNodeStatus {
+    pub conditions: Option<Vec<Cond>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GcNodeMeta {
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GcNode {
+    pub metadata: GcNodeMeta,
+    pub spec: Option<GcNodeSpec>,
+    pub status: Option<GcNodeStatus>,
+}
+
+impl Object for GcNode {
+    fn key(&self) -> String {
+        format!("/{}", self.metadata.name)
+    }
+}

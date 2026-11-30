@@ -1,4 +1,5 @@
 //! u7s-kcm --kubeconfig <path> --root-ca-file <path> --controllers <name>[,<name>...]
+//!         [--terminated-pod-gc-threshold <n>]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
@@ -6,8 +7,9 @@
 use std::sync::Arc;
 use u7s_kcm::controllers::{self, Ctx};
 
-fn flags() -> Result<(String, String, Vec<String>), String> {
+fn flags() -> Result<(String, String, Vec<String>, i32), String> {
     let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
+    let mut threshold = controllers::pod_gc::DEFAULT_THRESHOLD;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
@@ -19,6 +21,9 @@ fn flags() -> Result<(String, String, Vec<String>), String> {
             "--root-ca-file" => root_ca = Some(v),
             "--controllers" => {
                 names = Some(v.split(',').map(str::to_owned).collect::<Vec<_>>());
+            }
+            "--terminated-pod-gc-threshold" => {
+                threshold = v.parse().map_err(|e| format!("{k}: {e}"))?;
             }
             _ => return Err(format!("unknown flag {k}")),
         }
@@ -37,23 +42,35 @@ fn flags() -> Result<(String, String, Vec<String>), String> {
         kubeconfig.ok_or("--kubeconfig is required")?,
         root_ca.ok_or("--root-ca-file is required")?,
         names,
+        threshold,
     ))
 }
 
 // Single-threaded: controllers are I/O-bound, and every extra worker thread gets its own glibc
-// malloc arena (~2 MiB resident each, measured), which dominated the idle footprint.
-#[tokio::main(flavor = "current_thread")]
-async fn main() {
+// malloc arena (~2 MiB resident each, measured), which dominated the idle footprint. The blocking
+// pool (hostname lookups at informer start) is capped at one thread for the same reason: four
+// concurrent lookups left four arenas behind.
+fn main() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("tokio runtime")
+        .block_on(run());
+}
+
+async fn run() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let (kubeconfig, root_ca_file, names) = flags().unwrap_or_else(|e| {
-        eprintln!("u7s-kcm: {e}");
-        std::process::exit(2);
-    });
+    let (kubeconfig, root_ca_file, names, terminated_pod_gc_threshold) =
+        flags().unwrap_or_else(|e| {
+            eprintln!("u7s-kcm: {e}");
+            std::process::exit(2);
+        });
     let client = Arc::new(
         politeia::kubeconfig_client(&kubeconfig).unwrap_or_else(|e| {
             eprintln!("u7s-kcm: kubeconfig {kubeconfig}: {e:#}");
@@ -63,6 +80,7 @@ async fn main() {
     let ctx = Ctx {
         client,
         root_ca_file,
+        terminated_pod_gc_threshold,
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {
