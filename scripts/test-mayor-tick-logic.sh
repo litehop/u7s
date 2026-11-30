@@ -628,9 +628,11 @@ mkdir -p "$STUB_EMPTY_BIN"
 # empty result.
 cat > "$STUB_EMPTY_BIN/gh" <<'EOF'
 #!/usr/bin/env bash
+# A successful --head lookup returning 0 is the one genuine "no PR" answer.
+if [[ " $* " == *" --head "* && " $* " == *" length"* ]]; then printf 0; exit 0; fi
 exit 1
 EOF
-cp "$STUB_EMPTY_BIN/gh" "$STUB_EMPTY_BIN/bd"
+printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_EMPTY_BIN/bd"
 chmod +x "$STUB_EMPTY_BIN/gh" "$STUB_EMPTY_BIN/bd"
 
 run_full_tick "$STUB_EMPTY_BIN"
@@ -1975,6 +1977,106 @@ assert "a timed-out PR lookup is unknown, not 'no PR': no false no-pr-for-branch
   "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
 assert "the timeout is logged with the mayor-tick: prefix naming the command" \
   "$(printf '%s' "$TICK_OUT" | drain_grep -q "mayor-tick: WARNING 'gh pr list --head worker/agent-hung-agent" && echo 1 || echo 0)"
+
+# Failure-mode stub: one open CLEAN LGTM worker PR (#4444, no queue entry).
+# Any gh call whose args contain $2 runs the shell snippet $3 (e.g. `sleep 120`
+# or `exit 7`) instead of answering. `pr merge` appends to $1/merge-calls.
+mk_failing_gh() {
+  local dir="$1" pattern="$2" action="$3"
+  mkdir -p "$dir"
+  : > "$dir/merge-calls"
+  cat > "$dir/gh" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *"$pattern"* ]]; then $action; fi
+if [[ " \$* " == *" pr merge "* ]]; then echo "\$*" >> "$dir/merge-calls"; exit 0; fi
+if [[ " \$* " == *" --head "* ]]; then printf 1; exit 0; fi
+if [[ " \$* " == *" --state merged "* ]]; then
+  printf '[{"number":81,"title":"fix: a (${B}tm81)","mergeCommit":{"oid":"5656565656"},"mergedAt":"2030-01-01T00:00:00Z"}]'; exit 0
+fi
+if [[ " \$* " == *" view "* ]]; then
+  base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-01-01T00:00:00Z"}]}'
+else
+  base='[{"number":4444,"url":"https://github.com/example/repo/pull/4444","headRefName":"worker/agent-fm","mergeStateStatus":"CLEAN","statusCheckRollup":[],"isDraft":false}]'
+fi
+jq_filter=""; prev=""
+for a in "\$@"; do [ "\$prev" = "--jq" ] && jq_filter="\$a"; prev="\$a"; done
+if [ -n "\$jq_filter" ]; then printf '%s' "\$base" | jq "\$jq_filter"; else printf '%s' "\$base"; fi
+EOF
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$dir/bd"
+  chmod +x "$dir/gh" "$dir/bd"
+}
+
+# (1) A non-timeout gh failure (expired token, rate limit) on the --head
+# lookup must skip the branch, not read as "no PR".
+mk_failing_gh "$WORKDIR/stub-head-fail" " --head " 'echo "HTTP 401" >&2; exit 7'
+run_full_tick "$WORKDIR/stub-head-fail" "" "fm" ""
+assert "an expired gh token must not page the mayor with a fake stalled worker: a non-timeout --head failure raises no anomaly and no exit 30" \
+  "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+assert "...and the skipped branch is logged so the mayor can see why it was not evaluated" \
+  "$(printf '%s' "$TICK_OUT" | drain_grep -q 'WARNING gh pr list --head worker/agent-fm failed (rc=7)' && echo 1 || echo 0)"
+
+# (3) A genuine gh exit of 124 is indistinguishable from a watchdog kill and
+# must surface the same way.
+mk_failing_gh "$WORKDIR/stub-head-124" " --head " 'exit 124'
+run_full_tick "$WORKDIR/stub-head-124" "" "fm" ""
+assert "a genuine gh exit 124 lands in queue_warnings like a timeout, so a skipped item is never silent" \
+  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout")] | length' "$TICK_STATE")" -ge 1 ] && [ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+
+# (2) The temp log must not outlive a tick that aborts under set -e.
+LEAK_TMP="$WORKDIR/leak-tmp"; mkdir -p "$LEAK_TMP"
+mk_failing_gh "$WORKDIR/stub-merge-abort" " pr merge " 'exit 1'
+build_scratch_repo
+pushd "$SCRATCH_REPO" >/dev/null
+TMPDIR="$LEAK_TMP" invoke_tick "$WORKDIR/stub-merge-abort" "$SCRATCH_REPO" 0
+popd >/dev/null
+assert "a tick aborted by a failing gh pr merge (set -e) still removes its gh-timeout temp log" \
+  "$([ "$TICK_RC" -ne 0 ] && [ -z "$(ls -A "$LEAK_TMP")" ] && echo 1 || echo 0)"
+
+# (4) Per-site timeout safety. 124 must mean "unknown, skip", never an empty
+# result that the site would act on.
+HANG='sleep 120'
+
+# queue-drain: unknown review state keeps the entry queued and undispatched.
+mk_failing_gh "$WORKDIR/stub-drain-hang" " pr view " "$HANG"
+QDRAIN="$WORKDIR/qseed-drain"; mkdir -p "$QDRAIN"
+cat > "$QDRAIN/q.md" <<'EOF'
+---
+deliverable_type: pr
+deliverable_ref: https://github.com/example/repo/pull/4444
+queued_at: 2026-01-01T00-00-00Z
+---
+body
+EOF
+MAYOR_TICK_GH_TIMEOUT=1 run_full_tick "$WORKDIR/stub-drain-hang" "$QDRAIN" "" ""
+assert "queue-drain: a timed-out review lookup keeps the entry queued without dispatching a reviewer against unknown state" \
+  "$([ "$(jq -r '.queue_files | length' "$TICK_STATE")" = "1" ] && [ "$(jq -r '.pending_reviews | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+
+# gate + reconcile: unknown reviews must not read as "no review". No queue
+# entry here, or reconcile would skip the PR as already queued.
+MAYOR_TICK_GH_TIMEOUT=1 run_full_tick "$WORKDIR/stub-drain-hang" "" "" ""
+assert "gate: a timed-out review lookup skips the PR instead of raising no-qualifying-review" \
+  "$([ "$(jq -r '.gate_exceptions | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+assert "reconcile: a timed-out review lookup does not synthesize a pending review for a PR that may already have one" \
+  "$([ "$(jq -r '.pending_reviews | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+assert "...and a PR with unknown review state is never merged" \
+  "$([ ! -s "$WORKDIR/stub-drain-hang/merge-calls" ] && ! printf '%s' "$TICK_OUT" | drain_grep -q 'would run: gh pr merge' && echo 1 || echo 0)"
+
+# bead-close cursor: a timed-out merged-PR scan leaves the cursor untouched.
+mk_failing_gh "$WORKDIR/stub-cursor-hang" " --state merged " "$HANG"
+build_scratch_repo
+jq -n '{bead_close_cursor:"2020-01-01T00:00:00Z"}' > "$SCRATCH_REPO/../state.json"
+MAYOR_TICK_GH_TIMEOUT=1 invoke_tick "$WORKDIR/stub-cursor-hang" "$SCRATCH_REPO" 0
+assert "bead-close: a timed-out merged-PR scan leaves the cursor where it was, so no merge is skipped over" \
+  "$([ "$(jq -r '.bead_close_cursor' "$TICK_STATE")" = "2020-01-01T00:00:00Z" ] && echo 1 || echo 0)"
+
+# gh pr merge: a hung merge is warned and retried next tick, not fatal.
+mk_failing_gh "$WORKDIR/stub-merge-hang" " pr merge " "$HANG"
+build_scratch_repo
+pushd "$SCRATCH_REPO" >/dev/null
+MAYOR_TICK_GH_TIMEOUT=1 invoke_tick "$WORKDIR/stub-merge-hang" "$SCRATCH_REPO" 0
+popd >/dev/null
+assert "gh pr merge: a hung merge records no merge, is reported as a gh-timeout, and does not abort the tick" \
+  "$([ ! -s "$WORKDIR/stub-merge-hang/merge-calls" ] && [ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout" and (.command | contains("pr merge")))] | length' "$TICK_STATE" 2>/dev/null)" = "1" ] && [ "$TICK_RC" -ne 124 ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Summary
