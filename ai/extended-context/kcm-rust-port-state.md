@@ -68,7 +68,15 @@ Pod cache lives as short a time as possible.
 
 ## Open and needs-data
 
-- Rust fixed cost and bytes/pod: unmeasured.
+- Rust fixed cost: 22.8 MiB Pss_Anon idle (target 8, missed), measured in
+  Phase 1a on lima-node-3 (8 vCPU, host rig, `run-all.sh --rust-kcm`) with the
+  root-ca-certificate-publisher-controller only. About 18 MiB is eight 2 MiB
+  glibc per-thread malloc arenas from tokio's one-worker-per-vCPU default; not
+  yet tuned. Go KCM on the same VM: 45.3 MiB alone, 44.5 MiB with that
+  controller removed. Bytes/pod: unmeasured.
+- Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
+  `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
+  `--controllers`; run-meta records `kcm_ported_controllers`.
 - Embedded-in-apiserver alternative: re-measure each phase end; raise to the
   operator if the estimated saving is at least 4 MiB.
 - Wedged-but-alive controller detection: `mayor-n6njd`.
