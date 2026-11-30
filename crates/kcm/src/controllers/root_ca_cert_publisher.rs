@@ -57,15 +57,28 @@ pub fn plan(ns: Option<&NarrowNs>, cm: Option<&NarrowCm>, root_ca: &str) -> Acti
     if data_ok && described {
         return Action::None;
     }
+    Action::Patch(restore(cm.data.iter().flat_map(|d| d.keys()), root_ca))
+}
+
+/// Foreign keys in `existing` are nulled out; the cache may not hold them yet, which is fine:
+/// the watch event for the write requeues the namespace and the next plan removes any left.
+fn restore<'a>(existing: impl Iterator<Item = &'a String>, root_ca: &str) -> Value {
     let mut data = Map::new();
-    for k in cm.data.iter().flat_map(|d| d.keys()) {
+    for k in existing {
         data.insert(k.clone(), Value::Null);
     }
     data.insert("ca.crt".into(), json!(root_ca));
-    Action::Patch(json!({
+    json!({
         "metadata": {"annotations": {DESCRIPTION_KEY: DESCRIPTION}},
         "data": data,
-    }))
+    })
+}
+
+/// A create that loses to the apiserver's own seeding means the ConfigMap exists and our cache has
+/// not seen it: reconcile it now instead of backing off.
+fn on_conflict(action: &Action, st: StatusCode, root_ca: &str) -> Option<Action> {
+    (matches!(action, Action::Create) && st == StatusCode::CONFLICT)
+        .then(|| Action::Patch(restore(std::iter::empty(), root_ca)))
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -121,8 +134,32 @@ async fn apply(
     root_ca: &str,
 ) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{ns}/configmaps");
-    let (st, body) = match action {
-        Action::None => return Ok(()),
+    if action == Action::None {
+        return Ok(());
+    }
+    let mut action = action;
+    loop {
+        let (st, body) = send(client, &path, &action, root_ca).await?;
+        if let Some(next) = on_conflict(&action, st, root_ca) {
+            action = next;
+            continue;
+        }
+        return if st.is_success() || tolerated(st, &body) {
+            Ok(())
+        } else {
+            Err(format!("{path}: HTTP {st}: {body}"))
+        };
+    }
+}
+
+async fn send(
+    client: &HyperApiClient,
+    path: &str,
+    action: &Action,
+    root_ca: &str,
+) -> Result<(StatusCode, String), String> {
+    match action {
+        Action::None => Ok((StatusCode::OK, String::new())), // never sent; apply returns first
         Action::Create => {
             let cm = json!({
                 "apiVersion": "v1", "kind": "ConfigMap",
@@ -130,7 +167,7 @@ async fn apply(
                 "data": {"ca.crt": root_ca},
             });
             client
-                .request(Method::POST, &path, Some(cm.to_string()))
+                .request(Method::POST, path, Some(cm.to_string()))
                 .await
         }
         Action::Patch(p) => {
@@ -144,12 +181,7 @@ async fn apply(
                 .await
         }
     }
-    .map_err(|e| format!("{e:#}"))?;
-    if st.is_success() || tolerated(st, &body) {
-        Ok(())
-    } else {
-        Err(format!("{path}: HTTP {st}: {body}"))
-    }
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// The namespace is gone or terminating: nothing to publish, and retrying cannot help.
@@ -228,6 +260,20 @@ mod tests {
             plan(Some(&ns(Some("Active"))), Some(&empty), CA),
             Action::Patch(_)
         ));
+    }
+
+    #[test]
+    fn create_losing_to_apiserver_seeding_reconciles_immediately() {
+        let Some(Action::Patch(p)) = on_conflict(&Action::Create, StatusCode::CONFLICT, CA) else {
+            panic!("409 on create must turn into a patch, not a backoff retry");
+        };
+        assert_eq!(p["data"], json!({"ca.crt": CA}));
+        assert_eq!(p["metadata"]["annotations"][DESCRIPTION_KEY], DESCRIPTION);
+        assert!(on_conflict(&Action::Create, StatusCode::FORBIDDEN, CA).is_none());
+        assert!(
+            on_conflict(&Action::Patch(json!({})), StatusCode::CONFLICT, CA).is_none(),
+            "a conflicting patch is a real error, not an exists-race"
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 # Rig-only (u7s.io/conformance-rig-only). The Rust KCM runs as the system:kube-controller-manager
 # user, whose seeded ClusterRole has list/watch everywhere but no ConfigMap writes (Go's controllers
-# write through per-controller ServiceAccounts). One rule per ported controller's writes.
+# write through per-controller ServiceAccounts). One rule per ported controller's writes, pinned by
+# resourceNames wherever the verb allows it (create cannot be).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -11,7 +12,11 @@ rules:
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]
-    verbs: ["create", "patch"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["kube-root-ca.crt"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -40,7 +40,9 @@ fn flags() -> Result<(String, String, Vec<String>), String> {
     ))
 }
 
-#[tokio::main]
+// Single-threaded: controllers are I/O-bound, and every extra worker thread gets its own glibc
+// malloc arena (~2 MiB resident each, measured), which dominated the idle footprint.
+#[tokio::main(flavor = "current_thread")]
 async fn main() {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
