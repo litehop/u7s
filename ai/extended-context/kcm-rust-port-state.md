@@ -71,7 +71,7 @@ Memory traps (each cost real MiB):
 - Restarting into a populated cluster is the worst case: the old main hit
   10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
   `serde_json::Value` and glibc keeps the high-water mark. Always measure the
-  restart-with-100-pods cell.
+  restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB).
 
 Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
 cell:
@@ -142,8 +142,8 @@ value, not hash; updates GET and PUT the live object.
 
 Phase 2 gate, met (7 controllers, shared Endpoints informer, `632f318a`,
 lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
-restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192 and within
-noise of the pre-switch 6020. Run-to-run noise about 1.5 MiB; use 2+ starts.
+restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192. D8 (full
+2-node suite) awaits an operator decision.
 
 ## Open and needs-data
 
