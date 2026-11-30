@@ -17,7 +17,7 @@ use crate::{
     guaranteed_update::{delete_read, Deleted, Drain, GuaranteedUpdate},
     handlers::{
         field_selector::FieldSelector,
-        generic::{list_page, validate_path_segment, CollectionQuery},
+        generic::{validate_path_segment, CollectionQuery},
     },
     keys::{cluster_object_key, group_list_prefix, group_object_key, list_prefix, object_key},
     limit_range::parse_quantity,
@@ -199,15 +199,14 @@ pub(crate) async fn list_pods<S: Store>(
         .then_some(log_pod_list_entry as fn(&serde_json::Value));
     let filter = ListFilter::new("", "pods", &label_pairs, &field_selector, on_item);
     let page_filter = ListFilter::new("", "pods", &label_pairs, &field_selector, None);
-    let (resp, list_revision) = list_page(
-        &state,
-        &prefix,
-        field_selector.store_selector(),
-        query.limit,
-        query.continue_token.as_deref(),
-        Some(&|o| Ok(page_filter.select(&o.value)?.is_some())),
-    )
-    .await?;
+    let (resp, list_revision) = page_filter
+        .list_page(
+            &state,
+            &prefix,
+            query.limit,
+            query.continue_token.as_deref(),
+        )
+        .await?;
 
     // Table when as=Table;v=v1 or v=v1beta1 is requested (anything else was rejected above).
     let format = ListFormat::negotiate(accept, pom, table, "", "v1", "Pod");

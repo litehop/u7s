@@ -26,9 +26,9 @@ use crate::{
 use super::field_selector::FieldSelector;
 use super::generic::{
     apply_delete_policy, apply_label_selector, check_clusterrole_escalation, check_crb_escalation,
-    check_rb_escalation, check_role_escalation, clear_create_status, generate_name, list_page,
-    lookup, parse_label_selector, pin_server_owned_metadata, resolve_valid_name, stamp_metadata,
-    store_err, validate_path_segment, wants_generate_name, CollectionQuery, LabelSelectorTerm,
+    check_rb_escalation, check_role_escalation, clear_create_status, generate_name, lookup,
+    parse_label_selector, pin_server_owned_metadata, resolve_valid_name, stamp_metadata, store_err,
+    validate_path_segment, wants_generate_name, CollectionQuery, LabelSelectorTerm,
     MAX_GENERATE_NAME_CREATE_ATTEMPTS, RBAC_GROUP,
 };
 use super::json_patch::{
@@ -171,15 +171,14 @@ pub(crate) async fn list_resource<S: Store>(
         .unwrap_or_default();
 
     let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
-    let (resp, list_revision) = list_page(
-        &state,
-        &prefix,
-        field_selector.store_selector(),
-        query.limit,
-        query.continue_token.as_deref(),
-        Some(&|o| Ok(filter.select(&o.value)?.is_some())),
-    )
-    .await?;
+    let (resp, list_revision) = filter
+        .list_page(
+            &state,
+            &prefix,
+            query.limit,
+            query.continue_token.as_deref(),
+        )
+        .await?;
     let format = ListFormat::negotiate(accept, pom, table, &group, &version, &meta.kind);
     filter.respond(
         format,
@@ -3213,15 +3212,14 @@ pub(crate) async fn list_namespaced_resource<S: Store>(
         .unwrap_or_default();
 
     let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
-    let (resp, list_revision) = list_page(
-        &state,
-        &prefix,
-        field_selector.store_selector(),
-        query.limit,
-        query.continue_token.as_deref(),
-        Some(&|o| Ok(filter.select(&o.value)?.is_some())),
-    )
-    .await?;
+    let (resp, list_revision) = filter
+        .list_page(
+            &state,
+            &prefix,
+            query.limit,
+            query.continue_token.as_deref(),
+        )
+        .await?;
     let format = ListFormat::negotiate(accept, pom, table, &group, &version, &meta.kind);
     filter.respond(
         format,

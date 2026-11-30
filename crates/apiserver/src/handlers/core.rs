@@ -17,7 +17,7 @@ use u7s_store::{ListOptions, Store};
 use crate::{auth::UserInfo, state::AppState, status::Status};
 
 use super::field_selector::FieldSelector;
-use super::generic::{list_page, parse_label_selector, CollectionQuery};
+use super::generic::{parse_label_selector, CollectionQuery};
 use super::json_patch::{CreateQuery, PatchQuery, ReplaceQuery};
 use super::list_items::{ListEnvelope, ListFilter, ListFormat};
 use super::resource::{
@@ -135,15 +135,14 @@ pub(crate) async fn core_list_resource<S: Store>(
             .transpose()?
             .unwrap_or_default();
         let filter = ListFilter::new("", "pods", &label_pairs, &field_selector, None);
-        let (resp, list_revision) = list_page(
-            &state,
-            &prefix,
-            field_selector.store_selector(),
-            query.limit,
-            query.continue_token.as_deref(),
-            Some(&|o| Ok(filter.select(&o.value)?.is_some())),
-        )
-        .await?;
+        let (resp, list_revision) = filter
+            .list_page(
+                &state,
+                &prefix,
+                query.limit,
+                query.continue_token.as_deref(),
+            )
+            .await?;
 
         // `kubectl get pods -A` sends the same Accept: application/json;as=Table;... header
         // as `kubectl get pods -n <ns>`; without a Table response kubectl falls back to

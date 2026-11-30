@@ -404,17 +404,19 @@ pub async fn list_csr<S: Store>(
     let selected = |v: &serde_json::Value| {
         field_selector.matches(v) && super::generic::item_matches_label_terms(v, &label_terms)
     };
+    let keep = |o: &u7s_store::StoreObject| {
+        let v: serde_json::Value =
+            serde_json::from_slice(&o.value).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(selected(&v))
+    };
+    let selective = !label_terms.is_empty() || !field_selector.is_empty();
     let (resp, list_revision) = list_page(
         &state,
         &prefix,
         field_selector.store_selector(),
         query.limit,
         query.continue_token.as_deref(),
-        Some(&|o| {
-            let v: serde_json::Value =
-                serde_json::from_slice(&o.value).map_err(|e| Status::internal(e.to_string()))?;
-            Ok(selected(&v))
-        }),
+        selective.then_some(&keep),
     )
     .await?;
 

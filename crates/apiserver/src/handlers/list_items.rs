@@ -153,6 +153,29 @@ impl<'a> ListFilter<'a> {
         }
     }
 
+    /// One page of the store collection under `prefix`, filled to `limit` survivors when a
+    /// selector is set (see `list_page`). Without selectors the store page is exact and keeps
+    /// its `remaining_count`.
+    pub(crate) async fn list_page<S: u7s_store::Store>(
+        &self,
+        state: &crate::state::AppState<S>,
+        prefix: &str,
+        limit: Option<u64>,
+        continue_token: Option<&str>,
+    ) -> Result<(u7s_store::ListResponse, u64), StatusError> {
+        let keep = |o: &u7s_store::StoreObject| Ok(self.select(&o.value)?.is_some());
+        let selective = !self.terms.is_empty() || !self.field_selector.is_empty();
+        super::generic::list_page(
+            state,
+            prefix,
+            self.field_selector.store_selector(),
+            limit,
+            continue_token,
+            selective.then_some(&keep),
+        )
+        .await
+    }
+
     /// Whether a surviving item must be parsed: defaults could change it, or `on_item` reads it.
     fn needs_parsed_survivor(&self, raw: &[u8]) -> bool {
         self.on_item.is_some() || super::defaults::defaults_may_change(self.group, self.plural, raw)

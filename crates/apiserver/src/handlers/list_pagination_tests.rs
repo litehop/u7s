@@ -386,3 +386,18 @@ async fn label_and_field_selectors_with_limit_fill_each_page() {
         assert_eq!(seen.len(), expect, "{url}: {seen:?}");
     }
 }
+
+/// The chunking conformance spec reads `remainingItemCount` off an unfiltered first page; a
+/// selector-free list must keep the store's exact count (only filtered pages lose it).
+#[tokio::test]
+async fn unfiltered_page_reports_remaining_item_count() {
+    let (app, _store) = fixture().await;
+    for p in PATHS {
+        let page = get_ok(&app, &format!("{}?limit=1", ns_url(p, "ns-a"))).await;
+        assert_eq!(
+            page["metadata"]["remainingItemCount"], 2,
+            "{}: 2 of 3 objects remain after the first page",
+            p.label
+        );
+    }
+}
