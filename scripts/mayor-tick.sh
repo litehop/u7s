@@ -103,7 +103,7 @@ gh() (
   { wait "$wpid" || rc=$?; } 2>/dev/null
   kill -TERM -- "-$dog" 2>/dev/null || true
   { wait "$dog" || true; } 2>/dev/null
-  if [ "$rc" -eq 143 ]; then
+  if [ "$rc" -eq 143 ] || [ "$rc" -eq 124 ]; then
     printf 'gh %s\n' "$*" >> "$GH_TIMEOUT_LOG"
     return 124
   fi
@@ -115,7 +115,7 @@ report_gh_timeouts() {
   local cmd
   [ -s "$GH_TIMEOUT_LOG" ] || return 0
   while IFS= read -r cmd; do
-    echo "mayor-tick: WARNING '$cmd' timed out after ${GH_CAP}s; item skipped this tick" >&2
+    echo "mayor-tick: WARNING '$cmd' timed out (cap ${GH_CAP}s) or exited 124; item skipped this tick" >&2
     QUEUE_WARNINGS+=("$(jq -nc --arg cmd "$cmd" --argjson cap "$GH_CAP" '{reason:"gh-timeout", command:$cmd, cap_seconds:$cap}')")
   done < "$GH_TIMEOUT_LOG"
 }
@@ -989,8 +989,10 @@ check_worktree_anomalies() {
     esac
     rc=0
     count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null) || rc=$?
-    [ "$rc" -ne 124 ] || continue  # unknown, not "no PR"
-    [ "$rc" -eq 0 ] || count=0
+    if [ "$rc" -ne 0 ]; then  # unknown (timeout, auth, rate limit), not "no PR"
+      echo "mayor-tick: WARNING gh pr list --head $branch failed (rc=$rc); branch skipped this tick" >&2
+      continue
+    fi
     if [ "${count:-0}" -eq 0 ]; then
       if is_live_agent_branch "$branch" "$LIVE_AGENTS"; then
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch-in-flight"}')")
@@ -1132,7 +1134,8 @@ main() {
     esac
   done
 
-  GH_TIMEOUT_LOG=$(mktemp)
+  GH_TIMEOUT_LOG=$(mktemp "${TMPDIR:-/tmp}/mayor-tick-gh.XXXXXX")
+  trap 'rm -f "$GH_TIMEOUT_LOG"' EXIT
   sync_checkout_to_main
   process_review_queue
   reconcile_missing_queue_entries
@@ -1143,7 +1146,6 @@ main() {
   check_worktree_anomalies
   refresh_dashboard
   report_gh_timeouts
-  rm -f "$GH_TIMEOUT_LOG"
 
   local bd_ready_count=${#BD_READY_IDS[@]}
   # PENDING_REVIEW_PRS is included here (not just QUEUE_FILES_REMAINING)
