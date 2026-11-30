@@ -324,4 +324,60 @@ mod tests {
             "a transient API error must not leave a namespace without its CA ConfigMap"
         );
     }
+
+    #[test]
+    fn default_policy_matches_upstream_item_curve() {
+        let mut b = Backoffs::new(RETRY);
+        let t = Instant::now();
+        let got: Vec<_> = (0..4).map(|_| b.failed_at("k", t)).collect();
+        assert_eq!(
+            got,
+            [5, 10, 20, 40].map(Duration::from_millis),
+            "first retries must be millisecond-scale so a transient error does not stall a sync"
+        );
+        let capped = (0..40).map(|_| b.failed_at("k", t)).last().unwrap();
+        assert_eq!(capped, RETRY.max, "item delay must stop at 1000 s");
+    }
+
+    #[test]
+    fn bucket_spreads_a_burst_of_distinct_failing_keys() {
+        let mut b = Backoffs::new(RETRY);
+        let t = Instant::now();
+        let delays: Vec<_> = (0..150).map(|i| b.failed_at(&format!("k{i}"), t)).collect();
+        assert!(
+            delays[..100].iter().all(|d| *d == RETRY.base),
+            "the first 100 retries fit in the burst and only pay the item delay"
+        );
+        assert_eq!(
+            delays[100],
+            Duration::from_millis(100),
+            "the 101st retry waits for one token at 10 qps"
+        );
+        assert_eq!(
+            delays[149],
+            Duration::from_secs(5),
+            "150 simultaneous failures must be spread over 5 s instead of hammering the apiserver"
+        );
+        assert_eq!(
+            b.failed_at("fresh", t + Duration::from_secs(100)),
+            RETRY.base,
+            "the bucket refills when failures stop"
+        );
+    }
+
+    #[test]
+    fn succeeded_keys_leave_no_backoff_entry() {
+        let mut b = Backoffs::new(RETRY);
+        for i in 0..50 {
+            b.failed(&format!("k{i}"));
+        }
+        for i in 0..50 {
+            b.succeeded(&format!("k{i}"));
+        }
+        assert_eq!(
+            b.len(),
+            0,
+            "a long-lived controller must not leak one entry per key it ever failed on"
+        );
+    }
 }
