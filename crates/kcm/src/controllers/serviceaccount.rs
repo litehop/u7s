@@ -8,8 +8,8 @@
 
 use super::Ctx;
 use crate::{
-    informer::{Config, Event, Informer, Object},
-    narrow::{Meta, NarrowNs},
+    informer::{Config, Event, Object},
+    narrow::{namespaced_object, Meta, NarrowNs},
     workqueue,
 };
 use hyper::{Method, StatusCode};
@@ -25,11 +25,7 @@ pub struct NarrowSa {
     pub metadata: Meta,
 }
 
-impl Object for NarrowSa {
-    fn key(&self) -> String {
-        self.metadata.key()
-    }
-}
+namespaced_object!(NarrowSa);
 
 #[derive(Debug, PartialEq)]
 pub enum Action {
@@ -53,22 +49,20 @@ pub fn plan(ns: Option<&NarrowNs>, sa_cached: bool) -> Action {
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let (q, rx) = workqueue::queue();
+    let namespaces = ctx.informers.namespaces();
     let q_ns = q.clone();
-    let namespaces = Informer::<NarrowNs>::spawn(
-        ctx.client.clone(),
-        Config::new("/api/v1/namespaces"),
-        move |ev| {
-            if let Event::Applied(k) = ev {
-                q_ns.add(k.trim_start_matches('/'));
-            }
-        },
-    );
-    let q_sa = q.clone();
+    namespaces.subscribe(move |ev| {
+        if let Event::Applied { new, .. } = ev {
+            q_ns.add(new.name());
+        }
+    });
     let mut cfg = Config::new("/api/v1/serviceaccounts");
     cfg.field_selector = Some(format!("metadata.name={DEFAULT_SA}"));
-    let accounts = Informer::<NarrowSa>::spawn(ctx.client.clone(), cfg, move |ev| {
-        if let Event::Deleted(k) = ev {
-            q_sa.add(k.split_once('/').map_or(k.as_str(), |(ns, _)| ns));
+    let accounts = ctx.informers.informer::<NarrowSa>(cfg);
+    let q_sa = q.clone();
+    accounts.subscribe(move |ev| {
+        if let Event::Deleted(sa) = ev {
+            q_sa.add(sa.namespace());
         }
     });
     accounts.wait_synced().await;
@@ -78,14 +72,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let client = &ctx.client;
     let (namespaces, accounts) = (&namespaces, &accounts);
     workqueue::run(q, rx, workqueue::RETRY, |ns| async move {
-        let action = namespaces.with(|n| {
-            accounts.with(|a| {
-                plan(
-                    n.get(&format!("/{ns}")),
-                    a.contains_key(&format!("{ns}/{DEFAULT_SA}")),
-                )
-            })
-        });
+        let n = namespaces.get("", &ns);
+        let action = plan(n.as_deref(), accounts.get(&ns, DEFAULT_SA).is_some());
         apply(client, &ns, action).await
     })
     .await;

@@ -27,11 +27,20 @@ pub struct Meta {
     pub owner_references: Option<Vec<OwnerRef>>,
 }
 
-impl Meta {
-    pub fn key(&self) -> String {
-        format!("{}/{}", self.namespace.as_deref().unwrap_or(""), self.name)
-    }
+/// `Object` for a type whose `metadata` has `name` and an optional `namespace`.
+macro_rules! namespaced_object {
+    ($($t:ty),+) => {$(
+        impl Object for $t {
+            fn namespace(&self) -> &str {
+                self.metadata.namespace.as_deref().unwrap_or("")
+            }
+            fn name(&self) -> &str {
+                &self.metadata.name
+            }
+        }
+    )+};
 }
+pub(crate) use namespaced_object;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Cond {
@@ -63,18 +72,6 @@ pub struct NarrowRs {
     pub spec: Option<RsSpec>,
 }
 
-impl Object for NarrowPod {
-    fn key(&self) -> String {
-        self.metadata.key()
-    }
-}
-
-impl Object for NarrowRs {
-    fn key(&self) -> String {
-        self.metadata.key()
-    }
-}
-
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NsStatus {
     pub phase: Option<String>,
@@ -97,22 +94,6 @@ pub struct CmMeta {
 pub struct NarrowCm {
     pub metadata: CmMeta,
     pub data: Option<BTreeMap<String, String>>,
-}
-
-impl Object for NarrowNs {
-    fn key(&self) -> String {
-        self.metadata.key()
-    }
-}
-
-impl Object for NarrowCm {
-    fn key(&self) -> String {
-        format!(
-            "{}/{}",
-            self.metadata.namespace.as_deref().unwrap_or(""),
-            self.metadata.name
-        )
-    }
 }
 
 /// The pod fields pod-gc reads; everything else is dropped at decode time.
@@ -147,15 +128,7 @@ pub struct GcPod {
     pub status: Option<GcPodStatus>,
 }
 
-impl Object for GcPod {
-    fn key(&self) -> String {
-        format!(
-            "{}/{}",
-            self.metadata.namespace.as_deref().unwrap_or(""),
-            self.metadata.name
-        )
-    }
-}
+namespaced_object!(NarrowPod, NarrowRs, NarrowNs, NarrowCm, GcPod);
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Taint {
@@ -185,7 +158,10 @@ pub struct GcNode {
 }
 
 impl Object for GcNode {
-    fn key(&self) -> String {
-        format!("/{}", self.metadata.name)
+    fn namespace(&self) -> &str {
+        ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
     }
 }

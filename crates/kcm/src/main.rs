@@ -5,7 +5,10 @@
 //! supervisor restarts it. Names are upstream KCM controller names.
 
 use std::sync::Arc;
-use u7s_kcm::controllers::{self, Ctx};
+use u7s_kcm::{
+    controllers::{self, Ctx},
+    registry::Registry,
+};
 
 fn flags() -> Result<(String, String, Vec<String>, i32), String> {
     let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
@@ -78,6 +81,7 @@ async fn run() {
         }),
     );
     let ctx = Ctx {
+        informers: Arc::new(Registry::new(client.clone())),
         client,
         root_ca_file,
         terminated_pod_gc_threshold,

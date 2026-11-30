@@ -39,7 +39,7 @@ async fn dropped_watch_resumes_from_rv_without_relist() {
     let (api, admin, proxy) = rig("drop").await;
     admin.create_cm("keep", 10).await;
     admin.create_cm("doomed", 10).await;
-    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg(), |_| {});
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
     inf.wait_synced().await;
     converge(&inf, &admin, CONVERGE).await;
 
@@ -66,7 +66,7 @@ async fn dropped_watch_resumes_from_rv_without_relist() {
 async fn expired_rv_410_relists_and_converges() {
     let (api, admin, proxy) = rig("gone").await;
     admin.create_cm("victim", 10).await;
-    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg(), |_| {});
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
     inf.wait_synced().await;
     admin.create_cm("probe", 10).await;
     converge(&inf, &admin, CONVERGE).await;
@@ -94,7 +94,7 @@ async fn expired_rv_410_relists_and_converges() {
 async fn apiserver_restart_converges() {
     let (mut api, admin, proxy) = rig("restart").await;
     admin.create_cm("before", 10).await;
-    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg(), |_| {});
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
     inf.wait_synced().await;
     converge(&inf, &admin, CONVERGE).await;
 
@@ -116,7 +116,7 @@ async fn unreachable_apiserver_is_retried_with_backoff() {
     c.backoff_initial = Duration::from_millis(100);
     c.backoff_max = Duration::from_millis(800);
     proxy.block(true);
-    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), c, |_| {});
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), c);
     tokio::time::sleep(Duration::from_secs(3)).await;
     let attempts = proxy.attempts.load(Relaxed);
     assert!(
@@ -149,7 +149,8 @@ async fn slow_consumer_converges() {
     let (api, admin, proxy) = rig("slow").await;
     let paused = Arc::new(AtomicBool::new(false));
     let p = paused.clone();
-    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg(), move |_| {
+    let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
+    inf.subscribe(move |_| {
         tokio::task::block_in_place(|| {
             while p.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(10));
@@ -187,7 +188,7 @@ async fn politeia_http_410_watch_error_is_recognised_as_gone() {
     let admin = api.admin();
     admin.create_cm("first", 10).await;
     // The shard and its bounded history exist only once something watches it.
-    let holder = Informer::<Cm>::spawn(api.client_via(api.port), cfg(), |_| {});
+    let holder = Informer::<Cm>::spawn(api.client_via(api.port), cfg());
     holder.wait_synced().await;
     for i in 0..600 {
         admin.create_cm(&format!("fill-{i}"), 10).await;

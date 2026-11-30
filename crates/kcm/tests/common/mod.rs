@@ -27,8 +27,11 @@ pub struct Cm {
 }
 
 impl Object for Cm {
-    fn key(&self) -> String {
-        self.metadata.key()
+    fn namespace(&self) -> &str {
+        self.metadata.namespace.as_deref().unwrap_or("")
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
     }
 }
 
@@ -257,7 +260,12 @@ impl Admin {
 pub fn cache(inf: &Informer<Cm>) -> BTreeMap<String, String> {
     inf.with(|m| {
         m.iter()
-            .map(|(k, v)| (k.clone(), v.metadata.resource_version.clone().unwrap()))
+            .map(|v| {
+                (
+                    format!("{}/{}", v.namespace(), v.name()),
+                    v.metadata.resource_version.clone().unwrap(),
+                )
+            })
             .collect()
     })
 }

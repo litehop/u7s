@@ -3,14 +3,56 @@
 //! queued again, so the sync always sees the latest state.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::sync::mpsc;
 
-pub const RETRY: Duration = Duration::from_secs(2);
+/// Per-item exponential retry delay, as upstream's item rate limiter: 1 s doubling to 1000 s.
+#[derive(Clone, Copy, Debug)]
+pub struct Retry {
+    pub base: Duration,
+    pub max: Duration,
+}
+
+pub const RETRY: Retry = Retry {
+    base: Duration::from_secs(1),
+    max: Duration::from_secs(1000),
+};
+
+/// Consecutive failures per key; a success forgets the key, so one flaky namespace never
+/// slows the others and a recovered one starts over from `base`.
+pub struct Backoffs {
+    policy: Retry,
+    failures: HashMap<String, u32>,
+}
+
+impl Backoffs {
+    pub fn new(policy: Retry) -> Self {
+        Backoffs {
+            policy,
+            failures: HashMap::new(),
+        }
+    }
+
+    /// Records a failure and returns how long to wait before the next attempt.
+    pub fn failed(&mut self, key: &str) -> Duration {
+        let n = self.failures.entry(key.to_owned()).or_insert(0);
+        let delay = self
+            .policy
+            .base
+            .checked_mul(1u32 << (*n).min(30))
+            .map_or(self.policy.max, |d| d.min(self.policy.max));
+        *n += 1;
+        delay
+    }
+
+    pub fn succeeded(&mut self, key: &str) {
+        self.failures.remove(key);
+    }
+}
 
 #[derive(Clone)]
 pub struct Queue {
@@ -50,17 +92,22 @@ impl Queue {
     }
 }
 
-/// Syncs keys one at a time; a failed key is retried after a delay.
-pub async fn run<F, Fut>(q: Queue, mut rx: Receiver, retry: Duration, sync: F)
+/// Syncs keys one at a time; a failed key is retried with a per-key exponential delay.
+pub async fn run<F, Fut>(q: Queue, mut rx: Receiver, retry: Retry, sync: F)
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
+    let mut backoffs = Backoffs::new(retry);
     while let Some(key) = rx.rx.recv().await {
         q.waiting.lock().unwrap().remove(&key);
-        if let Err(e) = sync(key.clone()).await {
-            tracing::warn!("sync {key} failed, retrying: {e}");
-            q.add_after(key, retry);
+        match sync(key.clone()).await {
+            Ok(()) => backoffs.succeeded(&key),
+            Err(e) => {
+                let delay = backoffs.failed(&key);
+                tracing::warn!("sync {key} failed, retrying in {delay:?}: {e}");
+                q.add_after(key, delay);
+            }
         }
     }
 }
@@ -68,7 +115,102 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+        time::Instant,
+    };
+
+    fn fixed(d: Duration) -> Retry {
+        Retry { base: d, max: d }
+    }
+
+    #[test]
+    fn retry_delay_doubles_per_failure_and_caps() {
+        let mut b = Backoffs::new(Retry {
+            base: Duration::from_secs(1),
+            max: Duration::from_secs(10),
+        });
+        let got: Vec<_> = (0..6).map(|_| b.failed("k").as_secs()).collect();
+        assert_eq!(
+            got,
+            [1, 2, 4, 8, 10, 10],
+            "a permanently failing item must back off instead of hammering the apiserver every 2s"
+        );
+        for _ in 0..100 {
+            b.failed("k");
+        }
+        assert_eq!(
+            b.failed("k"),
+            Duration::from_secs(10),
+            "no overflow past the cap"
+        );
+    }
+
+    #[test]
+    fn retry_backoff_is_per_item_and_resets_on_success() {
+        let mut b = Backoffs::new(RETRY);
+        b.failed("a");
+        b.failed("a");
+        assert_eq!(
+            b.failed("b"),
+            RETRY.base,
+            "one failing namespace must not slow down the others"
+        );
+        assert_eq!(b.failed("a"), RETRY.base * 4);
+        b.succeeded("a");
+        assert_eq!(
+            b.failed("a"),
+            RETRY.base,
+            "a recovered item that fails again later starts from the base delay"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_loop_backs_off_failures_and_forgets_them_on_success() {
+        let (q, rx) = queue();
+        q.add("ns");
+        let log = Arc::new(Mutex::new(vec![]));
+        let (l, q2) = (log.clone(), q.clone());
+        let task = tokio::spawn(run(
+            q,
+            rx,
+            Retry {
+                base: Duration::from_millis(100),
+                max: Duration::from_millis(400),
+            },
+            move |_| {
+                let (l, q2) = (l.clone(), q2.clone());
+                async move {
+                    let mut l = l.lock().unwrap();
+                    l.push(Instant::now());
+                    match l.len() {
+                        1..=3 => Err("down".into()),
+                        4 => {
+                            q2.add("ns");
+                            Ok(())
+                        }
+                        5 => Err("down again".into()),
+                        _ => Ok(()),
+                    }
+                }
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        task.abort();
+        let t = log.lock().unwrap().clone();
+        let gap = |i: usize| t[i + 1].duration_since(t[i]);
+        assert!(t.len() >= 6, "expected 6 attempts, got {}", t.len());
+        assert!(gap(0) >= Duration::from_millis(100));
+        assert!(
+            gap(1) >= Duration::from_millis(200),
+            "second failure must wait longer than the first"
+        );
+        assert!(
+            gap(4) < Duration::from_millis(300),
+            "a key that succeeded must restart from the base delay, got {:?}",
+            gap(4)
+        );
+    }
 
     #[tokio::test]
     async fn keys_added_while_waiting_collapse_into_one_sync() {
@@ -79,7 +221,7 @@ mod tests {
         q.add("ns-b");
         let seen = Arc::new(Mutex::new(vec![]));
         let s = seen.clone();
-        let task = tokio::spawn(run(q, rx, RETRY, move |k| {
+        let task = tokio::spawn(run(q, rx, fixed(Duration::from_secs(2)), move |k| {
             let s = s.clone();
             async move {
                 s.lock().unwrap().push(k);
@@ -101,7 +243,7 @@ mod tests {
         q.add("ns");
         let runs = Arc::new(AtomicUsize::new(0));
         let (r, q2) = (runs.clone(), q.clone());
-        let task = tokio::spawn(run(q, rx, Duration::ZERO, move |_| {
+        let task = tokio::spawn(run(q, rx, fixed(Duration::ZERO), move |_| {
             let (r, q2) = (r.clone(), q2.clone());
             async move {
                 if r.fetch_add(1, SeqCst) == 0 {
@@ -125,7 +267,7 @@ mod tests {
         q.add("ns");
         let runs = Arc::new(AtomicUsize::new(0));
         let r = runs.clone();
-        let task = tokio::spawn(run(q, rx, Duration::from_millis(50), move |_| {
+        let task = tokio::spawn(run(q, rx, fixed(Duration::from_millis(50)), move |_| {
             let r = r.clone();
             async move {
                 if r.fetch_add(1, SeqCst) == 0 {

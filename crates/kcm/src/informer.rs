@@ -4,14 +4,21 @@
 //! watch resumes from the last resourceVersion seen (events, bookmarks); only
 //! HTTP 410 or an in-stream 410 ERROR (compaction, lagging consumer) forces a
 //! relist. Every failure is retried with exponential backoff plus jitter.
-//! A relist briefly holds the old and new maps at once.
+//! A relist briefly holds the old and new stores at once.
+//!
+//! Subscribers are plain callbacks run inline on the informer's task, so fan-out
+//! costs no thread and no per-subscriber buffer. The contract is that a handler
+//! never blocks (queue a key and return): a slow handler stalls this informer's
+//! watch, and a consumer stalled past the server's retained history recovers via
+//! the 410 relist. There is no unbounded queue between informer and handler.
 
+use crate::store::Store;
 use hyper::Method;
 use politeia::HyperApiClient;
-use serde::de::DeserializeOwned;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
-    collections::{hash_map::RandomState, HashMap},
+    collections::hash_map::RandomState,
     hash::{BuildHasher, Hasher},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -21,15 +28,100 @@ use std::{
 };
 use tokio::sync::{watch, Notify};
 
-pub trait Object: DeserializeOwned + Send + 'static {
-    fn key(&self) -> String;
+/// A cached resource. Cluster-scoped objects return namespace "".
+pub trait Object: DeserializeOwned + Send + Sync + 'static {
+    fn namespace(&self) -> &str;
+    fn name(&self) -> &str;
 }
 
-/// Key-only change notification (workqueue style); read the object from the store.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Event {
-    Applied(String),
-    Deleted(String),
+/// A change to the cache; the subscriber reads current state from the store.
+#[derive(Debug)]
+pub enum Event<T> {
+    /// `old` is the cached object this replaced, `None` for a new object.
+    Applied { old: Option<Arc<T>>, new: Arc<T> },
+    /// The object's last known state.
+    Deleted(Arc<T>),
+}
+
+impl<T> Event<T> {
+    /// The new object of an update, or the deleted one.
+    pub fn object(&self) -> &T {
+        match self {
+            Event::Applied { new, .. } => new,
+            Event::Deleted(o) => o,
+        }
+    }
+}
+
+type Handler<T> = Box<dyn Fn(&Event<T>) + Send + Sync>;
+
+/// Lock order is `subs` then `store`; the watch path takes them one at a time.
+struct Shared<T> {
+    store: Mutex<Store<T>>,
+    subs: Mutex<Vec<Handler<T>>>,
+}
+
+impl<T: Object> Shared<T> {
+    fn new() -> Self {
+        Shared {
+            store: Mutex::new(Store::new()),
+            subs: Mutex::default(),
+        }
+    }
+
+    fn dispatch(&self, ev: &Event<T>) {
+        for h in self.subs.lock().unwrap().iter() {
+            h(ev);
+        }
+    }
+
+    fn upsert(&self, obj: T) {
+        let new = Arc::new(obj);
+        let old = self.store.lock().unwrap().insert(new.clone());
+        self.dispatch(&Event::Applied { old, new });
+    }
+
+    fn delete(&self, obj: T) {
+        let obj = Arc::new(obj);
+        self.store
+            .lock()
+            .unwrap()
+            .remove(obj.namespace(), obj.name());
+        self.dispatch(&Event::Deleted(obj));
+    }
+
+    /// Swaps in a freshly listed store and tells subscribers what changed.
+    fn replace(&self, new: Store<T>) {
+        let subs = self.subs.lock().unwrap();
+        let mut store = self.store.lock().unwrap();
+        let old = std::mem::replace(&mut *store, new);
+        let send = |ev: Event<T>| subs.iter().for_each(|h| h(&ev));
+        for o in old.iter_arc() {
+            if !store.contains(o.namespace(), o.name()) {
+                send(Event::Deleted(o.clone()));
+            }
+        }
+        for n in store.iter_arc() {
+            let prev = old.get_arc(n.namespace(), n.name()).cloned();
+            send(Event::Applied {
+                old: prev,
+                new: n.clone(),
+            });
+        }
+    }
+
+    /// Replays the cache as `Applied` events, then delivers live ones. An event landing
+    /// between the replay and the registration may be delivered twice, never missed.
+    fn subscribe(&self, h: Handler<T>) {
+        let mut subs = self.subs.lock().unwrap();
+        for o in self.store.lock().unwrap().iter_arc() {
+            h(&Event::Applied {
+                old: None,
+                new: o.clone(),
+            });
+        }
+        subs.push(h);
+    }
 }
 
 #[derive(Default, Debug)]
@@ -88,8 +180,9 @@ pub struct Config {
 }
 
 impl Config {
-    /// `path?` plus the field selector, ready for more query parameters.
-    fn url_base(&self) -> String {
+    /// `path?` plus the field selector, ready for more query parameters. It names the
+    /// watched resource, so the registry shares one informer per distinct value.
+    pub(crate) fn url_base(&self) -> String {
         match &self.field_selector {
             Some(s) => format!("{}?fieldSelector={}&", self.path, enc(s)),
             None => format!("{}?", self.path),
@@ -107,27 +200,21 @@ impl Config {
     }
 }
 
-pub type Map<T> = HashMap<String, T>;
-
 pub struct Informer<T> {
-    store: Arc<Mutex<Map<T>>>,
+    shared: Arc<Shared<T>>,
     stats: Arc<Stats>,
     synced: watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl<T: Object> Informer<T> {
-    pub fn spawn(
-        client: Arc<HyperApiClient>,
-        cfg: Config,
-        on_event: impl Fn(Event) + Send + Sync + 'static,
-    ) -> Self {
-        let store = Arc::new(Mutex::new(Map::new()));
+    pub fn spawn(client: Arc<HyperApiClient>, cfg: Config) -> Self {
+        let shared = Arc::new(Shared::new());
         let stats = Arc::new(Stats::default());
         let (tx, synced) = watch::channel(false);
-        let task = tokio::spawn(run(client, cfg, store.clone(), stats.clone(), tx, on_event));
+        let task = tokio::spawn(run(client, cfg, shared.clone(), stats.clone(), tx));
         Informer {
-            store,
+            shared,
             stats,
             synced,
             task,
@@ -139,20 +226,30 @@ impl<T: Object> Informer<T> {
         let _ = rx.wait_for(|s| *s).await;
     }
 
+    /// Registers a handler for every change from now on, after replaying the cache as `Applied`
+    /// events. The handler runs on the informer task and must not block or touch this cache.
+    pub fn subscribe(&self, handler: impl Fn(&Event<T>) + Send + Sync + 'static) {
+        self.shared.subscribe(Box::new(handler));
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
 
     pub fn len(&self) -> usize {
-        self.store.lock().unwrap().len()
+        self.shared.store.lock().unwrap().len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub fn with<R>(&self, f: impl FnOnce(&Map<T>) -> R) -> R {
-        f(&self.store.lock().unwrap())
+    pub fn get(&self, ns: &str, name: &str) -> Option<Arc<T>> {
+        self.shared.store.lock().unwrap().get_arc(ns, name).cloned()
+    }
+
+    pub fn with<R>(&self, f: impl FnOnce(&Store<T>) -> R) -> R {
+        f(&self.shared.store.lock().unwrap())
     }
 }
 
@@ -168,16 +265,15 @@ enum End {
     Bad,
 }
 
-struct WatchState<'a, T, F> {
+struct WatchState<'a, T> {
     rv: String,
     progressed: bool,
     end: Option<End>,
-    store: &'a Mutex<Map<T>>,
+    shared: &'a Shared<T>,
     stats: &'a Stats,
-    on_event: &'a F,
 }
 
-impl<T: Object, F: Fn(Event)> WatchState<'_, T, F> {
+impl<T: Object> WatchState<'_, T> {
     fn handle(&mut self, mut ev: Value) {
         if self.end.is_some() {
             return;
@@ -193,20 +289,11 @@ impl<T: Object, F: Fn(Event)> WatchState<'_, T, F> {
                     self.end = Some(End::Gone);
                     return;
                 };
-                let k = o.key();
-                {
-                    let mut s = self.store.lock().unwrap();
-                    if typ == "DELETED" {
-                        s.remove(&k);
-                    } else {
-                        s.insert(k.clone(), o);
-                    }
-                }
-                (self.on_event)(if typ == "DELETED" {
-                    Event::Deleted(k)
+                if typ == "DELETED" {
+                    self.shared.delete(o);
                 } else {
-                    Event::Applied(k)
-                });
+                    self.shared.upsert(o);
+                }
                 self.advance(rv);
             }
             "BOOKMARK" => {
@@ -247,8 +334,8 @@ fn enc(s: &str) -> String {
 async fn list<T: Object>(
     client: &HyperApiClient,
     cfg: &Config,
-) -> Result<(Map<T>, String), String> {
-    let mut m = Map::new();
+) -> Result<(Store<T>, String), String> {
+    let mut m = Store::new();
     let mut cont = String::new();
     loop {
         let url = if cont.is_empty() {
@@ -277,29 +364,40 @@ async fn list<T: Object>(
     }
 }
 
+#[derive(Deserialize)]
+struct Page<T> {
+    #[serde(default)]
+    metadata: PageMeta,
+    items: Option<Vec<T>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PageMeta {
+    #[serde(rename = "continue")]
+    continue_: Option<String>,
+    resource_version: Option<String>,
+}
+
 /// Decodes one LIST page into `m`; returns (continue token, list resourceVersion).
-pub fn decode_page<T: Object>(body: &str, m: &mut Map<T>) -> Result<(String, String), String> {
-    let mut page: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
-    if let Some(items) = page["items"].as_array_mut() {
-        for it in items {
-            let o: T = serde_json::from_value(it.take()).map_err(|e| e.to_string())?;
-            m.insert(o.key(), o);
-        }
+/// The page is parsed once, straight into narrow objects: no intermediate `Value` tree.
+pub fn decode_page<T: Object>(body: &str, m: &mut Store<T>) -> Result<(String, String), String> {
+    let page: Page<T> = serde_json::from_str(body).map_err(|e| e.to_string())?;
+    for o in page.items.into_iter().flatten() {
+        m.insert(Arc::new(o));
     }
-    let s = |v: &Value| v.as_str().unwrap_or("").to_owned();
     Ok((
-        s(&page["metadata"]["continue"]),
-        s(&page["metadata"]["resourceVersion"]),
+        page.metadata.continue_.unwrap_or_default(),
+        page.metadata.resource_version.unwrap_or_default(),
     ))
 }
 
 async fn run<T: Object>(
     client: Arc<HyperApiClient>,
     cfg: Config,
-    store: Arc<Mutex<Map<T>>>,
+    shared: Arc<Shared<T>>,
     stats: Arc<Stats>,
     synced: watch::Sender<bool>,
-    on_event: impl Fn(Event) + Send + Sync + 'static,
 ) {
     let mut backoff = Backoff::new(cfg.backoff_initial, cfg.backoff_max);
     let mut rv: Option<String> = None;
@@ -310,16 +408,7 @@ async fn run<T: Object>(
                 stats.lists.fetch_add(1, Relaxed);
                 match list::<T>(&client, &cfg).await {
                     Ok((new, r)) => {
-                        let old = std::mem::replace(&mut *store.lock().unwrap(), new);
-                        {
-                            let s = store.lock().unwrap();
-                            for k in old.keys().filter(|k| !s.contains_key(*k)) {
-                                on_event(Event::Deleted(k.clone()));
-                            }
-                            for k in s.keys() {
-                                on_event(Event::Applied(k.clone()));
-                            }
-                        }
+                        shared.replace(new);
                         synced.send_replace(true);
                         r
                     }
@@ -345,9 +434,8 @@ async fn run<T: Object>(
             rv: from,
             progressed: false,
             end: None,
-            store: &store,
+            shared: &shared,
             stats: &stats,
-            on_event: &on_event,
         };
         let res = {
             let watch = client.watch_stream(&url, |ev| {
@@ -416,30 +504,48 @@ mod tests {
     use super::*;
     use crate::narrow::NarrowPod;
 
-    fn state<'a>(
-        store: &'a Mutex<Map<NarrowPod>>,
-        stats: &'a Stats,
-        on_event: &'a impl Fn(Event),
-    ) -> WatchState<'a, NarrowPod, impl Fn(Event)> {
+    fn state<'a>(shared: &'a Shared<NarrowPod>, stats: &'a Stats) -> WatchState<'a, NarrowPod> {
         WatchState {
             rv: "10".into(),
             progressed: false,
             end: None,
-            store,
+            shared,
             stats,
-            on_event,
         }
+    }
+
+    type Seen = Arc<Mutex<Vec<(Option<String>, String, bool)>>>;
+
+    /// (old rv, object rv, is_delete) per event.
+    fn record(shared: &Shared<NarrowPod>) -> Seen {
+        let seen: Seen = Arc::default();
+        let s = seen.clone();
+        shared.subscribe(Box::new(move |e| {
+            let rv = |p: &NarrowPod| p.metadata.resource_version.clone().unwrap();
+            let old = match e {
+                Event::Applied { old, .. } => old.as_deref().map(rv),
+                Event::Deleted(_) => None,
+            };
+            s.lock()
+                .unwrap()
+                .push((old, rv(e.object()), matches!(e, Event::Deleted(_))));
+        }));
+        seen
     }
 
     fn pod(typ: &str, name: &str, rv: &str) -> Value {
         serde_json::json!({"type": typ, "object": {"metadata": {"name": name, "namespace": "d", "resourceVersion": rv}}})
     }
 
+    fn pod_obj(name: &str, rv: &str) -> NarrowPod {
+        serde_json::from_value(pod("ADDED", name, rv)["object"].take()).unwrap()
+    }
+
     #[test]
     fn bookmark_advances_rv_without_touching_store() {
-        let (store, stats) = (Mutex::new(Map::new()), Stats::default());
-        let cb = |_| panic!("bookmark must not notify controllers");
-        let mut s = state(&store, &stats, &cb);
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let seen = record(&shared);
+        let mut s = state(&shared, &stats);
         s.handle(
             serde_json::json!({"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"99"}}}),
         );
@@ -448,16 +554,19 @@ mod tests {
             "a quiet resource must still move the resume point forward"
         );
         assert!(s.progressed);
-        assert!(store.lock().unwrap().is_empty());
+        assert!(shared.store.lock().unwrap().is_empty());
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "bookmark must not notify controllers"
+        );
         assert_eq!(stats.bookmarks.load(Relaxed), 1);
     }
 
     #[test]
     fn events_update_store_and_resume_point() {
-        let (store, stats) = (Mutex::new(Map::new()), Stats::default());
-        let seen = Mutex::new(vec![]);
-        let cb = |e| seen.lock().unwrap().push(e);
-        let mut s = state(&store, &stats, &cb);
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let seen = record(&shared);
+        let mut s = state(&shared, &stats);
         s.handle(pod("ADDED", "a", "11"));
         s.handle(pod("MODIFIED", "a", "12"));
         s.handle(pod("DELETED", "a", "13"));
@@ -465,22 +574,72 @@ mod tests {
             s.rv, "13",
             "reconnect must resume after the last applied event"
         );
-        assert!(store.lock().unwrap().is_empty());
+        assert!(shared.store.lock().unwrap().is_empty());
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            3,
+            "every applied event reaches subscribers"
+        );
+    }
+
+    #[test]
+    fn update_event_carries_the_replaced_object() {
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let seen = record(&shared);
+        let mut s = state(&shared, &stats);
+        s.handle(pod("ADDED", "a", "11"));
+        s.handle(pod("MODIFIED", "a", "12"));
+        s.handle(pod("DELETED", "a", "13"));
         assert_eq!(
             *seen.lock().unwrap(),
             vec![
-                Event::Applied("d/a".into()),
-                Event::Applied("d/a".into()),
-                Event::Deleted("d/a".into())
-            ]
+                (None, "11".to_owned(), false),
+                (Some("11".to_owned()), "12".to_owned(), false),
+                (None, "13".to_owned(), true),
+            ],
+            "a label change must be resolvable against the OLD labels, or the Services they matched never resync"
+        );
+    }
+
+    #[test]
+    fn relist_reports_changed_objects_with_their_old_state_and_removed_ones_as_deleted() {
+        let shared = Shared::new();
+        shared.replace(
+            [pod_obj("keep", "1"), pod_obj("gone", "1")]
+                .into_iter()
+                .collect(),
+        );
+        let seen = record(&shared);
+        seen.lock().unwrap().clear();
+        shared.replace([pod_obj("keep", "2")].into_iter().collect());
+        let mut got = seen.lock().unwrap().clone();
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                (None, "1".to_owned(), true),
+                (Some("1".to_owned()), "2".to_owned(), false),
+            ],
+            "objects deleted during a watch gap must still reach subscribers"
+        );
+    }
+
+    #[test]
+    fn late_subscriber_gets_the_cache_replayed() {
+        let (shared, stats) = (Shared::new(), Stats::default());
+        state(&shared, &stats).handle(pod("ADDED", "a", "11"));
+        let seen = record(&shared);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(None, "11".to_owned(), false)],
+            "a controller started after the informer synced must still see existing objects"
         );
     }
 
     #[test]
     fn error_410_forces_relist_and_ignores_trailing_events() {
-        let (store, stats) = (Mutex::new(Map::new()), Stats::default());
-        let cb = |_| {};
-        let mut s = state(&store, &stats, &cb);
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let mut s = state(&shared, &stats);
         s.handle(serde_json::json!({"type":"ERROR","object":{"kind":"Status","code":410,"reason":"Expired"}}));
         assert_eq!(
             s.end,
@@ -488,21 +647,41 @@ mod tests {
             "an expired RV can never be resumed; only a relist recovers"
         );
         s.handle(pod("ADDED", "late", "50"));
-        assert!(store.lock().unwrap().is_empty());
+        assert!(shared.store.lock().unwrap().is_empty());
         assert_eq!(s.rv, "10");
     }
 
     #[test]
     fn non_410_error_keeps_resume_point() {
-        let (store, stats) = (Mutex::new(Map::new()), Stats::default());
-        let cb = |_| {};
-        let mut s = state(&store, &stats, &cb);
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let mut s = state(&shared, &stats);
         s.handle(serde_json::json!({"type":"ERROR","object":{"kind":"Status","code":500}}));
         assert_eq!(
             s.end,
             Some(End::Bad),
             "a transient server error must not trigger an expensive relist"
         );
+    }
+
+    #[test]
+    fn list_page_decodes_items_continue_token_and_resource_version() {
+        let mut m = Store::<NarrowPod>::new();
+        let (next, rv) = decode_page(
+            r#"{"metadata":{"continue":"tok","resourceVersion":"77"},"items":[
+                {"metadata":{"name":"a","namespace":"x"},"spec":{"unknown":1}},
+                {"metadata":{"name":"b","namespace":"y"}}]}"#,
+            &mut m,
+        )
+        .unwrap();
+        assert_eq!((next.as_str(), rv.as_str()), ("tok", "77"));
+        assert_eq!(m.len(), 2);
+        assert!(m.contains("x", "a") && m.contains("y", "b"));
+        let (next, _) = decode_page(
+            r#"{"metadata":{"resourceVersion":"1"},"items":null}"#,
+            &mut m,
+        )
+        .unwrap();
+        assert!(next.is_empty(), "an empty list ends paging");
     }
 
     #[test]
