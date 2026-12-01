@@ -6779,4 +6779,80 @@ mod typed_struct_migration_tests {
              as a standalone ResourceClaim, since the created claim inherits this spec verbatim"
         );
     }
+
+    /// The Deployment controller matches a Deployment's template against ReplicaSets it
+    /// created by structural equality, so any pod-template defaulting or serialization applied
+    /// to one kind and not the other makes every Deployment create duplicate ReplicaSets. The
+    /// template carries a representative of every field class (pointer and plain scalars,
+    /// pointer and plain structs, empty slices and maps) and goes through defaulting and the
+    /// real store's put/get.
+    #[tokio::test]
+    async fn workload_kinds_store_identical_pod_templates_or_deployments_create_duplicate_replicasets(
+    ) {
+        use u7s_store::{SqliteStore, Store};
+        let template = serde_json::json!({
+            "metadata": { "labels": { "app": "t" }, "annotations": {} },
+            "spec": {
+                "containers": [{
+                    "name": "c", "image": "i", "args": [""], "env": [], "tty": false,
+                    "resources": {}, "securityContext": {},
+                    "ports": [{ "containerPort": 80, "hostPort": 0 }],
+                    "livenessProbe": {
+                        "httpGet": { "port": 80 }, "terminationGracePeriodSeconds": 0
+                    }
+                }],
+                "initContainers": [],
+                "terminationGracePeriodSeconds": 0,
+                "automountServiceAccountToken": false,
+                "hostNetwork": false,
+                "priority": 0,
+                "runtimeClassName": "",
+                "securityContext": {},
+                "resources": {},
+                "nodeSelector": {},
+                "tolerations": [{ "key": "k", "tolerationSeconds": 0 }],
+                "topologySpreadConstraints": [{
+                    "maxSkew": 1, "topologyKey": "k",
+                    "whenUnsatisfiable": "DoNotSchedule", "minDomains": 0
+                }],
+                "dnsConfig": { "options": [{ "name": "n", "value": "" }] },
+                "affinity": { "nodeAffinity": {} },
+                "volumes": [
+                    { "name": "e", "emptyDir": {} },
+                    { "name": "s", "secret": { "secretName": "x", "defaultMode": 0 } },
+                    { "name": "f", "fc": { "lun": 0 } }
+                ]
+            }
+        });
+        let store = SqliteStore::new(":memory:").unwrap();
+        let mut stored = Vec::new();
+        for (plural, kind) in [
+            ("deployments", "Deployment"),
+            ("replicasets", "ReplicaSet"),
+            ("statefulsets", "StatefulSet"),
+            ("daemonsets", "DaemonSet"),
+        ] {
+            let mut obj = serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": kind,
+                "metadata": { "name": "t", "namespace": "default" },
+                "spec": { "template": template.clone() }
+            });
+            apply_defaults("apps", plural, &mut obj);
+            let key = format!("/registry/{plural}/default/t");
+            store
+                .put(key.clone(), serde_json::to_vec(&obj).unwrap().into(), None)
+                .await
+                .unwrap();
+            let got = store.get(key).await.unwrap().unwrap();
+            let back: serde_json::Value = serde_json::from_slice(&got.value).unwrap();
+            stored.push((kind, back["spec"]["template"].clone()));
+        }
+        for (kind, t) in &stored {
+            assert_eq!(
+                t, &template,
+                "{kind} must store the pod template exactly as sent"
+            );
+        }
+    }
 }

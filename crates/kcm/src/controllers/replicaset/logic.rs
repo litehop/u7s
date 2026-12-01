@@ -67,15 +67,33 @@ pub enum Claim {
 /// own but no longer select (unless we are being deleted), adopt selected orphans (unless either
 /// side is being deleted).
 pub fn claim(owner: &Owner, selector: &Selector, pod: &Pod) -> Claim {
-    let matches = selector.matches(&pod.metadata.labels);
-    match &pod.metadata.controller {
-        Some(c) if c.uid() != owner.uid => Claim::Ignore,
+    if pod.metadata.controller.is_none()
+        && pod.metadata.namespace.as_deref().unwrap_or("") != owner.namespace
+    {
+        return Claim::Ignore;
+    }
+    claim_by(
+        (&owner.uid, owner.deleting),
+        selector.matches(&pod.metadata.labels),
+        pod.metadata.controller.as_ref().map(|c| c.uid()),
+        pod.metadata.deletion_timestamp.is_some(),
+    )
+}
+
+/// `claim` for any object kind, given the owner's `(uid, deleting)` and what was read off the
+/// object.
+pub fn claim_by(
+    (owner_uid, owner_deleting): (&str, bool),
+    matches: bool,
+    controller_uid: Option<&str>,
+    deleting: bool,
+) -> Claim {
+    match controller_uid {
+        Some(uid) if uid != owner_uid => Claim::Ignore,
         Some(_) if matches => Claim::Keep,
-        Some(_) if owner.deleting => Claim::Ignore,
+        Some(_) if owner_deleting => Claim::Ignore,
         Some(_) => Claim::Release,
-        None if owner.deleting || !matches => Claim::Ignore,
-        None if pod.metadata.deletion_timestamp.is_some() => Claim::Ignore,
-        None if pod.metadata.namespace.as_deref().unwrap_or("") != owner.namespace => Claim::Ignore,
+        None if owner_deleting || !matches || deleting => Claim::Ignore,
         None => Claim::Adopt,
     }
 }

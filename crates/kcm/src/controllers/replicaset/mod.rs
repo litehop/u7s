@@ -6,7 +6,7 @@
 //! unchanged. The Pod cache is the shared one; there is no owner index, a sync reads the
 //! owner's namespace.
 
-mod logic;
+pub(crate) mod logic;
 pub mod types;
 
 use super::Ctx;
@@ -614,7 +614,7 @@ where
 }
 
 /// A namespace that is being deleted rejects every pod, so that is not a failure to report.
-fn namespace_terminating(body: &str) -> bool {
+pub(crate) fn namespace_terminating(body: &str) -> bool {
     serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
@@ -627,7 +627,7 @@ fn namespace_terminating(body: &str) -> bool {
 
 /// The apiserver's own message where there is one, as upstream surfaces it in the owner's
 /// `ReplicaFailure` condition.
-fn api_error(what: &str, st: StatusCode, body: &str) -> String {
+pub(crate) fn api_error(what: &str, st: StatusCode, body: &str) -> String {
     match serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v["message"].as_str().map(str::to_owned))
@@ -637,7 +637,12 @@ fn api_error(what: &str, st: StatusCode, body: &str) -> String {
     }
 }
 
-fn patch_outcome(path: &str, st: StatusCode, body: &str, release: bool) -> Result<(), String> {
+pub(crate) fn patch_outcome(
+    path: &str,
+    st: StatusCode,
+    body: &str,
+    release: bool,
+) -> Result<(), String> {
     let gone = st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY;
     if st.is_success() || (release && gone) {
         Ok(())
@@ -705,7 +710,7 @@ async fn delete_pod(client: &HyperApiClient, ns: &str, name: &str) -> Result<boo
     }
 }
 
-async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<Value>, String> {
+pub(crate) async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<Value>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await
