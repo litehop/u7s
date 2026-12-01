@@ -175,6 +175,24 @@ pub(crate) mod test_support {
 
     /// Answers every request with `200 application/json` + `body`.
     pub(crate) async fn tls_json_backend(dns_name: &str, body: serde_json::Value) -> TlsBackend {
+        let body = body.to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        tls_raw_backend(dns_name, resp).await
+    }
+
+    /// Answers every request with `302` to `location`.
+    pub(crate) async fn tls_redirect_backend(dns_name: &str, location: &str) -> TlsBackend {
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        tls_raw_backend(dns_name, resp).await
+    }
+
+    async fn tls_raw_backend(dns_name: &str, resp: String) -> TlsBackend {
         rustls_post_quantum::provider().install_default().ok();
         let cert = rcgen::generate_simple_self_signed(vec![dns_name.to_owned()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
@@ -190,7 +208,6 @@ pub(crate) mod test_support {
         let port = listener.local_addr().unwrap().port();
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_task = Arc::clone(&hits);
-        let body = body.to_string();
         tokio::spawn(async move {
             loop {
                 let Ok((tcp, _)) = listener.accept().await else {
@@ -198,7 +215,7 @@ pub(crate) mod test_support {
                 };
                 let acceptor = acceptor.clone();
                 let hits = Arc::clone(&hits_task);
-                let body = body.clone();
+                let resp = resp.clone();
                 tokio::spawn(async move {
                     let Ok(mut stream) = acceptor.accept(tcp).await else {
                         return;
@@ -229,11 +246,6 @@ pub(crate) mod test_support {
                         req.extend_from_slice(&buf[..n]);
                     }
                     hits.fetch_add(1, Ordering::SeqCst);
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                        body.len(),
-                        body
-                    );
                     let _ = stream.write_all(resp.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 });
