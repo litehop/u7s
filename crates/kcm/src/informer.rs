@@ -5,7 +5,8 @@
 //! 4xx (410 expired RV, or any non-429 rejection) or an in-stream 410 ERROR
 //! (compaction, lagging consumer) forces a relist at once, and so do
 //! `MAX_STUCK_WATCHES` consecutive outage-class failures (transport error, 429,
-//! 5xx) without progress, as in client-go's reflector. Every failure is retried
+//! 5xx) without progress; client-go relists on a 5xx watch request at once, u7s is
+//! deliberately more patient to avoid a relist storm after an apiserver restart. Every failure is retried
 //! with exponential backoff plus jitter.
 //! A relist briefly holds the old and new stores at once.
 //!
@@ -307,11 +308,7 @@ impl<T: Object> WatchState<'_, T> {
                 self.advance(rv);
             }
             "ERROR" => {
-                self.end = Some(if ev["object"]["code"].as_u64() == Some(410) {
-                    End::Gone
-                } else {
-                    End::Bad
-                });
+                self.end = Some(error_event_end(ev["object"]["code"].as_u64()));
             }
             _ => {}
         }
@@ -507,9 +504,10 @@ fn after_watch(
 }
 
 /// Consecutive outage-class watch failures (transport error, 429, 5xx) before the resume point
-/// is abandoned. client-go's reflector likewise retries the watch without relisting only for
-/// connection-refused, 429 and 5xx; every other watch error ends ListAndWatch and relists
-/// (see `needs_relist`). Twenty failures at the default 0.8s..30s backoff span ~8 min, long
+/// is abandoned. client-go retries a watch request without relisting only for connection-refused
+/// and 429 and relists on 5xx; u7s is deliberately more patient for 5xx, so an apiserver restart
+/// does not turn into a relist storm. Every other 4xx relists at once (see `needs_relist`).
+/// Twenty failures at the default 0.8s..30s backoff span ~8 min, long
 /// enough that an apiserver restart does not make every informer relist at once on recovery.
 /// The backoff is not reset by the relist, so a failing server is never hit by a relist storm.
 const MAX_STUCK_WATCHES: u32 = 20;
@@ -565,6 +563,15 @@ fn is_outage<E: std::fmt::Display>(res: &Result<(), E>, end: Option<End>) -> boo
         (_, Some(End::Bad)) => true,
         (Err(e), _) => !format!("{e:#}").contains("idle timeout") && !needs_relist(res, end),
         _ => false,
+    }
+}
+
+/// An in-stream ERROR event by its Status code, as client-go's reflector: 429, 5xx and a missing
+/// code are outage-class (keep the resume point); any other 4xx, 410 included, relists at once.
+fn error_event_end(code: Option<u64>) -> End {
+    match code {
+        Some(c) if (400..500).contains(&c) && c != 429 => End::Gone,
+        _ => End::Bad,
     }
 }
 
@@ -765,6 +772,50 @@ mod tests {
             Some(End::Bad),
             "a transient server error must not trigger an expensive relist"
         );
+    }
+
+    fn in_stream_error_failures_until_relist(code: u64) -> u32 {
+        let (shared, stats) = (Shared::new(), Stats::default());
+        let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
+        let mut stuck = 0;
+        for n in 1..=(2 * MAX_STUCK_WATCHES) {
+            let mut s = state(&shared, &stats);
+            s.handle(serde_json::json!({"type":"ERROR","object":{"kind":"Status","code":code}}));
+            let step = after_watch_end::<String>(
+                &mut backoff,
+                &mut stuck,
+                &Ok(()),
+                s.end,
+                false,
+                Duration::ZERO,
+            );
+            if step.relist {
+                return n;
+            }
+        }
+        panic!("never relisted");
+    }
+
+    #[test]
+    fn in_stream_non_retriable_4xx_error_relists_on_the_first_failure() {
+        for code in [400, 403, 404] {
+            assert_eq!(
+                in_stream_error_failures_until_relist(code),
+                1,
+                "{code}: a rejected watch will never succeed on this RV; waiting out the bound leaves the cache stale for minutes"
+            );
+        }
+    }
+
+    #[test]
+    fn in_stream_429_and_5xx_errors_count_toward_the_bound() {
+        for code in [429, 500, 503] {
+            assert_eq!(
+                in_stream_error_failures_until_relist(code),
+                MAX_STUCK_WATCHES,
+                "{code}: an overloaded or restarting server must not make every informer relist at once"
+            );
+        }
     }
 
     #[test]
