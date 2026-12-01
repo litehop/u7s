@@ -148,7 +148,7 @@ async fn sync_service(client: &HyperApiClient, st: &State, key: &str) -> Result<
     let desired = st.pods.with(|pods| {
         let selected: Vec<&Pod> = pods
             .in_namespace(ns)
-            .filter(|p| slices::selects(selector, p.metadata.labels.as_ref()))
+            .filter(|p| slices::selects(selector, &p.metadata.labels))
             .collect();
         build::subsets_for(&svc, &selected)
     });

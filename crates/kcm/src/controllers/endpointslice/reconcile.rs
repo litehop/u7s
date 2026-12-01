@@ -12,7 +12,7 @@
 use super::types::*;
 use crate::{
     informer::{Event, Object},
-    narrow::{Node, Pod},
+    narrow::{Node, PackedLabels, Phase, Pod},
     store::Store,
 };
 use std::{
@@ -46,9 +46,7 @@ pub struct Plan {
 pub(in crate::controllers) fn pod_ready(p: &Pod) -> bool {
     p.status
         .as_ref()
-        .and_then(|s| s.conditions.as_ref())
-        .and_then(|c| c.iter().find(|c| c.type_ == "Ready"))
-        .is_some_and(|c| c.status == "True")
+        .is_some_and(|s| s.conditions.is_true("Ready"))
 }
 
 pub(in crate::controllers) fn pod_ips(p: &Pod) -> &[String] {
@@ -69,8 +67,8 @@ fn pod_namespace(p: &Pod) -> &str {
 /// Terminating pods stay in: they are `ready=false, serving, terminating`, so consumers can
 /// drain them. Only finished pods and pods without an IP are out.
 fn should_be_in_endpoints(p: &Pod) -> bool {
-    let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
-    !matches!(phase, Some("Failed" | "Succeeded")) && !pod_ips(p).is_empty()
+    let phase = p.status.as_ref().map(|s| s.phase);
+    !matches!(phase, Some(Phase::Failed | Phase::Succeeded)) && !pod_ips(p).is_empty()
 }
 
 fn address_types(svc: &Service) -> BTreeSet<&'static str> {
@@ -138,8 +136,8 @@ fn pod_to_endpoint(p: &Pod, node: Option<&Node>, svc: &Service, addr_type: &str)
         target_ref: Some(ObjectRef {
             kind: Some("Pod".into()),
             namespace: Some(pod_namespace(p).to_owned()),
-            name: Some(p.metadata.name.clone()),
-            uid: p.metadata.uid.clone(),
+            name: Some(p.metadata.name.to_string()),
+            uid: p.metadata.uid.as_deref().map(str::to_owned),
         }),
         hints: None,
     }
@@ -159,7 +157,7 @@ pub(in crate::controllers) fn find_port(p: &Pod, sp: &ServicePort) -> Option<i32
             .as_ref()?
             .named_ports
             .iter()
-            .find(|np| np.name == *name && np.protocol == protocol)
+            .find(|np| *np.name == **name && *np.protocol == *protocol)
             .map(|np| np.port),
     }
 }
@@ -616,13 +614,10 @@ pub fn plan(
     plan
 }
 
-pub fn selects(
-    selector: &BTreeMap<String, String>,
-    labels: Option<&BTreeMap<String, String>>,
-) -> bool {
+pub fn selects(selector: &BTreeMap<String, String>, labels: &PackedLabels) -> bool {
     selector
         .iter()
-        .all(|(k, v)| labels.and_then(|l| l.get(k)) == Some(v))
+        .all(|(k, v)| labels.get(k) == Some(v.as_str()))
 }
 
 /// A pod event, reduced to what finding the affected Services needs.
@@ -677,7 +672,7 @@ fn matching_services(services: &Store<Service>, pod: &Pod) -> BTreeSet<String> {
             s.spec
                 .selector
                 .as_ref()
-                .is_some_and(|sel| selects(sel, pod.metadata.labels.as_ref()))
+                .is_some_and(|sel| selects(sel, &pod.metadata.labels))
         })
         .map(|s| format!("{}/{}", s.namespace(), s.metadata.name))
         .collect()

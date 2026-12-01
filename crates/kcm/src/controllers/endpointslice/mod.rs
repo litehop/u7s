@@ -96,7 +96,7 @@ fn plan_service(
     };
     let pods: Vec<&Pod> = pods
         .in_namespace(ns)
-        .filter(|p| selects(selector, p.metadata.labels.as_ref()))
+        .filter(|p| selects(selector, &p.metadata.labels))
         .collect();
     let mut existing: Vec<&Slice> = slices
         .in_namespace(ns)
@@ -417,7 +417,7 @@ mod tests {
                 let sel = s.spec.selector.as_ref().unwrap();
                 let n = pods
                     .in_namespace(NS)
-                    .filter(|p| selects(sel, p.metadata.labels.as_ref()))
+                    .filter(|p| selects(sel, &p.metadata.labels))
                     .count();
                 assert_eq!(n, 10);
             }
