@@ -258,6 +258,28 @@ impl<T: Object> Informer<T> {
     pub fn with<R>(&self, f: impl FnOnce(&Store<T>) -> R) -> R {
         f(&self.shared.store.lock().unwrap())
     }
+
+    /// An informer with no apiserver behind it, fed by `apply`/`remove`.
+    #[cfg(test)]
+    pub(crate) fn detached() -> Self {
+        let (_tx, synced) = watch::channel(true);
+        Informer {
+            shared: Arc::new(Shared::new()),
+            stats: Arc::default(),
+            synced,
+            task: tokio::spawn(std::future::pending()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply(&self, obj: T) {
+        self.shared.upsert(obj);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove(&self, obj: T) {
+        self.shared.delete(obj);
+    }
 }
 
 impl<T> Drop for Informer<T> {

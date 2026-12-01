@@ -29,6 +29,8 @@ use std::{
 use types::{Owner, ReplicaSet, ReplicationController};
 
 pub const NAME: &str = "replicaset-controller";
+/// Upstream `statusUpdateRetries`: re-GET and re-PUT on a conflicting status write.
+const STATUS_UPDATE_RETRIES: usize = 1;
 /// Upstream defaults of `--concurrent-replicaset-syncs` and `--concurrent-rc-syncs`.
 const WORKERS: usize = 5;
 /// Most pods one sync creates or deletes; the rest follow once the watch events arrive.
@@ -134,15 +136,15 @@ fn pod_key(p: &Pod) -> String {
     )
 }
 
-struct Controller<T: Workload> {
-    client: Arc<HyperApiClient>,
+struct Controller<T: Workload, C = Arc<HyperApiClient>> {
+    client: C,
     owners: Arc<Informer<T>>,
     pods: Arc<Informer<Pod>>,
     queue: Queue,
     expect: Expectations,
 }
 
-impl<T: Workload> Controller<T> {
+impl<T: Workload, C: Send + Sync + 'static> Controller<T, C> {
     fn subscribe(self: &Arc<Self>) {
         let c = self.clone();
         self.owners.subscribe(move |ev| match ev {
@@ -256,7 +258,9 @@ impl<T: Workload> Controller<T> {
             self.queue.add(key);
         }
     }
+}
 
+impl<T: Workload> Controller<T> {
     async fn sync(&self, key: &str) -> Result<(), String> {
         let (ns, name) = key.split_once('/').ok_or(format!("bad key {key:?}"))?;
         let Some(cached) = self.owners.get(ns, name) else {
@@ -374,14 +378,14 @@ impl<T: Workload> Controller<T> {
                         continue;
                     }
                     let patch = logic::adopt_patch(owner, T::KIND.api_version, T::KIND.kind, uid);
-                    match self.patch_pod(&path, &patch).await {
+                    match self.patch_pod(&path, &patch, false).await {
                         Ok(_) => claimed.push(pod),
                         Err(e) => errors.push(e),
                     }
                 }
                 logic::Claim::Release => {
                     if let Err(e) = self
-                        .patch_pod(&path, &logic::release_patch(owner, uid))
+                        .patch_pod(&path, &logic::release_patch(owner, uid), true)
                         .await
                     {
                         errors.push(e);
@@ -416,9 +420,9 @@ impl<T: Workload> Controller<T> {
         }
     }
 
-    /// A strategic merge patch; a pod that is gone or was replaced (404, 422) is not an error:
-    /// the next sync sees the new state.
-    async fn patch_pod(&self, path: &str, patch: &Value) -> Result<(), String> {
+    /// A strategic merge patch. A release tolerates a pod that is gone or was replaced (404,
+    /// 422); a failed adoption is an error, so the pod is never counted as owned.
+    async fn patch_pod(&self, path: &str, patch: &Value, release: bool) -> Result<(), String> {
         let (st, body) = self
             .client
             .request_with_content_type(
@@ -429,12 +433,7 @@ impl<T: Workload> Controller<T> {
             )
             .await
             .map_err(|e| format!("PATCH {path}: {e:#}"))?;
-        if st.is_success() || st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY
-        {
-            Ok(())
-        } else {
-            Err(api_error(&format!("PATCH {path}"), st, &body))
-        }
+        patch_outcome(path, st, &body, release)
     }
 
     async fn manage_replicas(
@@ -456,10 +455,7 @@ impl<T: Workload> Controller<T> {
                 async move { create_pod(&client, &path, body?).await }
             })
             .await;
-            // A pod never attempted will not show up on the watch, so nothing is waiting for it.
-            for _ in created..n {
-                self.expect.creation_observed(key);
-            }
+            settle_creates(&self.expect, key, n, created);
             return err.map_or(Ok(()), Err);
         }
         if diff > 0 {
@@ -484,14 +480,8 @@ impl<T: Workload> Controller<T> {
             let mut first_error = None;
             while let Some(done) = set.join_next().await {
                 let (pod, r) = done.map_err(|e| format!("delete task: {e}"))?;
-                match r {
-                    Ok(true) => {}
-                    // Gone already, or failed: the watch will never report this delete.
-                    Ok(false) => self.expect.deletion_observed(key, &pod),
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                        self.expect.deletion_observed(key, &pod);
-                    }
+                if let Some(e) = settle_delete(&self.expect, key, &pod, r) {
+                    first_error.get_or_insert(e);
                 }
             }
             return first_error.map_or(Ok(()), Err);
@@ -531,23 +521,54 @@ impl<T: Workload> Controller<T> {
     /// fields the controller reads.
     async fn update_status(&self, owner: &Owner, status: &types::Status) -> Result<(), String> {
         let path = T::KIND.path(&owner.namespace, &owner.name);
-        let Some(mut live) = get_json(&self.client, &path).await? else {
+        let url = format!("{path}/status");
+        let (client, url_ref) = (&self.client, &url);
+        put_status(
+            &url,
+            owner,
+            status,
+            || get_json(client, &path),
+            |live| async move {
+                client
+                    .request(Method::PUT, url_ref, Some(live.to_string()))
+                    .await
+                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
+            },
+        )
+        .await
+    }
+}
+
+/// GETs the live object and PUTs `status` onto it, repeating the pair once on a conflict.
+async fn put_status<G, GF, P, PF>(
+    url: &str,
+    owner: &Owner,
+    status: &types::Status,
+    get: G,
+    put: P,
+) -> Result<(), String>
+where
+    G: Fn() -> GF,
+    GF: Future<Output = Result<Option<Value>, String>>,
+    P: Fn(Value) -> PF,
+    PF: Future<Output = Result<(StatusCode, String), String>>,
+{
+    let mut attempt = 0;
+    loop {
+        let Some(mut live) = get().await? else {
             return Ok(());
         };
         if live["metadata"]["uid"].as_str().unwrap_or("") != owner.uid {
             return Ok(());
         }
         live["status"] = logic::status_json(status, owner.generation);
-        let url = format!("{path}/status");
-        let (st, body) = self
-            .client
-            .request(Method::PUT, &url, Some(live.to_string()))
-            .await
-            .map_err(|e| format!("PUT {url}: {e:#}"))?;
+        let (st, body) = put(live).await?;
         if st.is_success() || st == StatusCode::NOT_FOUND {
-            Ok(())
-        } else {
-            Err(api_error(&format!("PUT {url}"), st, &body))
+            return Ok(());
+        }
+        attempt += 1;
+        if st != StatusCode::CONFLICT || attempt > STATUS_UPDATE_RETRIES {
+            return Err(api_error(&format!("PUT {url}"), st, &body));
         }
     }
 }
@@ -613,6 +634,43 @@ pub(crate) fn api_error(what: &str, st: StatusCode, body: &str) -> String {
     {
         Some(m) => m,
         None => format!("{what}: HTTP {st}: {body}"),
+    }
+}
+
+fn patch_outcome(path: &str, st: StatusCode, body: &str, release: bool) -> Result<(), String> {
+    let gone = st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY;
+    if st.is_success() || (release && gone) {
+        Ok(())
+    } else {
+        Err(api_error(&format!("PATCH {path}"), st, body))
+    }
+}
+
+/// Creates never attempted will not show up on the watch, so nothing is waiting for them.
+fn settle_creates(expect: &Expectations, key: &str, wanted: usize, created: usize) {
+    for _ in created..wanted {
+        expect.creation_observed(key);
+    }
+}
+
+/// A delete that was already a 404 or failed will never be reported by the watch; returns the
+/// failure, if any.
+fn settle_delete(
+    expect: &Expectations,
+    key: &str,
+    pod: &str,
+    result: Result<bool, String>,
+) -> Option<String> {
+    match result {
+        Ok(true) => None,
+        Ok(false) => {
+            expect.deletion_observed(key, pod);
+            None
+        }
+        Err(e) => {
+            expect.deletion_observed(key, pod);
+            Some(e)
+        }
     }
 }
 
