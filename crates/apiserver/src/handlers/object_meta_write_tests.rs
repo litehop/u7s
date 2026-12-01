@@ -158,6 +158,15 @@ async fn overlong_label_value_is_rejected_on_every_write_path_and_kind() {
                 continue;
             }
             let (st, resp) = c.call("PATCH", &item, ct, b).await;
+            if k.label == "custom resource" && path == "strategic-PATCH" {
+                assert_eq!(
+                    st,
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "custom resources have no strategic-merge schema: {resp}"
+                );
+                sites += 1;
+                continue;
+            }
             assert_label_rejected(k.label, path, st, &resp, needle);
             sites += 1;
         }
