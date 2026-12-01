@@ -3176,14 +3176,37 @@ pub(crate) fn validate_resize_patch(
         }
         for section in &["requests", "limits"] {
             if let Some(obj) = incoming_resources[section].as_object() {
-                for key in obj.keys() {
+                for (key, qty) in obj {
+                    let name = c["name"].as_str().unwrap_or("");
                     if key != "cpu" && key != "memory" {
-                        let name = c["name"].as_str().unwrap_or("");
                         return Err(format!(
                             "Pod {pod_ns}/{pod_name}: spec.{list_key}[name={name}].\
                              resources.{section}.{key}: \
                              only cpu and memory resources are mutable",
                         ));
+                    }
+                    let text = match qty {
+                        serde_json::Value::Null => continue,
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        other => other.to_string(),
+                    };
+                    match crate::quota::parse_quantity_milli(&text) {
+                        None => {
+                            return Err(format!(
+                                "Pod {pod_ns}/{pod_name}: spec.{list_key}[name={name}].\
+                                 resources.{section}[{key}]: Invalid value: \"{text}\": \
+                                 quantities must match the regular expression"
+                            ))
+                        }
+                        Some(m) if m < 0 => {
+                            return Err(format!(
+                                "Pod {pod_ns}/{pod_name}: spec.{list_key}[name={name}].\
+                                 resources.{section}[{key}]: Invalid value: \"{text}\": \
+                                 must be greater than or equal to 0"
+                            ))
+                        }
+                        Some(_) => {}
                     }
                 }
             }
@@ -3581,7 +3604,7 @@ pub(crate) async fn patch_pod_resize<S: Store>(
         expected_rv,
         ("", "pods", &name, "Pod"),
     );
-    let (mut current_obj, new_rv, spec_before) = loop {
+    let (mut current_obj, new_rv, spec_before, _quota_lock) = loop {
         let stored = gu.read_existing().await?;
 
         let mut current_obj = Object::from_bytes(&stored.value)
@@ -3624,6 +3647,15 @@ pub(crate) async fn patch_pod_resize<S: Store>(
             },
         )
         .await?;
+        // LimitRange min/max and ResourceQuota hard limits, as on create. The quota permit is
+        // held through the commit below so concurrent resizes/creates cannot both pass the
+        // check against the same `status.used`.
+        current_obj.body =
+            crate::limit_range::apply_limit_ranges(&state, current_obj.body, ns.as_str(), "pods")
+                .await?;
+        let quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
+        crate::quota::check_pod_update_quota(&state, ns.as_str(), &before_write, &current_obj.body)
+            .await?;
         increment_pod_generation_if_spec_changed(&mut current_obj.body, &spec_before);
         crate::field_manager::WriteIdentity::new(None, &headers).record_subresource_write(
             resize_plan.as_ref(),
@@ -3641,7 +3673,7 @@ pub(crate) async fn patch_pod_resize<S: Store>(
         }
 
         if let Some(rv) = gu.commit(current_obj.to_bytes()).await? {
-            break (current_obj, rv, spec_before);
+            break (current_obj, rv, spec_before, quota_lock);
         }
     };
 
@@ -3650,10 +3682,9 @@ pub(crate) async fn patch_pod_resize<S: Store>(
     // ResourceQuota: a resize changes a pod's resource requests without creating or
     // destroying it, so the incremental counter needs its own adjustment distinct from
     // record_pod_created/record_pod_removed — see record_pod_resized's doc for why skipping
-    // this permanently leaks the pre/post delta. Same per-namespace lock the create and
-    // delete paths use, so this can never interleave with a concurrent create/delete/resize's
-    // read-modify-write of the same quota's status.used.
-    let _quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
+    // this permanently leaks the pre/post delta. `_quota_lock` is the per-namespace lock the
+    // create and delete paths use, so this can never interleave with a concurrent
+    // create/delete/resize's read-modify-write of the same quota's status.used.
     crate::quota::record_pod_resized(&state, ns.as_str(), &spec_before, &current_obj.body).await;
 
     Ok(Json(current_obj.body))
@@ -20619,6 +20650,116 @@ mod handler_tests {
             "resizing a pod from 100m to 500m must move status.used.requests.cpu to 500m — \
              leaving it at 100m means the eventual delete (which subtracts the post-resize \
              500m) will permanently leak 400m out of this quota's usage"
+        );
+    }
+
+    /// A principal granted only `pods/resize` must not be able to grow a pod past the
+    /// namespace's ResourceQuota or LimitRange max, nor store a negative quantity that
+    /// subtracts from `status.used` and manufactures quota headroom for later creates.
+    #[tokio::test]
+    async fn patch_pod_resize_enforces_quota_limitrange_and_rejects_negative_quantities() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let put = |key: &'static str, v: serde_json::Value| {
+            let store = store.clone();
+            async move {
+                store
+                    .put(key, Bytes::from(serde_json::to_vec(&v).unwrap()), None)
+                    .await
+                    .unwrap();
+            }
+        };
+        let pod_key = "/registry/pods/default/resize-pod";
+        let pod = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "resize-pod", "namespace": "default", "resourceVersion": "1"},
+            "spec": {"containers": [{"name": "app", "image": "nginx",
+                "resources": {"requests": {"cpu": "500m"}, "limits": {"cpu": "500m"}}}]},
+            "status": {"phase": "Running"}
+        });
+        put(pod_key, pod.clone()).await;
+        let quota_key = "/registry/resourcequotas/default/cpu-quota";
+        put(
+            quota_key,
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "cpu-quota", "namespace": "default"},
+                "spec": {"hard": {"requests.cpu": "800m"}},
+                "status": {"used": {"requests.cpu": "700m"}}
+            }),
+        )
+        .await;
+        put(
+            "/registry/limitranges/default/lr",
+            serde_json::json!({
+                "apiVersion": "v1", "kind": "LimitRange",
+                "metadata": {"name": "lr", "namespace": "default"},
+                "spec": {"limits": [{"type": "Container", "max": {"cpu": "700m"}}]}
+            }),
+        )
+        .await;
+
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/resize",
+                patch(patch_pod_resize),
+            )
+            .with_state(state);
+        let resize = |cpu: &str| {
+            let body = serde_json::json!({"spec": {"containers": [{"name": "app",
+                "resources": {"requests": {"cpu": cpu}, "limits": {"cpu": cpu}}}]}});
+            Request::builder()
+                .method("PATCH")
+                .uri("/api/v1/namespaces/default/pods/resize-pod/resize")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(json_body(&body))
+                .unwrap()
+        };
+
+        for (cpu, expected, why) in [
+            (
+                "-400",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "negative quantity",
+            ),
+            (
+                "64",
+                StatusCode::FORBIDDEN,
+                "over ResourceQuota and LimitRange max",
+            ),
+            (
+                "650m",
+                StatusCode::FORBIDDEN,
+                "within LimitRange max but over ResourceQuota",
+            ),
+            (
+                "bogus",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unparseable quantity",
+            ),
+        ] {
+            let resp = app.clone().oneshot(resize(cpu)).await.unwrap();
+            assert_eq!(resp.status(), expected, "resize to {cpu}: {why}");
+        }
+
+        let used: serde_json::Value =
+            serde_json::from_slice(&store.get(quota_key).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(
+            used["status"]["used"]["requests.cpu"], "700m",
+            "rejected resizes must leave quota usage unchanged"
+        );
+        let stored: serde_json::Value =
+            serde_json::from_slice(&store.get(pod_key).await.unwrap().unwrap().value).unwrap();
+        assert_eq!(
+            stored["spec"], pod["spec"],
+            "rejected resizes must not change the pod"
+        );
+
+        let resp = app.oneshot(resize("600m")).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "an in-bounds resize must still work"
         );
     }
 

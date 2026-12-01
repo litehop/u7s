@@ -272,6 +272,7 @@ async fn build_backend_client<S: Store>(
         crate::service_resolver::resolve_service_addr(state, &namespace, &name, port).await?;
 
     let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10))
         .connect_timeout(std::time::Duration::from_secs(5));
 
@@ -319,7 +320,18 @@ async fn build_backend_client<S: Store>(
         builder = builder.resolve(&format!("{name}.{namespace}.svc"), dial);
     }
 
-    Ok(builder.build().unwrap_or_else(|_| reqwest::Client::new()))
+    finish_backend_client(builder.build())
+}
+
+/// A bare `Client::new()` fallback would follow redirects and drop the pinned CA, the dial
+/// override and the proxy, so a build failure is surfaced instead.
+fn finish_backend_client(
+    built: Result<reqwest::Client, reqwest::Error>,
+) -> Result<reqwest::Client, ResolveError> {
+    built.map_err(|e| ResolveError {
+        reason: crate::service_resolver::REASON_RESOLVE_FAILED,
+        message: format!("building backend client: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2114,6 +2126,17 @@ mod tests {
         })
     }
 
+    #[test]
+    fn backend_client_build_failure_fails_closed_instead_of_unpinned_client() {
+        let err = reqwest::Client::builder()
+            .use_preconfigured_tls(())
+            .build()
+            .unwrap_err();
+        let got = finish_backend_client(Err(err)).unwrap_err();
+        assert_eq!(got.reason, crate::service_resolver::REASON_RESOLVE_FAILED);
+        assert!(got.message.contains("building backend client"));
+    }
+
     /// Aggregated API traffic carries the caller's identity headers and full request bodies;
     /// a backend client that silently fell back to classical key exchange would expose both
     /// to harvest-now-decrypt-later.
@@ -2438,6 +2461,50 @@ mod tests {
             "discovery fetch must reach the backend via ClusterIP"
         );
         assert_eq!(backend.hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    /// A compromised or misbehaving aggregated backend could answer with a redirect to an
+    /// internal address (IMDS, loopback services); following it would make the apiserver
+    /// issue that request from its own network position.
+    #[tokio::test]
+    async fn backend_redirect_to_internal_address_is_not_followed() {
+        use crate::service_resolver::test_support::{put_loopback_service, tls_redirect_backend};
+
+        let internal = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let internal_port = internal.local_addr().unwrap().port();
+        let internal_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = internal_hits.clone();
+        tokio::spawn(async move {
+            while internal.accept().await.is_ok() {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+
+        let backend = tls_redirect_backend(
+            "api.wardle-ns.svc",
+            &format!("http://127.0.0.1:{internal_port}/latest/meta-data/"),
+        )
+        .await;
+        let state = make_state();
+        put_loopback_service(&*state.store, "wardle-ns", "api", backend.port).await;
+        let apiservice = wardle_apiservice(&backend.ca_bundle_b64, backend.port);
+        let client = build_backend_client(&state, &apiservice).await.unwrap();
+
+        let resp = client
+            .get(format!("https://api.wardle-ns.svc:{}/", backend.port))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            302,
+            "the redirect must reach the caller as-is"
+        );
+        assert_eq!(
+            internal_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "apiserver must not follow a backend redirect to an internal address"
+        );
     }
 
     /// A multi-cert `spec.caBundle` (old and new backend CA during rotation) must verify a

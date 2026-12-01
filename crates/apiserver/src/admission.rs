@@ -765,7 +765,9 @@ impl WebhookTarget {
 /// not the other is exactly the kind of gap that let IPv6-mapped addresses bypass the IPv4
 /// checks in the first place.
 fn blocked_ipv4_range(octets: [u8; 4]) -> Option<&'static str> {
-    if octets[0] == 169 && octets[1] == 254 {
+    if octets[0] == 0 {
+        Some("unspecified address (0.0.0.0/8)")
+    } else if octets[0] == 169 && octets[1] == 254 {
         Some("link-local address (169.254.0.0/16)")
     } else if octets[0] == 100 && (octets[1] & 0xC0) == 64 {
         Some("shared address space (100.64.0.0/10)")
@@ -843,7 +845,8 @@ pub(crate) fn validate_webhook_url(url: &str) -> Result<(), String> {
     }
 
     // Reject localhost and IPv6 loopback/unspecified/unique-local.
-    if host == "localhost" || host == "::1" {
+    let bare_host = host.strip_suffix('.').unwrap_or(host);
+    if bare_host == "localhost" || bare_host.ends_with(".localhost") || host == "::1" {
         return Err(format!("webhook url must not target localhost: {url}"));
     }
     if let Some(addr) = ipv6 {
@@ -873,11 +876,14 @@ pub(crate) fn validate_webhook_url(url: &str) -> Result<(), String> {
         // 127.0.0.1 is intentionally NOT blocked below (it's the documented loopback
         // exemption for in-process test webhook servers) but a caller has no legitimate
         // reason to write loopback as an IPv6-mapped literal, so it is blocked here.
+        // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) is translated to the embedded IPv4
+        // address by a NAT64 gateway, so it reaches the same targets.
         let embedded_v4 = addr.to_ipv4_mapped().or_else(|| {
             let segments = addr.segments();
             let is_ipv4_compatible =
                 segments[0..6] == [0, 0, 0, 0, 0, 0] && (segments[6] != 0 || segments[7] != 0);
-            if is_ipv4_compatible {
+            let is_nat64 = segments[0..6] == [0x64, 0xff9b, 0, 0, 0, 0];
+            if is_ipv4_compatible || is_nat64 {
                 let o = addr.octets();
                 Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]))
             } else {
@@ -14457,6 +14463,32 @@ quoted""" && object.b == '''x'y'''"#,
             result.is_err(),
             "https://localhost must be rejected — \
              a webhook targeting localhost reaches services on the apiserver's own host"
+        );
+    }
+
+    /// Each of these resolves to the apiserver's own host or an internal range, so a
+    /// webhook author could aim the apiserver at local services or IMDS through them.
+    #[test]
+    fn validate_webhook_url_rejects_localhost_aliases_and_zero_net_and_nat64_forms() {
+        for url in [
+            "https://localhost./admit",
+            "https://foo.localhost/admit",
+            "https://foo.localhost./admit",
+            "https://0.0.0.0/admit",
+            "https://0.1.2.3/admit",
+            "https://[64:ff9b::7f00:1]/admit",
+            "https://[64:ff9b::a9fe:a9fe]/admit",
+            "https://[64:ff9b::a00:1]/admit",
+            "https://[64:ff9b::127.0.0.1]/admit",
+        ] {
+            assert!(
+                validate_webhook_url(url).is_err(),
+                "{url} must be rejected — it reaches loopback/internal targets"
+            );
+        }
+        assert!(
+            validate_webhook_url("https://[64:ff9b::808:808]/admit").is_ok(),
+            "NAT64 of a public address must stay allowed"
         );
     }
 
