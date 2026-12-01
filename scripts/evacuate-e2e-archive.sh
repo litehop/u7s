@@ -48,9 +48,13 @@ for i in "${!srcs[@]}"; do
 done
 moved=()
 for i in "${!srcs[@]}"; do
-  if ! mv -- "$stage/$i" "${dests[$i]}"; then
+  # The exists-check above ran before the copy; mv -n never clobbers a destination that
+  # appeared since, and a source left in the stage means the move did not happen.
+  rc=0
+  mv -n -- "$stage/$i" "${dests[$i]}" || rc=$?
+  if [ "$rc" != 0 ] || [ -e "$stage/$i" ] || [ -L "$stage/$i" ]; then
     for d in ${moved[@]+"${moved[@]}"}; do rm -rf -- "$d"; done
-    echo "failed moving ${dests[$i]}; rolled back" >&2
+    echo "failed moving ${dests[$i]} (destination appeared or mv failed); rolled back" >&2
     exit 1
   fi
   moved+=("${dests[$i]}")

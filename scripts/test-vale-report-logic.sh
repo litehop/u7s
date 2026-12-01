@@ -106,6 +106,22 @@ assert "transient sync failures are retried (E100 download flakes must not fail 
 assert "persistent sync failure still exits 2 (a real outage must stay loud)" \
   "$([ "$(sync_rc 99)" = 2 ] && echo 1 || echo 0)"
 
+mkdir "$SANDBOX/hung"
+cat > "$SANDBOX/hung/vale" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "sync" ] && exec sleep 60
+echo '{}'
+EOF
+chmod +x "$SANDBOX/hung/vale"
+start=$SECONDS
+set +e
+PATH="$SANDBOX/hung:$PATH" VALE_SYNC_TIMEOUT=1 VALE_SYNC_BACKOFF=0 \
+  "$SANDBOX/repo/scripts/vale-report.sh" >/dev/null 2>&1
+hung_rc=$?
+set -e
+assert "a hung vale sync is killed per attempt and exits 2 (a stalled download must not hang CI)" \
+  "$([ "$hung_rc" = 2 ] && [ $(( SECONDS - start )) -lt 30 ] && echo 1 || echo 0)"
+
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]
