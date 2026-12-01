@@ -221,6 +221,67 @@ fn validate_crd_group(group: &str) -> Result<(), crate::status::StatusError> {
     Ok(())
 }
 
+/// Mirrors apiextensions `ValidateCustomResourceDefinitionNames`. Plural is a segment of the CR
+/// storage key and of the request path, so a `/` in it must never get past create.
+fn validate_crd_names(
+    names: &CustomResourceDefinitionNames,
+) -> Result<(), crate::status::StatusError> {
+    use crate::cel_runtime::format::is_dns1035_label;
+    let mut errs = Vec::new();
+    let check = |path: String, value: &str, lower: bool, prefix: &str| -> Option<String> {
+        if value.is_empty() {
+            return None;
+        }
+        let probe = if lower {
+            value.to_lowercase()
+        } else {
+            value.to_string()
+        };
+        let msgs = is_dns1035_label(&probe);
+        (!msgs.is_empty()).then(|| {
+            format!(
+                "{path}: Invalid value: \"{value}\": {prefix}{}",
+                msgs.join(",")
+            )
+        })
+    };
+    if names.plural.is_empty() {
+        errs.push("spec.names.plural: Required value".to_string());
+    }
+    let mixed = "may have mixed case, but should otherwise match: ";
+    errs.extend(check("spec.names.plural".into(), &names.plural, false, ""));
+    errs.extend(check(
+        "spec.names.singular".into(),
+        &names.singular,
+        false,
+        "",
+    ));
+    errs.extend(check("spec.names.kind".into(), &names.kind, true, mixed));
+    errs.extend(check(
+        "spec.names.listKind".into(),
+        &names.list_kind,
+        true,
+        mixed,
+    ));
+    for (i, s) in names.short_names.iter().enumerate() {
+        errs.extend(check(format!("spec.names.shortNames[{i}]"), s, false, ""));
+    }
+    if !names.kind.is_empty() && names.kind == names.list_kind {
+        errs.push(format!(
+            "spec.names.listKind: Invalid value: \"{}\": kind and listKind may not be the same",
+            names.list_kind
+        ));
+    }
+    match errs.as_slice() {
+        [] => Ok(()),
+        [only] => Err(Status::unprocessable_entity(only.clone())),
+        _ => Err(Status::unprocessable_entity(format!(
+            "[{}]",
+            errs.join(", ")
+        ))),
+    }
+}
+
 /// Walk a single JSON-Schema node (and everything nested under it — `properties`,
 /// `items`, `additionalProperties`, `allOf`/`anyOf`/`oneOf`, etc.) rejecting
 /// `patternProperties`, which is forbidden outright, matching upstream K8s's
@@ -910,6 +971,7 @@ async fn build_new_crd<S: Store>(
     }
 
     validate_crd_group(&crd.spec.group)?;
+    validate_crd_names(&crd.spec.names)?;
     validate_crd_schema_blocking(&crd.spec, None).await?;
 
     let expected_name = format!("{}.{}", crd.spec.names.plural, crd.spec.group);
@@ -5094,6 +5156,67 @@ mod tests {
     fn validate_crd_group_rejects_path_traversal() {
         assert!(validate_crd_group("../../etc").is_err());
         assert!(validate_crd_group("foo/bar").is_err());
+    }
+
+    fn names(plural: &str, kind: &str, list_kind: &str) -> CustomResourceDefinitionNames {
+        CustomResourceDefinitionNames {
+            plural: plural.into(),
+            singular: "widget".into(),
+            kind: kind.into(),
+            short_names: vec![],
+            list_kind: list_kind.into(),
+        }
+    }
+
+    /// A '/' in plural would alias another CRD's CR store keys and RBAC resource/subresource
+    /// split, so create must refuse it with upstream's DNS-1035 text.
+    #[tokio::test]
+    async fn create_crd_rejects_plural_with_slash_using_upstream_message() {
+        let body = Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "foo/ns1.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": { "plural": "foo/ns1", "singular": "foo", "kind": "Foo" },
+                    "scope": "Cluster",
+                    "versions": [{ "name": "v1", "served": true, "storage": true,
+                        "schema": { "openAPIV3Schema": { "type": "object" } } }]
+                }
+            })
+            .to_string(),
+        );
+        let err =
+            err_status(create_crd(State(make_state()), test_user(), HeaderMap::new(), body).await);
+        assert_eq!(err.1.code, 422);
+        assert!(
+            err.1.message.starts_with(
+                "spec.names.plural: Invalid value: \"foo/ns1\": a DNS-1035 label must consist of"
+            ),
+            "{}",
+            err.1.message
+        );
+    }
+
+    #[test]
+    fn validate_crd_names_follows_upstream_rules() {
+        assert!(validate_crd_names(&names("widgets", "Widget", "WidgetList")).is_ok());
+        assert!(validate_crd_names(&names("", "Widget", "")).is_err());
+        assert!(validate_crd_names(&names("1widgets", "Widget", "")).is_err());
+        assert!(validate_crd_names(&names("Widgets", "Widget", "")).is_err());
+        let e = validate_crd_names(&names("widgets", "Widget", "Widget")).unwrap_err();
+        assert!(e
+            .1
+            .message
+            .contains("kind and listKind may not be the same"));
+        let e = validate_crd_names(&names("widgets", "Wid/get", "")).unwrap_err();
+        assert!(
+            e.1.message
+                .contains("may have mixed case, but should otherwise match"),
+            "{}",
+            e.1.message
+        );
     }
 
     #[test]
