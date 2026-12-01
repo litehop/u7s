@@ -141,9 +141,10 @@ value, not hash; updates GET and PUT the live object.
 
 Phase 2 gate, met (7 controllers, shared Endpoints informer, `632f318a`,
 lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
-restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192. D8 baseline
-(2-node, `632f318a`): Go-only and `--rust-kcm` each 461/462 passed, identical
-spec sets, same 1 failure (EmptyDir wrapper race), 0 KCM restarts.
+restart with 100 pods 5376 / 5936 / 4948. D8 baseline
+(2-node): Go-only and `--rust-kcm` each 461/462 passed, same 1 failure
+(EmptyDir wrapper; unexplained, one run per config, not in
+`kcm-baseline-failures.txt`, `mayor-u5dmb`), 0 KCM restarts.
 
 ## Open and needs-data
 
