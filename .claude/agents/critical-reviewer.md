@@ -278,8 +278,9 @@ Then post it yourself, per deliverable type:
   The script validates the event/line/side, rejects an empty body, and
   builds the payload with `jq`, so no `jq ... > file` and no hand-spliced
   JSON. The script removes body bullets `- <TEXT>` identical to a
-  `--comment` TEXT (write the body with every bullet in full, pass the same
-  text to `--comment`) and drops a trailing `FINDINGS_EOF` line; put the
+  `--comment` TEXT, so either form is accepted: omit promoted bullets from
+  the body, or leave them in full and pass the same text to `--comment`. It
+  also drops a trailing `FINDINGS_EOF` line; put the
   terminator alone at column 0. Put any `bd` note in a separate call. On a
   non-zero exit, follow "No operator-token fallback" above.
 
