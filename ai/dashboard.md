@@ -1,41 +1,39 @@
 ---
-updated: 2026-12-01T14:50 JST
+updated: 2026-12-02T00:18 JST
 ---
-# Dashboard — session 2026-12-01 CLOSED, main `c97b476e`
+# Dashboard — session 2026-12-01 (2nd) CLOSED, main `05b9dec4`
 **Stance:** alpha (no compat); correctness > security > perf > features; upstream **1.37.3**; merge queue on green, never `--admin`; security/API PRs drafted for operator.
-**Resume:** paste `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-x3pt9 mayor-rq5k7`.
+**Resume:** paste `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-x3pt9 mayor-x3pt9.12`.
 
-## 🎯 Next session, operator first
-- **Focus: KCM Phase 3** (epic `mayor-x3pt9`), implement + optimize thoroughly.
-- **Deadline 12-18:** `chrono`/`chrono-tz` audit ignores expire — renew, or land `m4t4x` once `cel` drops chrono.
+## 🎯 Operator first
+- **Approve leaving draft:** #2393 (empty-CN auth, CTB attest at the admission convergence point, kubelet-serving SAN limits per D-e; LGTM, CLEAN) and #2392 (CRD names/versions/categories validated on every write path; LGTM, CLEAN). After that: `gh pr ready <N>` then `gh pr merge <N>`.
+- **Deadline 12-18:** the `chrono`/`chrono-tz` audit ignores expire (`m4t4x`). The KCM CronJob added no chrono.
+- 10 beads await decisions: `ffgal` `fgxnm` `lewl1.4` `31bz8` `5b58c` `yq84v` `p5zdv` `44jyu` `b6c59.9` `l99tl`.
+- A stale 11-28 dashboard autostash (`stash@{0}`) could not be dropped: the guard hook blocks it in the mayor checkout. Drop it by hand if you like.
 
-## ⏭ KCM Phase 3, in order
-1. Done: PR0 #2377 — Pod cache 708 B/pod (was 2355), budget N = 896.
-2. Next: ReplicaSet + ReplicationController, then Deployment, CronJob, DaemonSet, StatefulSet, Job. Each PR extends the bytes/pod fixture and re-measures.
-3. Decisions D1-D6 in `x3pt9` notes (CronJob = `jiff` + `croner`; informers like upstream; no Go-revision compat). Design: tag `archive/mayor-x3pt9.1-findings`.
+## ▶ In flight
+- **#2381** install.sh (operator-approved; CI-fix 98861fbd re-reviewed LGTM): auto-merge on, waiting on ubuntu script-tests. **After it merges, dispatch** `xdw6u.13` (worker CA refresh, D-b = option A: `install.sh --refresh-ca` + timer, overlap-only trust, fail loud) and `i9qt1`.
+- No workers are running.
+
+## ⏭ KCM Phase 3
+Done: PR0 #2377 · RS+RC #2383/#2386 · Deployment #2388 · CronJob #2394. **Next: DaemonSet `mayor-x3pt9.12`** (2-node topology; reuse the generated template table), then StatefulSet and Job. Follow-ups: `x3pt9.7` (parity gaps/Events), `x3pt9.10` (template table), `i64pk` (apiserver CronJob defaulting/validation).
 - **Ship gate** `mayor-rq5k7`: measured benefit + full 2-node conformance + security, perf and code-quality audits.
 
-## 🧰 Small, ready
-- Hygiene cluster, one PR: `h6wpp` (P3, STEP A can kill live-worker processes) · `cjj58` · `ak8e4` · `gk4z2` (kcm tests leak apiserver children).
-- `b7hxg` · `6dw0q` · `mnayl`. Parked: apiserver `bbgr6` `rfc2m` `h629u` `rnr5q`.
-
-## ✅ merged 2026-12-01 (15 PRs)
-- **KCM:** #2363 #2365 #2366 #2368 · #2369 2-node baseline, Go = Rust · #2370 + #2374 Rust KCM in required `e2e-focus` · #2373 + #2375 docs · #2377 PR0. Epic `36orq` closed.
-- **apiserver:** #2367 list pagination · #2372 kubelet watch cap 128.
-- **Tooling/deps:** #2376 · #2371 · #2364.
+## ✅ merged this session (15)
+- **KCM:** #2383 RS/RC · #2386 adopt-error fix · #2388 Deployment (generated typed template table) · #2394 CronJob (croner + jiff, robfig differential fixture + committed Go generator).
+- **apiserver:** #2382 LIST selectors/pagination · #2385 security batch · #2389 CR subresource SMP 415 + single conversion per item.
+- **Tooling:** #2379 #2380 #2384 #2387 #2390 #2391 #2395.
+- **Decisions:** D-b worker CA refresh = option A · D-c keep the webhook URL rejects · D-d one `--unsafe-focus` gate (passed) · D-e keep hardened kubelet-serving auto-approval.
+- **Lessons (bd memories):** check shell on Linux too · convert a PR to draft before a fix round (the tick auto-merges LGTM) · KCM template equality needs a generated typed table.
 
 <!-- BEGIN AUTO: open-prs -->
-None open.
 <!-- END AUTO: open-prs -->
 <!-- BEGIN AUTO: worktrees -->
-None (no active worker worktrees).
 <!-- END AUTO: worktrees -->
 <!-- BEGIN AUTO: cron-loops -->
-15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
+Session ended; no cron loops registered.
 <!-- END AUTO: cron-loops -->
 <!-- BEGIN AUTO: repo-state -->
-As of 2026-12-01T05:40:31Z (last tick) — Branch `main` @ `c97b476e`, dirty, up to date with origin/main.
 <!-- END AUTO: repo-state -->
 <!-- BEGIN AUTO: review-queue -->
-0 pending review-queue entries.
 <!-- END AUTO: review-queue -->
