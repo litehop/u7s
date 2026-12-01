@@ -2668,6 +2668,55 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
+    /// Category-based clients (`kubectl get all`) rely on declared categories; a typed
+    /// struct without the field silently dropped them on persist.
+    #[tokio::test]
+    async fn crd_categories_survive_persist_so_clients_see_what_they_declared() {
+        let state = make_state();
+        let body = Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "widgets.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": {
+                        "plural": "widgets", "singular": "widget", "kind": "Widget",
+                        "categories": ["all", "widgets"]
+                    },
+                    "scope": "Namespaced",
+                    "versions": [{ "name": "v1", "served": true, "storage": true }]
+                }
+            })
+            .to_string(),
+        );
+        assert!(
+            create_crd(State(state.clone()), test_user(), HeaderMap::new(), body)
+                .await
+                .is_ok(),
+            "create must succeed"
+        );
+        let resp = match get_crd(
+            State(state),
+            Path("widgets.example.io".to_string()),
+            Default::default(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => panic!("get must succeed after create"),
+        };
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v["spec"]["names"]["categories"],
+            serde_json::json!(["all", "widgets"]),
+            "declared categories must be returned by GET"
+        );
+    }
+
     // create_crd twice with the same name must return 409 AlreadyExists.
     #[tokio::test]
     async fn create_duplicate_returns_409() {
