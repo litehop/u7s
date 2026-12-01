@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Regression test: install-rust-kcm.sh must make the Go and Rust KCMs own disjoint controller sets.
+# A controller left in both runs twice (competing writes); one left in neither is never reconciled,
+# so CI would go green while exercising nothing. Both directions are derived from
+# kcm-ported-controllers.txt, never hardcoded.
+#
+# Exits 0 on success, 1 on any assertion failure.
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+# shellcheck source=scripts/conformance/install-rust-kcm.sh
+source "$REPO/scripts/conformance/install-rust-kcm.sh"
+
+PASS=0
+FAIL=0
+ok() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+bad() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+
+PORTED="$(ported_names < "$REPO/scripts/conformance/kcm-ported-controllers.txt")"
+[ -n "$PORTED" ] && ok "ported list is non-empty" || bad "ported list is empty"
+
+GO_UNIT_IN='ExecStart=/opt/u7s/bin/kube-controller-manager --kubeconfig=/k --controllers=*,bootstrap-signer-controller,-service-cidr-controller --leader-elect=false'
+GO_OUT="$(exclude_ported_from_go_unit "$PORTED" <<<"$GO_UNIT_IN")"
+GO_CONTROLLERS="$(grep -oE -- '--controllers=[^ ]+' <<<"$GO_OUT")"
+RUST_CONTROLLERS="$(rust_unit /usr/local/bin/u7s-kcm "$PORTED" | grep -oE -- "--controllers=[^ ]+" | sed "s/--controllers=/,/")"
+
+for n in ${PORTED//,/ }; do
+  case ",$GO_CONTROLLERS," in
+    *",-$n,"*) ok "Go KCM excludes $n" ;;
+    *) bad "Go KCM still runs $n, so both KCMs would reconcile it" ;;
+  esac
+  case ",$RUST_CONTROLLERS," in
+    *",$n,"*) ok "Rust KCM owns $n" ;;
+    *) bad "Rust KCM does not own $n, so nothing reconciles it" ;;
+  esac
+done
+
+case "$GO_CONTROLLERS" in
+  --controllers=\*,bootstrap-signer-controller,-service-cidr-controller,*) ok "Go KCM keeps its original controller list" ;;
+  *) bad "Go KCM controller list was mangled: $GO_CONTROLLERS" ;;
+esac
+grep -q -- '--leader-elect=false' <<<"$GO_OUT" && ok "rest of the Go unit line is preserved" || bad "text after --controllers was lost"
+
+if exclude_ported_from_go_unit "$PORTED" <<<'ExecStart=/bin/true' 2>/dev/null; then
+  bad "a Go unit without --controllers must fail loud, not silently leave Go owning everything"
+else
+  ok "Go unit without --controllers is rejected"
+fi
+
+restart_count_clean u7s-kcm 0 2>/dev/null && ok "zero restarts passes" || bad "a clean run was rejected"
+for v in 1 7 ""; do
+  if restart_count_clean u7s-kcm-rust "$v" 2>/dev/null; then
+    bad "NRestarts='$v' accepted, so a crash-looping KCM would pass the gate"
+  else
+    ok "NRestarts='$v' is rejected"
+  fi
+done
+
+echo "$PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

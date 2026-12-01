@@ -18,6 +18,10 @@ inputs:
   run_label:
     description: Distinguishes this run's uploaded log artifact from other callers in the same workflow run (name is "<run_label>-logs-<k8s_version>").
     required: true
+  rust_kcm:
+    description: '"true" hands the controllers in scripts/conformance/kcm-ported-controllers.txt from the Go KCM to u7s-kcm after install.'
+    required: false
+    default: "false"
 runs:
   using: composite
   steps:
@@ -28,7 +32,7 @@ runs:
         path: target/release
     - name: Make binaries executable
       shell: bash
-      run: chmod +x target/release/u7s-apiserver target/release/u7s-scheduler
+      run: chmod +x target/release/u7s-apiserver target/release/u7s-scheduler target/release/u7s-kcm
 
     - name: Add ~/bin to PATH
       shell: bash
@@ -245,6 +249,12 @@ runs:
         chmod 600 temp/u7s/kubeconfig
         KUBECONFIG="$PWD/temp/u7s/kubeconfig" kubectl get nodes -o wide
 
+    - name: Hand ported controllers to the Rust KCM
+      if: inputs.rust_kcm == 'true'
+      shell: bash
+      run: |
+        sudo scripts/conformance/install-rust-kcm.sh --binary target/release/u7s-kcm --admin-kubeconfig "$PWD/temp/u7s/kubeconfig" | tee -a "$GITHUB_STEP_SUMMARY"
+
     - name: Load conformance image into cri-o storage
       # Writes straight into the containers/storage graph cri-o's image
       # service reads from (same mechanism as `podman load`), so the
@@ -394,7 +404,7 @@ runs:
 
         echo "=== kube-proxy pod logs ==="
         kubectl logs -n kube-system -l k8s-app=kube-proxy --tail=50 || true
-        for unit in u7s-apiserver u7s-kcm kubelet crio; do
+        for unit in u7s-apiserver u7s-kcm u7s-kcm-rust kubelet crio; do
           sudo journalctl -u "$unit" --no-pager --utc > "temp/u7s/$unit.log" 2>&1 || true
         done
         echo "=== iptables nat rules (KUBE-SERVICES/KUBE-SVC chains) ==="
@@ -475,6 +485,11 @@ runs:
         fi
         echo "PASS: $RAN_LINE / $SUMMARY_LINE"
 
+    - name: Assert the KCMs never restarted
+      if: inputs.rust_kcm == 'true'
+      shell: bash
+      run: sudo scripts/conformance/install-rust-kcm.sh --assert-no-restarts | tee -a "$GITHUB_STEP_SUMMARY"
+
     - name: Sample peak RSS
       shell: bash
       run: |
@@ -497,7 +512,7 @@ runs:
       if: always()
       shell: bash
       run: |
-        sudo systemctl stop kubelet u7s-kcm u7s-apiserver 2>/dev/null || true
+        sudo systemctl stop kubelet u7s-kcm-rust u7s-kcm u7s-apiserver 2>/dev/null || true
 
     - name: Upload logs on failure
       # cancelled() too -- confirmed live that a manual `gh run cancel`
@@ -513,6 +528,7 @@ runs:
           temp/u7s/run-meta
           temp/u7s/u7s-apiserver.log
           temp/u7s/u7s-kcm.log
+          temp/u7s/u7s-kcm-rust.log
           temp/u7s/kubelet.log
           temp/u7s/crio.log
           /tmp/sonobuoy-results.tar.gz
