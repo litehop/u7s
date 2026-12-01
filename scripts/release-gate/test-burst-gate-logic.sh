@@ -578,12 +578,22 @@ printf 'usage_usec 42\nthrottled_usec 0\n' > "$SR/sys/fs/cgroup/init.scope/cpu.s
 printf 'oom_kill 3\npgfault 9\npgmajfault 77\nworkingset_refault_file 1234\nworkingset_refault_anon 55\npgscan_kswapd 600\npgscan_direct 70\npgsteal_kswapd 500\npgsteal_direct 60\nworkingset_refault 1289\n' > "$SR/proc/vmstat"
 echo 123456789 > "$SR/sys/fs/cgroup/system.slice/snapd.service/memory.current"
 echo 987654321 > "$SR/sys/fs/cgroup/kubepods.slice/memory.current"
-SAMPLER_ROOT="$SR" SAMPLER_SELF=42 SAMPLER_ONCE=1 bash "$HERE/vm-sampler.sh" "$SO" 1 >/dev/null 2>&1
+sampler_once_rc=0
+SAMPLER_ROOT="$SR" SAMPLER_SELF=42 SAMPLER_ONCE=1 timeout 30 bash "$HERE/vm-sampler.sh" "$SO" 1 >/dev/null 2>&1 || sampler_once_rc=$?
 SO3="$TMP/sout3"; mkdir -p "$SO3"; echo burstn > "$SO3/phase"
 SAMPLER_ROOT="$SR" bash "$HERE/vm-sampler.sh" "$SO3" 1000 >/dev/null 2>&1 & sp3=$!
-sleep 5; kill "$sp3" 2>/dev/null || true; wait "$sp3" 2>/dev/null || true
+# Fast cadence is 2 s; wait for the third MEMI row (bounded) rather than a fixed window a loaded host can miss.
+for _ in $(seq 1 200); do
+  memi_rows="$(grep -sc MEMI "$SO3/attrib.tsv" || true)"
+  [ "${memi_rows:-0}" -lt 3 ] || break
+  sleep 0.1
+done
+kill "$sp3" 2>/dev/null || true; wait "$sp3" 2>/dev/null || true
 SO2="$TMP/sout2"; mkdir -p "$SO2"
-SAMPLER_ROOT="$SR" SAMPLER_ONCE=1 SAMPLER_PROC_INTERVAL=100000000000 bash "$HERE/vm-sampler.sh" "$SO2" 1 >/dev/null 2>&1
+sampler_once2_rc=0
+SAMPLER_ROOT="$SR" SAMPLER_ONCE=1 SAMPLER_PROC_INTERVAL=100000000000 timeout 30 bash "$HERE/vm-sampler.sh" "$SO2" 1 >/dev/null 2>&1 || sampler_once2_rc=$?
+assert "SAMPLER_ONCE samplers exit by themselves within the bound (a regressed exit path would loop forever and hang CI, not fail)" \
+  "$([ "$sampler_once_rc" = 0 ] && [ "$sampler_once2_rc" = 0 ] && echo 1 || echo 0)"
 attrib_has() { awk -F'\t' -v w="$1" '{l=$3; for (i=4;i<=NF;i++) l=l "\t" $i; if (l == w && $2 == "wordpress") f=1} END {exit !f}' "$SO/attrib.tsv"; }
 assert "sampler records io PSI total (the 72% io stall was previously only hand-read)" "$(attrib_has "$(printf 'PSI\tio\t123456\t0')" && echo 1 || echo 0)"
 assert "sampler records cpu PSI some and full totals" "$(attrib_has "$(printf 'PSI\tcpu\t7\t5')" && echo 1 || echo 0)"
@@ -787,6 +797,9 @@ assert "the gate still boots the floating family (pinning would stop the gate ca
 SS="$TMP/sum"; mkdir -p "$SS"; printf '0\tidle\tMEM\t500000\n' > "$SS/samples.tsv"
 assert "summarize.sh prints the platform first when given one (a pasted summary must name the kernel it ran on)" \
   "$([ "$("$HERE/summarize.sh" "$SS" "$P" | head -1)" = "platform: $P" ] && ! "$HERE/summarize.sh" "$SS" | drain_grep -q '^platform:' && echo 1 || echo 0)"
+printf '0\tinstall\tMEM\t100000\n0\tidle\tMEM\t500000\n0\twordpress\tMEM\t400000\n' > "$SS/samples.tsv"
+assert "summarize.sh's overall MemAvailable min excludes the install phase (the install spike has its own row; folding it in hides the steady-state floor)" \
+  "$("$HERE/summarize.sh" "$SS" | drain_grep -q 'post-install phases.*: 391 MiB' && "$HERE/summarize.sh" "$SS" | drain_grep -q '^| install | 98 |' && echo 1 || echo 0)"
 for miss in GCLOUD_NO_IMAGE GCLOUD_NO_KERNEL; do
   env "$miss=1" GCLOUD_RESULTS="$TMP/good.env" "$HERE/burst-gate.sh" --backend gcp --release v9.9.9-test --out "$TMP/out-gmiss-$miss" --runs 1 >"$TMP/out-gmiss-$miss.out" 2>&1 && rc=0 || rc=$?
   assert "$miss: an unreadable image or kernel makes the run INVALID (exit 3) with the reason, never a PASS/FAIL or an empty platform field a FAIL could not be attributed from" \
@@ -920,7 +933,7 @@ exec sleep 300
 STUB
 cat > "$VG/install.sh" <<'STUB'
 #!/usr/bin/env bash
-sleep 1
+for _ in $(seq 1 100); do [ -s "$(dirname "$0")/sampler.pid" ] && break; sleep 0.1; done
 [ -s "$(dirname "$0")/sampler.pid" ] && echo up > "$(dirname "$0")/sampler-up-at-install"
 exit 1
 STUB
