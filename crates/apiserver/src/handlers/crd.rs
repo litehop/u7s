@@ -564,7 +564,7 @@ pub(crate) fn validate_crd_schema(
         crate::handlers::cel_rules::collect_expressions(&stored["spec"], &mut preexisting);
     }
     let mut pattern_total = 0;
-    for version in &spec.versions {
+    for (vi, version) in spec.versions.iter().enumerate() {
         let Some(schema) = version
             .schema
             .as_ref()
@@ -572,7 +572,7 @@ pub(crate) fn validate_crd_schema(
         else {
             continue;
         };
-        let path = format!("spec.versions[{}].schema.openAPIV3Schema", version.name);
+        let path = format!("spec.versions[{vi}].schema.openAPIV3Schema");
         walk_schema_dos_bounds(schema, &path)?;
         check_pattern_compile_budget(schema, &path, &mut pattern_total)?;
         check_properties_additional_properties_exclusive(schema, &path)?;
@@ -5260,7 +5260,7 @@ mod tests {
         assert_eq!(err.1.code, 422);
         assert!(
             err.1.message.contains(&format!(
-                "spec.versions[v2].schema.openAPIV3Schema.properties[spec].additionalProperties: Forbidden: {AP_PROPS_MSG}"
+                "spec.versions[1].schema.openAPIV3Schema.properties[spec].additionalProperties: Forbidden: {AP_PROPS_MSG}"
             )),
             "{}",
             err.1.message
@@ -5504,7 +5504,7 @@ mod tests {
         assert_eq!(json["code"], 422);
         let message = json["message"].as_str().unwrap_or("");
         assert!(
-            message.contains("spec.versions[v2].schema.openAPIV3Schema.properties.")
+            message.contains("spec.versions[1].schema.openAPIV3Schema.properties.")
                 && message.contains("CRD pattern compile budget exceeded"),
             "two versions at ~4.9 MiB each must be rejected, naming the second version: {message}"
         );
