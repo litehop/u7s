@@ -1417,13 +1417,6 @@ fn build_routes(state: AppState) -> Router {
                 .post(handlers::certificates::create_cluster_trust_bundle)
                 .delete(handlers::certificates::delete_collection_cluster_trust_bundles),
         )
-        .route(
-            "/apis/certificates.k8s.io/{version}/clustertrustbundles/{name}",
-            get(handlers::certificates::get_cluster_trust_bundle)
-                .put(handlers::certificates::replace_cluster_trust_bundle)
-                .patch(handlers::certificates::patch_cluster_trust_bundle)
-                .delete(handlers::certificates::delete_cluster_trust_bundle),
-        )
         // Generic cluster-scoped resources — collection
         .route(
             "/apis/{group}/{version}/{resource}",

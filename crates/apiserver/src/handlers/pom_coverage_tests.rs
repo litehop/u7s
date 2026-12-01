@@ -138,11 +138,6 @@ const PROBES: &[(&str, Shape, &str)] = &[
         "/apis/certificates.k8s.io/v1/clustertrustbundles",
     ),
     (
-        "certificates::get_cluster_trust_bundle",
-        Object,
-        "/apis/certificates.k8s.io/v1/clustertrustbundles/ctb1",
-    ),
-    (
         "resource::list_resource",
         Collection,
         "/apis/storage.k8s.io/v1/csinodes",

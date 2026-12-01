@@ -161,6 +161,9 @@ fn is_reserved_dns_name(name: &str) -> bool {
 impl IpContext {
     fn check_dns(&self, name: &str, node_name: &str) -> Result<(), String> {
         let n = name.to_ascii_lowercase();
+        if n.contains('*') {
+            return Err(format!("DNS SAN {name:?} is a wildcard"));
+        }
         if is_reserved_dns_name(&n) {
             return Err(format!(
                 "DNS SAN {name:?} is a reserved apiserver, Service or loopback name"
@@ -795,6 +798,24 @@ mod tests {
             dns_sweep_approved(&[("InternalDNS", "n2.example")], "n2.example").await,
             "the node's own unique DNS name must still be approved"
         );
+    }
+
+    /// A wildcard SAN written into the node's own status would make the cluster-CA cert valid
+    /// for every other node and every host under the domain, defeating the per-name
+    /// exclusions above.
+    #[tokio::test]
+    async fn wildcard_dns_san_is_never_auto_approved_because_it_covers_other_nodes_names() {
+        for san in [
+            "*.example.com",
+            "*",
+            "n*.example.com",
+            "*.svc.cluster.local",
+        ] {
+            assert!(
+                !dns_sweep_approved(&[("InternalDNS", san)], san).await,
+                "{san} must stay Pending"
+            );
+        }
     }
 
     #[tokio::test]
