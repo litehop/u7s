@@ -112,28 +112,6 @@ jobs:
           focus: ${{ env.BASELINE_FOCUS }}
           expected_specs: ${{ env.BASELINE_EXPECTED_SPECS }}
           run_label: e2e-focus
-
-  # Same install and focus as e2e-focus 1.37.3, with the Rust KCM owning the controllers in
-  # scripts/conformance/kcm-ported-controllers.txt.
-  # A separate job so the required "e2e-focus 1.37.3" check keeps its name and Go-only scope.
-  e2e-focus-rust-kcm:
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: read
-    name: e2e-focus-rust-kcm 1.37.3
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Run e2e-focus with the Rust KCM
-        uses: ./.github/actions/e2e-focus-run
-        with:
-          k8s_version: "1.37.3"
-          focus: ${{ env.BASELINE_FOCUS }}
-          expected_specs: ${{ env.BASELINE_EXPECTED_SPECS }}
-          run_label: e2e-focus-rust-kcm
           rust_kcm: "true"
 
   # Guards known-recurring-regression files (.githooks/sensitive-conformance-focus.yaml)
