@@ -213,6 +213,30 @@ pub(crate) async fn get_resource_for_user<S: Store>(
     get_resource_as(state, group, version, plural, name, headers, Some(&user)).await
 }
 
+/// 404 for a missing object, except that a node identity asking for a missing ResourceSlice
+/// gets the same 403 as for another node's slice: upstream authorizes per-slice verbs by graph
+/// edge before reading, so a node cannot probe slice-name existence by 404 vs 403.
+pub(crate) fn not_found_for_caller(
+    user: Option<&UserInfo>,
+    group: &str,
+    plural: &str,
+    name: &str,
+) -> crate::status::StatusError {
+    if let Some(user) = user {
+        if let Err(msg) = crate::node_authz::restrict_node_resource_slice(
+            &user.username,
+            &user.groups,
+            group,
+            plural,
+            Some(&serde_json::Value::Null),
+            None,
+        ) {
+            return Status::forbidden(msg);
+        }
+    }
+    Status::not_found(group, plural, name)
+}
+
 async fn get_resource_as<S: Store>(
     state: AppState<S>,
     group: String,
@@ -237,7 +261,7 @@ async fn get_resource_as<S: Store>(
         .get(key)
         .await
         .map_err(|e| Status::internal(e.to_string()))?
-        .ok_or_else(|| Status::not_found(&group, &plural, &name))?;
+        .ok_or_else(|| not_found_for_caller(user, &group, &plural, &name))?;
 
     let mut obj: serde_json::Value =
         serde_json::from_slice(&stored.value).map_err(|e| Status::internal(e.to_string()))?;
@@ -940,7 +964,7 @@ pub(crate) async fn replace_resource<S: Store>(
         }
 
         if old_object.is_none() && !allows_create_on_update(&group, &plural) {
-            return Err(Status::not_found(&group, &plural, &name));
+            return Err(not_found_for_caller(Some(&user), &group, &plural, &name));
         }
         if old_object.is_none() {
             authorize_create_on_write(
@@ -1215,7 +1239,7 @@ pub(crate) async fn delete_resource<S: Store>(
             .get(&key)
             .await
             .map_err(|e| Status::internal(e.to_string()))?
-            .ok_or_else(|| Status::not_found(&group, &plural, &name))?;
+            .ok_or_else(|| not_found_for_caller(Some(&user), &group, &plural, &name))?;
         check_preconditions(delete_opts.preconditions.as_ref(), &key, &stored.value)
             .map_err(|e| e.into_status(&group, &plural, &name, &meta.kind))?;
 
@@ -1323,7 +1347,7 @@ pub(crate) async fn delete_resource<S: Store>(
         .map_err(|e| e.into_status(&group, &plural, &name, &meta.kind))?
         {
             Deleted::Kept => continue,
-            Deleted::Gone => return Err(Status::not_found(&group, &plural, &name)),
+            Deleted::Gone => return Err(not_found_for_caller(Some(&user), &group, &plural, &name)),
             Deleted::Removed => {}
         }
 
@@ -2011,7 +2035,7 @@ pub(crate) async fn do_patch<S: Store>(
     }
 
     if stored_opt.is_none() {
-        return Err(Status::not_found(group, plural, name));
+        return Err(not_found_for_caller(Some(user), group, plural, name));
     }
 
     // A plain PATCH (merge / strategic-merge / JSON Patch) carries no resourceVersion
@@ -30836,6 +30860,95 @@ mod tests {
             .await
             .expect_err("node-a reading node-b's slice must be refused");
         assert_eq!(other.0, axum::http::StatusCode::FORBIDDEN);
+    }
+
+    /// A node that sees 404 for a missing slice name and 403 for another node's slice can
+    /// enumerate which slice names exist cluster-wide; upstream answers 403 for both.
+    #[tokio::test]
+    async fn node_cannot_probe_resource_slice_existence_by_404_vs_403() {
+        use axum::extract::{Path, State};
+        let state = make_state();
+        let path = || {
+            Path((
+                "resource.k8s.io".to_string(),
+                "v1".to_string(),
+                "resourceslices".to_string(),
+                "no-such-slice".to_string(),
+            ))
+        };
+        let err = get_resource_for_user(
+            State(state.clone()),
+            path(),
+            node_identity_user("node-a"),
+            HeaderMap::new(),
+        )
+        .await
+        .expect_err("missing slice");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN, "GET");
+
+        let err = delete_resource(
+            State(state.clone()),
+            path(),
+            node_identity_user("node-a"),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .map(|r| r.into_response().status())
+        .expect_err("missing slice");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN, "DELETE");
+
+        let err = replace_resource(
+            State(state.clone()),
+            path(),
+            Query(ReplaceQuery::default()),
+            node_identity_user("node-a"),
+            HeaderMap::new(),
+            Bytes::from(
+                serde_json::json!({
+                    "apiVersion": "resource.k8s.io/v1",
+                    "kind": "ResourceSlice",
+                    "metadata": { "name": "no-such-slice" },
+                    "spec": { "nodeName": "node-a", "driver": "d.example.com",
+                              "pool": { "name": "p", "generation": 1, "resourceSliceCount": 1 } }
+                })
+                .to_string(),
+            ),
+        )
+        .await
+        .map(|r| r.into_response().status())
+        .expect_err("missing slice");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN, "PUT");
+
+        let mut merge = HeaderMap::new();
+        merge.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/merge-patch+json"),
+        );
+        let err = patch_resource(
+            State(state.clone()),
+            path(),
+            Query(PatchQuery::default()),
+            node_identity_user("node-a"),
+            merge,
+            Bytes::from_static(b"{\"metadata\":{\"labels\":{\"a\":\"b\"}}}"),
+        )
+        .await
+        .map(|r| r.into_response().status())
+        .expect_err("missing slice");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN, "PATCH");
+
+        // Non-node callers keep the plain 404.
+        let admin = Extension(UserInfo {
+            username: "admin".to_owned(),
+            uid: String::new(),
+            groups: vec!["system:masters".to_owned()],
+            extra: Default::default(),
+        });
+        let err = get_resource_for_user(State(state), path(), admin, HeaderMap::new())
+            .await
+            .expect_err("missing slice");
+        assert_eq!(err.0, axum::http::StatusCode::NOT_FOUND);
     }
 
     /// The authorizer lets a node identity create/update/patch/delete ResourceSlices by URL
