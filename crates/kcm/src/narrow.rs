@@ -1,8 +1,8 @@
 //! Narrow object shapes: only the fields controllers read, so each cached
 //! object stays small. Unknown fields are dropped at decode time.
 
-use crate::controllers::ttl_after_finished::parse_time;
 use crate::informer::Object;
+use crate::time::parse_time;
 use serde::{Deserialize, Deserializer};
 use std::{
     cell::RefCell,
@@ -373,23 +373,40 @@ const KNOWN_CONDITIONS: [&str; 5] = [
     "DisruptionTarget",
 ];
 
-/// Pod conditions: a bit per well-known type that is `True`, and the remaining types verbatim
-/// (a Job's `podFailurePolicy` can match any type). A well-known type that is not `True` is
-/// not told apart from an absent one.
+/// Pod conditions: two bits per well-known type (absent / True / False / Unknown), and the
+/// remaining types verbatim. A Job's `podFailurePolicy` matches any type against an explicit
+/// status, so False and Unknown must stay distinct from absent.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PodConditions {
-    true_: u8,
+    known: u16,
     other: Box<[Cond]>,
 }
 
+const COND_TRUE: u16 = 1;
+const COND_FALSE: u16 = 2;
+const COND_UNKNOWN: u16 = 3;
+
 impl PodConditions {
     pub fn is_true(&self, type_: &str) -> bool {
+        self.has(type_, "True")
+    }
+
+    /// Whether the pod has a `type_` condition with exactly this `status`.
+    pub fn has(&self, type_: &str, status: &str) -> bool {
         match KNOWN_CONDITIONS.iter().position(|k| *k == type_) {
-            Some(i) => self.true_ & (1 << i) != 0,
+            Some(i) => {
+                let want = match status {
+                    "True" => COND_TRUE,
+                    "False" => COND_FALSE,
+                    "Unknown" => COND_UNKNOWN,
+                    _ => return false,
+                };
+                (self.known >> (2 * i)) & 3 == want
+            }
             None => self
                 .other
                 .iter()
-                .any(|c| c.type_ == type_ && c.status == "True"),
+                .any(|c| c.type_ == type_ && c.status == status),
         }
     }
 }
@@ -466,7 +483,13 @@ impl From<RawPodStatus> for PodStatus {
             let is_true = c.status == "True";
             match KNOWN_CONDITIONS.iter().position(|k| *k == c.type_) {
                 Some(i) => {
-                    conditions.true_ |= u8::from(is_true) << i;
+                    let code = match c.status.as_str() {
+                        "True" => COND_TRUE,
+                        "False" => COND_FALSE,
+                        "Unknown" => COND_UNKNOWN,
+                        _ => 0,
+                    };
+                    conditions.known |= code << (2 * i);
                     if is_true && c.type_ == "Ready" {
                         ready_since = c.last_transition_time.as_deref().and_then(parse_time);
                     }
@@ -666,6 +689,16 @@ mod tests {
         assert!(s.conditions.is_true("example.com/custom"));
         assert!(!s.conditions.is_true("PodScheduled"));
         assert!(!s.conditions.is_true("Initialized"));
+        assert!(
+            s.conditions.has("PodScheduled", "False"),
+            "a Job podFailurePolicy rule `PodScheduled False` must be able to match"
+        );
+        assert!(
+            !s.conditions.has("Initialized", "False"),
+            "absent is not False"
+        );
+        assert!(!s.conditions.has("PodScheduled", "True"));
+        assert!(!s.conditions.has("PodScheduled", "Unknown"));
         assert_eq!(s.ready_since, parse_time("2026-01-02T03:04:05Z"));
         assert_eq!(
             s.max_restarts, 5,
