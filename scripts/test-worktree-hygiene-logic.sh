@@ -133,6 +133,12 @@ FILTERED_STALE=$(call filter_orphans_by_live_agents "$RAW_ORPHAN_LIVE_AGENT" "so
 assert "the SAME orphan record, with a --live-agents set that does NOT include its agent-id, survives filtering and remains a genuine kill target" \
   "$(printf '%s\n' "$FILTERED_STALE" | drain_grep -qF '2222|apiserver|/repo/ai/worktrees/agent-liveid123' && echo 1 || echo 0)"
 
+NESTED_REC='9001|apiserver|/repo/ai/worktrees/agent-liveid123/ai/worktrees/agent-decoy0000'
+assert "a process whose workdir is nested under a LIVE worker's worktree is protected -- a worker's own decoy stack was orphan-killed mid-session when only the innermost agent-<id> segment was checked" \
+  "$([ -z "$(call filter_orphans_by_live_agents "$NESTED_REC" liveid123)" ] && echo 1 || echo 0)"
+assert "the SAME nested record survives when NO enclosing worktree belongs to a live worker -- a decoy under a dead worktree is a genuine orphan" \
+  "$([ "$(call filter_orphans_by_live_agents "$NESTED_REC" other-agent)" = "$NESTED_REC" ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # 1c. STEP A -- apiserver-less konnectivity-server in a LIVE worktree (e.g.
 #     the mayor checkout): the leftover that squats a worker slot's

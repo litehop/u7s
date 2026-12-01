@@ -451,6 +451,12 @@ agent_id_from_worktree_path() {
   printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+$' || true; } | sed -E 's#^ai/worktrees/agent-##'
 }
 
+# Every agent-id in a path, one per line: a path can nest worktrees (decoys a
+# worker spawns inside its own), and the outer worker owns them all.
+agent_ids_in_path() {
+  printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+' || true; } | sed -E 's#^ai/worktrees/agent-##'
+}
+
 # Drops any find_orphans record whose embedded worktree belongs to a
 # worker/agent-<id> the --live-agents set still reports as running -- a
 # live worker's host processes must never be killed just because their
@@ -465,10 +471,9 @@ filter_orphans_by_live_agents() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     IFS='|' read -r pid ptype wpath <<< "$line"
-    agent_id=$(agent_id_from_worktree_path "$wpath")
-    if [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents"; then
-      continue
-    fi
+    while IFS= read -r agent_id; do
+      [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents" && continue 2
+    done <<< "$(agent_ids_in_path "$wpath")"
     printf '%s\n' "$line"
   done <<< "$orphans"
 }
