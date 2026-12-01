@@ -27,10 +27,12 @@ STUBS="$TMPROOT/stubs"
 CALLS="$TMPROOT/calls.log"
 mkdir -p "$STUBS"
 : >"$CALLS"
-for cmd in rm pkill pgrep limactl; do
+for cmd in rm pkill pgrep; do
   printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 0\n' "$cmd" "$CALLS" >"$STUBS/$cmd"
   chmod +x "$STUBS/$cmd"
 done
+printf '#!/bin/sh\necho "limactl $*" >>"%s"\nexit 0\n' "$CALLS" >"$STUBS/limactl"
+chmod +x "$STUBS/limactl"
 
 OUTER="$TMPROOT/outer"
 REPO_SB="$OUTER/repo"
@@ -54,6 +56,7 @@ touch "$OUTER/symtarget/u7s/marker" "$REPO_SB/temp2/x/marker" "$REPO_SB/temporar
 run_reset() {
   : >"$CALLS"
   set +e
+  # kill-scope-ok: every caller passes a path under the mktemp sandbox (or a refused path that exits before any kill)
   OUT="$(cd "$1" && HOME="$2" PATH="$STUBS:$PATH" bash "$SCRIPT" --workdir "$3" ${4:-} 2>&1)"
   EXIT=$?
   set -e
