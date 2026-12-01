@@ -267,8 +267,14 @@ pub const MAX_SCHEDULER_WATCHES: usize = 64;
 /// through the controller-manager identity, so the measured peak is 0.
 pub const MAX_CONTROLLER_SA_WATCHES: usize = 8;
 
-/// Concurrent watches each kubelet may hold (14 measured).
-pub const MAX_NODE_WATCHES: usize = 64;
+/// Concurrent watches each kubelet may hold (14 measured at idle). The kubelet's watch-based
+/// configmap/secret manager opens one watch per distinct object a pod references, so it
+/// grows with pod volume count: the "EmptyDir wrapper volumes ... race" conformance spec
+/// mounts 50 configmaps in 5 pods on one node. A cap of 64 429s the last few, and the
+/// kubelet never gets its reflector synced. Equal to `MAX_WATCHES_PER_CLIENT`; the aggregate
+/// stays bounded by `MAX_NODE_WATCHES_GLOBAL`.
+pub const MAX_NODE_WATCHES: usize = 256;
+const _: () = assert!(MAX_NODE_WATCHES >= 14 + 50 * 2);
 
 /// Control-plane pool: the sum of every identity's cap, so the controller-manager can never
 /// be starved by the scheduler or the ServiceAccounts, whatever they hold.
@@ -2368,8 +2374,25 @@ mod tests {
         assert_eq!(watch_caps("system:kube-controller-manager").0, 1024);
         assert_eq!(watch_caps("system:kube-scheduler").0, 64);
         assert_eq!(watch_caps(sa).0, 8);
-        assert_eq!(watch_caps("system:node:n1").0, 64);
+        assert_eq!(watch_caps("system:node:n1").0, 256);
         assert_eq!(watch_caps("alice").0, MAX_WATCHES_PER_CLIENT);
+    }
+
+    #[test]
+    fn kubelet_can_watch_every_configmap_of_the_emptydir_wrapper_race_spec() {
+        // 14 idle watches + 50 per-configmap watches + 4 more for the pods' own
+        // kube-root-ca.crt/token objects: a 64 cap left the last mounts 429ed forever and the
+        // pods never started.
+        let limits = WatchLimitState::new();
+        let sem = limits.semaphore_for("system:node:n1");
+        let held: Vec<_> = (0..14 + 50 + 4)
+            .map(|_| {
+                sem.clone()
+                    .try_acquire_owned()
+                    .expect("kubelet watch rejected below the per-node cap")
+            })
+            .collect();
+        assert_eq!(held.len(), 68);
     }
 
     #[test]
