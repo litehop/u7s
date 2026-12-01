@@ -109,11 +109,11 @@ keep this
 | a | b |
 EOT
 out="$(bash "$SCRIPT" 2.0.0 "$tmp/wrapped.md" 2>/dev/null)"
-assert "wrapped bullet is joined (GitHub release bodies render single newlines as ragged hard breaks)" "$(printf '%s\n' "$out" | grep -qxF -- '- wrapped bullet first line continues here and keeps going.' && echo 1 || echo 0)"
-assert "nested bullet stays its own item and is joined" "$(printf '%s\n' "$out" | grep -qxF -- '  - nested bullet wrapped across two lines' && echo 1 || echo 0)"
-assert "paragraph lines are joined" "$(printf '%s\n' "$out" | grep -qxF -- 'Plain paragraph wrapped over two lines.' && echo 1 || echo 0)"
-assert "fenced code keeps its line breaks" "$(printf '%s\n' "$out" | grep -qxF -- '  exact layout' && printf '%s\n' "$out" | grep -qxF -- 'keep this' && echo 1 || echo 0)"
-assert "headings and list starts are not merged into neighbours" "$(printf '%s\n' "$out" | grep -qxF -- '### Added' && printf '%s\n' "$out" | grep -qxF -- '- second bullet `inline code` wrapped' && echo 1 || echo 0)"
+assert "wrapped bullet is joined (GitHub release bodies render single newlines as ragged hard breaks)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '- wrapped bullet first line continues here and keeps going.' && echo 1 || echo 0)"
+assert "nested bullet stays its own item and is joined" "$(printf '%s\n' "$out" | drain_grep -qxF -- '  - nested bullet wrapped across two lines' && echo 1 || echo 0)"
+assert "paragraph lines are joined" "$(printf '%s\n' "$out" | drain_grep -qxF -- 'Plain paragraph wrapped over two lines.' && echo 1 || echo 0)"
+assert "fenced code keeps its line breaks" "$(printf '%s\n' "$out" | drain_grep -qxF -- '  exact layout' && printf '%s\n' "$out" | drain_grep -qxF -- 'keep this' && echo 1 || echo 0)"
+assert "headings and list starts are not merged into neighbours" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Added' && printf '%s\n' "$out" | drain_grep -qxF -- '- second bullet `inline code` wrapped' && echo 1 || echo 0)"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
