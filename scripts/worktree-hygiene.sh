@@ -378,6 +378,25 @@ find_orphans() {
   done <<< "$ps_output"
 }
 
+# Emits a `pid|apiserver|worktree_path` record for every u7s-apiserver whose
+# executable lies under an ai/worktrees/agent-<id> directory that no longer
+# exists. Test fixtures start the apiserver with state under $TMPDIR, so the
+# `/temp/u7s` workdir signal never sees it; its binary path is the only
+# ownership evidence, and a gone worktree has no owner left to protect.
+find_gone_worktree_apiservers() {
+  local ps_output="$1"
+  local line exe wt
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [ "$(proc_type_from_psline "$line")" = "apiserver" ] || continue
+    exe=$(printf '%s' "$line" | awk '{print $11}')
+    wt=$(printf '%s' "$exe" | { grep -oE '^.*/ai/worktrees/agent-[^/]+/' || true; } | sed 's#/$##')
+    [ -n "$wt" ] || continue
+    [ ! -d "$wt" ] || continue
+    printf '%s|apiserver|%s\n' "$(pid_from_psline "$line")" "$wt"
+  done <<< "$ps_output"
+}
+
 # Emits a `pid|konnectivity-server|worktree_path` record for every
 # konnectivity-server whose worktree is still live but which has no
 # u7s-apiserver of the same workdir in the scan. konnectivity-server only
@@ -451,6 +470,12 @@ agent_id_from_worktree_path() {
   printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+$' || true; } | sed -E 's#^ai/worktrees/agent-##'
 }
 
+# Every agent-id in a path, one per line: a path can nest worktrees (decoys a
+# worker spawns inside its own), and the outer worker owns them all.
+agent_ids_in_path() {
+  printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+' || true; } | sed -E 's#^ai/worktrees/agent-##'
+}
+
 # Drops any find_orphans record whose embedded worktree belongs to a
 # worker/agent-<id> the --live-agents set still reports as running -- a
 # live worker's host processes must never be killed just because their
@@ -465,17 +490,16 @@ filter_orphans_by_live_agents() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     IFS='|' read -r pid ptype wpath <<< "$line"
-    agent_id=$(agent_id_from_worktree_path "$wpath")
-    if [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents"; then
-      continue
-    fi
+    while IFS= read -r agent_id; do
+      [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents" && continue 2
+    done <<< "$(agent_ids_in_path "$wpath")"
     printf '%s\n' "$line"
   done <<< "$orphans"
 }
 
 stale_records() {
   local ps_out="$1" live="$2"
-  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live")" "$LIVE_AGENTS"
+  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live"; find_gone_worktree_apiservers "$ps_out")" "$LIVE_AGENTS"
 }
 
 scan_ps() {
@@ -791,7 +815,31 @@ archive_findings_branch() {
   fi
   echo "worktree-hygiene: archiving $branch as tag $name before delete" >&2
   run_cmd git -C "$REPO_ROOT" tag -f "$name" "$tip" || return 1
-  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name"
+  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name" || return 1
+  reap_archived_local_branch "$branch" "$tip"
+}
+
+# Once a findings branch is archived, its local branch and worktree only make
+# the tick report no-pr-for-branch. Removed only when the local branch holds
+# nothing beyond the archived tip and the worktree is clean; otherwise kept
+# loudly. Never fails the archive: the tag is already pushed.
+reap_archived_local_branch() {
+  local branch="$1" tip="$2" local_tip path
+  local_tip=$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/heads/$branch") || return 0
+  if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$local_tip" "$tip"; then
+    echo "worktree-hygiene: local $branch has commits beyond the archived tip; keeping local branch and worktree" >&2
+    return 0
+  fi
+  path=$(git -C "$REPO_ROOT" worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree / {p=substr($0, 10)} $0 == "branch " b {print p}')
+  if [ -n "$path" ]; then
+    if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ] || worktree_op_in_progress "$path"; then
+      echo "worktree-hygiene: archived $branch but worktree $path is dirty or mid-operation; keeping it and the local branch" >&2
+      return 0
+    fi
+    echo "worktree-hygiene: removing archived worktree $path"
+    run_cmd git -C "$REPO_ROOT" worktree remove "$path" || { echo "worktree-hygiene: could not remove $path; keeping it" >&2; return 0; }
+  fi
+  run_cmd git -C "$REPO_ROOT" branch -D "$branch" >/dev/null
 }
 
 step_f_orphaned_origin_branches() {
