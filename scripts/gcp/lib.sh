@@ -29,14 +29,17 @@ export CLOUDSDK_ACTIVE_CONFIG_NAME="${U7S_GCP_CONFIG:-u7s-gcp}"
 
 gcp_die() { echo "error: $*" >&2; exit 1; }
 
-# Fails unless the named configuration exists and has a project.
+# Fails unless the named configuration exists and has a project. A passing check is exported, so
+# the vps.sh calls a verified caller makes do not repeat two gcloud round trips each.
 gcp_require_config() {
+  [ "${U7S_GCP_CONFIG_VERIFIED:-}" != "$CLOUDSDK_ACTIVE_CONFIG_NAME" ] || return 0
   gcloud config configurations describe "$CLOUDSDK_ACTIVE_CONFIG_NAME" >/dev/null 2>&1 \
     || gcp_die "gcloud configuration '$CLOUDSDK_ACTIVE_CONFIG_NAME' not found; see docs/dev-setup.md (GCP test VPSes)"
   local project
   project="$(gcloud config get-value project 2>/dev/null)" || project=
   [ -n "$project" ] \
     || gcp_die "gcloud configuration '$CLOUDSDK_ACTIVE_CONFIG_NAME' has no project; see docs/dev-setup.md (GCP test VPSes)"
+  export U7S_GCP_CONFIG_VERIFIED="$CLOUDSDK_ACTIVE_CONFIG_NAME"
 }
 
 # gcp_vps_create NAME ZONE [STACK_TYPE [NETWORK [SUBNET]]]: STACK_TYPE is IPV4_ONLY (default) or IPV4_IPV6;

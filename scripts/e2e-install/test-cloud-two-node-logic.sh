@@ -71,7 +71,7 @@ case "$*" in
     src="$STUB_EVIDENCE"; case "$*" in *-w1:/tmp/beep-ev.tgz*) [ -z "${STUB_EVIDENCE_W1:-}" ] || src="$STUB_EVIDENCE_W1" ;; esac
     tar -czf "${@: -1}" -C "$src" .; exit 0 ;;
   "compute ssh "*)
-    in="$(cat)"
+    IFS= read -r -d '' in || true; in="${in%$'\n'}"
     [ -z "$in" ] || printf '%s\n' "$in" >>"$STUB_LOG.stdin"
     case "$in" in *"externalTrafficPolicy: Local"*) touch "$STUB_LOG.local" ;; esac
     [ -z "${STUB_HANG_MATCH:-}" ] || case "$*" in *"$STUB_HANG_MATCH"*) sleep 30 ;; esac

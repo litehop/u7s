@@ -277,8 +277,18 @@ Then post it yourself, per deliverable type:
 
   The script validates the event/line/side, rejects an empty body, and
   builds the payload with `jq`, so no `jq ... > file` and no hand-spliced
-  JSON. Put any `bd` note in a separate call. On a non-zero exit, follow "No
-  operator-token fallback" above.
+  JSON. The script removes body bullets `- <TEXT>` identical to a
+  `--comment` TEXT, so either form is accepted: omit promoted bullets from
+  the body, or leave them in full and pass the same text to `--comment`. It
+  also drops a trailing `FINDINGS_EOF` line; put the
+  terminator alone at column 0. Put any `bd` note in a separate call. On a
+  non-zero exit, follow "No operator-token fallback" above.
+
+  **Posting is not optional.** A review is not done until
+  `scripts/gh-app-review.sh` has been invoked and exited 0. If you did not
+  invoke it or it failed, your return must open with `NOT POSTED:` plus the
+  reason and the full findings text; never report findings as delivered
+  without the posted review URL.
 
 - **`deliverable_type: findings`** (ref is a file path under `ai/findings/`):
   there is no PR to comment on. Identify the originating bead ID — findings

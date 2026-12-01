@@ -23,7 +23,9 @@
 # payload. The second builds the payload itself with jq from a markdown body
 # (FILE, or stdin when '-' or omitted) and repeatable inline comments, so a
 # caller with no Write tool needs no shell redirect to a payload file; a
-# quoted heredoc on stdin carries the markdown verbatim.
+# quoted heredoc on stdin carries the markdown verbatim. A trailing
+# FINDINGS_EOF line is dropped, and body bullets "- TEXT" identical to a
+# --comment TEXT are removed (they are posted inline instead).
 set -euo pipefail
 
 USAGE="usage: gh-app-review.sh <pr-number> [owner/repo] [--event EVENT [--body-file FILE|-] [--comment PATH LINE SIDE TEXT]...] < payload.json"
@@ -66,6 +68,17 @@ else
     *) echo "gh-app-review.sh: --event must be APPROVE, REQUEST_CHANGES or COMMENT, got '$EVENT'" >&2; exit 2 ;;
   esac
   if [ "$MD_FILE" = "-" ]; then BODY=$(cat); else BODY=$(cat "$MD_FILE"); fi
+  # A heredoc terminator that was indented or pasted into the body leaks as a
+  # literal last line.
+  last=${BODY##*$'\n'}
+  if [[ "$last" =~ ^[[:space:]]*FINDINGS_EOF[[:space:]]*$ ]]; then
+    BODY=${BODY%"$last"}
+    BODY=${BODY%$'\n'}
+  fi
+  # A "- TEXT" bullet identical to an inline --comment TEXT is already
+  # anchored; leaving it in the body would post every finding twice.
+  BODY=$(jq -rn --arg body "$BODY" --argjson c "$COMMENTS" \
+    'reduce ($c[].body) as $t ("\n" + $body + "\n"; split("\n- " + $t + "\n") | join("\n")) | .[1:-1]')
   if [ -z "$BODY" ]; then
     echo "gh-app-review.sh: empty review body" >&2
     exit 2
