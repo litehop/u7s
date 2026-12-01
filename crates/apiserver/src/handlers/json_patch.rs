@@ -1004,15 +1004,26 @@ pub(crate) fn apply_json_patch_typed(
     })?;
 
     let mut undo_log: Vec<UndoOp> = Vec::new();
-    for op in ops {
-        if let Err(e) = apply_one_json_patch_op(obj, op, &mut undo_log) {
-            for undo in undo_log.into_iter().rev() {
-                undo.apply(obj);
+    let result = ops
+        .iter()
+        .try_for_each(|op| apply_one_json_patch_op(obj, op, &mut undo_log))
+        .and_then(|()| {
+            // `check_patch_depth` only sees the patch; an add beneath an already-deep
+            // existing subtree can still push the document past the re-parse limit.
+            if value_depth(obj) > MAX_YAML_DEPTH {
+                return Err(Status::unprocessable_entity(format!(
+                    "JSON patch result nesting exceeds the maximum depth of {MAX_YAML_DEPTH}"
+                ))
+                .into());
             }
-            return Err(e);
+            Ok(())
+        });
+    if result.is_err() {
+        for undo in undo_log.into_iter().rev() {
+            undo.apply(obj);
         }
     }
-    Ok(())
+    result
 }
 
 /// Applies a single decoded operation to `obj` and, on success, pushes its inverse onto
@@ -1644,6 +1655,23 @@ mod tests {
         let patch = serde_json::json!([{"op": "add", "path": "/x/y", "value": value}]);
         let err = apply_json_patch(&mut obj, &patch).unwrap_err();
         assert_eq!(err.1.code, 422);
+    }
+
+    /// `copy` takes its value from the document, so `check_patch_depth` cannot see its
+    /// depth; copying a deep subtree under a deep path would store a document no later
+    /// read can parse (500). It must be a 422 that leaves the document untouched.
+    #[test]
+    fn json_patch_copy_of_deep_subtree_to_deep_path_is_422_not_unreadable_document() {
+        let mut deep = serde_json::json!(1);
+        for _ in 0..(MAX_YAML_DEPTH - 39) {
+            deep = serde_json::json!({ "a": deep });
+        }
+        let mut obj = serde_json::json!({ "src": deep });
+        let before = obj.clone();
+        let patch = serde_json::json!([{"op": "copy", "from": "/src", "path": deep_path(40)}]);
+        let err = apply_json_patch(&mut obj, &patch).unwrap_err();
+        assert_eq!(err.1.code, 422);
+        assert_eq!(obj, before, "rejected patch must roll back");
     }
 
     // -- apply_json_patch: undo-log atomicity --

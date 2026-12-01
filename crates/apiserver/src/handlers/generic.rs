@@ -1459,25 +1459,33 @@ fn binding_role_ref(
     allowed_kinds: &[&str],
 ) -> Result<(String, String), crate::status::StatusError> {
     let field = |key: &str| body["roleRef"][key].as_str().unwrap_or("");
-    let invalid = |msg: String| Status::unprocessable_entity(format!("roleRef: {msg}"));
+    let invalid =
+        |path: &str, msg: String| Status::unprocessable_entity(format!("roleRef.{path}: {msg}"));
     let api_group = match field("apiGroup") {
         "" => RBAC_GROUP,
         g => g,
     };
     if api_group != RBAC_GROUP {
-        return Err(invalid(format!(
-            "Unsupported value: \"{api_group}\": supported values: \"{RBAC_GROUP}\""
-        )));
+        return Err(invalid(
+            "apiGroup",
+            format!("Unsupported value: \"{api_group}\": supported values: \"{RBAC_GROUP}\""),
+        ));
     }
     let kind = field("kind");
     if !allowed_kinds.contains(&kind) {
-        return Err(invalid(format!(
-            "Unsupported value: \"{kind}\": supported values: {allowed_kinds:?}"
-        )));
+        let supported = allowed_kinds
+            .iter()
+            .map(|k| format!("\"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(invalid(
+            "kind",
+            format!("Unsupported value: \"{kind}\": supported values: {supported}"),
+        ));
     }
     let name = field("name");
     if name.is_empty() {
-        return Err(invalid("Required value: name".to_string()));
+        return Err(invalid("name", "Required value".to_string()));
     }
     Ok((kind.to_string(), name.to_string()))
 }
@@ -4113,6 +4121,28 @@ mod escalation_tests {
             &state
         )
         .is_ok());
+    }
+
+    /// kubectl users and client libraries key on the failing field path; an error naming
+    /// "roleRef" alone hides which of apiGroup/kind/name to fix.
+    #[test]
+    fn role_ref_errors_name_the_failing_field_with_upstream_text() {
+        let msg = |role_ref: serde_json::Value, kinds: &[&str]| {
+            let body = binding_with_role_ref(role_ref);
+            super::binding_role_ref(&body, kinds).unwrap_err().1.message
+        };
+        assert_eq!(
+            msg(serde_json::json!({"apiGroup": "other.io", "kind": "ClusterRole", "name": "x"}), &["ClusterRole"]),
+            "roleRef.apiGroup: Unsupported value: \"other.io\": supported values: \"rbac.authorization.k8s.io\""
+        );
+        assert_eq!(
+            msg(serde_json::json!({"kind": "Bogus", "name": "x"}), &["Role", "ClusterRole"]),
+            "roleRef.kind: Unsupported value: \"Bogus\": supported values: \"Role\", \"ClusterRole\""
+        );
+        assert_eq!(
+            msg(serde_json::json!({"kind": "ClusterRole"}), &["ClusterRole"]),
+            "roleRef.name: Required value"
+        );
     }
 
     /// An unusable roleRef must be rejected (422), not treated as "check not applicable",
