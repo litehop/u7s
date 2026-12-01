@@ -44,7 +44,7 @@ snap() {
     find . -path ./.git -prune -o -print | sort
     find . -path ./.git -prune -o -type f -exec cksum {} + | sort
     find . -path ./.git -prune -o -type l -print | sort | while IFS= read -r p; do echo "$p -> $(readlink "$p")"; done
-    find . -path ./.git -prune -o -print | sort | while IFS= read -r p; do echo "$p $(stat -f %Lp "$p" 2>/dev/null || stat -c %a "$p")"; done
+    find . -path ./.git -prune -o -print | sort | while IFS= read -r p; do echo "$p $(stat -c %a "$p" 2>/dev/null || stat -f %Lp "$p")"; done
   )
 }
 # refused <expected-substring> <cwd> <args...>: sets rc, refusal (1 if non-zero exit with the message), untouched (1 if mayor tree identical after)
