@@ -133,6 +133,24 @@ FILTERED_STALE=$(call filter_orphans_by_live_agents "$RAW_ORPHAN_LIVE_AGENT" "so
 assert "the SAME orphan record, with a --live-agents set that does NOT include its agent-id, survives filtering and remains a genuine kill target" \
   "$(printf '%s\n' "$FILTERED_STALE" | drain_grep -qF '2222|apiserver|/repo/ai/worktrees/agent-liveid123' && echo 1 || echo 0)"
 
+GONE_WT="$SANDBOX_ROOT/ai/worktrees/agent-gonewt"
+ALIVE_WT="$SANDBOX_ROOT/ai/worktrees/agent-alivewt"
+mkdir -p "$ALIVE_WT"
+PS_GONE_BIN="alice  7001   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $GONE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-1/state.db --listen 127.0.0.1:41000"
+PS_ALIVE_BIN="alice  7002   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $ALIVE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-2/state.db --listen 127.0.0.1:41001"
+assert "an apiserver whose binary lives under a deleted worktree is an orphan even with no /temp/u7s workdir -- the kcm test fixture leaked such processes for days" \
+  "$([ "$(call find_gone_worktree_apiservers "$PS_GONE_BIN")" = "7001|apiserver|$GONE_WT" ] && echo 1 || echo 0)"
+assert "an apiserver whose binary lives under an EXISTING worktree is never flagged by the gone-worktree check -- it may belong to a running worker" \
+  "$([ -z "$(call find_gone_worktree_apiservers "$PS_ALIVE_BIN")" ] && echo 1 || echo 0)"
+assert "a gone-worktree apiserver still goes through the live-agents filter in stale_records -- a --live-agents id protects it" \
+  "$([ -z "$(LIVE_AGENTS=gonewt call stale_records "$PS_GONE_BIN" "")" ] && [ -n "$(LIVE_AGENTS=other call stale_records "$PS_GONE_BIN" "")" ] && echo 1 || echo 0)"
+
+NESTED_REC='9001|apiserver|/repo/ai/worktrees/agent-liveid123/ai/worktrees/agent-decoy0000'
+assert "a process whose workdir is nested under a LIVE worker's worktree is protected -- a worker's own decoy stack was orphan-killed mid-session when only the innermost agent-<id> segment was checked" \
+  "$([ -z "$(call filter_orphans_by_live_agents "$NESTED_REC" liveid123)" ] && echo 1 || echo 0)"
+assert "the SAME nested record survives when NO enclosing worktree belongs to a live worker -- a decoy under a dead worktree is a genuine orphan" \
+  "$([ "$(call filter_orphans_by_live_agents "$NESTED_REC" other-agent)" = "$NESTED_REC" ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # 1c. STEP A -- apiserver-less konnectivity-server in a LIVE worktree (e.g.
 #     the mayor checkout): the leftover that squats a worker slot's
@@ -989,6 +1007,19 @@ git -C "$F" push -q origin worker/agent-audit
 git -C "$F" checkout -q main
 git -C "$F" branch -D worker/agent-audit
 
+# Findings branches whose local worktree still exists: clean one is reaped
+# with its branch, dirty one is kept.
+mkdir -p "$F/ai/worktrees"
+for kind in clean dirty; do
+  git -C "$F" worktree add -q -b "worker/agent-wt$kind" "$F/ai/worktrees/agent-wt$kind" main
+  mkdir -p "$F/ai/worktrees/agent-wt$kind/ai/findings"
+  printf 'Bead: %swt%s\n' "$BEAD_PFX" "$kind" > "$F/ai/worktrees/agent-wt$kind/ai/findings/2026-01-01-${BEAD_PFX}wt${kind}-x.md"
+  git -C "$F/ai/worktrees/agent-wt$kind" add -A
+  git -C "$F/ai/worktrees/agent-wt$kind" -c user.email=t@example.com -c user.name=T commit -q -m findings
+  git -C "$F/ai/worktrees/agent-wt$kind" push -q origin "worker/agent-wt$kind"
+done
+printf 'scratch\n' > "$F/ai/worktrees/agent-wtdirty/scratch.txt"
+
 LIVE_AGENTS="liveagent" WORKTREE_HYGIENE_REPO_ROOT="$F" PATH="$STUB_GH_STEP_F:$PATH" \
   call step_f_orphaned_origin_branches >/dev/null 2>&1
 
@@ -996,8 +1027,12 @@ assert "STEP F tags an orphan branch whose commits touch ai/findings/ as archive
   "$([ "$(git -C "$BARE_F" rev-parse "refs/tags/archive/${BEAD_PFX}audit1-findings^{commit}" 2>/dev/null)" = "$AUDIT_TIP" ] && echo 1 || echo 0)"
 assert "...and only then deletes that branch from origin" \
   "$(! git -C "$F" ls-remote --heads origin 'worker/agent-audit' | drain_grep -q . && echo 1 || echo 0)"
+assert "STEP F removes the clean local worktree and branch of an archived findings branch -- otherwise the tick reports no-pr-for-branch and the mayor cleans by hand" \
+  "$([ ! -d "$F/ai/worktrees/agent-wtclean" ] && ! git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtclean >/dev/null && echo 1 || echo 0)"
+assert "STEP F keeps a DIRTY worktree of an archived findings branch -- uncommitted files are not in the tag" \
+  "$([ -d "$F/ai/worktrees/agent-wtdirty" ] && git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtdirty >/dev/null && echo 1 || echo 0)"
 assert "a findings-free orphan branch gets no archive tag -- tags are for branches with unique findings only" \
-  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "1" ] && echo 1 || echo 0)"
+  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "3" ] && echo 1 || echo 0)"
 
 origin_f_heads() {
   git -C "$F" ls-remote --heads origin 'worker/agent-*' | awk '{print $2}'
@@ -1751,11 +1786,19 @@ git -C "$LR/ai/worktrees/agent-lunmerged" commit -q -m "unmerged work"
 touch_marker "$LR/ai/worktrees/agent-lmid" MERGE_HEAD
 git -C "$LR" commit -q --allow-empty -m "main advances"
 git -C "$LR" push -q origin main
+git -C "$LR" worktree add -q -b worker/agent-lhead "$LR/ai/worktrees/agent-lhead" main
+git -C "$LR/ai/worktrees/agent-lhead" config user.email test@example.com
+git -C "$LR/ai/worktrees/agent-lhead" config user.name Test
+git -C "$LR/ai/worktrees/agent-lhead" commit -q --allow-empty -m "fix-round commit pushed to another branch"
+LHEAD_OID=$(git -C "$LR/ai/worktrees/agent-lhead" rev-parse HEAD)
+git -C "$LR" merge -q --ff-only worker/agent-lhead
+git -C "$LR" commit -q --allow-empty -m "main advances past lhead"
+git -C "$LR" push -q origin main
 git -C "$LR" worktree add -q -b worker/agent-lfresh "$LR/ai/worktrees/agent-lfresh" main
 
 STUB_GH_L="$SANDBOX_ROOT/stub-gh-l"
 mkdir -p "$STUB_GH_L"
-printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\n' > "$STUB_GH_L/gh"
+printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\necho "fix-pr-branch %s"\n' "$LHEAD_OID" > "$STUB_GH_L/gh"
 chmod +x "$STUB_GH_L/gh"
 
 L_RC=0
@@ -1767,6 +1810,8 @@ assert "STEP L then STEP C reap a merged fix-round worktree AND its branch in on
   "$([ "$L_RC" = 0 ] && [ ! -d "$LR/ai/worktrees/agent-lmerged" ] && ! git -C "$LR" rev-parse -q --verify refs/heads/worker/agent-lmerged >/dev/null && echo 1 || echo 0)"
 assert "STEP L keeps a live worker's worktree even though its branch is merged -- reaping pulls the checkout from under a running worker" \
   "$([ -d "$LR/ai/worktrees/agent-llive" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worker/agent-<id> worktree whose HEAD is an open PR head under a different branch name -- a fix-round worker pushes HEAD:<pr-branch>, and reaping then branch-deleting would orphan the PR's head" \
+  "$([ -d "$LR/ai/worktrees/agent-lhead" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree with untracked files -- scratch work is not recoverable from git" \
   "$([ -d "$LR/ai/worktrees/agent-ldirty" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree whose branch has commits not in origin/main -- reaping then branch-deleting loses unmerged work" \
