@@ -3036,6 +3036,7 @@ async fn list_cr_page<S: Store>(
         desired_api_version,
         field_selector,
         terms: &terms,
+        kept: Default::default(),
     };
     let selective = !terms.is_empty() || !field_selector.is_empty();
     let (resp, revision) = super::generic::list_page(
@@ -3047,8 +3048,14 @@ async fn list_cr_page<S: Store>(
         selective.then_some(&selection as &dyn super::generic::PageFilter),
     )
     .await?;
-    let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
-    items.retain(|item| selection.matches(item));
+    let items = match selection.take_kept(&resp.items) {
+        Some(items) => items,
+        None => {
+            let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
+            items.retain(|item| selection.matches(item));
+            items
+        }
+    };
     Ok(CrListPage {
         items,
         continue_key: resp.continue_key,
@@ -3063,12 +3070,22 @@ struct CrSelection<'a, S: Store> {
     desired_api_version: &'a str,
     field_selector: &'a FieldSelector,
     terms: &'a [super::generic::LabelSelectorTerm<'a>],
+    /// Converted items that matched, by store key, so the response reuses them instead of
+    /// converting a second time.
+    kept: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 impl<S: Store> CrSelection<'_, S> {
     fn matches(&self, item: &serde_json::Value) -> bool {
         self.field_selector.matches(item)
             && super::generic::item_matches_label_terms(item, self.terms)
+    }
+
+    /// The converted form of `raw`, if every item was judged by `verdicts`; `None` when the
+    /// page was not filtered through this selection (no `limit`).
+    fn take_kept(&self, raw: &[u7s_store::StoreObject]) -> Option<Vec<serde_json::Value>> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        raw.iter().map(|obj| kept.remove(&obj.key)).collect()
     }
 }
 
@@ -3079,7 +3096,16 @@ impl<S: Store> super::generic::PageFilter for CrSelection<'_, S> {
     ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
         Box::pin(async move {
             let items = decode_cr_page(self.state, self.ctx, self.desired_api_version, raw).await?;
-            Ok(items.iter().map(|item| self.matches(item)).collect())
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut verdicts = Vec::with_capacity(items.len());
+            for (obj, item) in raw.iter().zip(items) {
+                let wanted = self.matches(&item);
+                if wanted {
+                    kept.insert(obj.key.clone(), item);
+                }
+                verdicts.push(wanted);
+            }
+            Ok(verdicts)
         })
     }
 }
@@ -5297,18 +5323,22 @@ fn record_cr_ownership(
 }
 
 /// Custom resources have no strategic-merge schema: upstream's supported patch types are
-/// json-patch, merge-patch and apply-patch only, so strategic-merge-patch is 415.
-fn detect_cr_patch_type(
+/// json-patch, merge-patch and apply-patch only, so strategic-merge-patch and any other type
+/// are 415 with the one upstream message.
+pub(crate) fn detect_cr_patch_type(
     headers: &HeaderMap,
 ) -> Result<crate::handlers::json_patch::PatchType, crate::status::StatusError> {
-    if content_type(headers).contains("application/strategic-merge-patch+json") {
-        return Err(Status::unsupported_media_type(
+    let unsupported = || {
+        Status::unsupported_media_type(
             "the body of the request was in an unknown format - accepted media types include: \
              application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml"
                 .to_string(),
-        ));
+        )
+    };
+    if content_type(headers).contains("application/strategic-merge-patch+json") {
+        return Err(unsupported());
     }
-    crate::handlers::json_patch::detect_patch_type(headers)
+    crate::handlers::json_patch::detect_patch_type(headers).map_err(|_| unsupported())
 }
 
 // ---------------------------------------------------------------------------
@@ -6276,6 +6306,7 @@ pub async fn patch_cr_status<S: Store>(
         if ctx.namespaced {
             return Err(Status::not_found(&group, &plural, &name));
         }
+        detect_cr_patch_type(&headers)?;
         (
             cr_store_key(&group, &plural, None, &name),
             ctx.kind.clone(),
@@ -6707,6 +6738,7 @@ async fn cr_scale_patch_impl<S: Store>(
     body: &Bytes,
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
     let scale_cfg = ctx.scale.as_ref().ok_or_else(Status::route_not_found)?;
+    detect_cr_patch_type(headers)?;
 
     // A JSON Patch body is an array applied to the built Scale inside the loop; it has no
     // Scale-shaped spec/metadata to decode up front.
@@ -9583,6 +9615,254 @@ mod tests {
         );
     }
 
+    /// A selector LIST must send each scanned item to the conversion webhook once. Converting
+    /// twice (selector, then response) multiplies webhook load on every paged list.
+    /// The cache holds one entry, so a second conversion pass cannot hide behind cache hits.
+    #[tokio::test]
+    async fn selector_list_converts_each_scanned_item_once_and_stops_at_page_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let objects_converted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&objects_converted);
+        let router = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(move |axum::Json(review): axum::Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let desired = review["request"]["desiredAPIVersion"]
+                        .as_str()
+                        .unwrap_or("");
+                    let converted: Vec<serde_json::Value> = review["request"]["objects"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut o| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if let Some((host, port)) = o["hostPort"]
+                                .as_str()
+                                .and_then(|hp| hp.split_once(':'))
+                                .map(|(h, p)| (h.to_string(), p.to_string()))
+                            {
+                                o["host"] = host.into();
+                                o["port"] = port.into();
+                                o.as_object_mut().unwrap().remove("hostPort");
+                            }
+                            o["apiVersion"] = desired.into();
+                            o
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": "u",
+                            "result": { "status": "Success" },
+                            "convertedObjects": converted
+                        }
+                    }))
+                }
+            }),
+        );
+        let (base_url, _h) = start_mock_conversion_server(router).await;
+        let mut state = make_state();
+        state.cr_conversion_cache = Arc::new(crate::state::CrConversionCache::new_with_capacity(1));
+        install_gizmo_crd(&state, hostport_crd_bytes(&base_url)).await;
+        for (name, hp) in [
+            ("g-1", "h:80"),
+            ("g-2", "h:81"),
+            ("g-3", "h:80"),
+            ("g-4", "h:80"),
+        ] {
+            create_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v1".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                gizmo_v1_body(name, "default", hp),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("seed create {name}: {e:?}"));
+        }
+        assert_eq!(objects_converted.load(Ordering::SeqCst), 0);
+
+        let resp = list_cr_namespaced(
+            State(state.clone()),
+            Path((
+                HOSTPORT_CRD_GROUP.into(),
+                "v2".into(),
+                "default".into(),
+                "gizmos".into(),
+            )),
+            axum::http::HeaderMap::new(),
+            super::super::generic::CollectionQuery {
+                field_selector: Some("port=80".into()),
+                limit: Some(2),
+                ..no_watch_query()
+            },
+            "test-user".to_string(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("selector list must succeed: {e:?}"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["g-1", "g-3"]);
+        assert_eq!(
+            objects_converted.load(Ordering::SeqCst),
+            4,
+            "all four items share one judged chunk (the chunk floor) and are converted once each; \
+             a second conversion pass for the kept items would make it 6"
+        );
+    }
+
+    /// A sparse selector must cost webhook calls proportional to items scanned divided by the
+    /// chunk floor, not one per store page of `limit` (or per item once a page is nearly full),
+    /// and paging through the walk must neither skip nor repeat a match even though the last
+    /// chunk of a page is judged past the fill point. 10 matches in 1000 items, limit 3 (does
+    /// not divide 10).
+    #[tokio::test]
+    async fn sparse_selector_list_bounds_webhook_calls_and_pages_without_loss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let router = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(move |axum::Json(review): axum::Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let desired = review["request"]["desiredAPIVersion"]
+                        .as_str()
+                        .unwrap_or("");
+                    let converted: Vec<serde_json::Value> = review["request"]["objects"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut o| {
+                            if let Some((host, port)) = o["hostPort"]
+                                .as_str()
+                                .and_then(|hp| hp.split_once(':'))
+                                .map(|(h, p)| (h.to_string(), p.to_string()))
+                            {
+                                o["host"] = host.into();
+                                o["port"] = port.into();
+                                o.as_object_mut().unwrap().remove("hostPort");
+                            }
+                            o["apiVersion"] = desired.into();
+                            o
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": "u",
+                            "result": { "status": "Success" },
+                            "convertedObjects": converted
+                        }
+                    }))
+                }
+            }),
+        );
+        let (base_url, _h) = start_mock_conversion_server(router).await;
+        let state = make_state();
+        install_gizmo_crd(&state, hostport_crd_bytes(&base_url)).await;
+        const TOTAL: usize = 1000;
+        let mut expected = Vec::new();
+        for i in 0..TOTAL {
+            let name = format!("g-{i:04}");
+            let hp = if i % 100 == 50 {
+                expected.push(name.clone());
+                "h:80"
+            } else {
+                "h:81"
+            };
+            create_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v1".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                gizmo_v1_body(&name, "default", hp),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("seed create {name}: {e:?}"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        let mut token = None;
+        loop {
+            let resp = list_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v2".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                axum::http::HeaderMap::new(),
+                super::super::generic::CollectionQuery {
+                    field_selector: Some("port=80".into()),
+                    limit: Some(3),
+                    continue_token: token.take(),
+                    ..no_watch_query()
+                },
+                "test-user".to_string(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("selector list must succeed: {e:?}"));
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            pages += 1;
+            seen.extend(
+                val["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["metadata"]["name"].as_str().unwrap().to_string()),
+            );
+            token = val["metadata"]["continue"].as_str().map(str::to_string);
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "paging must yield every match once, in order"
+        );
+        let floor = 64;
+        let bound = TOTAL.div_ceil(floor) + pages;
+        let made = calls.load(Ordering::SeqCst);
+        assert!(
+            made <= bound,
+            "{made} webhook calls over {pages} pages exceeds {bound}: a sparse selector must \
+             batch by the chunk floor, not by the slots a page has left"
+        );
+    }
+
     /// Regression test: delete_collection_cr_namespaced's field-selector filter must apply
     /// the SAME conversion-before-filter step LIST already does
     /// (list_cr_namespaced_watch_send_initial_events_converts_backlog_before_field_selector).
@@ -11721,6 +12001,19 @@ mod tests {
         };
         let err = with_ct("application/strategic-merge-patch+json").unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let unknown = with_ct("text/plain").unwrap_err();
+        assert_eq!(unknown.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            unknown.1.message, err.1.message,
+            "every unsupported type gets upstream's one 'unknown format' text, which kubectl users search for"
+        );
+        assert!(
+            unknown.1.message.starts_with(
+                "the body of the request was in an unknown format - accepted media types include: "
+            ),
+            "{}",
+            unknown.1.message
+        );
         for ok in [
             "application/merge-patch+json",
             "application/json-patch+json",
@@ -28612,6 +28905,194 @@ mod tests {
             .is_ok(),
             "install namespaced CRD with scale subresource"
         );
+    }
+
+    /// Custom resources have no strategic-merge schema, so upstream answers 415 for it on the
+    /// main resource and on every subresource, while json-patch, merge-patch and apply-patch
+    /// work everywhere. A subresource that still accepted SMP would let `kubectl patch
+    /// --type=strategic` mutate CRs where the real apiserver refuses, and a blanket 415 would
+    /// break controllers that patch status with merge-patch.
+    #[tokio::test]
+    async fn cr_patch_matrix_rejects_only_strategic_merge_on_every_target() {
+        use axum::{body::Body, http::Request, routing::patch, Router};
+        use tower::ServiceExt;
+
+        let state = make_state();
+        crate::handlers::test_support::seed_namespace(&state, "default").await;
+        for (plural, kind, scope) in [
+            ("nsgizmos", "NsGizmo", "Namespaced"),
+            ("cgizmos", "CGizmo", "Cluster"),
+        ] {
+            let crd = Bytes::from(
+                serde_json::json!({
+                    "apiVersion": "apiextensions.k8s.io/v1",
+                    "kind": "CustomResourceDefinition",
+                    "metadata": { "name": format!("{plural}.example.io") },
+                    "spec": {
+                        "group": "example.io",
+                        "names": { "plural": plural, "singular": plural, "kind": kind, "listKind": format!("{kind}List") },
+                        "scope": scope,
+                        "versions": [{
+                            "name": "v1", "served": true, "storage": true,
+                            "schema": { "openAPIV3Schema": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            }},
+                            "subresources": {
+                                "status": {},
+                                "scale": {
+                                    "specReplicasPath": ".spec.replicas",
+                                    "statusReplicasPath": ".status.replicas"
+                                }
+                            }
+                        }]
+                    }
+                })
+                .to_string(),
+            );
+            crate::handlers::crd::create_crd(
+                State(state.clone()),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                crd,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("install {plural}: {e:?}"));
+        }
+        for (uri, kind) in [
+            ("/apis/example.io/v1/namespaces/default/nsgizmos", "NsGizmo"),
+            ("/apis/example.io/v1/cgizmos", "CGizmo"),
+        ] {
+            let body = serde_json::json!({
+                "apiVersion": "example.io/v1", "kind": kind,
+                "metadata": { "name": "g" },
+                "spec": { "replicas": 1, "color": "blue" }
+            });
+            let resp = test_router(&state, patch_routes())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "seed {uri}: {}", resp.status());
+        }
+
+        let targets = [
+            (
+                "main",
+                "",
+                r#"{"spec":{"color":"red"}}"#,
+                r#"[{"op":"add","path":"/spec/color","value":"red"}]"#,
+                "spec:\n  color: red\n",
+            ),
+            (
+                "status",
+                "/status",
+                r#"{"status":{"phase":"x"}}"#,
+                r#"[{"op":"add","path":"/status/phase","value":"x"}]"#,
+                "status:\n  phase: x\n",
+            ),
+            (
+                "scale",
+                "/scale",
+                r#"{"spec":{"replicas":3}}"#,
+                r#"[{"op":"replace","path":"/spec/replicas","value":3}]"#,
+                "spec:\n  replicas: 3\n",
+            ),
+        ];
+        for (base, kind) in [
+            (
+                "/apis/example.io/v1/namespaces/default/nsgizmos/g",
+                "NsGizmo",
+            ),
+            ("/apis/example.io/v1/cgizmos/g", "CGizmo"),
+        ] {
+            for (what, suffix, merge, json, apply) in targets {
+                let uri = format!("{base}{suffix}");
+                let apply = if what == "scale" {
+                    apply.to_string()
+                } else {
+                    format!(
+                        "apiVersion: example.io/v1\nkind: {kind}\nmetadata:\n  name: g\n{apply}"
+                    )
+                };
+                for (ct, body, want_ok) in [
+                    ("application/merge-patch+json", merge, true),
+                    ("application/json-patch+json", json, true),
+                    ("application/apply-patch+yaml", apply.as_str(), true),
+                    ("application/strategic-merge-patch+json", merge, false),
+                ] {
+                    let resp = test_router(&state, patch_routes())
+                        .oneshot(
+                            Request::builder()
+                                .method("PATCH")
+                                .uri(&uri)
+                                .header("content-type", ct)
+                                .header("x-u7s-field-manager", "m")
+                                .header("x-u7s-force", "true")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    if want_ok {
+                        assert!(
+                            status.is_success(),
+                            "{what} {uri} {ct} must succeed, got {status}"
+                        );
+                    } else {
+                        assert_eq!(
+                            status,
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "{what} {uri} {ct} must be 415"
+                        );
+                    }
+                }
+            }
+        }
+
+        fn patch_routes() -> Router<AppState> {
+            Router::new()
+                .route("/apis/{g}/{v}/{plural}/{name}", patch(patch_cr))
+                .route("/apis/{g}/{v}/{plural}", axum::routing::post(create_cr))
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}",
+                    patch(patch_cr_namespaced),
+                )
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}",
+                    axum::routing::post(create_cr_namespaced),
+                )
+                .route(
+                    "/apis/{g}/{v}/{plural}/{name}/status",
+                    patch(patch_cr_status),
+                )
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}/status",
+                    patch(crate::handlers::status::patch_namespaced_resource_status),
+                )
+                .route("/apis/{g}/{v}/{plural}/{name}/scale", patch(patch_cr_scale))
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}/scale",
+                    patch(patch_cr_namespaced_scale),
+                )
+        }
+        fn test_router(state: &AppState, routes: Router<AppState>) -> Router {
+            routes
+                .layer(axum::Extension(crate::auth::UserInfo {
+                    username: "admin".into(),
+                    uid: String::new(),
+                    groups: vec![],
+                    extra: Default::default(),
+                }))
+                .with_state(state.clone())
+        }
     }
 
     /// Every CR handler that takes a name or namespace segment must answer 400 for '.', '..',
