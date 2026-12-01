@@ -543,6 +543,9 @@ mod immutable {
             return Want::Invalid;
         }
         if is_custom(t) {
+            if verb == Verb::Strategic {
+                return Want::Unsupported;
+            }
             return Want::Ignored;
         }
         match (verb, field) {

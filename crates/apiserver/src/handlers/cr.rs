@@ -5324,7 +5324,7 @@ fn record_cr_ownership(
 
 /// Custom resources have no strategic-merge schema: upstream's supported patch types are
 /// json-patch, merge-patch and apply-patch only, so strategic-merge-patch is 415.
-fn detect_cr_patch_type(
+pub(crate) fn detect_cr_patch_type(
     headers: &HeaderMap,
 ) -> Result<crate::handlers::json_patch::PatchType, crate::status::StatusError> {
     if content_type(headers).contains("application/strategic-merge-patch+json") {
@@ -6302,6 +6302,7 @@ pub async fn patch_cr_status<S: Store>(
         if ctx.namespaced {
             return Err(Status::not_found(&group, &plural, &name));
         }
+        detect_cr_patch_type(&headers)?;
         (
             cr_store_key(&group, &plural, None, &name),
             ctx.kind.clone(),
@@ -6733,6 +6734,7 @@ async fn cr_scale_patch_impl<S: Store>(
     body: &Bytes,
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
     let scale_cfg = ctx.scale.as_ref().ok_or_else(Status::route_not_found)?;
+    detect_cr_patch_type(headers)?;
 
     // A JSON Patch body is an array applied to the built Scale inside the loop; it has no
     // Scale-shaped spec/metadata to decode up front.
@@ -28752,6 +28754,194 @@ mod tests {
             .is_ok(),
             "install namespaced CRD with scale subresource"
         );
+    }
+
+    /// Custom resources have no strategic-merge schema, so upstream answers 415 for it on the
+    /// main resource and on every subresource, while json-patch, merge-patch and apply-patch
+    /// work everywhere. A subresource that still accepted SMP would let `kubectl patch
+    /// --type=strategic` mutate CRs where the real apiserver refuses, and a blanket 415 would
+    /// break controllers that patch status with merge-patch.
+    #[tokio::test]
+    async fn cr_patch_matrix_rejects_only_strategic_merge_on_every_target() {
+        use axum::{body::Body, http::Request, routing::patch, Router};
+        use tower::ServiceExt;
+
+        let state = make_state();
+        crate::handlers::test_support::seed_namespace(&state, "default").await;
+        for (plural, kind, scope) in [
+            ("nsgizmos", "NsGizmo", "Namespaced"),
+            ("cgizmos", "CGizmo", "Cluster"),
+        ] {
+            let crd = Bytes::from(
+                serde_json::json!({
+                    "apiVersion": "apiextensions.k8s.io/v1",
+                    "kind": "CustomResourceDefinition",
+                    "metadata": { "name": format!("{plural}.example.io") },
+                    "spec": {
+                        "group": "example.io",
+                        "names": { "plural": plural, "singular": plural, "kind": kind, "listKind": format!("{kind}List") },
+                        "scope": scope,
+                        "versions": [{
+                            "name": "v1", "served": true, "storage": true,
+                            "schema": { "openAPIV3Schema": {
+                                "type": "object",
+                                "x-kubernetes-preserve-unknown-fields": true
+                            }},
+                            "subresources": {
+                                "status": {},
+                                "scale": {
+                                    "specReplicasPath": ".spec.replicas",
+                                    "statusReplicasPath": ".status.replicas"
+                                }
+                            }
+                        }]
+                    }
+                })
+                .to_string(),
+            );
+            crate::handlers::crd::create_crd(
+                State(state.clone()),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                crd,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("install {plural}: {e:?}"));
+        }
+        for (uri, kind) in [
+            ("/apis/example.io/v1/namespaces/default/nsgizmos", "NsGizmo"),
+            ("/apis/example.io/v1/cgizmos", "CGizmo"),
+        ] {
+            let body = serde_json::json!({
+                "apiVersion": "example.io/v1", "kind": kind,
+                "metadata": { "name": "g" },
+                "spec": { "replicas": 1, "color": "blue" }
+            });
+            let resp = test_router(&state, patch_routes())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "seed {uri}: {}", resp.status());
+        }
+
+        let targets = [
+            (
+                "main",
+                "",
+                r#"{"spec":{"color":"red"}}"#,
+                r#"[{"op":"add","path":"/spec/color","value":"red"}]"#,
+                "spec:\n  color: red\n",
+            ),
+            (
+                "status",
+                "/status",
+                r#"{"status":{"phase":"x"}}"#,
+                r#"[{"op":"add","path":"/status/phase","value":"x"}]"#,
+                "status:\n  phase: x\n",
+            ),
+            (
+                "scale",
+                "/scale",
+                r#"{"spec":{"replicas":3}}"#,
+                r#"[{"op":"replace","path":"/spec/replicas","value":3}]"#,
+                "spec:\n  replicas: 3\n",
+            ),
+        ];
+        for (base, kind) in [
+            (
+                "/apis/example.io/v1/namespaces/default/nsgizmos/g",
+                "NsGizmo",
+            ),
+            ("/apis/example.io/v1/cgizmos/g", "CGizmo"),
+        ] {
+            for (what, suffix, merge, json, apply) in targets {
+                let uri = format!("{base}{suffix}");
+                let apply = if what == "scale" {
+                    apply.to_string()
+                } else {
+                    format!(
+                        "apiVersion: example.io/v1\nkind: {kind}\nmetadata:\n  name: g\n{apply}"
+                    )
+                };
+                for (ct, body, want_ok) in [
+                    ("application/merge-patch+json", merge, true),
+                    ("application/json-patch+json", json, true),
+                    ("application/apply-patch+yaml", apply.as_str(), true),
+                    ("application/strategic-merge-patch+json", merge, false),
+                ] {
+                    let resp = test_router(&state, patch_routes())
+                        .oneshot(
+                            Request::builder()
+                                .method("PATCH")
+                                .uri(&uri)
+                                .header("content-type", ct)
+                                .header("x-u7s-field-manager", "m")
+                                .header("x-u7s-force", "true")
+                                .body(Body::from(body.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    let status = resp.status();
+                    if want_ok {
+                        assert!(
+                            status.is_success(),
+                            "{what} {uri} {ct} must succeed, got {status}"
+                        );
+                    } else {
+                        assert_eq!(
+                            status,
+                            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                            "{what} {uri} {ct} must be 415"
+                        );
+                    }
+                }
+            }
+        }
+
+        fn patch_routes() -> Router<AppState> {
+            Router::new()
+                .route("/apis/{g}/{v}/{plural}/{name}", patch(patch_cr))
+                .route("/apis/{g}/{v}/{plural}", axum::routing::post(create_cr))
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}",
+                    patch(patch_cr_namespaced),
+                )
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}",
+                    axum::routing::post(create_cr_namespaced),
+                )
+                .route(
+                    "/apis/{g}/{v}/{plural}/{name}/status",
+                    patch(patch_cr_status),
+                )
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}/status",
+                    patch(crate::handlers::status::patch_namespaced_resource_status),
+                )
+                .route("/apis/{g}/{v}/{plural}/{name}/scale", patch(patch_cr_scale))
+                .route(
+                    "/apis/{g}/{v}/namespaces/{ns}/{plural}/{name}/scale",
+                    patch(patch_cr_namespaced_scale),
+                )
+        }
+        fn test_router(state: &AppState, routes: Router<AppState>) -> Router {
+            routes
+                .layer(axum::Extension(crate::auth::UserInfo {
+                    username: "admin".into(),
+                    uid: String::new(),
+                    groups: vec![],
+                    extra: Default::default(),
+                }))
+                .with_state(state.clone())
+        }
     }
 
     /// Every CR handler that takes a name or namespace segment must answer 400 for '.', '..',

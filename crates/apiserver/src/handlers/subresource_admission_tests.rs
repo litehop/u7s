@@ -1213,7 +1213,10 @@ pub(crate) mod cases {
             )
             .await;
             let obj = format!("{base}/w");
-            let status = status_cells(&obj, "example.com/v1", kind, "w", json!({"replicas": 2}));
+            // Custom resources have no strategic-merge schema, so upstream answers 415 before admission.
+            let mut status =
+                status_cells(&obj, "example.com/v1", kind, "w", json!({"replicas": 2}));
+            status.retain(|cell| cell.3 != STRATEGIC);
             assert_every_write_is_vetoed(
                 &c,
                 "example.com",
