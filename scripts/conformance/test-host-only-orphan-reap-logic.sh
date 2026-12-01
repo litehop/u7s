@@ -93,21 +93,6 @@ spawn_sigterm_immune_process() {
   echo $!
 }
 
-# Stubs `limactl` on PATH so the full (non --host-only) reset path below can
-# reach and complete teardown_vm() without a real Lima install -- this test
-# suite (script-tests CI job) runs on ubuntu-latest with no limactl on PATH.
-# `list` reports no VMs (so teardown_vm takes its "VM does not exist" branch)
-# and every subcommand exits 0, matching a real already-absent VM.
-setup_limactl_stub() {
-  local bindir="$1"
-  mkdir -p "$bindir"
-  cat > "$bindir/limactl" <<'STUB'
-#!/usr/bin/env bash
-exit 0
-STUB
-  chmod +x "$bindir/limactl"
-}
-
 TMPROOT="$(mktemp -d)"
 git init -q "$TMPROOT"
 cd "$TMPROOT"
@@ -129,6 +114,7 @@ LEFTOVER_PIDS+=("$KONN_PID")
 sleep 0.2 # let the backgrounded exec -a actually take effect
 
 set +e
+# limactl-unreachable: --host-only returns before the VM teardown that calls limactl
 OUT1="$(bash "$SCRIPT" --host-only --workdir "$WORKDIR1" 2>&1)"
 EXIT1=$?
 set -e
@@ -152,6 +138,7 @@ LEFTOVER_PIDS+=("$IMMUNE_PID")
 sleep 0.2
 
 set +e
+# limactl-unreachable: --host-only returns before the VM teardown that calls limactl
 OUT2="$(bash "$SCRIPT" --host-only --workdir "$WORKDIR2" 2>&1)"
 EXIT2=$?
 set -e
@@ -178,7 +165,15 @@ fi
 WORKDIR3="$TMPROOT/temp/full-reset"
 mkdir -p "$WORKDIR3"
 STUBBIN="$TMPROOT/bin"
-setup_limactl_stub "$STUBBIN"
+# Stubs `limactl` on PATH so the full (non --host-only) reset path can reach and
+# complete teardown_vm() without a real Lima install -- the script-tests CI job runs
+# on ubuntu-latest with no limactl. Every subcommand exits 0, matching an absent VM.
+mkdir -p "$STUBBIN"
+cat > "$STUBBIN/limactl" <<'STUB'
+#!/usr/bin/env bash
+exit 0
+STUB
+chmod +x "$STUBBIN/limactl"
 
 IMMUNE_PID3="$(spawn_sigterm_immune_process "u7s-scheduler --db ${WORKDIR3}/sched.db --kubeconfig ${WORKDIR3}/kubeconfig-scheduler --other ${WORKDIR3}/kubeconfig")"
 LEFTOVER_PIDS+=("$IMMUNE_PID3")

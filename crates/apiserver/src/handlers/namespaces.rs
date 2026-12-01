@@ -6,7 +6,7 @@ use axum::{
 };
 use bytes::Bytes;
 use serde::Deserialize;
-use u7s_store::{ListOptions, Store, StoreError};
+use u7s_store::{Store, StoreError};
 
 use crate::{
     admission::{
@@ -99,40 +99,36 @@ pub(crate) async fn list_namespaces<S: Store>(
         .await;
     }
 
-    let resp = state
-        .store
-        .list(
-            &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                ..Default::default()
-            },
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-
+    let label_terms = query
+        .label_selector
+        .as_deref()
+        .map(super::generic::parse_label_selector)
+        .transpose()?
+        .unwrap_or_default();
     // A plain (non-watch) `kubectl get namespaces --field-selector=status.phase=Terminating`
-    // must filter like the watch does, so evaluate against the defaulted object.
-    let mut items = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        if field_selector.matches_defaulted("", "namespaces", &v) {
-            items.push(v);
-        }
-    }
-
-    let mut body = serde_json::json!({
-        "kind": "NamespaceList",
-        "apiVersion": "v1",
-        "metadata": { "resourceVersion": resp.revision.to_string() },
-        "items": items
-    });
-    if pom {
-        body = super::generic::to_partial_object_metadata_list(body);
-    }
-
-    Ok(Json(body).into_response())
+    // must filter like the watch does; ListFilter evaluates against the defaulted object.
+    let filter =
+        super::list_items::ListFilter::new("", "namespaces", &label_terms, &field_selector, None);
+    let (resp, list_revision) = filter
+        .list_page(
+            &state,
+            &prefix,
+            query.limit,
+            query.continue_token.as_deref(),
+        )
+        .await?;
+    filter.respond(
+        pom.then_some(super::list_items::ListFormat::PartialObjectMetadata),
+        &resp.items,
+        super::list_items::ListEnvelope {
+            kind: "Namespace",
+            version: "v1",
+            revision: list_revision,
+            continue_key: resp.continue_key,
+            remaining_count: resp.remaining_count,
+            signing_key: &state.continue_token_key,
+        },
+    )
 }
 
 pub(crate) async fn create_namespace<S: Store>(

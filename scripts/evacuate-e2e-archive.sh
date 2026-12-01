@@ -39,7 +39,20 @@ for arg in "$@"; do
 done
 
 mkdir -p "$dest_root"
+# Copy everything into a staging dir first so a failing cp leaves nothing in the
+# mayor's temp/e2e; the renames below stay on one filesystem.
+stage="$(mktemp -d "$dest_root/.evacuate.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
 for i in "${!srcs[@]}"; do
-  cp -R -- "${srcs[$i]}" "${dests[$i]}"
-  echo "${dests[$i]}"
+  cp -R -- "${srcs[$i]}" "$stage/$i"
 done
+moved=()
+for i in "${!srcs[@]}"; do
+  if ! mv -- "$stage/$i" "${dests[$i]}"; then
+    for d in ${moved[@]+"${moved[@]}"}; do rm -rf -- "$d"; done
+    echo "failed moving ${dests[$i]}; rolled back" >&2
+    exit 1
+  fi
+  moved+=("${dests[$i]}")
+done
+printf '%s\n' "${dests[@]}"

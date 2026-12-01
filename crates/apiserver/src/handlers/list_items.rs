@@ -163,7 +163,9 @@ impl<'a> ListFilter<'a> {
         limit: Option<u64>,
         continue_token: Option<&str>,
     ) -> Result<(u7s_store::ListResponse, u64), StatusError> {
-        let keep = |o: &u7s_store::StoreObject| Ok(self.select(&o.value)?.is_some());
+        let keep = super::generic::PerItem(|o: &u7s_store::StoreObject| {
+            Ok(self.select(&o.value)?.is_some())
+        });
         let selective = !self.terms.is_empty() || !self.field_selector.is_empty();
         super::generic::list_page(
             state,
@@ -171,7 +173,7 @@ impl<'a> ListFilter<'a> {
             self.field_selector.store_selector(),
             limit,
             continue_token,
-            selective.then_some(&keep),
+            selective.then_some(&keep as &dyn super::generic::PageFilter),
         )
         .await
     }

@@ -31,7 +31,16 @@ if ! command -v vale >/dev/null 2>&1; then
 fi
 
 if [ ! -d .vale/styles/Google ]; then
-  vale sync >&2
+  # Style packages download from GitHub; transient E100 failures are common.
+  attempt=1
+  until vale sync >&2; do
+    if [ "$attempt" -ge 4 ]; then
+      echo "vale-report: vale sync failed after $attempt attempts" >&2
+      exit 2
+    fi
+    sleep $(( attempt * ${VALE_SYNC_BACKOFF:-5} ))
+    attempt=$(( attempt + 1 ))
+  done
 fi
 
 ERR="$(mktemp)"
