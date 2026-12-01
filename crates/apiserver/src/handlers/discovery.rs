@@ -3022,6 +3022,7 @@ mod tests {
                     kind: "Widget".to_string(),
                     short_names: vec![],
                     list_kind: String::new(),
+                    categories: vec![],
                 },
                 scope: "Namespaced".to_string(),
                 versions: vec![CustomResourceDefinitionVersion {
