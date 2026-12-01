@@ -168,8 +168,19 @@ impl Apiserver {
 
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            let killed = c.kill();
+            let waited = c.wait();
+            if std::thread::panicking() {
+                return;
+            }
+            if let Err(e) = killed {
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "kill apiserver: {e}"
+                );
+            }
+            waited.expect("wait for apiserver exit");
         }
     }
 
