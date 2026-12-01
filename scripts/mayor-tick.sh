@@ -975,7 +975,14 @@ branch_needs_no_action() {  # $1=worktree path
   local tip
   tip=$(git -C "$1" rev-parse HEAD 2>/dev/null) || return 1
   [ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ] || return 1
-  git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
+  # A tip equal to the branch's creation point is a worker that never
+  # committed: it is trivially in origin/main but shipped nothing.
+  local branch base
+  branch=$(git -C "$1" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
+  base=$(git -C "$REPO_ROOT" reflog show --format=%H "refs/heads/$branch" 2>/dev/null | tail -n 1)
+  if [ -n "$base" ] && [ "$tip" != "$base" ]; then
+    git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
+  fi
   if [ "$OPEN_PR_HEAD_OIDS_LOADED" -eq 0 ]; then
     OPEN_PR_HEAD_OIDS=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid' 2>/dev/null) || return 2
     OPEN_PR_HEAD_OIDS_LOADED=1
