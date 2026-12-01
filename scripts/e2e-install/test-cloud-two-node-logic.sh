@@ -75,7 +75,7 @@ case "$*" in
     [ -z "$in" ] || printf '%s\n' "$in" >>"$STUB_LOG.stdin"
     case "$in" in *"externalTrafficPolicy: Local"*) touch "$STUB_LOG.local" ;; esac
     [ -z "${STUB_HANG_MATCH:-}" ] || case "$*" in *"$STUB_HANG_MATCH"*) sleep 30 ;; esac
-    [ -z "${STUB_TERM_MATCH:-}" ] || case "$*" in *"$STUB_TERM_MATCH"*) kill -TERM "$(ps -axo pid=,command= | grep -F "bash $STUB_SCRIPT" | sort -n | awk 'NR==1{print $1}')" ;; esac
+    [ -z "${STUB_TERM_MATCH:-}" ] || case "$*" in *"$STUB_TERM_MATCH"*) kill -TERM "$(cat "$STUB_LOG.pid")" ;; esac
     [ -z "${STUB_FAIL_MATCH:-}" ] || case "$*" in
       *"$STUB_FAIL_MATCH"*)
         [ -z "${STUB_LEAK:-}" ] || echo "ERROR: https://compute.googleapis.com/projects/fake-proj-123/zones/z failed" >&2
@@ -155,9 +155,11 @@ chmod +x "$TMP/bin/gcloud"
 run() {
   : >"$TMP/log"; : >"$TMP/log.stdin"; rm -rf "$TMP/res" "$TMP/log.fw" "$TMP/log.local" "$TMP/log.v4only" "$TMP/log.retr"
   RC=0
+  # The wrapper records its own PID, which exec keeps for the script, so the stub can SIGTERM exactly
+  # the script (a process-table search also matches the script's subshells, whose PIDs can be lower).
   OUT="$(PATH="$TMP/bin:$PATH" STUB_LOG="$TMP/log" STUB_TOKEN="$TOKEN" STUB_HASH="$HASH" \
-    STUB_SCRIPT="$SCRIPT" U7S_E2E_RUN_ID=t U7S_E2E_RESULTS_DIR="$TMP/res" U7S_E2E_POLL_SLEEP=0 U7S_E2E_SONOBUOY_POLLS=3 \
-    "$SCRIPT" "$@" 2>&1 </dev/null)" || RC=$?
+    U7S_E2E_RUN_ID=t U7S_E2E_RESULTS_DIR="$TMP/res" U7S_E2E_POLL_SLEEP=0 U7S_E2E_SONOBUOY_POLLS=3 \
+    bash -c 'echo $$ >"$STUB_LOG.pid"; exec "$@"' _ "$SCRIPT" "$@" 2>&1 </dev/null)" || RC=$?
   LOG="$(cat "$TMP/log")"
   STDIN="$(cat "$TMP/log.stdin")"
   RES="$(cat "$TMP"/res/* 2>/dev/null || true)"
