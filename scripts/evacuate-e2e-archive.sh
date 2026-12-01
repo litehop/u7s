@@ -21,12 +21,12 @@ dest_root="$main/temp/e2e"
 srcs=()
 dests=()
 for arg in "$@"; do
-  src="$(realpath "$arg" 2>/dev/null)" || { echo "refusing: $arg does not exist" >&2; exit 1; }
+  src="$(realpath -- "$arg" 2>/dev/null)" || { echo "refusing: $arg does not exist" >&2; exit 1; }
   case "$src" in
     "$src_root"/*) ;;
     *) echo "refusing: $arg resolves to $src, outside $src_root" >&2; exit 1 ;;
   esac
-  dest="$dest_root/$(basename "$src")"
+  dest="$dest_root/$(basename -- "$src")"
   if [ -e "$dest" ] || [ -L "$dest" ]; then
     echo "refusing: destination $dest already exists" >&2
     exit 1
@@ -40,6 +40,6 @@ done
 
 mkdir -p "$dest_root"
 for i in "${!srcs[@]}"; do
-  cp -R "${srcs[$i]}" "${dests[$i]}"
+  cp -R -- "${srcs[$i]}" "${dests[$i]}"
   echo "${dests[$i]}"
 done
