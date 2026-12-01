@@ -964,6 +964,25 @@ check_bd_ready() {
   done < <(printf '%s' "$out" | jq -r '.[].id' 2>/dev/null || true)
 }
 
+# True iff a PR-less worker branch needs no mayor action: its worktree is
+# clean and its tip is already in origin/main (a measurement run, or a
+# fix round whose commits merged) or equals an open PR's head (a fix round
+# that pushed to another PR's branch). Returns 2 when the open-PR list
+# cannot be fetched, so the caller treats the branch as unknown, not stale.
+OPEN_PR_HEAD_OIDS=""
+OPEN_PR_HEAD_OIDS_LOADED=0
+branch_needs_no_action() {  # $1=worktree path
+  local tip
+  tip=$(git -C "$1" rev-parse HEAD 2>/dev/null) || return 1
+  [ -z "$(git -C "$1" status --porcelain 2>/dev/null)" ] || return 1
+  git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
+  if [ "$OPEN_PR_HEAD_OIDS_LOADED" -eq 0 ]; then
+    OPEN_PR_HEAD_OIDS=$(gh pr list --state open --limit 1000 --json headRefOid --jq '.[].headRefOid' 2>/dev/null) || return 2
+    OPEN_PR_HEAD_OIDS_LOADED=1
+  fi
+  grep -qxF "$tip" <<<"$OPEN_PR_HEAD_OIDS"
+}
+
 # Step 5: worktree anomalies. Narrow on purpose -- host-process orphans,
 # worktree-metadata pruning, and stale-branch deletion already belong to
 # the (operator-kept, not scriptified here) 60m worktree-hygiene loop. This
@@ -997,6 +1016,13 @@ check_worktree_anomalies() {
       if is_live_agent_branch "$branch" "$LIVE_AGENTS"; then
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch-in-flight"}')")
       else
+        rc=0
+        branch_needs_no_action "$path" || rc=$?
+        [ "$rc" -eq 0 ] && continue
+        if [ "$rc" -eq 2 ]; then
+          echo "mayor-tick: WARNING gh pr list --state open failed; branch $branch skipped this tick" >&2
+          continue
+        fi
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch"}')")
         WORKTREE_STALE_COUNT=$(( WORKTREE_STALE_COUNT + 1 ))
       fi
