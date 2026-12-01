@@ -45,7 +45,7 @@ DROPIN="$TMP/etc/systemd/system/kubelet.service.d/u7s.conf"
 EXEC="$(grep '^ExecStart=' "$UNIT")"
 
 # The expected line is install.sh's control-plane ExecStart, with its variables filled in.
-INSTALL_EXEC="$(awk '/^[[:space:]]*cat > \/etc\/systemd\/system\/kubelet\.service <<EOF$/ {n++} n == 2 && /^ExecStart=/ {print; exit}' "$INSTALL_SH")"
+INSTALL_EXEC="$(awk '/^[[:space:]]*write_private \/etc\/systemd\/system\/kubelet\.service <<EOF$/ {n++} n == 2 && /^ExecStart=/ {print; exit}' "$INSTALL_SH")"
 FLAGS="$(bash -c "$(install_sh_function kubelet_round2_flags "$INSTALL_SH"); kubelet_round2_flags 1.37")"
 WANT="$(STATE_DIR=$TMP/etc/u7s-rig BIN_DIR=$TMP/bin NODE_NAME=lima-x NODE_IPS=10.0.0.5,fd85:1::1 KUBELET_ROUND2_FLAGS=$FLAGS \
   bash -c "cat <<EOF
