@@ -801,12 +801,16 @@ origin_worker_branches() {
 # Returns 0 when nothing needs archiving or the archive is in place; nonzero
 # when the archive could not be made, so the caller keeps the branch.
 archive_findings_branch() {
-  local branch="$1" files bead name tip
+  local branch="$1" files bead name tip f
   git -C "$REPO_ROOT" fetch -q origin "refs/heads/$branch" || return 1
   tip=$(git -C "$REPO_ROOT" rev-parse FETCH_HEAD)
   files=$(git -C "$REPO_ROOT" log --name-only --format= "$tip" --not origin/main -- ai/findings/ | sort -u)
   [ -n "$files" ] || return 0
-  bead=$(printf '%s\n' "$files" | { grep -oE 'mayor-[a-z0-9]+(\.[0-9]+)*' || true; } | head -1)
+  bead=""
+  while IFS= read -r f; do
+    bead=$(git -C "$REPO_ROOT" show "$tip:$f" 2>/dev/null | head -n 5 | { grep -m1 -E '^Bead: ' || true; } | sed -E 's/^Bead: *//' | awk '{print $1}')
+    [ -n "$bead" ] && break
+  done <<<"$files"
   [ -n "$bead" ] || bead="${branch//\//-}"
   name="archive/$bead-findings"
   if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$name" >/dev/null \

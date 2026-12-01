@@ -57,7 +57,6 @@ new_sandbox() {
 
 SANDBOX_ROOT=$(mktemp -d)
 trap 'rm -rf "$SANDBOX_ROOT"' EXIT
-
 # Default `gh`: no open PRs. Every destructive step queries open PRs, so a
 # test must never reach the real gh; tests needing PRs prepend their own stub.
 STUB_GH_DEFAULT="$SANDBOX_ROOT/stub-gh-default"
@@ -1044,6 +1043,87 @@ assert "...but PRESERVES a same-shaped orphan-looking branch when an OPEN PR sti
   "$(origin_f_heads | drain_grep -qxF 'refs/heads/worker/agent-openpr' && echo 1 || echo 0)"
 assert "...and PRESERVES a branch whose id IS in --live-agents even with no PR at all -- an in-flight worker that hasn't opened a PR yet must never be reaped" \
   "$(origin_f_heads | drain_grep -qxF 'refs/heads/worker/agent-liveagent' && echo 1 || echo 0)"
+# ---------------------------------------------------------------------------
+# 8b. STEP F archive details: the tag's bead id comes from the findings
+#     'Bead:' header, a colliding tag gets a tip suffix, a failed tag push
+#     keeps the origin branch, DRY_RUN changes nothing, and the keep-paths of
+#     the local-branch reap (commits beyond the tip, mid-operation worktree).
+# ---------------------------------------------------------------------------
+
+BARE_H="$SANDBOX_ROOT/origin-h.git"
+git init -q --bare "$BARE_H"
+cat > "$BARE_H/hooks/pre-receive" <<'EOF'
+#!/bin/sh
+while read old new ref; do
+  case "$ref" in refs/tags/archive/*pushfail*) echo "rejected" >&2; exit 1 ;; esac
+done
+EOF
+chmod +x "$BARE_H/hooks/pre-receive"
+
+H="$SANDBOX_ROOT/step-h-repo"
+new_sandbox "$H"
+printf 'x\n' > "$H/file.txt"
+git -C "$H" add -A
+git -C "$H" commit -q -m initial
+git -C "$H" remote add origin "$BARE_H"
+git -C "$H" push -q origin main
+mkdir -p "$H/ai/worktrees"
+
+# Pushes a findings-only branch: <agent> <header bead> <file name>.
+h_findings_branch() {
+  local agent="$1" bead="$2" file="$3"
+  git -C "$H" checkout -q -b "worker/agent-$agent" main
+  mkdir -p "$H/ai/findings"
+  printf 'Bead: %s\n' "$bead" > "$H/ai/findings/$file"
+  git -C "$H" add ai/findings
+  git -C "$H" commit -q -m "findings $agent"
+  git -C "$H" push -q origin "worker/agent-$agent"
+  git -C "$H" checkout -q main
+  git -C "$H" branch -D "worker/agent-$agent" >/dev/null
+}
+H_PFX="mayo""r-"
+h_findings_branch hdr "${H_PFX}hdr1" "2026-01-01-cis-audit.md"
+h_findings_branch coll "${H_PFX}coll1" "2026-01-01-coll.md"
+h_findings_branch pushfail "${H_PFX}pushfail1" "2026-01-01-pf.md"
+git -C "$H" tag "archive/${H_PFX}coll1-findings" main
+COLL_TIP=$(git -C "$H" ls-remote origin refs/heads/worker/agent-coll | cut -c1-8)
+
+DRY_OUT=$(DRY_RUN=1 WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches 2>&1 || true)
+assert "DRY_RUN STEP F creates no tag on origin and deletes no origin branch -- a dry run must be side-effect free" \
+  "$([ -z "$(git -C "$BARE_H" tag -l 'archive/*')" ] && [ "$(git -C "$H" ls-remote --heads origin 'worker/agent-*' | wc -l | tr -d ' ')" = 3 ] && echo 1 || echo 0)"
+
+WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches >/dev/null 2>&1 || true
+assert "the archive tag is named from the findings 'Bead:' header, not the filename -- a file without the id in its name must not become archive/worker-agent-<id>-findings" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}hdr1-findings" >/dev/null && echo 1 || echo 0)"
+assert "a tag name already taken by a different commit gets the tip suffix instead of being overwritten -- the earlier archive must survive" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}coll1-findings-$COLL_TIP" >/dev/null && echo 1 || echo 0)"
+assert "...and the colliding local tag still points at its original commit" \
+  "$([ "$(git -C "$H" rev-parse "archive/${H_PFX}coll1-findings^{commit}")" = "$(git -C "$H" rev-parse main)" ] && echo 1 || echo 0)"
+assert "a failed archive-tag push keeps the origin branch -- deleting it would destroy the only copy of the findings" \
+  "$(git -C "$H" ls-remote --heads origin 'worker/agent-pushfail' | drain_grep -q . && echo 1 || echo 0)"
+assert "...while the archived branches are deleted from origin" \
+  "$(! git -C "$H" ls-remote --heads origin 'worker/agent-hdr' 'worker/agent-coll' | drain_grep -q . && echo 1 || echo 0)"
+
+# Keep-paths: origin tip archived, but the local branch must survive.
+h_local_branch() {
+  local agent="$1"
+  h_findings_branch "$agent" "${H_PFX}$agent" "2026-01-01-$agent.md"
+  git -C "$H" fetch -q origin "worker/agent-$agent"
+  git -C "$H" worktree add -q -b "worker/agent-$agent" "$H/ai/worktrees/agent-$agent" FETCH_HEAD
+}
+h_local_branch ahead
+git -C "$H/ai/worktrees/agent-ahead" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m "unpushed work"
+h_local_branch midop
+git -C "$H/ai/worktrees/agent-midop" rev-parse HEAD > "$(git -C "$H/ai/worktrees/agent-midop" rev-parse --path-format=absolute --git-path MERGE_HEAD)"
+
+WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches >/dev/null 2>&1 || true
+assert "STEP F keeps the local branch and worktree holding commits beyond the archived tip -- unpushed work is not in the tag" \
+  "$([ -d "$H/ai/worktrees/agent-ahead" ] && git -C "$H" rev-parse -q --verify refs/heads/worker/agent-ahead >/dev/null && echo 1 || echo 0)"
+assert "STEP F keeps a worktree mid-merge/rebase even though 'git status' is clean -- removing it discards the operation state" \
+  "$([ -d "$H/ai/worktrees/agent-midop" ] && git -C "$H" rev-parse -q --verify refs/heads/worker/agent-midop >/dev/null && echo 1 || echo 0)"
+assert "both keep-path branches are still archived and deleted from origin" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}ahead-findings" >/dev/null && git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}midop-findings" >/dev/null && echo 1 || echo 0)"
+
 
 # ---------------------------------------------------------------------------
 # 9. STEP G -- fix-round worktrees on fix-<PR> branches. STEP C only knows
