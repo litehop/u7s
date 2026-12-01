@@ -27,6 +27,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # check-doc-budget.sh diffs against the merge-base with origin/main.
+          fetch-depth: 0
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
@@ -49,6 +51,10 @@ jobs:
       # actually enforces it.
       - name: Bead-ID references
         run: scripts/check-bead-id-refs.sh
+
+      # Ratchet: an over-budget durable doc may shrink or hold, never grow.
+      - name: Doc word budgets
+        run: scripts/check-doc-budget.sh origin/main
 
   fmt:
     runs-on: ubuntu-latest
