@@ -103,7 +103,7 @@ assert "the packaged tarball contains manifests/kube-proxy.yaml, the vendored ma
   "$(tarball_lists "$TARBALL" "${STAGE_NAME}/manifests/kube-proxy.yaml" && echo 1 || echo 0)"
 
 assert "the packaged tarball's manifests/ directory does NOT include manifests/README.md -- only *.yaml ships, matching install.sh's own *.yaml-only copy glob so non-manifest files never reach the well-known auto-apply folder" \
-  "$(tarball_lists "$TARBALL" "${STAGE_NAME}/manifests/README.md" && echo 0 || echo 1)"
+  "$(tarball_lists "$TARBALL" "${STAGE_NAME}/manifests/kube-proxy.yaml" && ! tarball_lists "$TARBALL" "${STAGE_NAME}/manifests/README.md" && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # The repo's real manifests/ directory is empty today (kube-proxy/Flannel/
