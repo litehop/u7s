@@ -2976,6 +2976,114 @@ fn apply_cr_field_validation(
     }
 }
 
+/// Decodes stored CRs to the requested version, applying schema defaults: the form every
+/// LIST selector and response item is evaluated on.
+async fn decode_cr_page<S: Store>(
+    state: &AppState<S>,
+    ctx: &CrContext,
+    desired_api_version: &str,
+    raw: &[u7s_store::StoreObject],
+) -> Result<Vec<serde_json::Value>, crate::status::StatusError> {
+    let mut items = raw
+        .iter()
+        .map(|obj| serde_json::from_slice(&obj.value))
+        .collect::<Result<Vec<serde_json::Value>, _>>()
+        .map_err(|e| Status::internal(e.to_string()))?;
+    convert_cr_list_items(
+        state,
+        ctx.conversion_webhook_client_config.as_deref(),
+        &mut items,
+        desired_api_version,
+    )
+    .await?;
+    if let Some(schema) = ctx.schema.as_deref() {
+        for item in items.iter_mut() {
+            apply_crd_schema_defaults(schema, item);
+        }
+    }
+    Ok(items)
+}
+
+struct CrListPage {
+    items: Vec<serde_json::Value>,
+    continue_key: Option<String>,
+    remaining_count: Option<u64>,
+    revision: u64,
+}
+
+/// One page of a CR collection under `prefix` honouring label selector, field selector, limit
+/// and continue. CR field selectors can reference CRD-declared paths that only exist after
+/// per-item conversion, which the store cannot evaluate on raw bytes; selection therefore runs
+/// on decoded items inside `list_page`, which keeps fetching until the page holds `limit`
+/// matches.
+async fn list_cr_page<S: Store>(
+    state: &AppState<S>,
+    ctx: &CrContext,
+    prefix: &str,
+    desired_api_version: &str,
+    query: &super::generic::CollectionQuery,
+    field_selector: &FieldSelector,
+) -> Result<CrListPage, crate::status::StatusError> {
+    let terms = query
+        .label_selector
+        .as_deref()
+        .map(super::generic::parse_label_selector)
+        .transpose()?
+        .unwrap_or_default();
+    let selection = CrSelection {
+        state,
+        ctx,
+        desired_api_version,
+        field_selector,
+        terms: &terms,
+    };
+    let selective = !terms.is_empty() || !field_selector.is_empty();
+    let (resp, revision) = super::generic::list_page(
+        state,
+        prefix,
+        None,
+        query.limit,
+        query.continue_token.as_deref(),
+        selective.then_some(&selection as &dyn super::generic::PageFilter),
+    )
+    .await?;
+    let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
+    items.retain(|item| selection.matches(item));
+    Ok(CrListPage {
+        items,
+        continue_key: resp.continue_key,
+        remaining_count: resp.remaining_count,
+        revision,
+    })
+}
+
+struct CrSelection<'a, S: Store> {
+    state: &'a AppState<S>,
+    ctx: &'a CrContext,
+    desired_api_version: &'a str,
+    field_selector: &'a FieldSelector,
+    terms: &'a [super::generic::LabelSelectorTerm<'a>],
+}
+
+impl<S: Store> CrSelection<'_, S> {
+    fn matches(&self, item: &serde_json::Value) -> bool {
+        self.field_selector.matches(item)
+            && super::generic::item_matches_label_terms(item, self.terms)
+    }
+}
+
+impl<S: Store> super::generic::PageFilter for CrSelection<'_, S> {
+    fn verdicts<'p>(
+        &'p self,
+        raw: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
+        Box::pin(async move {
+            let items = decode_cr_page(self.state, self.ctx, self.desired_api_version, raw).await?;
+            Ok(items.iter().map(|item| self.matches(item)).collect())
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cluster-scoped CR handlers
 // ---------------------------------------------------------------------------
@@ -3145,44 +3253,21 @@ pub async fn list_cr<S: Store>(
         .await;
     }
 
-    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
-    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
-    // those against raw stored bytes, so filtering happens in memory afterward and a page can
-    // be short.
-    let (resp, list_revision) = super::generic::list_page(
-        &state,
-        &prefix,
-        None,
-        query.limit,
-        query.continue_token.as_deref(),
-        None,
-    )
-    .await?;
-
-    let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
-    }
-
-    // Batch-convert only the items that actually need it (see convert_cr_list_items).
     let desired_api_version = format!("{group}/{version}");
-    convert_cr_list_items(
+    let CrListPage {
+        items,
+        continue_key,
+        remaining_count,
+        revision: list_revision,
+    } = list_cr_page(
         &state,
-        ctx.conversion_webhook_client_config.as_deref(),
-        &mut items,
+        &ctx,
+        &prefix,
         &desired_api_version,
+        &query,
+        &field_selector,
     )
     .await?;
-
-    if let Some(schema) = ctx.schema.as_deref() {
-        for item in items.iter_mut() {
-            apply_crd_schema_defaults(schema, item);
-        }
-    }
-
-    items.retain(|item| field_selector.matches(item));
 
     if pom {
         let pom_items: Vec<serde_json::Value> = items
@@ -3200,7 +3285,7 @@ pub async fn list_cr<S: Store>(
 
     if super::table::wants_table(accept) {
         let api_version = super::table::table_api_version(accept);
-        let continue_token = resp.continue_key.map(|key| {
+        let continue_token = continue_key.map(|key| {
             super::generic::encode_continue(&key, list_revision, &state.continue_token_key)
         });
         let built = super::table::build_cr_table(&ctx.printer_columns, items);
@@ -3219,8 +3304,8 @@ pub async fn list_cr<S: Store>(
         &version,
         list_revision,
         items,
-        resp.continue_key,
-        resp.remaining_count,
+        continue_key,
+        remaining_count,
         &state.continue_token_key,
     );
     Ok(Json(body).into_response())
@@ -4230,44 +4315,21 @@ pub async fn list_cr_namespaced<S: Store>(
         .await;
     }
 
-    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
-    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
-    // those against raw stored bytes, so filtering happens in memory afterward and a page can
-    // be short.
-    let (resp, list_revision) = super::generic::list_page(
-        &state,
-        &prefix,
-        None,
-        query.limit,
-        query.continue_token.as_deref(),
-        None,
-    )
-    .await?;
-
-    let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
-    }
-
-    // Batch-convert only the items that actually need it (see convert_cr_list_items).
     let desired_api_version = format!("{group}/{version}");
-    convert_cr_list_items(
+    let CrListPage {
+        items,
+        continue_key,
+        remaining_count,
+        revision: list_revision,
+    } = list_cr_page(
         &state,
-        ctx.conversion_webhook_client_config.as_deref(),
-        &mut items,
+        &ctx,
+        &prefix,
         &desired_api_version,
+        &query,
+        &field_selector,
     )
     .await?;
-
-    if let Some(schema) = ctx.schema.as_deref() {
-        for item in items.iter_mut() {
-            apply_crd_schema_defaults(schema, item);
-        }
-    }
-
-    items.retain(|item| field_selector.matches(item));
 
     if pom {
         let pom_items: Vec<serde_json::Value> = items
@@ -4285,7 +4347,7 @@ pub async fn list_cr_namespaced<S: Store>(
 
     if super::table::wants_table(accept) {
         let api_version = super::table::table_api_version(accept);
-        let continue_token = resp.continue_key.map(|key| {
+        let continue_token = continue_key.map(|key| {
             super::generic::encode_continue(&key, list_revision, &state.continue_token_key)
         });
         let built = super::table::build_cr_table(&ctx.printer_columns, items);
@@ -4304,8 +4366,8 @@ pub async fn list_cr_namespaced<S: Store>(
         &version,
         list_revision,
         items,
-        resp.continue_key,
-        resp.remaining_count,
+        continue_key,
+        remaining_count,
         &state.continue_token_key,
     );
     Ok(Json(body).into_response())
@@ -5234,6 +5296,21 @@ fn record_cr_ownership(
     }
 }
 
+/// Custom resources have no strategic-merge schema: upstream's supported patch types are
+/// json-patch, merge-patch and apply-patch only, so strategic-merge-patch is 415.
+fn detect_cr_patch_type(
+    headers: &HeaderMap,
+) -> Result<crate::handlers::json_patch::PatchType, crate::status::StatusError> {
+    if content_type(headers).contains("application/strategic-merge-patch+json") {
+        return Err(Status::unsupported_media_type(
+            "the body of the request was in an unknown format - accepted media types include: \
+             application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml"
+                .to_string(),
+        ));
+    }
+    crate::handlers::json_patch::detect_patch_type(headers)
+}
+
 // ---------------------------------------------------------------------------
 // Cluster-scoped CR patch handler
 // ---------------------------------------------------------------------------
@@ -5246,7 +5323,7 @@ pub async fn patch_cr<S: Store>(
     body: Bytes,
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
     validate_path_segment("name", &name)?;
-    let patch_type = crate::handlers::json_patch::detect_patch_type(&headers)?;
+    let patch_type = detect_cr_patch_type(&headers)?;
     let is_ssa = content_type(&headers).contains("apply-patch+yaml");
     let field_validation = field_validation_mode(&headers);
 
@@ -5562,7 +5639,7 @@ pub async fn patch_cr_namespaced<S: Store>(
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
     validate_path_segment("namespace", &ns)?;
     validate_path_segment("name", &name)?;
-    let patch_type = crate::handlers::json_patch::detect_patch_type(&headers)?;
+    let patch_type = detect_cr_patch_type(&headers)?;
     let is_ssa = content_type(&headers).contains("apply-patch+yaml");
     let field_validation = field_validation_mode(&headers);
 
@@ -11083,6 +11160,15 @@ mod tests {
             assert_identity_mismatch, content_type_headers, identity_rewrite_patches,
         };
 
+        let assert_cr_identity_rejection =
+            |err: &crate::status::StatusError, label: &str, field: &str| {
+                if label == "strategic-merge" {
+                    assert_eq!(err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{label}");
+                } else {
+                    assert_identity_mismatch(err, label, field);
+                }
+            };
+
         let state = make_state();
         install_cluster_crd(&state).await;
         install_namespaced_crd(&state).await;
@@ -11136,7 +11222,7 @@ mod tests {
                     .await
                     .err()
                     .unwrap_or_else(|| panic!("cluster {label} {field} rewrite must be rejected"));
-                    assert_identity_mismatch(&err, label, field);
+                    assert_cr_identity_rejection(&err, label, field);
                 }
                 let err = patch_cr_namespaced(
                     State(state.clone()),
@@ -11154,7 +11240,7 @@ mod tests {
                 .await
                 .err()
                 .unwrap_or_else(|| panic!("namespaced {label} {field} rewrite must be rejected"));
-                assert_identity_mismatch(&err, label, field);
+                assert_cr_identity_rejection(&err, label, field);
             }
         }
         assert_eq!(
@@ -11623,23 +11709,71 @@ mod tests {
         );
     }
 
-    // validate_patch_content_type must accept application/strategic-merge-patch+json.
-    // Conformance tests (label/annotation patches on Namespaces and DaemonSets) send
-    // this content type; rejecting it with 415 breaks those tests. For CRDs the
-    // strategic-merge array directives are not meaningful, but the JSON merge-patch
-    // semantics (scalar overwrite, object recurse, null remove) are identical, so
-    // we apply merge-patch logic regardless of which of the two types is sent.
+    // Upstream answers 415 for strategic-merge-patch on custom resources; accepting it would let
+    // kubectl `patch --type=strategic` silently succeed where a real cluster tells the user to
+    // use merge-patch.
     #[test]
-    fn strategic_merge_patch_accepted_for_cr() {
+    fn strategic_merge_patch_rejected_for_cr_but_other_types_accepted() {
+        let with_ct = |ct: &str| {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+            detect_cr_patch_type(&headers)
+        };
+        let err = with_ct("application/strategic-merge-patch+json").unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        for ok in [
+            "application/merge-patch+json",
+            "application/json-patch+json",
+            "application/apply-patch+yaml",
+        ] {
+            assert!(with_ct(ok).is_ok(), "{ok} must stay accepted for CRs");
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_cr_handlers_return_415_for_strategic_merge_patch() {
+        let state = make_state();
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_TYPE,
             "application/strategic-merge-patch+json".parse().unwrap(),
         );
-        assert!(
-            crate::handlers::json_patch::detect_patch_type(&headers).is_ok(),
-            "strategic-merge-patch must be accepted — conformance tests patch CRs with this type"
+        let body = Bytes::from("{}");
+        let err = expect_err_status(
+            patch_cr(
+                State(state.clone()),
+                Path((
+                    "example.io".to_string(),
+                    "v1".to_string(),
+                    "widgets".to_string(),
+                    "w".to_string(),
+                )),
+                test_user(),
+                headers.clone(),
+                body.clone(),
+            )
+            .await,
+            "cluster-scoped SMP must be 415",
         );
+        assert_eq!(err.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let err = expect_err_status(
+            patch_cr_namespaced(
+                State(state),
+                Path((
+                    "example.io".to_string(),
+                    "v1".to_string(),
+                    "ns".to_string(),
+                    "widgets".to_string(),
+                    "w".to_string(),
+                )),
+                test_user(),
+                headers,
+                body,
+            )
+            .await,
+            "namespaced SMP must be 415",
+        );
+        assert_eq!(err.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     // detect_patch_type must still reject genuinely unsupported types with 415.
@@ -23560,160 +23694,6 @@ mod tests {
         );
     }
 
-    fn strategic_merge_patch_headers() -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("application/strategic-merge-patch+json"),
-        );
-        h
-    }
-
-    /// A cluster-scoped CR PATCH with strategic-merge-patch Content-Type and a
-    /// $patch:delete directive must remove the targeted field. Before the fix,
-    /// $patch directives were silently ignored because merge_patch was called
-    /// regardless of patch type.
-    #[tokio::test]
-    async fn cluster_cr_strategic_merge_patch_delete_removes_field() {
-        let state = make_state();
-        install_cluster_crd(&state).await;
-
-        let initial = Bytes::from(
-            serde_json::json!({
-                "apiVersion": "example.io/v1",
-                "kind": "Widget",
-                "metadata": { "name": "smp-widget" },
-                "spec": { "color": "blue", "size": "large" }
-            })
-            .to_string(),
-        );
-
-        assert!(
-            create_cr(
-                State(state.clone()),
-                Path((
-                    "example.io".to_string(),
-                    "v1".to_string(),
-                    "widgets".to_string(),
-                )),
-                test_user(),
-                axum::http::HeaderMap::new(),
-                initial,
-            )
-            .await
-            .is_ok(),
-            "create must succeed"
-        );
-
-        let patch = serde_json::json!({"spec": {"size": null}});
-        let patch_body = Bytes::from(serde_json::to_vec(&patch).unwrap());
-
-        let resp = patch_cr(
-            State(state.clone()),
-            Path((
-                "example.io".to_string(),
-                "v1".to_string(),
-                "widgets".to_string(),
-                "smp-widget".to_string(),
-            )),
-            test_user(),
-            strategic_merge_patch_headers(),
-            patch_body,
-        )
-        .await
-        .expect("strategic-merge-patch on cluster CR must return 200");
-
-        let resp = resp.into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            obj["spec"]["size"].is_null(),
-            "strategic-merge-patch with null value must remove the field — \
-             without the fix merge_patch is called and the field is silently left unchanged"
-        );
-        assert_eq!(
-            obj["spec"]["color"], "blue",
-            "strategic-merge-patch must preserve unpatched fields"
-        );
-    }
-
-    /// A namespaced CR PATCH with strategic-merge-patch Content-Type and a null
-    /// value must remove the targeted field. Before the fix, $patch directives
-    /// were silently ignored because merge_patch was called for all non-JSON-Patch
-    /// content types including strategic-merge-patch.
-    #[tokio::test]
-    async fn namespaced_cr_strategic_merge_patch_delete_removes_field() {
-        let state = make_state();
-        install_namespaced_crd(&state).await;
-
-        let ns = "default".to_string();
-        let initial = Bytes::from(
-            serde_json::json!({
-                "apiVersion": "argoproj.io/v1alpha1",
-                "kind": "Application",
-                "metadata": { "name": "smp-app", "namespace": ns },
-                "spec": { "destination": { "namespace": "default" }, "project": "default" }
-            })
-            .to_string(),
-        );
-
-        assert!(
-            create_cr_namespaced(
-                State(state.clone()),
-                Path((
-                    "argoproj.io".to_string(),
-                    "v1alpha1".to_string(),
-                    ns.clone(),
-                    "applications".to_string(),
-                )),
-                test_user(),
-                axum::http::HeaderMap::new(),
-                initial,
-            )
-            .await
-            .is_ok(),
-            "create must succeed"
-        );
-
-        let patch = serde_json::json!({"spec": {"project": null}});
-        let patch_body = Bytes::from(serde_json::to_vec(&patch).unwrap());
-
-        let resp = patch_cr_namespaced(
-            State(state.clone()),
-            Path((
-                "argoproj.io".to_string(),
-                "v1alpha1".to_string(),
-                ns.clone(),
-                "applications".to_string(),
-                "smp-app".to_string(),
-            )),
-            test_user(),
-            strategic_merge_patch_headers(),
-            patch_body,
-        )
-        .await
-        .expect("strategic-merge-patch on namespaced CR must return 200");
-
-        let resp = resp.into_response();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let obj: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            obj["spec"]["project"].is_null(),
-            "strategic-merge-patch with null value must remove the field — \
-             without the fix merge_patch is called and the field is silently left unchanged"
-        );
-        assert_eq!(
-            obj["spec"]["destination"]["namespace"], "default",
-            "strategic-merge-patch must preserve unpatched fields"
-        );
-    }
-
     // GET for a namespaced CR must include kind and apiVersion in the response.
     // client-go typed clients assert these fields; missing them causes
     // "Object Kind is missing" errors in DRA and CRD conformance tests.
@@ -29470,12 +29450,10 @@ mod tests {
         );
     }
 
-    /// patch_cr_namespaced with a strategic-merge-patch body must give a VAP/MAP webhook
-    /// the pre-patch spec as oldObject — same defect as the JSON-merge-patch case above,
-    /// but exercised through the namespaced handler and a different patch content-type to
-    /// cover the fourth (and last) fixed call site.
+    /// patch_cr_namespaced with a merge-patch body must give a VAP/MAP webhook
+    /// the pre-patch spec as oldObject, exercised through the namespaced handler.
     #[tokio::test]
-    async fn patch_cr_namespaced_strategic_merge_patch_threads_pre_patch_spec_as_old_object() {
+    async fn patch_cr_namespaced_merge_patch_threads_pre_patch_spec_as_old_object() {
         let state = make_state();
         install_namespaced_crd(&state).await;
 
@@ -29510,12 +29488,12 @@ mod tests {
                 State(state.clone()),
                 Path((group, version, ns, plural, name)),
                 test_user(),
-                strategic_merge_patch_headers(),
+                crate::handlers::test_support::content_type_headers("application/merge-patch+json"),
                 patch_body,
             )
             .await
             .is_ok(),
-            "namespaced strategic-merge patch must succeed when the validating webhook allows it"
+            "namespaced merge patch must succeed when the validating webhook allows it"
         );
 
         let review = captured
@@ -29534,7 +29512,7 @@ mod tests {
         assert_eq!(
             review["request"]["oldObject"]["spec"]["destination"]["namespace"], "default",
             "old_object must carry the namespace the Application was created with, before \
-             this strategic-merge patch"
+             this merge patch"
         );
     }
 
