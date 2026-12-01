@@ -763,6 +763,42 @@ LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$D2" call step_d_gone_upstream_branch
 assert "...the SAME branch, with no matching --live-agents entry, is deleted -- proving the guard is what saved it above" \
   "$(! git -C "$D2" branch --list worker/agent-liveagent789 | drain_grep -q worker/agent-liveagent789 && echo 1 || echo 0)"
 
+# 4d. STEP D -- an unmerged gone-upstream branch is deleted only when an
+#    archive/*-findings tag holds its exact tip; otherwise it is kept loudly.
+D3="$SANDBOX_ROOT/step-d-archived-repo"
+BARE_D3="$SANDBOX_ROOT/origin-d3.git"
+git init -q --bare "$BARE_D3"
+new_sandbox "$D3"
+printf 'x\n' > "$D3/file.txt"
+git -C "$D3" add -A
+git -C "$D3" commit -q -m initial
+git -C "$D3" remote add origin "$BARE_D3"
+git -C "$D3" push -q origin main
+for b in archived ahead unarchived; do
+  git -C "$D3" checkout -q -b "worker/agent-$b" main
+  git -C "$D3" commit -q --allow-empty -m "findings $b"
+  git -C "$D3" push -q -u origin "worker/agent-$b"
+  git -C "$D3" checkout -q main
+done
+git -C "$D3" tag "archive/mayo""r-d3a-findings" "worker/agent-archived"
+git -C "$D3" tag "archive/mayo""r-d3b-findings" "worker/agent-ahead"
+git -C "$D3" checkout -q worker/agent-ahead
+git -C "$D3" commit -q --allow-empty -m "more work after the archive"
+git -C "$D3" checkout -q main
+for b in archived ahead unarchived; do git -C "$D3" push -q origin --delete "worker/agent-$b"; done
+git -C "$D3" fetch -q --prune origin
+
+D3_RC=0
+LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$D3" call step_d_gone_upstream_branches >/dev/null 2>&1 || D3_RC=$?
+assert "STEP D force-deletes a gone-upstream branch whose exact tip is held by an archive/*-findings tag -- otherwise 'git branch -d' refuses it on every tick and the tick exits non-zero forever" \
+  "$(! git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-archived >/dev/null && echo 1 || echo 0)"
+assert "STEP D keeps an unmerged gone-upstream branch with no archive tag -- its commits exist nowhere else" \
+  "$(git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-unarchived >/dev/null && echo 1 || echo 0)"
+assert "STEP D keeps a branch that has commits beyond its archive tag -- the tag does not hold them" \
+  "$(git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-ahead >/dev/null && echo 1 || echo 0)"
+assert "STEP D returns nonzero when it keeps an unmerged branch (loud), instead of aborting the run" \
+  "$([ "$D3_RC" != 0 ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # 5. run_cmd dry-run gate -- the mechanism that keeps THIS test suite (and
 #    any manual dry-run) from ever killing a real process or deleting a
