@@ -485,6 +485,11 @@ runs:
         fi
         echo "PASS: $RAN_LINE / $SUMMARY_LINE"
 
+    - name: Assert the KCMs never restarted
+      if: inputs.rust_kcm == 'true'
+      shell: bash
+      run: sudo scripts/conformance/install-rust-kcm.sh --assert-no-restarts | tee -a "$GITHUB_STEP_SUMMARY"
+
     - name: Sample peak RSS
       shell: bash
       run: |

@@ -14,6 +14,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  BASELINE_FOCUS: 'RollingUpdateDeployment should delete old pods and create new ones|Kubectl logs logs should be able to retrieve and filter logs|Job should adopt matching orphans and release non-matching pods|ConfigMap should be consumable in multiple volumes in the same pod|\[sig-api-machinery\] ServerSideApply'
+  BASELINE_EXPECTED_SPECS: "11"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -105,12 +109,12 @@ jobs:
         uses: ./.github/actions/e2e-focus-run
         with:
           k8s_version: ${{ matrix.k8s }}
-          focus: "RollingUpdateDeployment should delete old pods and create new ones|Kubectl logs logs should be able to retrieve and filter logs|Job should adopt matching orphans and release non-matching pods|ConfigMap should be consumable in multiple volumes in the same pod|\\[sig-api-machinery\\] ServerSideApply"
-          expected_specs: "11"
+          focus: ${{ env.BASELINE_FOCUS }}
+          expected_specs: ${{ env.BASELINE_EXPECTED_SPECS }}
           run_label: e2e-focus
 
   # Same install and focus as e2e-focus 1.37.3, with the Rust KCM owning the controllers in
-  # scripts/conformance/kcm-ported-controllers.txt. Keep the focus in sync with e2e-focus.
+  # scripts/conformance/kcm-ported-controllers.txt.
   # A separate job so the required "e2e-focus 1.37.3" check keeps its name and Go-only scope.
   e2e-focus-rust-kcm:
     needs: build
@@ -127,8 +131,8 @@ jobs:
         uses: ./.github/actions/e2e-focus-run
         with:
           k8s_version: "1.37.3"
-          focus: "RollingUpdateDeployment should delete old pods and create new ones|Kubectl logs logs should be able to retrieve and filter logs|Job should adopt matching orphans and release non-matching pods|ConfigMap should be consumable in multiple volumes in the same pod|\\[sig-api-machinery\\] ServerSideApply"
-          expected_specs: "11"
+          focus: ${{ env.BASELINE_FOCUS }}
+          expected_specs: ${{ env.BASELINE_EXPECTED_SPECS }}
           run_label: e2e-focus-rust-kcm
           rust_kcm: "true"
 

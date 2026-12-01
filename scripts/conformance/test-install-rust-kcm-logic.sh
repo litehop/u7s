@@ -47,5 +47,14 @@ else
   ok "Go unit without --controllers is rejected"
 fi
 
+restart_count_clean u7s-kcm 0 2>/dev/null && ok "zero restarts passes" || bad "a clean run was rejected"
+for v in 1 7 ""; do
+  if restart_count_clean u7s-kcm-rust "$v" 2>/dev/null; then
+    bad "NRestarts='$v' accepted, so a crash-looping KCM would pass the gate"
+  else
+    ok "NRestarts='$v' is rejected"
+  fi
+done
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

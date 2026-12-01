@@ -4,6 +4,8 @@
 #
 #   install-rust-kcm.sh --binary <u7s-kcm> --admin-kubeconfig <path>
 #
+#   install-rust-kcm.sh --assert-no-restarts   (after the suite: fails if either KCM unit restarted)
+#
 # Excludes the ported names from u7s-kcm.service's --controllers, starts u7s-kcm-rust.service
 # owning exactly those, and prints both effective command lines so the run proves who owns what.
 set -euo pipefail
@@ -47,10 +49,80 @@ WantedBy=multi-user.target
 EOF
 }
 
+# $1 unit, $2 NRestarts value. Anything but exactly 0 fails: a crash-looping unit passes is-active
+# between restarts.
+restart_count_clean() {
+  [[ "$2" == 0 ]] || { echo "error: $1.service restarted ($2; empty = unreadable) during the run" >&2; return 1; }
+}
+
+assert_no_restarts() {
+  local u rc=0
+  for u in u7s-kcm u7s-kcm-rust; do
+    restart_count_clean "$u" "$(systemctl show -p NRestarts --value "$u.service")" || { rc=1; journalctl -u "$u" --no-pager | tail -30 >&2; }
+  done
+  return $rc
+}
+
+wait_active() {
+  local i
+  for i in $(seq 30); do
+    systemctl is-active --quiet "$1.service" && return 0
+    sleep 1
+  done
+  return 1
+}
+
+# $1 admin kubeconfig. The Go KCM excludes the ported controllers, so only u7s-kcm-rust can create
+# these: Endpoints + EndpointSlice (endpoints, endpointslice), the default ServiceAccount
+# (serviceaccount), kube-root-ca.crt (root-ca-certificate-publisher) and a mirrored EndpointSlice
+# (endpointslice-mirroring). pod-gc and ttl-after-finished leave no cheap trace; a controller that
+# exits takes the process down and is caught by the NRestarts gate.
+assert_rust_kcm_reconciled() {
+  local k=(kubectl --kubeconfig="$1") ns=u7s-kcm-probe i
+  "${k[@]}" create namespace "$ns" >/dev/null
+  "${k[@]}" -n "$ns" apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: sel}
+spec: {selector: {app: probe}, ports: [{port: 80}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: mirror}
+spec: {ports: [{port: 80}]}
+---
+apiVersion: v1
+kind: Endpoints
+metadata: {name: mirror}
+subsets: [{addresses: [{ip: 10.255.255.1}], ports: [{port: 80}]}]
+EOF
+  local -a checks=(
+    "serviceaccount default"
+    "configmap kube-root-ca.crt"
+    "endpoints sel"
+    "endpointslice -l kubernetes.io/service-name=sel,endpointslice.kubernetes.io/managed-by=endpointslice-controller.k8s.io"
+    "endpointslice -l kubernetes.io/service-name=mirror,endpointslice.kubernetes.io/managed-by=endpointslicemirroring-controller.k8s.io"
+  )
+  local c missing
+  for i in $(seq 60); do
+    missing=""
+    for c in "${checks[@]}"; do
+      # shellcheck disable=SC2086
+      [ -n "$("${k[@]}" -n "$ns" get $c -o name 2>/dev/null)" ] || missing="$missing; $c"
+    done
+    [ -z "$missing" ] && break
+    sleep 1
+  done
+  "${k[@]}" delete namespace "$ns" --wait=false >/dev/null || true
+  [ -z "$missing" ] || { echo "error: u7s-kcm-rust did not reconcile${missing}" >&2; journalctl -u u7s-kcm-rust --no-pager | tail -30 >&2; return 1; }
+  echo "Rust KCM reconciled: default SA, kube-root-ca.crt, Endpoints, EndpointSlice, mirrored EndpointSlice"
+}
+
 main() {
   local binary="" admin=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --assert-no-restarts) assert_no_restarts; exit ;;
       --binary) binary="$2"; shift 2 ;;
       --admin-kubeconfig) admin="$2"; shift 2 ;;
       *) echo "Unknown argument: $1" >&2; exit 1 ;;
@@ -75,10 +147,10 @@ main() {
   systemctl enable u7s-kcm-rust.service
   systemctl restart u7s-kcm.service u7s-kcm-rust.service
 
-  sleep 5
   for u in u7s-kcm u7s-kcm-rust; do
-    systemctl is-active --quiet "$u.service" || { echo "error: $u.service is not active" >&2; journalctl -u "$u" --no-pager | tail -30 >&2; exit 1; }
+    wait_active "$u" || { echo "error: $u.service is not active" >&2; journalctl -u "$u" --no-pager | tail -30 >&2; exit 1; }
   done
+  assert_rust_kcm_reconciled "$admin"
   echo "Go KCM:   $(systemctl show -p ExecStart --value u7s-kcm.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
   echo "Rust KCM: $(systemctl show -p ExecStart --value u7s-kcm-rust.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
 }
