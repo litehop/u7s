@@ -86,7 +86,8 @@ hostname); advisories bumped (#1938); two-tier CA shipped (`xdw6u.8`, #1995).
 Non-gating and open: `xdw6u.9` (root succession; worker `ca.pem` goes stale
 after succession).
 `pki-rotation-e2e` is ADVISORY (removed from required checks 2026-10-24,
-`fhdqw`, #2013); do not re-require it without asking the operator.
+`fhdqw`, #2013); wall-clock is observed, with no auto-promotion after N green
+runs. Do not re-require it without asking the operator.
 
 ## Memory measurement (`w898x`)
 
