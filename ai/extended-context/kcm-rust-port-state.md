@@ -41,15 +41,15 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision (order and ownership pending `mayor-x3pt9.1`) |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
 Decision 2026-12-01: namespace, garbage-collector and node-lifecycle are ported
 before Phase 6. The 2-node baseline (Phase 2 gate) kept the Go KCM at about 63 MiB
-Pss_Anon with the 7 ported controllers excluded while Rust added about 6 MiB; the
-ship-gate memory benefit only arrives when Go is removed.
+Pss_Anon with the 7 ported controllers excluded while Rust added about 6 MiB
+(per-run Pss_Anon table: PR #2369); the ship-gate memory benefit only arrives when Go is removed.
 
 ## Phase 0 re-measure
 
@@ -70,7 +70,8 @@ Memory traps (each cost real MiB):
 - The multi-thread tokio runtime costs about 18 MiB of glibc per-thread
   arenas; use `current_thread`.
 - Blocking-pool DNS threads each cost a 2 MiB arena;
-  `max_blocking_threads(1)` caps it.
+  `max_blocking_threads(1)` caps it, and politeia 0.4 connection reuse
+  reduces lookups.
 - Restart into a populated cluster is the worst case: the old main hit
   10.6-11.6 MiB at 100 pods (each LIST page parsed into a full
   `serde_json::Value`; glibc keeps the high-water mark). Always measure the
@@ -85,8 +86,8 @@ cell:
 | registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
 
 Restart is `run-all.sh --stack-only --keep-store`. 100 pods = 10 Deployments x
-10 replicas across 10 namespaces, quiet for 60 s. Re-measure at thousands once
-Phase 3 widens the Pod projection.
+10 replicas across 10 namespaces, Running and quiet for 60 s. Per-pod cost is too small to see at
+100 pods; re-measure at thousands once Phase 3 widens the Pod projection.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -109,7 +110,8 @@ Phase 3 widens the Pod projection.
   100 burst bucket, taking the larger delay.
 - Order: endpointslice (with the EndpointSlice tracker), endpoint, mirroring.
   Verification is a pure `desired = f(service, pods, nodes)` function plus L1
-  plus `--focus`; replay corpora only where upstream e2e is silent.
+  plus `--focus`; replay corpora only where upstream e2e is silent. Pod, Node and Service
+  projections are the unions of pod-gc and endpoint needs.
 
 ## Phase 2a: endpointslice-controller
 
@@ -120,27 +122,19 @@ Phase 3 widens the Pod projection.
 - `topology-mode: Auto` allocates no hints, even with `trafficDistribution`.
 - Updates GET the live slice, replace the owned fields, PUT at the cached resourceVersion.
 
-`mod upstream` in `reconcile.rs` replays release-1.37 vectors by content.
-
 ## Phase 2b: endpointslice-mirroring-controller
 
-`controllers/endpointslice_mirroring/` (Go: `endpointslice-mirroring-controller`;
-managed-by `endpointslicemirroring-controller.k8s.io`). Reuses endpointslice's Service and
-Slice shapes and Tracker. The apiserver seeds `default/kubernetes` with
-`skip-mirror: true`. Deviations: subsets repack and endpoints keep key order
+`controllers/endpointslice_mirroring/`. Reuses endpointslice shapes and Tracker. Deviations: subsets repack and endpoints keep key order
 (upstream hashes); no Warning events (logged); `targetRef` keeps kind,
 namespace, name, uid; updates GET the live slice, replace owned fields and keep
 its finalizers; no 15-retry drop.
 
 ## Phase 2c: endpoints-controller
 
-`controllers/endpoint/` (Go: `endpoints-controller`). Reads the mirroring
-`Endpoints` shape (one per resource). Deviations:
-no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
+`controllers/endpoint/`. Deviations: no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
 value, not hash; updates GET and PUT the live object.
 
-Phase 2 gate, met (7 controllers, shared Endpoints informer, `632f318a`,
-lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
+Phase 2 gate, met (`632f318a`, lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
 restart with 100 pods 5376 / 5936 / 4948. D8 baseline
 (2-node): Go-only and `--rust-kcm` each 461/462 passed, same 1 failure
 (EmptyDir wrapper; unexplained, one run per config, not in
@@ -149,9 +143,8 @@ restart with 100 pods 5376 / 5936 / 4948. D8 baseline
 ## Open and needs-data
 
 - Bytes/pod at scale: unmeasured on the registry.
-- Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
-  `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
-  `--controllers`; run-meta records `kcm_ported_controllers`.
+- Rig: `run-all.sh --rust-kcm` (host only) runs u7s-kcm for
+  `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go.
 - Embedded-in-apiserver alternative: re-measure each phase end; raise to the
   operator if the estimated saving is at least 4 MiB.
 - Wedged-but-alive controller detection: `mayor-n6njd`.
