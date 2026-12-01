@@ -41,36 +41,39 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob | core workload; owns the Pod cache decision |
-| 4 | resourcequota, disruption, node-ipam; namespace, garbage-collector, node-lifecycle stay Go | race-sensitive, mostly integration-only coverage |
+| 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
+
+Decision 2026-12-01: namespace, garbage-collector and node-lifecycle are ported
+before Phase 6. The 2-node baseline (Phase 2 gate) kept the Go KCM at about 63 MiB
+Pss_Anon with the 7 ported controllers excluded while Rust added about 6 MiB; the
+ship-gate memory benefit only arrives when Go is removed.
+
 ## Phase 0 re-measure
 
 - 2026-11-28, SHA f85b2873, 3 interleaved runs: PASS, R−T idle / WordPress /
-  50-pod burst 9.57 / 10.46 / 8.28 MiB. Artefact
-  `docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`. The 35.99 cap is
-  WordPress-only; burst samples (60 s settle) are not comparable with 45.2.
+  50-pod burst 9.57 / 10.46 / 8.28 MiB (`docs/benchmarks/2026-11-28-f85b2873-lima-kcm-mem`).
+  The 35.99 cap is WordPress-only; burst samples are not comparable with 45.2.
 - Client stack: C (hardened); #2284 adds seat pools.
 
 ## Phase 1 outcome (2026-11-30)
 
-Four Phase 1 controllers plus endpointslice, endpointslice-mirroring and endpoints
-(Phase 2) run in `u7s-kcm` on the shared registry (root-ca, serviceaccount,
-ttl-after-finished, pod-gc, endpointslice, endpointslice-mirroring, endpoints; host rig,
-`--rust-kcm`), each with black-box L1 tests and its upstream e2e specs. At
-most 5.8 MiB Pss_Anon at 100 pods versus about 45 MiB for the Go KCM.
+Seven controllers (root-ca, serviceaccount, ttl-after-finished, pod-gc,
+endpointslice, endpointslice-mirroring, endpoints) run in `u7s-kcm` on the shared
+registry (host rig, `--rust-kcm`), each with black-box L1 tests and its upstream
+e2e specs. At most 5.8 MiB Pss_Anon at 100 pods versus about 45 MiB for Go.
 
 Memory traps (each cost real MiB):
 
 - The multi-thread tokio runtime costs about 18 MiB of glibc per-thread
-  arenas (22.8 MiB idle in Phase 1a); use `current_thread`.
+  arenas; use `current_thread`.
 - Blocking-pool DNS threads each cost a 2 MiB arena;
-  `max_blocking_threads(1)` caps it, and politeia 0.4 connection reuse
-  reduces lookups.
-- Restarting into a populated cluster is the worst case: the old main hit
-  10.6-11.6 MiB at 100 pods because each LIST page was parsed into a full
-  `serde_json::Value` and glibc keeps the high-water mark. Always measure the
+  `max_blocking_threads(1)` caps it.
+- Restart into a populated cluster is the worst case: the old main hit
+  10.6-11.6 MiB at 100 pods (each LIST page parsed into a full
+  `serde_json::Value`; glibc keeps the high-water mark). Always measure the
   restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB).
 
 Registry PR, lima-node, builds swapped back to back, Pss_Anon kB, 2 starts per
@@ -82,9 +85,8 @@ cell:
 | registry | 3360 / 4988 | 3432 / 5020 | 3964 / 3564 |
 
 Restart is `run-all.sh --stack-only --keep-store`. 100 pods = 10 Deployments x
-10 replicas across 10 namespaces, Running and quiet for 60 s. Per-pod cost is
-too small to see at 100 pods; re-measure at thousands once Phase 3 widens the
-Pod projection.
+10 replicas across 10 namespaces, quiet for 60 s. Re-measure at thousands once
+Phase 3 widens the Pod projection.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -105,11 +107,9 @@ Pod projection.
 - Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
   exponential 5 ms to 1000 s (reset on success, entry dropped) and a 10 qps /
   100 burst bucket, taking the larger delay.
-- Order: endpointslice (with the EndpointSlice tracker), then endpoint, then
-  mirroring. Verification is a pure `desired = f(service, pods, nodes)`
-  function plus L1 plus `--focus`; replay corpora only for behaviour upstream
-  e2e does not assert. Pod, Node and Service projections are the unions of
-  pod-gc and endpoint needs.
+- Order: endpointslice (with the EndpointSlice tracker), endpoint, mirroring.
+  Verification is a pure `desired = f(service, pods, nodes)` function plus L1
+  plus `--focus`; replay corpora only where upstream e2e is silent.
 
 ## Phase 2a: endpointslice-controller
 
