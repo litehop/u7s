@@ -1751,11 +1751,19 @@ git -C "$LR/ai/worktrees/agent-lunmerged" commit -q -m "unmerged work"
 touch_marker "$LR/ai/worktrees/agent-lmid" MERGE_HEAD
 git -C "$LR" commit -q --allow-empty -m "main advances"
 git -C "$LR" push -q origin main
+git -C "$LR" worktree add -q -b worker/agent-lhead "$LR/ai/worktrees/agent-lhead" main
+git -C "$LR/ai/worktrees/agent-lhead" config user.email test@example.com
+git -C "$LR/ai/worktrees/agent-lhead" config user.name Test
+git -C "$LR/ai/worktrees/agent-lhead" commit -q --allow-empty -m "fix-round commit pushed to another branch"
+LHEAD_OID=$(git -C "$LR/ai/worktrees/agent-lhead" rev-parse HEAD)
+git -C "$LR" merge -q --ff-only worker/agent-lhead
+git -C "$LR" commit -q --allow-empty -m "main advances past lhead"
+git -C "$LR" push -q origin main
 git -C "$LR" worktree add -q -b worker/agent-lfresh "$LR/ai/worktrees/agent-lfresh" main
 
 STUB_GH_L="$SANDBOX_ROOT/stub-gh-l"
 mkdir -p "$STUB_GH_L"
-printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\n' > "$STUB_GH_L/gh"
+printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\necho "fix-pr-branch %s"\n' "$LHEAD_OID" > "$STUB_GH_L/gh"
 chmod +x "$STUB_GH_L/gh"
 
 L_RC=0
@@ -1767,6 +1775,8 @@ assert "STEP L then STEP C reap a merged fix-round worktree AND its branch in on
   "$([ "$L_RC" = 0 ] && [ ! -d "$LR/ai/worktrees/agent-lmerged" ] && ! git -C "$LR" rev-parse -q --verify refs/heads/worker/agent-lmerged >/dev/null && echo 1 || echo 0)"
 assert "STEP L keeps a live worker's worktree even though its branch is merged -- reaping pulls the checkout from under a running worker" \
   "$([ -d "$LR/ai/worktrees/agent-llive" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worker/agent-<id> worktree whose HEAD is an open PR head under a different branch name -- a fix-round worker pushes HEAD:<pr-branch>, and reaping then branch-deleting would orphan the PR's head" \
+  "$([ -d "$LR/ai/worktrees/agent-lhead" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree with untracked files -- scratch work is not recoverable from git" \
   "$([ -d "$LR/ai/worktrees/agent-ldirty" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree whose branch has commits not in origin/main -- reaping then branch-deleting loses unmerged work" \
