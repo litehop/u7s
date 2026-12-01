@@ -1696,9 +1696,10 @@ chmod +x "$J_DIR/bin/pgrep"
 
 step_j_run() {  # LIVE_AGENTS value, then NAME=VALUE env -> stdout+stderr, "rc=N" last line
   local live="$1"; shift
-  rm -f "$J_DIR/gc.log" "$J_DIR/gc.done"
+  rm -f "$J_DIR/gc.log" "$J_DIR/gc.done" "$J_DIR/gc-state"
+  [ -z "${J_STATE:-}" ] || printf "%s" "$J_STATE" > "$J_DIR/gc-state"
   local rc=0 out
-  out=$(env "$@" PATH="$J_DIR/bin:$PATH" HYGIENE_BD="$J_DIR/bd" WORKTREE_HYGIENE_REPO_ROOT="$J_DIR/repo" \
+  out=$(env "$@" PATH="$J_DIR/bin:$PATH" HYGIENE_BD="$J_DIR/bd" HYGIENE_GC_STATE="$J_DIR/gc-state" WORKTREE_HYGIENE_REPO_ROOT="$J_DIR/repo" \
     J_GC_LOG="$J_DIR/gc.log" J_GC_DONE="$J_DIR/gc.done" LIVE_AGENTS="$live" bash "$SCRIPT" __call step_j_bd_gc 2>&1) || rc=$?
   printf '%s\nrc=%s\n' "$out" "$rc"
 }
@@ -1708,6 +1709,18 @@ assert "STEP J: with no live workers and no bd process, GC runs with the full fl
   "$([ "$(cat "$J_DIR/gc.log" 2>/dev/null)" = "gc --skip-decay --full --force" ] && echo 1 || echo 0)"
 assert "STEP J: a clean GC reports the unchanged export and exits 0 (else every idle tick cries wolf)" \
   "$(grep -q 'export unchanged' <<< "$J_OUT" && grep -qx 'rc=0' <<< "$J_OUT" && echo 1 || echo 0)"
+
+assert "STEP J: a successful GC records the post-GC store size, so later runs can tell whether garbage has accumulated" \
+  "$([ -f "$J_DIR/gc-state" ] && echo 1 || echo 0)"
+
+head -c 3000000 /dev/zero > "$J_DIR/repo/.beads/embeddeddolt/blob"
+J_OUT=$(J_STATE=2000 step_j_run "")
+assert "STEP J: a store below 2x the last post-GC size skips the GC and logs both sizes -- hourly GCs on a mostly-clean store grew it by ~10M each" \
+  "$([ ! -f "$J_DIR/gc.log" ] && grep -q 'skipped -- store [0-9]*K is below 2x the last post-GC size (2000K)' <<< "$J_OUT" && grep -qx 'rc=0' <<< "$J_OUT" && echo 1 || echo 0)"
+J_OUT=$(J_STATE=1000 step_j_run "")
+assert "STEP J: a store at or above 2x the last post-GC size still runs the GC -- real bloat must keep being compacted" \
+  "$([ -f "$J_DIR/gc.log" ] && echo 1 || echo 0)"
+rm -f "$J_DIR/repo/.beads/embeddeddolt/blob"
 
 J_OUT=$(step_j_run "abc123")
 assert "STEP J: live workers (--live-agents) skip the GC -- a worker's bd write would race the file-locked Dolt store" \

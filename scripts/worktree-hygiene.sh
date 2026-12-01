@@ -1228,6 +1228,13 @@ step_j_bd_gc() {
     echo "worktree-hygiene: STEP J: skipped -- a bd process is running (pid $(echo $running)); the embedded Dolt store is single-writer"
     return 0
   fi
+  local state="${HYGIENE_GC_STATE:-$REPO_ROOT/temp/hygiene-bd-gc-post-kb}" last_kb cur_kb
+  last_kb=$(cat "$state" 2>/dev/null || true)
+  cur_kb=$(bd_store_kb)
+  if [[ "$last_kb" =~ ^[0-9]+$ ]] && [[ "$cur_kb" =~ ^[0-9]+$ ]] && [ "$cur_kb" -lt $(( last_kb * 2 )) ]; then
+    echo "worktree-hygiene: STEP J: skipped -- store ${cur_kb}K is below 2x the last post-GC size (${last_kb}K); a GC with little garbage grows the store"
+    return 0
+  fi
   if [ "${DRY_RUN:-0}" = "1" ]; then
     echo "[dry-run] would run: bd gc --skip-decay --full --force"
     return 0
@@ -1257,6 +1264,10 @@ step_j_bd_gc() {
     return 1
   fi
   rm -f "$tmp_before" "$tmp_after"
+  if [[ "$after_kb" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$(dirname "$state")"
+    echo "$after_kb" > "$state"
+  fi
   echo "worktree-hygiene: STEP J: bd gc ok, export unchanged (sha256 $before); store ${before_kb:-?}K -> ${after_kb:-?}K"
 }
 
