@@ -266,11 +266,13 @@ fn pod_resource_milli(pod: Option<&Value>, field: &str, resource: &str) -> i64 {
     for containers_key in &["containers", "initContainers"] {
         if let Some(arr) = pod["spec"][containers_key].as_array() {
             for container in arr {
-                if let Some(val) = container["resources"][field][resource].as_str() {
-                    if let Some(milli) = parse_quantity_milli(val) {
-                        total += milli;
-                    }
-                }
+                let qty = &container["resources"][field][resource];
+                let milli = match qty {
+                    Value::String(s) => parse_quantity_milli(s),
+                    Value::Number(n) => parse_quantity_milli(&n.to_string()),
+                    _ => None,
+                };
+                total += milli.unwrap_or(0);
             }
         }
     }
@@ -1309,6 +1311,29 @@ pub async fn check_resource_quota<S: Store>(
     resource: &str,
     object: Option<&Value>,
 ) -> Result<(), StatusError> {
+    check_resource_quota_inner(state, namespace, group, resource, None, object).await
+}
+
+/// Quota check for an in-place update of an existing pod (resize): the pod already counts
+/// towards `status.used`, so only the positive growth of its requests/limits from `previous`
+/// to `updated` is charged, and object-count quotas are not consulted.
+pub async fn check_pod_update_quota<S: Store>(
+    state: &AppState<S>,
+    namespace: &str,
+    previous: &Value,
+    updated: &Value,
+) -> Result<(), StatusError> {
+    check_resource_quota_inner(state, namespace, "", "pods", Some(previous), Some(updated)).await
+}
+
+async fn check_resource_quota_inner<S: Store>(
+    state: &AppState<S>,
+    namespace: &str,
+    group: &str,
+    resource: &str,
+    previous: Option<&Value>,
+    object: Option<&Value>,
+) -> Result<(), StatusError> {
     let quotas = fetch_resource_quotas(state, namespace).await;
     if quotas.is_empty() {
         return Ok(());
@@ -1379,7 +1404,7 @@ pub async fn check_resource_quota<S: Store>(
                 }
 
                 // Path 1: count-based quota — covers the API resource type being created.
-                if quota_resource_covers(quota_resource, group, resource) {
+                if previous.is_none() && quota_resource_covers(quota_resource, group, resource) {
                     let hard_limit = match parse_count(limit_str) {
                         Some(l) => l,
                         None => continue,
@@ -1444,8 +1469,11 @@ pub async fn check_resource_quota<S: Store>(
                             &resource_key,
                         )
                         .await;
-                        let incoming_milli = pod_resource_milli(object, field, &resource_key);
-                        if existing_milli + incoming_milli > hard_milli {
+                        let incoming_milli = pod_resource_milli(object, field, &resource_key)
+                            - pod_resource_milli(previous, field, &resource_key);
+                        if (previous.is_none() || incoming_milli > 0)
+                            && existing_milli + incoming_milli > hard_milli
+                        {
                             let format = quantity_format_type(quota_resource);
                             let used_str = match format {
                                 "cpu" => format_milli_cpu(existing_milli),
