@@ -18,7 +18,10 @@ Operator wording and the mapping to D1-D8: `kcm-rust-port-gates.md`. The gates
 and phases here are a local verification regime, not a shipping plan.
 
 Ship gate: measured benefit versus the shipped Go KCM and full 2-node
-conformance. Until then nothing ships in `install.sh` or releases.
+conformance, plus three independent audits of the ship candidate: security
+(red-team, apiserver method of `mayor-s851y`), performance (Pss_Anon, CPU) and
+code quality (epic `mayor-rq5k7`). Until then nothing ships in `install.sh` or
+releases.
 
 ## Numbers (MiB; memory decomposition, branch `871d58e7`)
 
