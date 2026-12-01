@@ -99,13 +99,43 @@ mkdir -p "$wt/temp/e2e/good" "$wt/temp/e2e/bad"
 echo g > "$wt/temp/e2e/good/log"
 echo b > "$wt/temp/e2e/bad/log"
 ln -s ../log "$wt/temp/e2e/good/link"
-chmod 000 "$wt/temp/e2e/bad/log"
-before="$(snap)"
-out="$(run "$wt" temp/e2e/good temp/e2e/bad)" && rc=0 || rc=$?
-chmod 600 "$wt/temp/e2e/bad/log"
-assert "a cp failure on a later argument fails the call" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
-assert "a cp failure on a later argument leaves no earlier argument or staging dir in the mayor checkout (atomic)" \
-  "$([ "$(snap)" = "$before" ] && [ ! -e "$main/temp/e2e/good" ] && echo 1 || echo 0)"
+if [ "$(id -u)" = 0 ]; then
+  echo "SKIP: cp-failure atomicity cases need an unreadable file, which root can always read (run as non-root to exercise them)" >&2
+else
+  chmod 000 "$wt/temp/e2e/bad/log"
+  before="$(snap)"
+  out="$(run "$wt" temp/e2e/good temp/e2e/bad)" && rc=0 || rc=$?
+  chmod 600 "$wt/temp/e2e/bad/log"
+  assert "a cp failure on a later argument fails the call" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
+  assert "a cp failure on a later argument leaves no earlier argument or staging dir in the mayor checkout (atomic)" \
+    "$([ "$(snap)" = "$before" ] && [ ! -e "$main/temp/e2e/good" ] && echo 1 || echo 0)"
+fi
+
+mkdir -p "$tmp/racebin"
+echo mine > "$wt/temp/e2e/racy.tar.gz"
+cat > "$tmp/racebin/mv" <<EOF
+#!/bin/sh
+for last; do :; done
+echo theirs > "\$last"
+exec /bin/mv "\$@"
+EOF
+chmod +x "$tmp/racebin/mv"
+out="$(cd "$wt" && PATH="$tmp/racebin:$PATH" bash "$SCRIPT" temp/e2e/racy.tar.gz 2>&1)" && rc=0 || rc=$?
+assert "a destination that appears between the exists-check and the move is not clobbered and fails the call" \
+  "$([ "$rc" != 0 ] && [ "$(cat "$main/temp/e2e/racy.tar.gz")" = theirs ] && echo 1 || echo 0)"
+
+mkdir -p "$wt/temp/e2e/racydir"
+echo mine > "$wt/temp/e2e/racydir/log"
+cat > "$tmp/racebin/mv" <<EOF2
+#!/bin/sh
+for last; do :; done
+mkdir -p "\$last"
+echo theirs > "\$last/log"
+exec /bin/mv "\$@"
+EOF2
+out="$(cd "$wt" && PATH="$tmp/racebin:$PATH" bash "$SCRIPT" temp/e2e/racydir 2>&1)" && rc=0 || rc=$?
+assert "a directory destination that appears before the move fails the call (BSD mv -n would nest the source inside it and exit 0, silently losing the archive)" \
+  "$([ "$rc" != 0 ] && [ "$(cat "$main/temp/e2e/racydir/log")" = theirs ] && echo 1 || echo 0)"
 
 mkdir -p "$wt/temp/e2e/with space"
 echo s > "$wt/temp/e2e/with space/log"

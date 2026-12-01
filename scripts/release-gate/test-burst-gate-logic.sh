@@ -122,6 +122,13 @@ assert "one victim per oom-kill line (the 'Killed process' companion line is not
 assert "host process classified by cgroup even if comm is unknown (e.g. renamed unit binary)" \
   "$([ "$(rg_classify_oom mystery /system.slice/crio.service "$UIDS")" = host ] && echo 1 || echo 0)"
 
+for m in wordpress mariadb; do
+  if [ ! -f "$HERE/../../examples/e2e/wordpress/$m.yaml" ]; then
+    echo "FAIL: $HERE/../../examples/e2e/wordpress/$m.yaml is missing; burst-gate.sh stages it from the repo root" >&2
+    exit 1
+  fi
+done
+
 # Experiment-flag parsing, with a stub limactl that fails every call so no VM is ever created;
 # gate.env is staged before the first VM and shows what the VM would receive.
 mkdir -p "$TMP/tb" "$TMP/bin"
@@ -668,7 +675,7 @@ assert "INVALID attempts are retried up to MAX_INVALID_RUNS (3) and never counte
   "$([ "$(ls -d "$TMP"/out-noisy/run-* | wc -l | tr -d ' ')" = 3 ] && echo 1 || echo 0)"
 : > "$LIMA_CALLS"; rm -rf "$TMP/out-term"
 RG_IDLE_PROBE="$TMP/bin/idle30" RG_RETRY_WAIT_SECS=60 "$HERE/burst-gate.sh" --runs 1 --tarball-dir "$TMP/tb" --out "$TMP/out-term" >/dev/null 2>&1 & tpid=$!
-sleep 4; t0=$SECONDS; kill -TERM "$tpid"; rc=0; wait "$tpid" || rc=$?
+sleep 4; t0=$SECONDS; kill -TERM "$tpid" 2>/dev/null || true; rc=0; wait "$tpid" || rc=$?
 assert "TERM during the INVALID-retry wait exits promptly (a plain foreground sleep defers the trap for the whole wait)" \
   "$([ "$rc" = 143 ] && [ $((SECONDS - t0)) -lt 10 ] && echo 1 || echo 0)"
 : > "$LIMA_CALLS"; rm -rf "$TMP/out-quiet"

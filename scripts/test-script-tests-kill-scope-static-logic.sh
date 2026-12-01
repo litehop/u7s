@@ -61,13 +61,20 @@ workdir_unique() {
   [ -n "$first" ] && grep -qxF "$first" <<<"$vars"
 }
 
-# Success if a stub limactl file was written and its directory is first on PATH at line $2 of $1.
+# Success if a stub limactl file was actually written (redirect, cp, ln, install or mv onto the
+# stub path; merely naming it, e.g. `echo "$T/bin/limactl" >&2`, does not count) and its directory
+# is first on PATH, set in the invoking shell, at line $2 of $1. Subshell groups closed before the
+# invocation are dropped, since a PATH set there does not survive.
 stub_limactl_before() {
-  local f="$1" line="$2" text="$3" body dirs d lastpath
-  body=$( { head -n $(( line - 1 )) "$f" | grep -vE "^[[:space:]]*#"; printf '%s\n' "$text"; } | tr -d '{}' | tr -d '"')
-  dirs=$(grep -E '(>|cp |ln |install |mv )' <<<"$body" | sed -nE 's#^.*[[:space:]>]([^ >]*)/limactl([[:space:]]|$).*#\1#p' | sort -u)
+  local f="$1" line="$2" text="$3" head body dirs d lastpath
+  head=$(head -n $(( line - 1 )) "$f" | grep -vE "^[[:space:]]*#" | tr -d '{}' | tr -d '"')
+  text=$(tr -d '{}' <<<"$text" | tr -d '"')
+  body=$(printf '%s\n%s\n' "$head" "$text")
+  dirs=$(grep -E '(>>?[[:space:]]*[^ >&]*/limactl([[:space:]]|$)|(cp|ln|install|mv)[[:space:]][^;&|]*[[:space:]][^ ]*/limactl([[:space:]]|$))' <<<"$body" \
+    | sed -nE 's#^.*[[:space:]>]([^ >&]*)/limactl([[:space:]]|$).*#\1#p' | sort -u)
   [ -n "$dirs" ] || return 1
-  lastpath=$(grep -oE 'PATH=[^ ]*:\$PATH' <<<"$body" | tail -1)
+  head=$(tr '\n' ' ' <<<"$head" | sed -E -e ':a' -e 's/(^|[^$])\([^()]*\)/\1 /' -e 'ta')
+  lastpath=$(printf '%s %s\n' "$head" "$text" | grep -oE 'PATH=[^ ]*:\$PATH' | tail -1)
   [ -n "$lastpath" ] || return 1
   lastpath="${lastpath#PATH=}"
   while IFS= read -r d; do
@@ -182,6 +189,15 @@ assert_true "a stub written only after the invocation does not count" flagged "$
 
 out=$(fx stub-not-first "$(printf '%s\n' 'T=$(mktemp -d)' 'printf x > "$T/bin/limactl"' 'PATH="$T/bin:$PATH"' 'PATH="$T/other:$PATH"' 'bash "$REPO/scripts/conformance/run-all.sh" --workdir "$T/wd"')")
 assert_true "a stub directory pushed behind another PATH entry is not first" flagged "$out" 'stub-not-first\.sh:5: .*limactl'
+
+out=$(fx echo-not-write "$(printf '%s\n' 'T=$(mktemp -d)' 'echo "$T/bin/limactl" >&2' 'PATH="$T/bin:$PATH" bash "$REPO/scripts/conformance/run-all.sh" --workdir "$T/wd"')")
+assert_true "echoing the stub path to stderr is not writing a stub" flagged "$out" 'echo-not-write\.sh:3: .*limactl'
+
+out=$(fx subshell-path "$(printf '%s\n' 'T=$(mktemp -d)' 'printf x > "$T/bin/limactl"' '( PATH="$T/bin:$PATH"; true )' 'bash "$REPO/scripts/conformance/run-all.sh" --workdir "$T/wd"')")
+assert_true "a PATH set in a closed subshell does not reach the invocation" flagged "$out" 'subshell-path\.sh:4: .*limactl'
+
+out=$(fx subshell-invocation "$(printf '%s\n' 'T=$(mktemp -d)' 'printf x > "$T/bin/limactl"' '( PATH="$T/bin:$PATH"; bash "$REPO/scripts/conformance/run-all.sh" --workdir "$T/wd" )')")
+assert_true "a PATH set inside the subshell that runs the invocation counts" [ -z "$out" ]
 
 out=$(fx start "$(printf '%s\n' 'T=$(mktemp -d)' 'bash scripts/u7s-start.sh --background')")
 assert_true "a direct u7s-start.sh path without --workdir is caught" flagged "$out" 'start\.sh:2: .*--workdir'

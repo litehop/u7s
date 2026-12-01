@@ -124,5 +124,23 @@ EOT
 out="$(bash "$SCRIPT" 3.0.0 "$tmp/adjacent.md" 2>/dev/null)"
 assert "paragraph directly after a heading is not appended to the heading (heading would render as one long title)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Changed' && printf '%s\n' "$out" | drain_grep -qxF -- 'text right after heading' && echo 1 || echo 0)"
 
+cat > "$tmp/issueref.md" <<'EOT'
+## [4.0.0] - 2026-01-01
+
+- fixed the race, see
+#123 for details
+EOT
+out="$(bash "$SCRIPT" 4.0.0 "$tmp/issueref.md" 2>/dev/null)"
+assert "continuation starting with an issue ref is joined (only ATX headings need a space after #)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '- fixed the race, see #123 for details' && echo 1 || echo 0)"
+
+cat > "$tmp/bare.md" <<'EOT'
+## [5.0.0] - 2026-01-01
+
+##
+text after bare hashes
+EOT
+out="$(bash "$SCRIPT" 5.0.0 "$tmp/bare.md" 2>/dev/null)"
+assert "a bare '##' line is a heading and is not merged with the next paragraph" "$(printf '%s\n' "$out" | drain_grep -qxF -- '##' && printf '%s\n' "$out" | drain_grep -qxF -- 'text after bare hashes' && echo 1 || echo 0)"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

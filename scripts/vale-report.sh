@@ -30,10 +30,33 @@ if ! command -v vale >/dev/null 2>&1; then
   exit 2
 fi
 
+# bounded SECONDS cmd...: kills cmd and its children after SECONDS; 124 on timeout.
+# (No coreutils timeout on macOS.)
+kill_tree() {
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+  kill "$1" 2>/dev/null || true
+}
+
+bounded() {
+  local secs="$1" p w rc=0
+  shift
+  "$@" &
+  p=$!
+  { sleep "$secs"; kill_tree "$p"; } >/dev/null 2>&1 &
+  w=$!
+  wait "$p" || rc=$?
+  kill_tree "$w"
+  wait "$w" 2>/dev/null || true
+  [ "$rc" -lt 128 ] || rc=124
+  return "$rc"
+}
+
 if [ ! -d .vale/styles/Google ]; then
-  # Style packages download from GitHub; transient E100 failures are common.
+  # Style packages download from GitHub; transient E100 failures are common and
+  # a hung download must not stall the job, so each attempt is time-bounded.
   attempt=1
-  until vale sync >&2; do
+  until bounded "${VALE_SYNC_TIMEOUT:-120}" vale sync >&2; do
     if [ "$attempt" -ge 4 ]; then
       echo "vale-report: vale sync failed after $attempt attempts" >&2
       exit 2
