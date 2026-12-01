@@ -222,16 +222,12 @@ pub(crate) fn not_found_for_caller(
     plural: &str,
     name: &str,
 ) -> crate::status::StatusError {
-    if let Some(user) = user {
-        if let Err(msg) = crate::node_authz::restrict_node_resource_slice(
-            &user.username,
-            &user.groups,
-            group,
-            plural,
-            Some(&serde_json::Value::Null),
-            None,
-        ) {
-            return Status::forbidden(msg);
+    if let Some(node) = user.and_then(|u| crate::node_authz::node_identity(&u.username, &u.groups))
+    {
+        if (group, plural) == ("resource.k8s.io", "resourceslices") {
+            return Status::forbidden(format!(
+                "no relationship found between node '{node}' and this object"
+            ));
         }
     }
     Status::not_found(group, plural, name)
@@ -5763,6 +5759,26 @@ mod tests {
     use axum::Extension;
 
     use crate::handlers::test_support::make_state;
+
+    /// A node probing a missing ResourceSlice must see the node authorizer's own denial text,
+    /// not a 404, so slice-name existence cannot be probed.
+    #[test]
+    fn not_found_for_node_on_resource_slice_uses_upstream_node_authorizer_message() {
+        let node = crate::auth::UserInfo {
+            username: "system:node:n1".into(),
+            uid: String::new(),
+            groups: vec!["system:nodes".into()],
+            extra: Default::default(),
+        };
+        let err = not_found_for_caller(Some(&node), "resource.k8s.io", "resourceslices", "s");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+        assert_eq!(
+            err.1.message,
+            "no relationship found between node 'n1' and this object"
+        );
+        let other = not_found_for_caller(Some(&node), "", "configmaps", "c");
+        assert_eq!(other.0, axum::http::StatusCode::NOT_FOUND);
+    }
 
     fn json_headers() -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();

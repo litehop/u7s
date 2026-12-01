@@ -320,7 +320,18 @@ async fn build_backend_client<S: Store>(
         builder = builder.resolve(&format!("{name}.{namespace}.svc"), dial);
     }
 
-    Ok(builder.build().unwrap_or_else(|_| reqwest::Client::new()))
+    finish_backend_client(builder.build())
+}
+
+/// A bare `Client::new()` fallback would follow redirects and drop the pinned CA, the dial
+/// override and the proxy, so a build failure is surfaced instead.
+fn finish_backend_client(
+    built: Result<reqwest::Client, reqwest::Error>,
+) -> Result<reqwest::Client, ResolveError> {
+    built.map_err(|e| ResolveError {
+        reason: crate::service_resolver::REASON_RESOLVE_FAILED,
+        message: format!("building backend client: {e}"),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2113,6 +2124,17 @@ mod tests {
                 "service": {"namespace": "wardle-ns", "name": "api", "port": port}
             }
         })
+    }
+
+    #[test]
+    fn backend_client_build_failure_fails_closed_instead_of_unpinned_client() {
+        let err = reqwest::Client::builder()
+            .use_preconfigured_tls(())
+            .build()
+            .unwrap_err();
+        let got = finish_backend_client(Err(err)).unwrap_err();
+        assert_eq!(got.reason, crate::service_resolver::REASON_RESOLVE_FAILED);
+        assert!(got.message.contains("building backend client"));
     }
 
     /// Aggregated API traffic carries the caller's identity headers and full request bodies;

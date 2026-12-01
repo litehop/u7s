@@ -286,6 +286,14 @@ fn pod_resource_milli(pod: Option<&Value>, field: &str, resource: &str) -> i64 {
     total
 }
 
+/// Succeeded/Failed pods no longer consume quota upstream, so admitting one must not charge growth.
+fn pod_is_terminal(pod: Option<&Value>) -> bool {
+    matches!(
+        pod.and_then(|p| p["status"]["phase"].as_str()),
+        Some("Succeeded" | "Failed")
+    )
+}
+
 /// Sum resource requests or limits across all existing pods in a namespace for a given resource.
 /// Returns the total in milli-units.
 async fn sum_pod_resource_milli<S: Store>(
@@ -788,7 +796,7 @@ async fn pod_resource_milli_new_value<S: Store>(
         .as_str()
         .and_then(parse_quantity_milli)
     {
-        Some(old) => old + delta_milli,
+        Some(old) => (old + delta_milli).max(0),
         None => sum_pod_resource_milli(&*state.store, namespace, quota, field, resource_key).await,
     }
 }
@@ -1469,8 +1477,12 @@ async fn check_resource_quota_inner<S: Store>(
                             &resource_key,
                         )
                         .await;
-                        let incoming_milli = pod_resource_milli(object, field, &resource_key)
-                            - pod_resource_milli(previous, field, &resource_key);
+                        let incoming_milli = if pod_is_terminal(object) {
+                            0
+                        } else {
+                            pod_resource_milli(object, field, &resource_key)
+                                - pod_resource_milli(previous, field, &resource_key)
+                        };
                         if (previous.is_none() || incoming_milli > 0)
                             && existing_milli + incoming_milli > hard_milli
                         {
@@ -1577,6 +1589,73 @@ mod tests {
             .put(key, Bytes::from(serde_json::to_vec(&val).unwrap()), None)
             .await
             .unwrap();
+    }
+
+    async fn used_requests_cpu_milli(state: &AppState) -> i64 {
+        let stored = state
+            .store
+            .get("/registry/resourcequotas/default/q")
+            .await
+            .unwrap()
+            .unwrap();
+        let obj: Value = serde_json::from_slice(&stored.value).unwrap();
+        parse_quantity_milli(obj["status"]["used"]["requests.cpu"].as_str().unwrap()).unwrap()
+    }
+
+    async fn seed_cpu_quota(state: &AppState, used: &str) {
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "default" },
+            "spec": { "hard": { "requests.cpu": "10" } },
+            "status": { "used": { "requests.cpu": used } }
+        });
+        seed(state, "/registry/resourcequotas/default/q", quota).await;
+    }
+
+    fn pod_with_cpu(cpu: Value) -> Value {
+        json!({ "spec": { "containers": [{ "name": "c", "resources": { "requests": { "cpu": cpu } } }] } })
+    }
+
+    /// A JSON-number request (`cpu: 2`) is a valid quantity; counting it as 0 would let
+    /// such pods bypass requests.cpu quota entirely.
+    #[tokio::test]
+    async fn record_pod_created_charges_plain_number_cpu_as_whole_cores() {
+        let state = make_state();
+        seed_cpu_quota(&state, "0").await;
+        record_pod_created(&state, "default", &pod_with_cpu(json!(2))).await;
+        assert_eq!(used_requests_cpu_milli(&state).await, 2000);
+    }
+
+    /// Pods created before plain numbers were counted contributed 0; deleting them must not
+    /// push status.used below zero.
+    #[tokio::test]
+    async fn record_pod_removed_clamps_used_at_zero() {
+        let state = make_state();
+        seed_cpu_quota(&state, "0").await;
+        record_pod_removed(&state, "default", &pod_with_cpu(json!(2))).await;
+        assert_eq!(used_requests_cpu_milli(&state).await, 0);
+    }
+
+    /// Terminal pods hold no quota upstream, so creating one over the limit must be admitted.
+    #[tokio::test]
+    async fn check_quota_does_not_charge_terminal_phase_pods() {
+        let state = make_state();
+        seed_cpu_quota(&state, "9").await;
+        let mut pod = pod_with_cpu(json!("5"));
+        assert!(
+            check_resource_quota(&state, "default", "", "pods", Some(&pod))
+                .await
+                .is_err(),
+            "a running pod over the limit must be denied"
+        );
+        pod["status"] = json!({ "phase": "Succeeded" });
+        assert!(
+            check_resource_quota(&state, "default", "", "pods", Some(&pod))
+                .await
+                .is_ok(),
+            "a Succeeded pod must not be charged against requests.cpu"
+        );
     }
 
     // -- quota_resource_covers --
