@@ -394,7 +394,7 @@ pub(crate) fn check_properties_additional_properties_exclusive(
         .get("properties")
         .and_then(|p| p.as_object())
         .is_some_and(|p| !p.is_empty());
-    if let Some(ap) = map.get("additionalProperties") {
+    if let Some(ap) = map.get("additionalProperties").filter(|v| !v.is_null()) {
         if has_properties && *ap != serde_json::Value::Bool(true) {
             return Err(Status::unprocessable_entity(format!(
                 "{path}.additionalProperties: Forbidden: additionalProperties and properties are mutual exclusive"
@@ -5219,6 +5219,18 @@ mod tests {
                 format!("{path}: Forbidden: {AP_PROPS_MSG}")
             );
         }
+    }
+
+    /// Go decodes `additionalProperties: null` into a nil pointer, i.e. absent, so a client
+    /// that serialises an unset field as null must not be rejected next to `properties`.
+    #[test]
+    fn additional_properties_null_next_to_properties_is_treated_as_absent() {
+        let schema = serde_json::json!({
+            "properties": { "a": {} },
+            "additionalProperties": null
+        });
+        check_properties_additional_properties_exclusive(&schema, "S")
+            .expect("null additionalProperties is absent upstream");
     }
 
     /// Upstream only forbids a schema or `false` next to properties; `true` is legal and
