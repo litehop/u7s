@@ -8,7 +8,7 @@
 //! pods running. A write to a ReplicaSet carries the cached resourceVersion, so a decision made
 //! from a stale cache is rejected and redone rather than applied.
 
-mod logic;
+pub(crate) mod logic;
 mod template;
 pub mod types;
 

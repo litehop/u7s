@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller and deployment (done), then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment and cronjob (done), then statefulset, daemonset, job (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -118,6 +118,11 @@ the Go KCM.
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new
   Pod field must be derived or interned, never a `String` or `BTreeMap`; the next
   savings are the pod uid (36 B), the Store's duplicated name key and podIPs.
+- Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's grammar and hands
+  croner 5 (jiff, no chrono) an explicit pattern; `testdata/robfig_schedule.tsv` (rows from
+  robfig's tests plus robfig's own output) gates it. Hours carry a step so croner treats every
+  job as an interval job: robfig runs a 01:00 job twice on fall-back and skips 02:00 in a gap,
+  croner's fixed-time rule does neither (26 rows fail without it).
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
   `--controllers`; run-meta records `kcm_ported_controllers`.

@@ -8,3 +8,4 @@ endpointslice-mirroring-controller
 replicaset-controller
 replicationcontroller-controller
 deployment-controller
+cronjob-controller
