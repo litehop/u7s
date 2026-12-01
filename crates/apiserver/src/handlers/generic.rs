@@ -968,9 +968,30 @@ pub(crate) fn decode_continue(
     Ok((key, revision))
 }
 
-/// Post-store item predicate for `list_page`.
-pub(crate) type PageFilter<'a> =
-    dyn Fn(&u7s_store::StoreObject) -> Result<bool, crate::status::StatusError> + Sync + 'a;
+/// Post-store predicate for `list_page`. It decides a whole store page at once so a filter
+/// whose verdict needs async work (a CR conversion webhook) can batch it.
+pub(crate) trait PageFilter: Sync {
+    /// One verdict per item, in item order.
+    fn verdicts<'p>(
+        &'p self,
+        items: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>>;
+}
+
+/// A `PageFilter` from a synchronous per-item predicate.
+pub(crate) struct PerItem<F>(pub F);
+
+impl<F> PageFilter for PerItem<F>
+where
+    F: Fn(&u7s_store::StoreObject) -> Result<bool, crate::status::StatusError> + Sync,
+{
+    fn verdicts<'p>(
+        &'p self,
+        items: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
+        Box::pin(std::future::ready(items.iter().map(&self.0).collect()))
+    }
+}
 
 /// One page of a collection LIST: decode the continue token, list from the store, pin the
 /// resourceVersion. Every paginated list path goes through here, so the guard on the token's
@@ -997,7 +1018,7 @@ pub(crate) async fn list_page<S: Store>(
     field_selector: Option<u7s_store::FieldSelector>,
     limit: Option<u64>,
     continue_token: Option<&str>,
-    keep: Option<&PageFilter<'_>>,
+    keep: Option<&dyn PageFilter>,
 ) -> Result<(u7s_store::ListResponse, u64), crate::status::StatusError> {
     let decoded = continue_token
         .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
@@ -1038,13 +1059,15 @@ pub(crate) async fn list_page<S: Store>(
         let next_page = resp.continue_key.take();
         let mut examined_last = None;
         let mut full_mid_page = false;
-        for obj in std::mem::take(&mut resp.items) {
+        let page = std::mem::take(&mut resp.items);
+        let verdicts = keep.verdicts(&page).await?;
+        for (obj, wanted) in page.into_iter().zip(verdicts) {
             if kept.len() >= limit {
                 full_mid_page = true;
                 break;
             }
             examined_last = Some(obj.key.clone());
-            if keep(&obj)? {
+            if wanted {
                 kept.push(obj);
             }
         }

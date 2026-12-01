@@ -2976,6 +2976,114 @@ fn apply_cr_field_validation(
     }
 }
 
+/// Decodes stored CRs to the requested version, applying schema defaults: the form every
+/// LIST selector and response item is evaluated on.
+async fn decode_cr_page<S: Store>(
+    state: &AppState<S>,
+    ctx: &CrContext,
+    desired_api_version: &str,
+    raw: &[u7s_store::StoreObject],
+) -> Result<Vec<serde_json::Value>, crate::status::StatusError> {
+    let mut items = raw
+        .iter()
+        .map(|obj| serde_json::from_slice(&obj.value))
+        .collect::<Result<Vec<serde_json::Value>, _>>()
+        .map_err(|e| Status::internal(e.to_string()))?;
+    convert_cr_list_items(
+        state,
+        ctx.conversion_webhook_client_config.as_deref(),
+        &mut items,
+        desired_api_version,
+    )
+    .await?;
+    if let Some(schema) = ctx.schema.as_deref() {
+        for item in items.iter_mut() {
+            apply_crd_schema_defaults(schema, item);
+        }
+    }
+    Ok(items)
+}
+
+struct CrListPage {
+    items: Vec<serde_json::Value>,
+    continue_key: Option<String>,
+    remaining_count: Option<u64>,
+    revision: u64,
+}
+
+/// One page of a CR collection under `prefix` honouring label selector, field selector, limit
+/// and continue. CR field selectors can reference CRD-declared paths that only exist after
+/// per-item conversion, which the store cannot evaluate on raw bytes; selection therefore runs
+/// on decoded items inside `list_page`, which keeps fetching until the page holds `limit`
+/// matches.
+async fn list_cr_page<S: Store>(
+    state: &AppState<S>,
+    ctx: &CrContext,
+    prefix: &str,
+    desired_api_version: &str,
+    query: &super::generic::CollectionQuery,
+    field_selector: &FieldSelector,
+) -> Result<CrListPage, crate::status::StatusError> {
+    let terms = query
+        .label_selector
+        .as_deref()
+        .map(super::generic::parse_label_selector)
+        .transpose()?
+        .unwrap_or_default();
+    let selection = CrSelection {
+        state,
+        ctx,
+        desired_api_version,
+        field_selector,
+        terms: &terms,
+    };
+    let selective = !terms.is_empty() || !field_selector.is_empty();
+    let (resp, revision) = super::generic::list_page(
+        state,
+        prefix,
+        None,
+        query.limit,
+        query.continue_token.as_deref(),
+        selective.then_some(&selection as &dyn super::generic::PageFilter),
+    )
+    .await?;
+    let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
+    items.retain(|item| selection.matches(item));
+    Ok(CrListPage {
+        items,
+        continue_key: resp.continue_key,
+        remaining_count: resp.remaining_count,
+        revision,
+    })
+}
+
+struct CrSelection<'a, S: Store> {
+    state: &'a AppState<S>,
+    ctx: &'a CrContext,
+    desired_api_version: &'a str,
+    field_selector: &'a FieldSelector,
+    terms: &'a [super::generic::LabelSelectorTerm<'a>],
+}
+
+impl<S: Store> CrSelection<'_, S> {
+    fn matches(&self, item: &serde_json::Value) -> bool {
+        self.field_selector.matches(item)
+            && super::generic::item_matches_label_terms(item, self.terms)
+    }
+}
+
+impl<S: Store> super::generic::PageFilter for CrSelection<'_, S> {
+    fn verdicts<'p>(
+        &'p self,
+        raw: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
+        Box::pin(async move {
+            let items = decode_cr_page(self.state, self.ctx, self.desired_api_version, raw).await?;
+            Ok(items.iter().map(|item| self.matches(item)).collect())
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Cluster-scoped CR handlers
 // ---------------------------------------------------------------------------
@@ -3145,44 +3253,21 @@ pub async fn list_cr<S: Store>(
         .await;
     }
 
-    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
-    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
-    // those against raw stored bytes, so filtering happens in memory afterward and a page can
-    // be short.
-    let (resp, list_revision) = super::generic::list_page(
-        &state,
-        &prefix,
-        None,
-        query.limit,
-        query.continue_token.as_deref(),
-        None,
-    )
-    .await?;
-
-    let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
-    }
-
-    // Batch-convert only the items that actually need it (see convert_cr_list_items).
     let desired_api_version = format!("{group}/{version}");
-    convert_cr_list_items(
+    let CrListPage {
+        items,
+        continue_key,
+        remaining_count,
+        revision: list_revision,
+    } = list_cr_page(
         &state,
-        ctx.conversion_webhook_client_config.as_deref(),
-        &mut items,
+        &ctx,
+        &prefix,
         &desired_api_version,
+        &query,
+        &field_selector,
     )
     .await?;
-
-    if let Some(schema) = ctx.schema.as_deref() {
-        for item in items.iter_mut() {
-            apply_crd_schema_defaults(schema, item);
-        }
-    }
-
-    items.retain(|item| field_selector.matches(item));
 
     if pom {
         let pom_items: Vec<serde_json::Value> = items
@@ -3200,7 +3285,7 @@ pub async fn list_cr<S: Store>(
 
     if super::table::wants_table(accept) {
         let api_version = super::table::table_api_version(accept);
-        let continue_token = resp.continue_key.map(|key| {
+        let continue_token = continue_key.map(|key| {
             super::generic::encode_continue(&key, list_revision, &state.continue_token_key)
         });
         let built = super::table::build_cr_table(&ctx.printer_columns, items);
@@ -3219,8 +3304,8 @@ pub async fn list_cr<S: Store>(
         &version,
         list_revision,
         items,
-        resp.continue_key,
-        resp.remaining_count,
+        continue_key,
+        remaining_count,
         &state.continue_token_key,
     );
     Ok(Json(body).into_response())
@@ -4230,44 +4315,21 @@ pub async fn list_cr_namespaced<S: Store>(
         .await;
     }
 
-    // CR field selectors can reference arbitrary CRD-declared JSON paths that only exist after
-    // per-item conversion (see convert_cr_list_items below) — the store has no way to evaluate
-    // those against raw stored bytes, so filtering happens in memory afterward and a page can
-    // be short.
-    let (resp, list_revision) = super::generic::list_page(
-        &state,
-        &prefix,
-        None,
-        query.limit,
-        query.continue_token.as_deref(),
-        None,
-    )
-    .await?;
-
-    let mut items: Vec<serde_json::Value> = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
-    }
-
-    // Batch-convert only the items that actually need it (see convert_cr_list_items).
     let desired_api_version = format!("{group}/{version}");
-    convert_cr_list_items(
+    let CrListPage {
+        items,
+        continue_key,
+        remaining_count,
+        revision: list_revision,
+    } = list_cr_page(
         &state,
-        ctx.conversion_webhook_client_config.as_deref(),
-        &mut items,
+        &ctx,
+        &prefix,
         &desired_api_version,
+        &query,
+        &field_selector,
     )
     .await?;
-
-    if let Some(schema) = ctx.schema.as_deref() {
-        for item in items.iter_mut() {
-            apply_crd_schema_defaults(schema, item);
-        }
-    }
-
-    items.retain(|item| field_selector.matches(item));
 
     if pom {
         let pom_items: Vec<serde_json::Value> = items
@@ -4285,7 +4347,7 @@ pub async fn list_cr_namespaced<S: Store>(
 
     if super::table::wants_table(accept) {
         let api_version = super::table::table_api_version(accept);
-        let continue_token = resp.continue_key.map(|key| {
+        let continue_token = continue_key.map(|key| {
             super::generic::encode_continue(&key, list_revision, &state.continue_token_key)
         });
         let built = super::table::build_cr_table(&ctx.printer_columns, items);
@@ -4304,8 +4366,8 @@ pub async fn list_cr_namespaced<S: Store>(
         &version,
         list_revision,
         items,
-        resp.continue_key,
-        resp.remaining_count,
+        continue_key,
+        remaining_count,
         &state.continue_token_key,
     );
     Ok(Json(body).into_response())
