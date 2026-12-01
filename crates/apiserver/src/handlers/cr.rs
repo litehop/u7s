@@ -5323,18 +5323,22 @@ fn record_cr_ownership(
 }
 
 /// Custom resources have no strategic-merge schema: upstream's supported patch types are
-/// json-patch, merge-patch and apply-patch only, so strategic-merge-patch is 415.
+/// json-patch, merge-patch and apply-patch only, so strategic-merge-patch and any other type
+/// are 415 with the one upstream message.
 pub(crate) fn detect_cr_patch_type(
     headers: &HeaderMap,
 ) -> Result<crate::handlers::json_patch::PatchType, crate::status::StatusError> {
-    if content_type(headers).contains("application/strategic-merge-patch+json") {
-        return Err(Status::unsupported_media_type(
+    let unsupported = || {
+        Status::unsupported_media_type(
             "the body of the request was in an unknown format - accepted media types include: \
              application/json-patch+json, application/merge-patch+json, application/apply-patch+yaml"
                 .to_string(),
-        ));
+        )
+    };
+    if content_type(headers).contains("application/strategic-merge-patch+json") {
+        return Err(unsupported());
     }
-    crate::handlers::json_patch::detect_patch_type(headers)
+    crate::handlers::json_patch::detect_patch_type(headers).map_err(|_| unsupported())
 }
 
 // ---------------------------------------------------------------------------
@@ -9611,9 +9615,8 @@ mod tests {
         );
     }
 
-    /// A selector LIST must send each scanned item to the conversion webhook once and stop
-    /// converting when the page is full. Converting twice (selector, then response) or
-    /// converting the tail past the fill point multiplies webhook load on every paged list.
+    /// A selector LIST must send each scanned item to the conversion webhook once. Converting
+    /// twice (selector, then response) multiplies webhook load on every paged list.
     /// The cache holds one entry, so a second conversion pass cannot hide behind cache hits.
     #[tokio::test]
     async fn selector_list_converts_each_scanned_item_once_and_stops_at_page_end() {
@@ -9719,9 +9722,144 @@ mod tests {
         assert_eq!(names, ["g-1", "g-3"]);
         assert_eq!(
             objects_converted.load(Ordering::SeqCst),
-            3,
-            "g-1 and g-3 kept (once each) plus g-2 rejected; g-4 lies past the full page and \
-             must not be converted"
+            4,
+            "all four items share one judged chunk (the chunk floor) and are converted once each; \
+             a second conversion pass for the kept items would make it 6"
+        );
+    }
+
+    /// A sparse selector must cost webhook calls proportional to items scanned divided by the
+    /// chunk floor, not one per store page of `limit` (or per item once a page is nearly full),
+    /// and paging through the walk must neither skip nor repeat a match even though the last
+    /// chunk of a page is judged past the fill point. 10 matches in 1000 items, limit 3 (does
+    /// not divide 10).
+    #[tokio::test]
+    async fn sparse_selector_list_bounds_webhook_calls_and_pages_without_loss() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let router = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(move |axum::Json(review): axum::Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let desired = review["request"]["desiredAPIVersion"]
+                        .as_str()
+                        .unwrap_or("");
+                    let converted: Vec<serde_json::Value> = review["request"]["objects"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut o| {
+                            if let Some((host, port)) = o["hostPort"]
+                                .as_str()
+                                .and_then(|hp| hp.split_once(':'))
+                                .map(|(h, p)| (h.to_string(), p.to_string()))
+                            {
+                                o["host"] = host.into();
+                                o["port"] = port.into();
+                                o.as_object_mut().unwrap().remove("hostPort");
+                            }
+                            o["apiVersion"] = desired.into();
+                            o
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": "u",
+                            "result": { "status": "Success" },
+                            "convertedObjects": converted
+                        }
+                    }))
+                }
+            }),
+        );
+        let (base_url, _h) = start_mock_conversion_server(router).await;
+        let state = make_state();
+        install_gizmo_crd(&state, hostport_crd_bytes(&base_url)).await;
+        const TOTAL: usize = 1000;
+        let mut expected = Vec::new();
+        for i in 0..TOTAL {
+            let name = format!("g-{i:04}");
+            let hp = if i % 100 == 50 {
+                expected.push(name.clone());
+                "h:80"
+            } else {
+                "h:81"
+            };
+            create_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v1".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                gizmo_v1_body(&name, "default", hp),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("seed create {name}: {e:?}"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let mut seen = Vec::new();
+        let mut pages = 0;
+        let mut token = None;
+        loop {
+            let resp = list_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v2".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                axum::http::HeaderMap::new(),
+                super::super::generic::CollectionQuery {
+                    field_selector: Some("port=80".into()),
+                    limit: Some(3),
+                    continue_token: token.take(),
+                    ..no_watch_query()
+                },
+                "test-user".to_string(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("selector list must succeed: {e:?}"));
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            pages += 1;
+            seen.extend(
+                val["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|i| i["metadata"]["name"].as_str().unwrap().to_string()),
+            );
+            token = val["metadata"]["continue"].as_str().map(str::to_string);
+            if token.is_none() {
+                break;
+            }
+        }
+        assert_eq!(
+            seen, expected,
+            "paging must yield every match once, in order"
+        );
+        let floor = 64;
+        let bound = TOTAL.div_ceil(floor) + pages;
+        let made = calls.load(Ordering::SeqCst);
+        assert!(
+            made <= bound,
+            "{made} webhook calls over {pages} pages exceeds {bound}: a sparse selector must \
+             batch by the chunk floor, not by the slots a page has left"
         );
     }
 
@@ -11863,6 +12001,19 @@ mod tests {
         };
         let err = with_ct("application/strategic-merge-patch+json").unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let unknown = with_ct("text/plain").unwrap_err();
+        assert_eq!(unknown.0, axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            unknown.1.message, err.1.message,
+            "every unsupported type gets upstream's one 'unknown format' text, which kubectl users search for"
+        );
+        assert!(
+            unknown.1.message.starts_with(
+                "the body of the request was in an unknown format - accepted media types include: "
+            ),
+            "{}",
+            unknown.1.message
+        );
         for ok in [
             "application/merge-patch+json",
             "application/json-patch+json",

@@ -602,3 +602,40 @@ async fn cr_field_selector_pages_are_filled_to_limit() {
         "g-* carry no keep label, so label AND field selectors must exclude them"
     );
 }
+
+/// Pages fill mid store page (the judged chunk extends past the last slot), so the continue
+/// token must sit on the last item the page returned: walking every token must give exactly
+/// the matching set, in order. A token past the discarded tail would skip matches; one before
+/// the page's last item would repeat them.
+#[tokio::test]
+async fn walking_selector_pages_yields_each_match_once_in_order() {
+    let (app, store) = fixture().await;
+    let configmaps = &PATHS[1];
+    let mut expected = vec!["o-1".to_string(), "o-2".to_string()];
+    for i in 0..100 {
+        let name = format!("w-{i:03}");
+        let marked = i % 3 == 0;
+        if marked {
+            expected.push(name.clone());
+        }
+        store
+            .put(
+                &(configmaps.key)("ns-a", &name),
+                Bytes::from(serde_json::to_vec(&(configmaps.body)("ns-a", &name, marked)).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let pages = walk(
+        &app,
+        &ns_url(configmaps, "ns-a"),
+        "labelSelector=keep%3Dyes",
+        7,
+    )
+    .await;
+    assert_eq!(pages.concat(), expected, "{pages:?}");
+    for pg in &pages[..pages.len() - 1] {
+        assert_eq!(pg.len(), 7, "non-final pages are full: {pages:?}");
+    }
+}

@@ -968,6 +968,11 @@ pub(crate) fn decode_continue(
     Ok((key, revision))
 }
 
+/// Minimum items judged per `PageFilter::verdicts` call, and minimum store page when filtering:
+/// a webhook round trip dwarfs the conversion of a few dozen small objects, so bounding calls at
+/// one per 64 scanned items keeps sparse selectors cheap.
+pub(crate) const JUDGE_CHUNK_FLOOR: usize = 64;
+
 /// Post-store predicate for `list_page`. It decides a whole store page at once so a filter
 /// whose verdict needs async work (a CR conversion webhook) can batch it.
 pub(crate) trait PageFilter: Sync {
@@ -1045,7 +1050,13 @@ pub(crate) async fn list_page<S: Store>(
                 prefix,
                 u7s_store::ListOptions {
                     field_selector: field_selector.clone(),
-                    limit,
+                    limit: limit.map(|n| {
+                        if fill.is_some() {
+                            n.max(JUDGE_CHUNK_FLOOR as u64)
+                        } else {
+                            n
+                        }
+                    }),
                     continue_key: continue_key.take(),
                 },
             )
@@ -1059,22 +1070,30 @@ pub(crate) async fn list_page<S: Store>(
         let next_page = resp.continue_key.take();
         let mut examined_last = None;
         let mut rest = std::mem::take(&mut resp.items);
-        // Judge only as many items as the page still needs: each verdict may cost a conversion,
-        // and a chunk of `needed` items cannot overshoot `limit`.
+        let mut full_mid_page = false;
+        // Each verdict may cost a conversion or a webhook round trip, so a chunk is at least
+        // `JUDGE_CHUNK_FLOOR` items even when fewer slots remain: judging one item per call near a
+        // full page would cost a round trip per scanned item for sparse selectors. Items judged
+        // past the last slot are discarded and re-judged on the next page.
         while !rest.is_empty() && kept.len() < limit {
-            let n = (limit - kept.len()).min(rest.len());
+            let n = (limit - kept.len()).max(JUDGE_CHUNK_FLOOR).min(rest.len());
             let tail = rest.split_off(n);
             let chunk = std::mem::replace(&mut rest, tail);
             let verdicts = keep.verdicts(&chunk).await?;
-            examined_last = chunk.last().map(|o| o.key.clone());
-            kept.extend(
-                chunk
-                    .into_iter()
-                    .zip(verdicts)
-                    .filter_map(|(obj, wanted)| wanted.then_some(obj)),
-            );
+            let chunk_len = chunk.len();
+            let mut taken = 0;
+            for (obj, wanted) in chunk.into_iter().zip(verdicts) {
+                taken += 1;
+                examined_last = Some(obj.key.clone());
+                if wanted {
+                    kept.push(obj);
+                    if kept.len() == limit {
+                        break;
+                    }
+                }
+            }
+            full_mid_page = taken < chunk_len || !rest.is_empty();
         }
-        let full_mid_page = !rest.is_empty();
         let more = if full_mid_page {
             examined_last
         } else {
