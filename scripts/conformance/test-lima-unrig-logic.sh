@@ -13,13 +13,18 @@ DIR="$(cd "$(dirname "$0")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 mkdir -p "$TMP/bin"
-# Fake limactl: logs args; the drop-in probe prints a verdict per $TMP/dropin; $TMP/lima-fails makes every call error.
+# Fake limactl: logs args; the drop-in probe prints a verdict per $TMP/dropin and exits with $TMP/probe-rc (default 0);
+# $TMP/lima-fails makes every call error; $TMP/no-verdict makes the probe print nothing.
 cat > "$TMP/bin/limactl" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TMP/calls"
 [ ! -e "$TMP/lima-fails" ] || { echo "limactl: instance is not running" >&2; exit 1; }
 case "\$*" in
-  *"test -e"*) if [ -e "$TMP/dropin" ]; then echo U7S_DROPIN_PRESENT; else echo U7S_DROPIN_ABSENT; fi ;;
+  *"test -e"*)
+    if [ ! -e "$TMP/no-verdict" ]; then
+      if [ -e "$TMP/dropin" ]; then echo U7S_DROPIN_PRESENT; else echo U7S_DROPIN_ABSENT; fi
+    fi
+    [ ! -e "$TMP/probe-rc" ] || exit "\$(cat "$TMP/probe-rc")" ;;
 esac
 EOF
 chmod +x "$TMP/bin/limactl"
@@ -81,6 +86,20 @@ assert "--check fails closed with a distinct exit 3 when limactl errors (stopped
 assert "--check says it could not check, rather than staying silent" \
   "$(grep -q 'could not check' "$TMP/err" && echo 1 || echo 0)"
 rm "$TMP/lima-fails"
+
+echo 1 > "$TMP/probe-rc"
+run "$DIR/lima-unrig.sh" --vm vm-x --check
+assert "--check fails closed (exit 3) when limactl exits nonzero even though a sentinel was printed (rc must not be ignored)" \
+  "$([ "$rc" = 3 ] && echo 1 || echo 0)"
+rm "$TMP/probe-rc"
+
+touch "$TMP/no-verdict"
+run "$DIR/lima-unrig.sh" --vm vm-x --check
+assert "--check fails closed (exit 3) when limactl exits 0 without a sentinel (a sentinel is required, silence is not 'clean')" \
+  "$([ "$rc" = 3 ] && echo 1 || echo 0)"
+assert "--check no-sentinel case says it could not check" \
+  "$(grep -q 'could not check' "$TMP/err" && echo 1 || echo 0)"
+rm "$TMP/no-verdict"
 
 # Entry point: unrig, then guard, then install.sh with the passed args.
 run "$DIR/lima-install-test.sh" --vm vm-x -- --tarball /h/t.tgz
