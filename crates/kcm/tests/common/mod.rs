@@ -5,6 +5,7 @@ use politeia::HyperApiClient;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
+    os::unix::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::{
@@ -72,6 +73,30 @@ fn apiserver_bin() -> PathBuf {
     .clone()
 }
 
+/// Spawns `cmd` in its own process group with a detached watchdog that SIGKILLs
+/// the group once this process is gone. Drop cannot run when the test process
+/// is SIGKILLed or aborts, and that leaked a real apiserver per occurrence.
+pub fn spawn_guarded(cmd: &mut Command) -> Child {
+    let child = cmd.process_group(0).spawn().unwrap();
+    let mut watchdog = Command::new("sh")
+        .args([
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null && kill -0 \"$2\" 2>/dev/null; do sleep 1; done; \
+             kill -0 \"$1\" 2>/dev/null || kill -s KILL -- \"-$2\"",
+            "sh",
+            &std::process::id().to_string(),
+            &child.id().to_string(),
+        ])
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || watchdog.wait());
+    child
+}
+
 pub struct Apiserver {
     pub dir: PathBuf,
     pub port: u16,
@@ -101,31 +126,31 @@ impl Apiserver {
             .append(true)
             .open(self.dir.join("apiserver.log"))
             .unwrap();
-        let child = Command::new(&self.bin)
-            .args([
-                "--db",
-                &d("state.db"),
-                "--listen",
-                &format!("127.0.0.1:{}", self.port),
-                "--kubeconfig",
-                &d("kubeconfig"),
-                "--sa-key",
-                &d("sa.key"),
-                "--sa-pub",
-                &d("sa.pub"),
-                "--ca-key",
-                &d("ca.key"),
-                "--ca-cert",
-                &d("ca.crt"),
-                "--proxy-client-ca-key",
-                &d("pk.key"),
-                "--proxy-client-ca-cert",
-                &d("pk.crt"),
-            ])
-            .stdout(Stdio::from(log.try_clone().unwrap()))
-            .stderr(Stdio::from(log))
-            .spawn()
-            .unwrap();
+        let child = spawn_guarded(
+            Command::new(&self.bin)
+                .args([
+                    "--db",
+                    &d("state.db"),
+                    "--listen",
+                    &format!("127.0.0.1:{}", self.port),
+                    "--kubeconfig",
+                    &d("kubeconfig"),
+                    "--sa-key",
+                    &d("sa.key"),
+                    "--sa-pub",
+                    &d("sa.pub"),
+                    "--ca-key",
+                    &d("ca.key"),
+                    "--ca-cert",
+                    &d("ca.crt"),
+                    "--proxy-client-ca-key",
+                    &d("pk.key"),
+                    "--proxy-client-ca-cert",
+                    &d("pk.crt"),
+                ])
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log)),
+        );
         self.child = Some(child);
         let deadline = Instant::now() + Duration::from_secs(90);
         loop {
@@ -143,8 +168,19 @@ impl Apiserver {
 
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            c.kill().unwrap();
-            c.wait().unwrap();
+            let killed = c.kill();
+            let waited = c.wait();
+            if std::thread::panicking() {
+                return;
+            }
+            if let Err(e) = killed {
+                assert_eq!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput,
+                    "kill apiserver: {e}"
+                );
+            }
+            waited.expect("wait for apiserver exit");
         }
     }
 

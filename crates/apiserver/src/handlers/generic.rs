@@ -968,9 +968,35 @@ pub(crate) fn decode_continue(
     Ok((key, revision))
 }
 
-/// Post-store item predicate for `list_page`.
-pub(crate) type PageFilter<'a> =
-    dyn Fn(&u7s_store::StoreObject) -> Result<bool, crate::status::StatusError> + Sync + 'a;
+/// Minimum items judged per `PageFilter::verdicts` call, and minimum store page when filtering:
+/// a webhook round trip dwarfs the conversion of a few dozen small objects, so bounding calls at
+/// one per 64 scanned items keeps sparse selectors cheap.
+pub(crate) const JUDGE_CHUNK_FLOOR: usize = 64;
+
+/// Post-store predicate for `list_page`. It decides a whole store page at once so a filter
+/// whose verdict needs async work (a CR conversion webhook) can batch it.
+pub(crate) trait PageFilter: Sync {
+    /// One verdict per item, in item order.
+    fn verdicts<'p>(
+        &'p self,
+        items: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>>;
+}
+
+/// A `PageFilter` from a synchronous per-item predicate.
+pub(crate) struct PerItem<F>(pub F);
+
+impl<F> PageFilter for PerItem<F>
+where
+    F: Fn(&u7s_store::StoreObject) -> Result<bool, crate::status::StatusError> + Sync,
+{
+    fn verdicts<'p>(
+        &'p self,
+        items: &'p [u7s_store::StoreObject],
+    ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
+        Box::pin(std::future::ready(items.iter().map(&self.0).collect()))
+    }
+}
 
 /// One page of a collection LIST: decode the continue token, list from the store, pin the
 /// resourceVersion. Every paginated list path goes through here, so the guard on the token's
@@ -997,7 +1023,7 @@ pub(crate) async fn list_page<S: Store>(
     field_selector: Option<u7s_store::FieldSelector>,
     limit: Option<u64>,
     continue_token: Option<&str>,
-    keep: Option<&PageFilter<'_>>,
+    keep: Option<&dyn PageFilter>,
 ) -> Result<(u7s_store::ListResponse, u64), crate::status::StatusError> {
     let decoded = continue_token
         .map(|t| decode_continue(t, state.store.current_revision(), &state.continue_token_key))
@@ -1024,7 +1050,13 @@ pub(crate) async fn list_page<S: Store>(
                 prefix,
                 u7s_store::ListOptions {
                     field_selector: field_selector.clone(),
-                    limit,
+                    limit: limit.map(|n| {
+                        if fill.is_some() {
+                            n.max(JUDGE_CHUNK_FLOOR as u64)
+                        } else {
+                            n
+                        }
+                    }),
                     continue_key: continue_key.take(),
                 },
             )
@@ -1037,16 +1069,30 @@ pub(crate) async fn list_page<S: Store>(
         let limit = limit as usize;
         let next_page = resp.continue_key.take();
         let mut examined_last = None;
+        let mut rest = std::mem::take(&mut resp.items);
         let mut full_mid_page = false;
-        for obj in std::mem::take(&mut resp.items) {
-            if kept.len() >= limit {
-                full_mid_page = true;
-                break;
+        // Each verdict may cost a conversion or a webhook round trip, so a chunk is at least
+        // `JUDGE_CHUNK_FLOOR` items even when fewer slots remain: judging one item per call near a
+        // full page would cost a round trip per scanned item for sparse selectors. Items judged
+        // past the last slot are discarded and re-judged on the next page.
+        while !rest.is_empty() && kept.len() < limit {
+            let n = (limit - kept.len()).max(JUDGE_CHUNK_FLOOR).min(rest.len());
+            let tail = rest.split_off(n);
+            let chunk = std::mem::replace(&mut rest, tail);
+            let verdicts = keep.verdicts(&chunk).await?;
+            let chunk_len = chunk.len();
+            let mut taken = 0;
+            for (obj, wanted) in chunk.into_iter().zip(verdicts) {
+                taken += 1;
+                examined_last = Some(obj.key.clone());
+                if wanted {
+                    kept.push(obj);
+                    if kept.len() == limit {
+                        break;
+                    }
+                }
             }
-            examined_last = Some(obj.key.clone());
-            if keep(&obj)? {
-                kept.push(obj);
-            }
+            full_mid_page = taken < chunk_len || !rest.is_empty();
         }
         let more = if full_mid_page {
             examined_last
@@ -1436,25 +1482,33 @@ fn binding_role_ref(
     allowed_kinds: &[&str],
 ) -> Result<(String, String), crate::status::StatusError> {
     let field = |key: &str| body["roleRef"][key].as_str().unwrap_or("");
-    let invalid = |msg: String| Status::unprocessable_entity(format!("roleRef: {msg}"));
+    let invalid =
+        |path: &str, msg: String| Status::unprocessable_entity(format!("roleRef.{path}: {msg}"));
     let api_group = match field("apiGroup") {
         "" => RBAC_GROUP,
         g => g,
     };
     if api_group != RBAC_GROUP {
-        return Err(invalid(format!(
-            "Unsupported value: \"{api_group}\": supported values: \"{RBAC_GROUP}\""
-        )));
+        return Err(invalid(
+            "apiGroup",
+            format!("Unsupported value: \"{api_group}\": supported values: \"{RBAC_GROUP}\""),
+        ));
     }
     let kind = field("kind");
     if !allowed_kinds.contains(&kind) {
-        return Err(invalid(format!(
-            "Unsupported value: \"{kind}\": supported values: {allowed_kinds:?}"
-        )));
+        let supported = allowed_kinds
+            .iter()
+            .map(|k| format!("\"{k}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(invalid(
+            "kind",
+            format!("Unsupported value: \"{kind}\": supported values: {supported}"),
+        ));
     }
     let name = field("name");
     if name.is_empty() {
-        return Err(invalid("Required value: name".to_string()));
+        return Err(invalid("name", "Required value".to_string()));
     }
     Ok((kind.to_string(), name.to_string()))
 }
@@ -4090,6 +4144,28 @@ mod escalation_tests {
             &state
         )
         .is_ok());
+    }
+
+    /// kubectl users and client libraries key on the failing field path; an error naming
+    /// "roleRef" alone hides which of apiGroup/kind/name to fix.
+    #[test]
+    fn role_ref_errors_name_the_failing_field_with_upstream_text() {
+        let msg = |role_ref: serde_json::Value, kinds: &[&str]| {
+            let body = binding_with_role_ref(role_ref);
+            super::binding_role_ref(&body, kinds).unwrap_err().1.message
+        };
+        assert_eq!(
+            msg(serde_json::json!({"apiGroup": "other.io", "kind": "ClusterRole", "name": "x"}), &["ClusterRole"]),
+            "roleRef.apiGroup: Unsupported value: \"other.io\": supported values: \"rbac.authorization.k8s.io\""
+        );
+        assert_eq!(
+            msg(serde_json::json!({"kind": "Bogus", "name": "x"}), &["Role", "ClusterRole"]),
+            "roleRef.kind: Unsupported value: \"Bogus\": supported values: \"Role\", \"ClusterRole\""
+        );
+        assert_eq!(
+            msg(serde_json::json!({"kind": "ClusterRole"}), &["ClusterRole"]),
+            "roleRef.name: Required value"
+        );
     }
 
     /// An unusable roleRef must be rejected (422), not treated as "check not applicable",

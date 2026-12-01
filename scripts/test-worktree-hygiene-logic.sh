@@ -57,7 +57,6 @@ new_sandbox() {
 
 SANDBOX_ROOT=$(mktemp -d)
 trap 'rm -rf "$SANDBOX_ROOT"' EXIT
-
 # Default `gh`: no open PRs. Every destructive step queries open PRs, so a
 # test must never reach the real gh; tests needing PRs prepend their own stub.
 STUB_GH_DEFAULT="$SANDBOX_ROOT/stub-gh-default"
@@ -132,6 +131,24 @@ assert "an orphan process whose embedded worktree belongs to an agent-id IN --li
 FILTERED_STALE=$(call filter_orphans_by_live_agents "$RAW_ORPHAN_LIVE_AGENT" "some-other-agent")
 assert "the SAME orphan record, with a --live-agents set that does NOT include its agent-id, survives filtering and remains a genuine kill target" \
   "$(printf '%s\n' "$FILTERED_STALE" | drain_grep -qF '2222|apiserver|/repo/ai/worktrees/agent-liveid123' && echo 1 || echo 0)"
+
+GONE_WT="$SANDBOX_ROOT/ai/worktrees/agent-gonewt"
+ALIVE_WT="$SANDBOX_ROOT/ai/worktrees/agent-alivewt"
+mkdir -p "$ALIVE_WT"
+PS_GONE_BIN="alice  7001   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $GONE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-1/state.db --listen 127.0.0.1:41000"
+PS_ALIVE_BIN="alice  7002   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $ALIVE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-2/state.db --listen 127.0.0.1:41001"
+assert "an apiserver whose binary lives under a deleted worktree is an orphan even with no /temp/u7s workdir -- the kcm test fixture leaked such processes for days" \
+  "$([ "$(call find_gone_worktree_apiservers "$PS_GONE_BIN")" = "7001|apiserver|$GONE_WT" ] && echo 1 || echo 0)"
+assert "an apiserver whose binary lives under an EXISTING worktree is never flagged by the gone-worktree check -- it may belong to a running worker" \
+  "$([ -z "$(call find_gone_worktree_apiservers "$PS_ALIVE_BIN")" ] && echo 1 || echo 0)"
+assert "a gone-worktree apiserver still goes through the live-agents filter in stale_records -- a --live-agents id protects it" \
+  "$([ -z "$(LIVE_AGENTS=gonewt call stale_records "$PS_GONE_BIN" "")" ] && [ -n "$(LIVE_AGENTS=other call stale_records "$PS_GONE_BIN" "")" ] && echo 1 || echo 0)"
+
+NESTED_REC='9001|apiserver|/repo/ai/worktrees/agent-liveid123/ai/worktrees/agent-decoy0000'
+assert "a process whose workdir is nested under a LIVE worker's worktree is protected -- a worker's own decoy stack was orphan-killed mid-session when only the innermost agent-<id> segment was checked" \
+  "$([ -z "$(call filter_orphans_by_live_agents "$NESTED_REC" liveid123)" ] && echo 1 || echo 0)"
+assert "the SAME nested record survives when NO enclosing worktree belongs to a live worker -- a decoy under a dead worktree is a genuine orphan" \
+  "$([ "$(call filter_orphans_by_live_agents "$NESTED_REC" other-agent)" = "$NESTED_REC" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 1c. STEP A -- apiserver-less konnectivity-server in a LIVE worktree (e.g.
@@ -746,6 +763,42 @@ LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$D2" call step_d_gone_upstream_branch
 assert "...the SAME branch, with no matching --live-agents entry, is deleted -- proving the guard is what saved it above" \
   "$(! git -C "$D2" branch --list worker/agent-liveagent789 | drain_grep -q worker/agent-liveagent789 && echo 1 || echo 0)"
 
+# 4d. STEP D -- an unmerged gone-upstream branch is deleted only when an
+#    archive/*-findings tag holds its exact tip; otherwise it is kept loudly.
+D3="$SANDBOX_ROOT/step-d-archived-repo"
+BARE_D3="$SANDBOX_ROOT/origin-d3.git"
+git init -q --bare "$BARE_D3"
+new_sandbox "$D3"
+printf 'x\n' > "$D3/file.txt"
+git -C "$D3" add -A
+git -C "$D3" commit -q -m initial
+git -C "$D3" remote add origin "$BARE_D3"
+git -C "$D3" push -q origin main
+for b in archived ahead unarchived; do
+  git -C "$D3" checkout -q -b "worker/agent-$b" main
+  git -C "$D3" commit -q --allow-empty -m "findings $b"
+  git -C "$D3" push -q -u origin "worker/agent-$b"
+  git -C "$D3" checkout -q main
+done
+git -C "$D3" tag "archive/mayo""r-d3a-findings" "worker/agent-archived"
+git -C "$D3" tag "archive/mayo""r-d3b-findings" "worker/agent-ahead"
+git -C "$D3" checkout -q worker/agent-ahead
+git -C "$D3" commit -q --allow-empty -m "more work after the archive"
+git -C "$D3" checkout -q main
+for b in archived ahead unarchived; do git -C "$D3" push -q origin --delete "worker/agent-$b"; done
+git -C "$D3" fetch -q --prune origin
+
+D3_RC=0
+LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$D3" call step_d_gone_upstream_branches >/dev/null 2>&1 || D3_RC=$?
+assert "STEP D force-deletes a gone-upstream branch whose exact tip is held by an archive/*-findings tag -- otherwise 'git branch -d' refuses it on every tick and the tick exits non-zero forever" \
+  "$(! git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-archived >/dev/null && echo 1 || echo 0)"
+assert "STEP D keeps an unmerged gone-upstream branch with no archive tag -- its commits exist nowhere else" \
+  "$(git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-unarchived >/dev/null && echo 1 || echo 0)"
+assert "STEP D keeps a branch that has commits beyond its archive tag -- the tag does not hold them" \
+  "$(git -C "$D3" rev-parse -q --verify refs/heads/worker/agent-ahead >/dev/null && echo 1 || echo 0)"
+assert "STEP D returns nonzero when it keeps an unmerged branch (loud), instead of aborting the run" \
+  "$([ "$D3_RC" != 0 ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # 5. run_cmd dry-run gate -- the mechanism that keeps THIS test suite (and
 #    any manual dry-run) from ever killing a real process or deleting a
@@ -989,6 +1042,19 @@ git -C "$F" push -q origin worker/agent-audit
 git -C "$F" checkout -q main
 git -C "$F" branch -D worker/agent-audit
 
+# Findings branches whose local worktree still exists: clean one is reaped
+# with its branch, dirty one is kept.
+mkdir -p "$F/ai/worktrees"
+for kind in clean dirty; do
+  git -C "$F" worktree add -q -b "worker/agent-wt$kind" "$F/ai/worktrees/agent-wt$kind" main
+  mkdir -p "$F/ai/worktrees/agent-wt$kind/ai/findings"
+  printf 'Bead: %swt%s\n' "$BEAD_PFX" "$kind" > "$F/ai/worktrees/agent-wt$kind/ai/findings/2026-01-01-${BEAD_PFX}wt${kind}-x.md"
+  git -C "$F/ai/worktrees/agent-wt$kind" add -A
+  git -C "$F/ai/worktrees/agent-wt$kind" -c user.email=t@example.com -c user.name=T commit -q -m findings
+  git -C "$F/ai/worktrees/agent-wt$kind" push -q origin "worker/agent-wt$kind"
+done
+printf 'scratch\n' > "$F/ai/worktrees/agent-wtdirty/scratch.txt"
+
 LIVE_AGENTS="liveagent" WORKTREE_HYGIENE_REPO_ROOT="$F" PATH="$STUB_GH_STEP_F:$PATH" \
   call step_f_orphaned_origin_branches >/dev/null 2>&1
 
@@ -996,8 +1062,12 @@ assert "STEP F tags an orphan branch whose commits touch ai/findings/ as archive
   "$([ "$(git -C "$BARE_F" rev-parse "refs/tags/archive/${BEAD_PFX}audit1-findings^{commit}" 2>/dev/null)" = "$AUDIT_TIP" ] && echo 1 || echo 0)"
 assert "...and only then deletes that branch from origin" \
   "$(! git -C "$F" ls-remote --heads origin 'worker/agent-audit' | drain_grep -q . && echo 1 || echo 0)"
+assert "STEP F removes the clean local worktree and branch of an archived findings branch -- otherwise the tick reports no-pr-for-branch and the mayor cleans by hand" \
+  "$([ ! -d "$F/ai/worktrees/agent-wtclean" ] && ! git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtclean >/dev/null && echo 1 || echo 0)"
+assert "STEP F keeps a DIRTY worktree of an archived findings branch -- uncommitted files are not in the tag" \
+  "$([ -d "$F/ai/worktrees/agent-wtdirty" ] && git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtdirty >/dev/null && echo 1 || echo 0)"
 assert "a findings-free orphan branch gets no archive tag -- tags are for branches with unique findings only" \
-  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "1" ] && echo 1 || echo 0)"
+  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "3" ] && echo 1 || echo 0)"
 
 origin_f_heads() {
   git -C "$F" ls-remote --heads origin 'worker/agent-*' | awk '{print $2}'
@@ -1009,6 +1079,87 @@ assert "...but PRESERVES a same-shaped orphan-looking branch when an OPEN PR sti
   "$(origin_f_heads | drain_grep -qxF 'refs/heads/worker/agent-openpr' && echo 1 || echo 0)"
 assert "...and PRESERVES a branch whose id IS in --live-agents even with no PR at all -- an in-flight worker that hasn't opened a PR yet must never be reaped" \
   "$(origin_f_heads | drain_grep -qxF 'refs/heads/worker/agent-liveagent' && echo 1 || echo 0)"
+# ---------------------------------------------------------------------------
+# 8b. STEP F archive details: the tag's bead id comes from the findings
+#     'Bead:' header, a colliding tag gets a tip suffix, a failed tag push
+#     keeps the origin branch, DRY_RUN changes nothing, and the keep-paths of
+#     the local-branch reap (commits beyond the tip, mid-operation worktree).
+# ---------------------------------------------------------------------------
+
+BARE_H="$SANDBOX_ROOT/origin-h.git"
+git init -q --bare "$BARE_H"
+cat > "$BARE_H/hooks/pre-receive" <<'EOF'
+#!/bin/sh
+while read old new ref; do
+  case "$ref" in refs/tags/archive/*pushfail*) echo "rejected" >&2; exit 1 ;; esac
+done
+EOF
+chmod +x "$BARE_H/hooks/pre-receive"
+
+H="$SANDBOX_ROOT/step-h-repo"
+new_sandbox "$H"
+printf 'x\n' > "$H/file.txt"
+git -C "$H" add -A
+git -C "$H" commit -q -m initial
+git -C "$H" remote add origin "$BARE_H"
+git -C "$H" push -q origin main
+mkdir -p "$H/ai/worktrees"
+
+# Pushes a findings-only branch: <agent> <header bead> <file name>.
+h_findings_branch() {
+  local agent="$1" bead="$2" file="$3"
+  git -C "$H" checkout -q -b "worker/agent-$agent" main
+  mkdir -p "$H/ai/findings"
+  printf 'Bead: %s\n' "$bead" > "$H/ai/findings/$file"
+  git -C "$H" add ai/findings
+  git -C "$H" commit -q -m "findings $agent"
+  git -C "$H" push -q origin "worker/agent-$agent"
+  git -C "$H" checkout -q main
+  git -C "$H" branch -D "worker/agent-$agent" >/dev/null
+}
+H_PFX="mayo""r-"
+h_findings_branch hdr "${H_PFX}hdr1" "2026-01-01-cis-audit.md"
+h_findings_branch coll "${H_PFX}coll1" "2026-01-01-coll.md"
+h_findings_branch pushfail "${H_PFX}pushfail1" "2026-01-01-pf.md"
+git -C "$H" tag "archive/${H_PFX}coll1-findings" main
+COLL_TIP=$(git -C "$H" ls-remote origin refs/heads/worker/agent-coll | cut -c1-8)
+
+DRY_OUT=$(DRY_RUN=1 WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches 2>&1 || true)
+assert "DRY_RUN STEP F creates no tag on origin and deletes no origin branch -- a dry run must be side-effect free" \
+  "$([ -z "$(git -C "$BARE_H" tag -l 'archive/*')" ] && [ "$(git -C "$H" ls-remote --heads origin 'worker/agent-*' | wc -l | tr -d ' ')" = 3 ] && echo 1 || echo 0)"
+
+WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches >/dev/null 2>&1 || true
+assert "the archive tag is named from the findings 'Bead:' header, not the filename -- a file without the id in its name must not become archive/worker-agent-<id>-findings" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}hdr1-findings" >/dev/null && echo 1 || echo 0)"
+assert "a tag name already taken by a different commit gets the tip suffix instead of being overwritten -- the earlier archive must survive" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}coll1-findings-$COLL_TIP" >/dev/null && echo 1 || echo 0)"
+assert "...and the colliding local tag still points at its original commit" \
+  "$([ "$(git -C "$H" rev-parse "archive/${H_PFX}coll1-findings^{commit}")" = "$(git -C "$H" rev-parse main)" ] && echo 1 || echo 0)"
+assert "a failed archive-tag push keeps the origin branch -- deleting it would destroy the only copy of the findings" \
+  "$(git -C "$H" ls-remote --heads origin 'worker/agent-pushfail' | drain_grep -q . && echo 1 || echo 0)"
+assert "...while the archived branches are deleted from origin" \
+  "$(! git -C "$H" ls-remote --heads origin 'worker/agent-hdr' 'worker/agent-coll' | drain_grep -q . && echo 1 || echo 0)"
+
+# Keep-paths: origin tip archived, but the local branch must survive.
+h_local_branch() {
+  local agent="$1"
+  h_findings_branch "$agent" "${H_PFX}$agent" "2026-01-01-$agent.md"
+  git -C "$H" fetch -q origin "worker/agent-$agent"
+  git -C "$H" worktree add -q -b "worker/agent-$agent" "$H/ai/worktrees/agent-$agent" FETCH_HEAD
+}
+h_local_branch ahead
+git -C "$H/ai/worktrees/agent-ahead" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m "unpushed work"
+h_local_branch midop
+git -C "$H/ai/worktrees/agent-midop" rev-parse HEAD > "$(git -C "$H/ai/worktrees/agent-midop" rev-parse --path-format=absolute --git-path MERGE_HEAD)"
+
+WORKTREE_HYGIENE_REPO_ROOT="$H" call step_f_orphaned_origin_branches >/dev/null 2>&1 || true
+assert "STEP F keeps the local branch and worktree holding commits beyond the archived tip -- unpushed work is not in the tag" \
+  "$([ -d "$H/ai/worktrees/agent-ahead" ] && git -C "$H" rev-parse -q --verify refs/heads/worker/agent-ahead >/dev/null && echo 1 || echo 0)"
+assert "STEP F keeps a worktree mid-merge/rebase even though 'git status' is clean -- removing it discards the operation state" \
+  "$([ -d "$H/ai/worktrees/agent-midop" ] && git -C "$H" rev-parse -q --verify refs/heads/worker/agent-midop >/dev/null && echo 1 || echo 0)"
+assert "both keep-path branches are still archived and deleted from origin" \
+  "$(git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}ahead-findings" >/dev/null && git -C "$BARE_H" rev-parse -q --verify "refs/tags/archive/${H_PFX}midop-findings" >/dev/null && echo 1 || echo 0)"
+
 
 # ---------------------------------------------------------------------------
 # 9. STEP G -- fix-round worktrees on fix-<PR> branches. STEP C only knows
@@ -1545,9 +1696,10 @@ chmod +x "$J_DIR/bin/pgrep"
 
 step_j_run() {  # LIVE_AGENTS value, then NAME=VALUE env -> stdout+stderr, "rc=N" last line
   local live="$1"; shift
-  rm -f "$J_DIR/gc.log" "$J_DIR/gc.done"
+  rm -f "$J_DIR/gc.log" "$J_DIR/gc.done" "$J_DIR/gc-state"
+  [ -z "${J_STATE:-}" ] || printf "%s" "$J_STATE" > "$J_DIR/gc-state"
   local rc=0 out
-  out=$(env "$@" PATH="$J_DIR/bin:$PATH" HYGIENE_BD="$J_DIR/bd" WORKTREE_HYGIENE_REPO_ROOT="$J_DIR/repo" \
+  out=$(env "$@" PATH="$J_DIR/bin:$PATH" HYGIENE_BD="$J_DIR/bd" HYGIENE_GC_STATE="$J_DIR/gc-state" WORKTREE_HYGIENE_REPO_ROOT="$J_DIR/repo" \
     J_GC_LOG="$J_DIR/gc.log" J_GC_DONE="$J_DIR/gc.done" LIVE_AGENTS="$live" bash "$SCRIPT" __call step_j_bd_gc 2>&1) || rc=$?
   printf '%s\nrc=%s\n' "$out" "$rc"
 }
@@ -1557,6 +1709,18 @@ assert "STEP J: with no live workers and no bd process, GC runs with the full fl
   "$([ "$(cat "$J_DIR/gc.log" 2>/dev/null)" = "gc --skip-decay --full --force" ] && echo 1 || echo 0)"
 assert "STEP J: a clean GC reports the unchanged export and exits 0 (else every idle tick cries wolf)" \
   "$(grep -q 'export unchanged' <<< "$J_OUT" && grep -qx 'rc=0' <<< "$J_OUT" && echo 1 || echo 0)"
+
+assert "STEP J: a successful GC records the post-GC store size, so later runs can tell whether garbage has accumulated" \
+  "$([ -f "$J_DIR/gc-state" ] && echo 1 || echo 0)"
+
+head -c 3000000 /dev/zero > "$J_DIR/repo/.beads/embeddeddolt/blob"
+J_OUT=$(J_STATE=2000 step_j_run "")
+assert "STEP J: a store below 2x the last post-GC size skips the GC and logs both sizes -- hourly GCs on a mostly-clean store grew it by ~10M each" \
+  "$([ ! -f "$J_DIR/gc.log" ] && grep -q 'skipped -- store [0-9]*K is below 2x the last post-GC size (2000K)' <<< "$J_OUT" && grep -qx 'rc=0' <<< "$J_OUT" && echo 1 || echo 0)"
+J_OUT=$(J_STATE=1000 step_j_run "")
+assert "STEP J: a store at or above 2x the last post-GC size still runs the GC -- real bloat must keep being compacted" \
+  "$([ -f "$J_DIR/gc.log" ] && echo 1 || echo 0)"
+rm -f "$J_DIR/repo/.beads/embeddeddolt/blob"
 
 J_OUT=$(step_j_run "abc123")
 assert "STEP J: live workers (--live-agents) skip the GC -- a worker's bd write would race the file-locked Dolt store" \
@@ -1751,11 +1915,19 @@ git -C "$LR/ai/worktrees/agent-lunmerged" commit -q -m "unmerged work"
 touch_marker "$LR/ai/worktrees/agent-lmid" MERGE_HEAD
 git -C "$LR" commit -q --allow-empty -m "main advances"
 git -C "$LR" push -q origin main
+git -C "$LR" worktree add -q -b worker/agent-lhead "$LR/ai/worktrees/agent-lhead" main
+git -C "$LR/ai/worktrees/agent-lhead" config user.email test@example.com
+git -C "$LR/ai/worktrees/agent-lhead" config user.name Test
+git -C "$LR/ai/worktrees/agent-lhead" commit -q --allow-empty -m "fix-round commit pushed to another branch"
+LHEAD_OID=$(git -C "$LR/ai/worktrees/agent-lhead" rev-parse HEAD)
+git -C "$LR" merge -q --ff-only worker/agent-lhead
+git -C "$LR" commit -q --allow-empty -m "main advances past lhead"
+git -C "$LR" push -q origin main
 git -C "$LR" worktree add -q -b worker/agent-lfresh "$LR/ai/worktrees/agent-lfresh" main
 
 STUB_GH_L="$SANDBOX_ROOT/stub-gh-l"
 mkdir -p "$STUB_GH_L"
-printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\n' > "$STUB_GH_L/gh"
+printf '#!/usr/bin/env bash\necho "worker/agent-lopen 0000000000000000000000000000000000000001"\necho "fix-pr-branch %s"\n' "$LHEAD_OID" > "$STUB_GH_L/gh"
 chmod +x "$STUB_GH_L/gh"
 
 L_RC=0
@@ -1767,6 +1939,8 @@ assert "STEP L then STEP C reap a merged fix-round worktree AND its branch in on
   "$([ "$L_RC" = 0 ] && [ ! -d "$LR/ai/worktrees/agent-lmerged" ] && ! git -C "$LR" rev-parse -q --verify refs/heads/worker/agent-lmerged >/dev/null && echo 1 || echo 0)"
 assert "STEP L keeps a live worker's worktree even though its branch is merged -- reaping pulls the checkout from under a running worker" \
   "$([ -d "$LR/ai/worktrees/agent-llive" ] && echo 1 || echo 0)"
+assert "STEP L keeps a worker/agent-<id> worktree whose HEAD is an open PR head under a different branch name -- a fix-round worker pushes HEAD:<pr-branch>, and reaping then branch-deleting would orphan the PR's head" \
+  "$([ -d "$LR/ai/worktrees/agent-lhead" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree with untracked files -- scratch work is not recoverable from git" \
   "$([ -d "$LR/ai/worktrees/agent-ldirty" ] && echo 1 || echo 0)"
 assert "STEP L keeps a worktree whose branch has commits not in origin/main -- reaping then branch-deleting loses unmerged work" \

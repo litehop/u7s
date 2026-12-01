@@ -378,6 +378,25 @@ find_orphans() {
   done <<< "$ps_output"
 }
 
+# Emits a `pid|apiserver|worktree_path` record for every u7s-apiserver whose
+# executable lies under an ai/worktrees/agent-<id> directory that no longer
+# exists. Test fixtures start the apiserver with state under $TMPDIR, so the
+# `/temp/u7s` workdir signal never sees it; its binary path is the only
+# ownership evidence, and a gone worktree has no owner left to protect.
+find_gone_worktree_apiservers() {
+  local ps_output="$1"
+  local line exe wt
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [ "$(proc_type_from_psline "$line")" = "apiserver" ] || continue
+    exe=$(printf '%s' "$line" | awk '{print $11}')
+    wt=$(printf '%s' "$exe" | { grep -oE '^.*/ai/worktrees/agent-[^/]+/' || true; } | sed 's#/$##')
+    [ -n "$wt" ] || continue
+    [ ! -d "$wt" ] || continue
+    printf '%s|apiserver|%s\n' "$(pid_from_psline "$line")" "$wt"
+  done <<< "$ps_output"
+}
+
 # Emits a `pid|konnectivity-server|worktree_path` record for every
 # konnectivity-server whose worktree is still live but which has no
 # u7s-apiserver of the same workdir in the scan. konnectivity-server only
@@ -451,6 +470,12 @@ agent_id_from_worktree_path() {
   printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+$' || true; } | sed -E 's#^ai/worktrees/agent-##'
 }
 
+# Every agent-id in a path, one per line: a path can nest worktrees (decoys a
+# worker spawns inside its own), and the outer worker owns them all.
+agent_ids_in_path() {
+  printf '%s' "$1" | { grep -oE 'ai/worktrees/agent-[^/]+' || true; } | sed -E 's#^ai/worktrees/agent-##'
+}
+
 # Drops any find_orphans record whose embedded worktree belongs to a
 # worker/agent-<id> the --live-agents set still reports as running -- a
 # live worker's host processes must never be killed just because their
@@ -465,17 +490,16 @@ filter_orphans_by_live_agents() {
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     IFS='|' read -r pid ptype wpath <<< "$line"
-    agent_id=$(agent_id_from_worktree_path "$wpath")
-    if [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents"; then
-      continue
-    fi
+    while IFS= read -r agent_id; do
+      [ -n "$agent_id" ] && agent_id_is_live "$agent_id" "$live_agents" && continue 2
+    done <<< "$(agent_ids_in_path "$wpath")"
     printf '%s\n' "$line"
   done <<< "$orphans"
 }
 
 stale_records() {
   local ps_out="$1" live="$2"
-  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live")" "$LIVE_AGENTS"
+  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live"; find_gone_worktree_apiservers "$ps_out")" "$LIVE_AGENTS"
 }
 
 scan_ps() {
@@ -662,8 +686,14 @@ gone_upstream_branches() {
   printf '%s' "$1" | awk '$2 == "[gone]" {print $1}'
 }
 
+# True iff an archive/*-findings tag points exactly at `branch`'s tip, so
+# deleting the branch loses nothing even though it is unmerged.
+branch_archived_as_tag() {
+  [ -n "$(git -C "$REPO_ROOT" tag -l 'archive/*-findings*' --points-at "refs/heads/$1")" ]
+}
+
 step_d_gone_upstream_branches() {
-  local refs branch checked_out
+  local refs branch checked_out rc=0
   load_open_prs || return 1
   refs=$(git -C "$REPO_ROOT" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads/)
   checked_out=$(checked_out_branches "$(git -C "$REPO_ROOT" worktree list --porcelain)")
@@ -680,8 +710,14 @@ step_d_gone_upstream_branches() {
     is_checked_out "$branch" "$checked_out" && continue
     has_open_pr "$branch" "$OPEN_PR_BRANCHES" && continue
     echo "worktree-hygiene: STEP D: deleting gone-upstream branch $branch"
-    run_cmd git -C "$REPO_ROOT" branch -d "$branch"
+    if branch_archived_as_tag "$branch"; then
+      run_cmd git -C "$REPO_ROOT" branch -D "$branch" || rc=1
+    elif ! run_cmd git -C "$REPO_ROOT" branch -d "$branch"; then
+      echo "worktree-hygiene: STEP D: $branch is unmerged and not archived as a tag; keeping it" >&2
+      rc=1
+    fi
   done < <(gone_upstream_branches "$refs")
+  return $rc
 }
 
 # ---------------------------------------------------------------------------
@@ -777,12 +813,16 @@ origin_worker_branches() {
 # Returns 0 when nothing needs archiving or the archive is in place; nonzero
 # when the archive could not be made, so the caller keeps the branch.
 archive_findings_branch() {
-  local branch="$1" files bead name tip
+  local branch="$1" files bead name tip f
   git -C "$REPO_ROOT" fetch -q origin "refs/heads/$branch" || return 1
   tip=$(git -C "$REPO_ROOT" rev-parse FETCH_HEAD)
   files=$(git -C "$REPO_ROOT" log --name-only --format= "$tip" --not origin/main -- ai/findings/ | sort -u)
   [ -n "$files" ] || return 0
-  bead=$(printf '%s\n' "$files" | { grep -oE 'mayor-[a-z0-9]+(\.[0-9]+)*' || true; } | head -1)
+  bead=""
+  while IFS= read -r f; do
+    bead=$(git -C "$REPO_ROOT" show "$tip:$f" 2>/dev/null | head -n 5 | { grep -m1 -E '^Bead: ' || true; } | sed -E 's/^Bead: *//' | awk '{print $1}')
+    [ -n "$bead" ] && break
+  done <<<"$files"
   [ -n "$bead" ] || bead="${branch//\//-}"
   name="archive/$bead-findings"
   if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$name" >/dev/null \
@@ -791,7 +831,31 @@ archive_findings_branch() {
   fi
   echo "worktree-hygiene: archiving $branch as tag $name before delete" >&2
   run_cmd git -C "$REPO_ROOT" tag -f "$name" "$tip" || return 1
-  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name"
+  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name" || return 1
+  reap_archived_local_branch "$branch" "$tip"
+}
+
+# Once a findings branch is archived, its local branch and worktree only make
+# the tick report no-pr-for-branch. Removed only when the local branch holds
+# nothing beyond the archived tip and the worktree is clean; otherwise kept
+# loudly. Never fails the archive: the tag is already pushed.
+reap_archived_local_branch() {
+  local branch="$1" tip="$2" local_tip path
+  local_tip=$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/heads/$branch") || return 0
+  if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$local_tip" "$tip"; then
+    echo "worktree-hygiene: local $branch has commits beyond the archived tip; keeping local branch and worktree" >&2
+    return 0
+  fi
+  path=$(git -C "$REPO_ROOT" worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree / {p=substr($0, 10)} $0 == "branch " b {print p}')
+  if [ -n "$path" ]; then
+    if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ] || worktree_op_in_progress "$path"; then
+      echo "worktree-hygiene: archived $branch but worktree $path is dirty or mid-operation; keeping it and the local branch" >&2
+      return 0
+    fi
+    echo "worktree-hygiene: removing archived worktree $path"
+    run_cmd git -C "$REPO_ROOT" worktree remove "$path" || { echo "worktree-hygiene: could not remove $path; keeping it" >&2; return 0; }
+  fi
+  run_cmd git -C "$REPO_ROOT" branch -D "$branch" >/dev/null
 }
 
 step_f_orphaned_origin_branches() {
@@ -1164,6 +1228,13 @@ step_j_bd_gc() {
     echo "worktree-hygiene: STEP J: skipped -- a bd process is running (pid $(echo $running)); the embedded Dolt store is single-writer"
     return 0
   fi
+  local state="${HYGIENE_GC_STATE:-$REPO_ROOT/temp/hygiene-bd-gc-post-kb}" last_kb cur_kb
+  last_kb=$(cat "$state" 2>/dev/null || true)
+  cur_kb=$(bd_store_kb)
+  if [[ "$last_kb" =~ ^[0-9]+$ ]] && [[ "$cur_kb" =~ ^[0-9]+$ ]] && [ "$cur_kb" -lt $(( last_kb * 2 )) ]; then
+    echo "worktree-hygiene: STEP J: skipped -- store ${cur_kb}K is below 2x the last post-GC size (${last_kb}K); a GC with little garbage grows the store"
+    return 0
+  fi
   if [ "${DRY_RUN:-0}" = "1" ]; then
     echo "[dry-run] would run: bd gc --skip-decay --full --force"
     return 0
@@ -1193,6 +1264,10 @@ step_j_bd_gc() {
     return 1
   fi
   rm -f "$tmp_before" "$tmp_after"
+  if [[ "$after_kb" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$(dirname "$state")"
+    echo "$after_kb" > "$state"
+  fi
   echo "worktree-hygiene: STEP J: bd gc ok, export unchanged (sha256 $before); store ${before_kb:-?}K -> ${after_kb:-?}K"
 }
 
@@ -1301,7 +1376,7 @@ main() {
   step_b_prune_worktrees
   step_l_merged_fix_round_worktrees || rc=1
   step_c_stale_worker_branches
-  step_d_gone_upstream_branches
+  step_d_gone_upstream_branches || rc=1
   step_e_stale_findings
   step_f_orphaned_origin_branches
   step_g_fix_round_worktrees || rc=1

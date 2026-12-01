@@ -67,6 +67,10 @@ impl<T: Object> Store<T> {
             .flat_map(|m| m.values().map(|o| &**o))
     }
 
+    pub fn in_namespace_arc<'a>(&'a self, ns: &str) -> impl Iterator<Item = &'a Arc<T>> + 'a {
+        self.by_ns.get(ns).into_iter().flat_map(|m| m.values())
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.by_ns.values().flat_map(|m| m.values().map(|o| &**o))
     }

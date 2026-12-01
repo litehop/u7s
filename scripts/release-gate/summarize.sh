@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Summarises one gate run's samples.tsv (from vm-sampler.sh) as a markdown table:
 # MemAvailable min per phase (the overall min excludes the install phase), and
-# per-component PSS/RSS (MiB) at the end of the idle phase, at the end of the wordpress phase, and the peak over the whole run.
+# per-component PSS/RSS (MiB) at the end of the idle phase, at the end of the wordpress phase,
+# and the peak over the whole run.
 #
 # Usage: summarize.sh <run-out-dir> [platform]
 # platform (gcp: "image=<name> kernel=<uname -r>") is printed first so a summary names what it ran on.

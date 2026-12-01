@@ -903,6 +903,7 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
             // version-independent, matching cr_store_key (a CR's storage location must not
             // depend on which served version this request names).
             let ctx = super::cr::find_crd(&state, &group, &version, &plural).await?;
+            super::cr::detect_cr_patch_type(&headers)?;
             (
                 format!("/registry/cr/{group}/{plural}/{ns}/{name}"),
                 plural.clone(),

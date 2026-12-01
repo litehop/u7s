@@ -244,6 +244,20 @@ pub struct PodMeta {
         deserialize_with = "controller_ref"
     )]
     pub controller: Option<ControllerRef>,
+    /// `controller.kubernetes.io/pod-deletion-cost`, 0 when absent or not an int32.
+    #[serde(default, rename = "annotations", deserialize_with = "deletion_cost")]
+    pub deletion_cost: i32,
+}
+
+fn deletion_cost<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    let annotations: Option<BTreeMap<String, String>> = Deserialize::deserialize(d)?;
+    Ok(annotations
+        .and_then(|a| {
+            a.get("controller.kubernetes.io/pod-deletion-cost")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0))
 }
 
 /// A container port that has a name: the only ones a Service `targetPort` can refer to.
@@ -589,6 +603,145 @@ impl Object for Node {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finished {
+    Complete,
+    Failed,
+}
+
+/// The controller owner of a Job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobOwner {
+    pub kind: String,
+    pub name: String,
+    pub uid: String,
+}
+
+/// Shared projection of `/apis/batch/v1/jobs`: the union of what ttl-after-finished and cronjob
+/// read. The pod template, by far the largest part of a Job, is dropped.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub name: String,
+    pub namespace: String,
+    pub uid: String,
+    pub resource_version: String,
+    pub deleting: bool,
+    /// The owner with `controller: true`.
+    pub owner: Option<JobOwner>,
+    pub ttl_seconds_after_finished: Option<i64>,
+    /// The first Complete or Failed condition that is True.
+    pub finished: Option<Finished>,
+    /// That condition's lastTransitionTime; `None` if it has none.
+    pub finished_at: Option<i64>,
+    /// Any Complete condition that is True, even after a Failed one.
+    pub succeeded: bool,
+    pub start_time: Option<i64>,
+    pub completion_time: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobOwnerRef {
+    kind: Option<String>,
+    name: Option<String>,
+    uid: Option<String>,
+    controller: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobMeta {
+    name: String,
+    namespace: Option<String>,
+    uid: Option<String>,
+    resource_version: Option<String>,
+    deletion_timestamp: Option<String>,
+    owner_references: Option<Vec<JobOwnerRef>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JobSpec {
+    ttl_seconds_after_finished: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct JobCond {
+    #[serde(rename = "type")]
+    type_: String,
+    status: String,
+    last_transition_time: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct JobStatus {
+    conditions: Option<Vec<JobCond>>,
+    start_time: Option<String>,
+    completion_time: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawJob {
+    metadata: JobMeta,
+    spec: Option<JobSpec>,
+    status: Option<JobStatus>,
+}
+
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let r = RawJob::deserialize(d)?;
+        let status = r.status.unwrap_or_default();
+        let conditions = status.conditions.unwrap_or_default();
+        let first = conditions
+            .iter()
+            .filter(|c| c.status == "True")
+            .find_map(|c| match c.type_.as_str() {
+                "Complete" => Some((Finished::Complete, c)),
+                "Failed" => Some((Finished::Failed, c)),
+                _ => None,
+            });
+        Ok(Job {
+            name: r.metadata.name,
+            namespace: r.metadata.namespace.unwrap_or_default(),
+            uid: r.metadata.uid.unwrap_or_default(),
+            resource_version: r.metadata.resource_version.unwrap_or_default(),
+            deleting: r.metadata.deletion_timestamp.is_some(),
+            owner: r
+                .metadata
+                .owner_references
+                .into_iter()
+                .flatten()
+                .find(|o| o.controller == Some(true))
+                .map(|o| JobOwner {
+                    kind: o.kind.unwrap_or_default(),
+                    name: o.name.unwrap_or_default(),
+                    uid: o.uid.unwrap_or_default(),
+                }),
+            ttl_seconds_after_finished: r.spec.and_then(|s| s.ttl_seconds_after_finished),
+            finished: first.map(|(f, _)| f),
+            finished_at: first
+                .and_then(|(_, c)| c.last_transition_time.as_deref())
+                .and_then(parse_time),
+            succeeded: conditions
+                .iter()
+                .any(|c| c.type_ == "Complete" && c.status == "True"),
+            start_time: status.start_time.as_deref().and_then(parse_time),
+            completion_time: status.completion_time.as_deref().and_then(parse_time),
+        })
+    }
+}
+
+impl Object for Job {
+    fn namespace(&self) -> &str {
+        &self.namespace
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,5 +889,25 @@ mod tests {
         assert!(p.metadata.deletion_timestamp.is_some());
         let live = pod(json!({"metadata": {"name": "p"}}));
         assert!(live.metadata.deletion_timestamp.is_none());
+    }
+
+    #[test]
+    fn pod_deletion_cost_annotation_is_read_and_junk_counts_as_zero() {
+        let cost = |a: serde_json::Value| {
+            pod(json!({"metadata": {"name": "p", "annotations": a}}))
+                .metadata
+                .deletion_cost
+        };
+        let key = "controller.kubernetes.io/pod-deletion-cost";
+        assert_eq!(cost(json!({ key: "-5" })), -5);
+        assert_eq!(cost(json!({ key: "2147483648" })), 0, "not an int32");
+        assert_eq!(cost(json!({ key: "high" })), 0);
+        assert_eq!(cost(json!({"other": "7"})), 0);
+        assert_eq!(
+            pod(json!({"metadata": {"name": "p"}}))
+                .metadata
+                .deletion_cost,
+            0
+        );
     }
 }

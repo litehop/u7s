@@ -1,0 +1,794 @@
+// Reachable from PodTemplateSpec in k8s.io/api core/v1 and k8s.io/apimachinery meta/v1, v0.37.3.
+type AWSElasticBlockStoreVolumeSource struct {
+	F string `json:"volumeID"`
+	F string `json:"fsType"`
+	F int32 `json:"partition"`
+	F bool `json:"readOnly"`
+}
+type Affinity struct {
+	F *NodeAffinity `json:"nodeAffinity"`
+	F *PodAffinity `json:"podAffinity"`
+	F *PodAntiAffinity `json:"podAntiAffinity"`
+}
+type AppArmorProfile struct {
+	F AppArmorProfileType `json:"type"`
+	F *string `json:"localhostProfile"`
+}
+type AppArmorProfileType string
+type AzureDataDiskCachingMode string
+type AzureDataDiskKind string
+type AzureDiskVolumeSource struct {
+	F string `json:"diskName"`
+	F string `json:"diskURI"`
+	F *AzureDataDiskCachingMode `json:"cachingMode"`
+	F *string `json:"fsType"`
+	F *bool `json:"readOnly"`
+	F *AzureDataDiskKind `json:"kind"`
+}
+type AzureFileVolumeSource struct {
+	F string `json:"secretName"`
+	F string `json:"shareName"`
+	F bool `json:"readOnly"`
+}
+type CSIVolumeSource struct {
+	F string `json:"driver"`
+	F *bool `json:"readOnly"`
+	F *string `json:"fsType"`
+	F map[string]string `json:"volumeAttributes"`
+	F *LocalObjectReference `json:"nodePublishSecretRef"`
+}
+type Capabilities struct {
+	F []Capability `json:"add"`
+	F []Capability `json:"drop"`
+}
+type Capability string
+type CephFSVolumeSource struct {
+	F []string `json:"monitors"`
+	F string `json:"path"`
+	F string `json:"user"`
+	F string `json:"secretFile"`
+	F *LocalObjectReference `json:"secretRef"`
+	F bool `json:"readOnly"`
+}
+type CinderVolumeSource struct {
+	F string `json:"volumeID"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+	F *LocalObjectReference `json:"secretRef"`
+}
+type ClusterTrustBundleProjection struct {
+	F *string `json:"name"`
+	F *string `json:"signerName"`
+	F *metav1.LabelSelector `json:"labelSelector"`
+	F *bool `json:"optional"`
+	F string `json:"path"`
+	F *int64 `json:"user"`
+}
+type ConfigMapEnvSource struct {
+	LocalObjectReference `json:""`
+	F *bool `json:"optional"`
+}
+type ConfigMapKeySelector struct {
+	LocalObjectReference `json:""`
+	F string `json:"key"`
+	F *bool `json:"optional"`
+}
+type ConfigMapProjection struct {
+	LocalObjectReference `json:""`
+	F []KeyToPath `json:"items"`
+	F *bool `json:"optional"`
+}
+type ConfigMapVolumeSource struct {
+	LocalObjectReference `json:""`
+	F []KeyToPath `json:"items"`
+	F *int32 `json:"defaultMode"`
+	F *bool `json:"optional"`
+	F *int64 `json:"defaultUser"`
+}
+type Container struct {
+	F string `json:"name"`
+	F string `json:"image"`
+	F []string `json:"command"`
+	F []string `json:"args"`
+	F string `json:"workingDir"`
+	F []ContainerPort `json:"ports"`
+	F []EnvFromSource `json:"envFrom"`
+	F []EnvVar `json:"env"`
+	F ResourceRequirements `json:"resources"`
+	F []ContainerResizePolicy `json:"resizePolicy"`
+	F *ContainerRestartPolicy `json:"restartPolicy"`
+	F []ContainerRestartRule `json:"restartPolicyRules"`
+	F []VolumeMount `json:"volumeMounts"`
+	F []VolumeDevice `json:"volumeDevices"`
+	F *Probe `json:"livenessProbe"`
+	F *Probe `json:"readinessProbe"`
+	F *Probe `json:"startupProbe"`
+	F *Lifecycle `json:"lifecycle"`
+	F string `json:"terminationMessagePath"`
+	F TerminationMessagePolicy `json:"terminationMessagePolicy"`
+	F PullPolicy `json:"imagePullPolicy"`
+	F *SecurityContext `json:"securityContext"`
+	F bool `json:"stdin"`
+	F bool `json:"stdinOnce"`
+	F bool `json:"tty"`
+}
+type ContainerPort struct {
+	F string `json:"name"`
+	F int32 `json:"hostPort"`
+	F int32 `json:"containerPort"`
+	F Protocol `json:"protocol"`
+	F string `json:"hostIP"`
+}
+type ContainerResizePolicy struct {
+	F ResourceName `json:"resourceName"`
+	F ResourceResizeRestartPolicy `json:"restartPolicy"`
+}
+type ContainerRestartPolicy string
+type ContainerRestartRule struct {
+	F ContainerRestartRuleAction `json:"action"`
+	F *ContainerRestartRuleOnExitCodes `json:"exitCodes"`
+}
+type ContainerRestartRuleAction string
+type ContainerRestartRuleOnExitCodes struct {
+	F ContainerRestartRuleOnExitCodesOperator `json:"operator"`
+	F []int32 `json:"values"`
+}
+type ContainerRestartRuleOnExitCodesOperator string
+type DNSPolicy string
+type DownwardAPIProjection struct {
+	F []DownwardAPIVolumeFile `json:"items"`
+}
+type DownwardAPIVolumeFile struct {
+	F string `json:"path"`
+	F *ObjectFieldSelector `json:"fieldRef"`
+	F *ResourceFieldSelector `json:"resourceFieldRef"`
+	F *int32 `json:"mode"`
+	F *int64 `json:"user"`
+}
+type DownwardAPIVolumeSource struct {
+	F []DownwardAPIVolumeFile `json:"items"`
+	F *int32 `json:"defaultMode"`
+	F *int64 `json:"defaultUser"`
+}
+type EmptyDirVolumeSource struct {
+	F StorageMedium `json:"medium"`
+	F *resource.Quantity `json:"sizeLimit"`
+	F *int32 `json:"mode"`
+}
+type EnvFromSource struct {
+	F string `json:"prefix"`
+	F *ConfigMapEnvSource `json:"configMapRef"`
+	F *SecretEnvSource `json:"secretRef"`
+}
+type EnvVar struct {
+	F string `json:"name"`
+	F string `json:"value"`
+	F *EnvVarSource `json:"valueFrom"`
+}
+type EnvVarSource struct {
+	F *ObjectFieldSelector `json:"fieldRef"`
+	F *ResourceFieldSelector `json:"resourceFieldRef"`
+	F *ConfigMapKeySelector `json:"configMapKeyRef"`
+	F *SecretKeySelector `json:"secretKeyRef"`
+	F *FileKeySelector `json:"fileKeyRef"`
+}
+type EphemeralContainer struct {
+	EphemeralContainerCommon `json:""`
+	F string `json:"targetContainerName"`
+}
+type EphemeralContainerCommon struct {
+	F string `json:"name"`
+	F string `json:"image"`
+	F []string `json:"command"`
+	F []string `json:"args"`
+	F string `json:"workingDir"`
+	F []ContainerPort `json:"ports"`
+	F []EnvFromSource `json:"envFrom"`
+	F []EnvVar `json:"env"`
+	F ResourceRequirements `json:"resources"`
+	F []ContainerResizePolicy `json:"resizePolicy"`
+	F *ContainerRestartPolicy `json:"restartPolicy"`
+	F []ContainerRestartRule `json:"restartPolicyRules"`
+	F []VolumeMount `json:"volumeMounts"`
+	F []VolumeDevice `json:"volumeDevices"`
+	F *Probe `json:"livenessProbe"`
+	F *Probe `json:"readinessProbe"`
+	F *Probe `json:"startupProbe"`
+	F *Lifecycle `json:"lifecycle"`
+	F string `json:"terminationMessagePath"`
+	F TerminationMessagePolicy `json:"terminationMessagePolicy"`
+	F PullPolicy `json:"imagePullPolicy"`
+	F *SecurityContext `json:"securityContext"`
+	F bool `json:"stdin"`
+	F bool `json:"stdinOnce"`
+	F bool `json:"tty"`
+}
+type EphemeralVolumeSource struct {
+	F *PersistentVolumeClaimTemplate `json:"volumeClaimTemplate"`
+}
+type EvictionResponder struct {
+	F string `json:"name"`
+	F *int32 `json:"priority"`
+}
+type ExecAction struct {
+	F []string `json:"command"`
+}
+type FCVolumeSource struct {
+	F []string `json:"targetWWNs"`
+	F *int32 `json:"lun"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+	F []string `json:"wwids"`
+}
+type FileKeySelector struct {
+	F string `json:"volumeName"`
+	F string `json:"path"`
+	F string `json:"key"`
+	F *bool `json:"optional"`
+}
+type FlexVolumeSource struct {
+	F string `json:"driver"`
+	F string `json:"fsType"`
+	F *LocalObjectReference `json:"secretRef"`
+	F bool `json:"readOnly"`
+	F map[string]string `json:"options"`
+}
+type FlockerVolumeSource struct {
+	F string `json:"datasetName"`
+	F string `json:"datasetUUID"`
+}
+type GCEPersistentDiskVolumeSource struct {
+	F string `json:"pdName"`
+	F string `json:"fsType"`
+	F int32 `json:"partition"`
+	F bool `json:"readOnly"`
+}
+type GRPCAction struct {
+	F int32 `json:"port"`
+	F *string `json:"service"`
+	F *GRPCProbeMode `json:"mode"`
+}
+type GRPCProbeMode string
+type GitRepoVolumeSource struct {
+	F string `json:"repository"`
+	F string `json:"revision"`
+	F string `json:"directory"`
+}
+type GlusterfsVolumeSource struct {
+	F string `json:"endpoints"`
+	F string `json:"path"`
+	F bool `json:"readOnly"`
+}
+type HTTPGetAction struct {
+	F string `json:"path"`
+	F intstr.IntOrString `json:"port"`
+	F string `json:"host"`
+	F URIScheme `json:"scheme"`
+	F []HTTPHeader `json:"httpHeaders"`
+	F *HTTPProtocol `json:"protocol"`
+}
+type HTTPHeader struct {
+	F string `json:"name"`
+	F string `json:"value"`
+}
+type HTTPProtocol string
+type HostAlias struct {
+	F string `json:"ip"`
+	F []string `json:"hostnames"`
+}
+type HostPathType string
+type HostPathVolumeSource struct {
+	F string `json:"path"`
+	F *HostPathType `json:"type"`
+}
+type ISCSIVolumeSource struct {
+	F string `json:"targetPortal"`
+	F string `json:"iqn"`
+	F int32 `json:"lun"`
+	F string `json:"iscsiInterface"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+	F []string `json:"portals"`
+	F bool `json:"chapAuthDiscovery"`
+	F bool `json:"chapAuthSession"`
+	F *LocalObjectReference `json:"secretRef"`
+	F *string `json:"initiatorName"`
+}
+type ImageVolumeSource struct {
+	F string `json:"reference"`
+	F PullPolicy `json:"pullPolicy"`
+}
+type KeyToPath struct {
+	F string `json:"key"`
+	F string `json:"path"`
+	F *int32 `json:"mode"`
+	F *int64 `json:"user"`
+}
+type LabelSelector struct {
+	F map[string]string `json:"matchLabels"`
+	F []LabelSelectorRequirement `json:"matchExpressions"`
+}
+type LabelSelectorOperator string
+type LabelSelectorRequirement struct {
+	F string `json:"key"`
+	F LabelSelectorOperator `json:"operator"`
+	F []string `json:"values"`
+}
+type Lifecycle struct {
+	F *LifecycleHandler `json:"postStart"`
+	F *LifecycleHandler `json:"preStop"`
+	F *Signal `json:"stopSignal"`
+}
+type LifecycleHandler struct {
+	F *ExecAction `json:"exec"`
+	F *HTTPGetAction `json:"httpGet"`
+	F *TCPSocketAction `json:"tcpSocket"`
+	F *SleepAction `json:"sleep"`
+}
+type LocalObjectReference struct {
+	F string `json:"name"`
+}
+type MountPropagationMode string
+type NFSVolumeSource struct {
+	F string `json:"server"`
+	F string `json:"path"`
+	F bool `json:"readOnly"`
+}
+type NodeAffinity struct {
+	F *NodeSelector `json:"requiredDuringSchedulingIgnoredDuringExecution"`
+	F []PreferredSchedulingTerm `json:"preferredDuringSchedulingIgnoredDuringExecution"`
+}
+type NodeInclusionPolicy string
+type NodeSelector struct {
+	F []NodeSelectorTerm `json:"nodeSelectorTerms"`
+}
+type NodeSelectorOperator string
+type NodeSelectorRequirement struct {
+	F string `json:"key"`
+	F NodeSelectorOperator `json:"operator"`
+	F []string `json:"values"`
+}
+type NodeSelectorTerm struct {
+	F []NodeSelectorRequirement `json:"matchExpressions"`
+	F []NodeSelectorRequirement `json:"matchFields"`
+}
+type OSName string
+type ObjectFieldSelector struct {
+	F string `json:"apiVersion"`
+	F string `json:"fieldPath"`
+}
+type ObjectMeta struct {
+	F string `json:"name"`
+	F string `json:"generateName"`
+	F string `json:"namespace"`
+	F string `json:"selfLink"`
+	F types.UID `json:"uid"`
+	F string `json:"resourceVersion"`
+	F int64 `json:"generation"`
+	F Time `json:"creationTimestamp"`
+	F *Time `json:"deletionTimestamp"`
+	F *int64 `json:"deletionGracePeriodSeconds"`
+	F map[string]string `json:"labels"`
+	F map[string]string `json:"annotations"`
+	F []OwnerReference `json:"ownerReferences"`
+	F []string `json:"finalizers"`
+	F []ManagedFieldsEntry `json:"managedFields"`
+}
+type OwnerReference struct {
+	F string `json:"apiVersion"`
+	F string `json:"kind"`
+	F string `json:"name"`
+	F types.UID `json:"uid"`
+	F *bool `json:"controller"`
+	F *bool `json:"blockOwnerDeletion"`
+}
+type PersistentVolumeAccessMode string
+type PersistentVolumeClaimSpec struct {
+	F []PersistentVolumeAccessMode `json:"accessModes"`
+	F *metav1.LabelSelector `json:"selector"`
+	F VolumeResourceRequirements `json:"resources"`
+	F string `json:"volumeName"`
+	F *string `json:"storageClassName"`
+	F *PersistentVolumeMode `json:"volumeMode"`
+	F *TypedLocalObjectReference `json:"dataSource"`
+	F *TypedObjectReference `json:"dataSourceRef"`
+	F *string `json:"volumeAttributesClassName"`
+}
+type PersistentVolumeClaimTemplate struct {
+	F metav1.ObjectMeta `json:"metadata"`
+	F PersistentVolumeClaimSpec `json:"spec"`
+}
+type PersistentVolumeClaimVolumeSource struct {
+	F string `json:"claimName"`
+	F bool `json:"readOnly"`
+}
+type PersistentVolumeMode string
+type PhotonPersistentDiskVolumeSource struct {
+	F string `json:"pdID"`
+	F string `json:"fsType"`
+}
+type PodAffinity struct {
+	F []PodAffinityTerm `json:"requiredDuringSchedulingIgnoredDuringExecution"`
+	F []WeightedPodAffinityTerm `json:"preferredDuringSchedulingIgnoredDuringExecution"`
+}
+type PodAffinityTerm struct {
+	F *metav1.LabelSelector `json:"labelSelector"`
+	F []string `json:"namespaces"`
+	F string `json:"topologyKey"`
+	F *metav1.LabelSelector `json:"namespaceSelector"`
+	F []string `json:"matchLabelKeys"`
+	F []string `json:"mismatchLabelKeys"`
+}
+type PodAntiAffinity struct {
+	F []PodAffinityTerm `json:"requiredDuringSchedulingIgnoredDuringExecution"`
+	F []WeightedPodAffinityTerm `json:"preferredDuringSchedulingIgnoredDuringExecution"`
+}
+type PodCertificateProjection struct {
+	F string `json:"signerName"`
+	F string `json:"keyType"`
+	F *int32 `json:"maxExpirationSeconds"`
+	F string `json:"credentialBundlePath"`
+	F string `json:"keyPath"`
+	F string `json:"certificateChainPath"`
+	F map[string]string `json:"userAnnotations"`
+	F *int64 `json:"user"`
+}
+type PodConditionType string
+type PodDNSConfig struct {
+	F []string `json:"nameservers"`
+	F []string `json:"searches"`
+	F []PodDNSConfigOption `json:"options"`
+}
+type PodDNSConfigOption struct {
+	F string `json:"name"`
+	F *string `json:"value"`
+}
+type PodFSGroupChangePolicy string
+type PodOS struct {
+	F OSName `json:"name"`
+}
+type PodReadinessGate struct {
+	F PodConditionType `json:"conditionType"`
+}
+type PodResourceClaim struct {
+	F string `json:"name"`
+	F *string `json:"resourceClaimName"`
+	F *string `json:"resourceClaimTemplateName"`
+}
+type PodSELinuxChangePolicy string
+type PodSchedulingGate struct {
+	F string `json:"name"`
+}
+type PodSchedulingGroup struct {
+	F *string `json:"podGroupName"`
+}
+type PodSecurityContext struct {
+	F *SELinuxOptions `json:"seLinuxOptions"`
+	F *WindowsSecurityContextOptions `json:"windowsOptions"`
+	F *int64 `json:"runAsUser"`
+	F *int64 `json:"runAsGroup"`
+	F *bool `json:"runAsNonRoot"`
+	F []int64 `json:"supplementalGroups"`
+	F *SupplementalGroupsPolicy `json:"supplementalGroupsPolicy"`
+	F *int64 `json:"fsGroup"`
+	F []Sysctl `json:"sysctls"`
+	F *PodFSGroupChangePolicy `json:"fsGroupChangePolicy"`
+	F *SeccompProfile `json:"seccompProfile"`
+	F *AppArmorProfile `json:"appArmorProfile"`
+	F *PodSELinuxChangePolicy `json:"seLinuxChangePolicy"`
+}
+type PodSpec struct {
+	F []Volume `json:"volumes"`
+	F []Container `json:"initContainers"`
+	F []Container `json:"containers"`
+	F []EphemeralContainer `json:"ephemeralContainers"`
+	F RestartPolicy `json:"restartPolicy"`
+	F *int64 `json:"terminationGracePeriodSeconds"`
+	F *int64 `json:"activeDeadlineSeconds"`
+	F DNSPolicy `json:"dnsPolicy"`
+	F map[string]string `json:"nodeSelector"`
+	F string `json:"serviceAccountName"`
+	F string `json:"serviceAccount"`
+	F *bool `json:"automountServiceAccountToken"`
+	F string `json:"nodeName"`
+	F bool `json:"hostNetwork"`
+	F bool `json:"hostPID"`
+	F bool `json:"hostIPC"`
+	F *bool `json:"shareProcessNamespace"`
+	F *PodSecurityContext `json:"securityContext"`
+	F []LocalObjectReference `json:"imagePullSecrets"`
+	F string `json:"hostname"`
+	F string `json:"subdomain"`
+	F *Affinity `json:"affinity"`
+	F string `json:"schedulerName"`
+	F []Toleration `json:"tolerations"`
+	F []HostAlias `json:"hostAliases"`
+	F string `json:"priorityClassName"`
+	F *int32 `json:"priority"`
+	F *PodDNSConfig `json:"dnsConfig"`
+	F []PodReadinessGate `json:"readinessGates"`
+	F *string `json:"runtimeClassName"`
+	F *bool `json:"enableServiceLinks"`
+	F *PreemptionPolicy `json:"preemptionPolicy"`
+	F ResourceList `json:"overhead"`
+	F []TopologySpreadConstraint `json:"topologySpreadConstraints"`
+	F *bool `json:"setHostnameAsFQDN"`
+	F *PodOS `json:"os"`
+	F *bool `json:"hostUsers"`
+	F []PodSchedulingGate `json:"schedulingGates"`
+	F []PodResourceClaim `json:"resourceClaims"`
+	F *ResourceRequirements `json:"resources"`
+	F *string `json:"hostnameOverride"`
+	F *PodSchedulingGroup `json:"schedulingGroup"`
+	F []EvictionResponder `json:"evictionResponders"`
+}
+type PodTemplateSpec struct {
+	F metav1.ObjectMeta `json:"metadata"`
+	F PodSpec `json:"spec"`
+}
+type PortworxVolumeSource struct {
+	F string `json:"volumeID"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+}
+type PreemptionPolicy string
+type PreferredSchedulingTerm struct {
+	F int32 `json:"weight"`
+	F NodeSelectorTerm `json:"preference"`
+}
+type Probe struct {
+	ProbeHandler `json:""`
+	F int32 `json:"initialDelaySeconds"`
+	F int32 `json:"timeoutSeconds"`
+	F int32 `json:"periodSeconds"`
+	F int32 `json:"successThreshold"`
+	F int32 `json:"failureThreshold"`
+	F *int64 `json:"terminationGracePeriodSeconds"`
+}
+type ProbeHandler struct {
+	F *ExecAction `json:"exec"`
+	F *HTTPGetAction `json:"httpGet"`
+	F *TCPSocketAction `json:"tcpSocket"`
+	F *GRPCAction `json:"grpc"`
+}
+type ProcMountType string
+type ProjectedVolumeSource struct {
+	F []VolumeProjection `json:"sources"`
+	F *int32 `json:"defaultMode"`
+	F *int64 `json:"defaultUser"`
+}
+type Protocol string
+type PullPolicy string
+type QuobyteVolumeSource struct {
+	F string `json:"registry"`
+	F string `json:"volume"`
+	F bool `json:"readOnly"`
+	F string `json:"user"`
+	F string `json:"group"`
+	F string `json:"tenant"`
+}
+type RBDVolumeSource struct {
+	F []string `json:"monitors"`
+	F string `json:"image"`
+	F string `json:"fsType"`
+	F string `json:"pool"`
+	F string `json:"user"`
+	F string `json:"keyring"`
+	F *LocalObjectReference `json:"secretRef"`
+	F bool `json:"readOnly"`
+}
+type RecursiveReadOnlyMode string
+type ResourceClaim struct {
+	F string `json:"name"`
+	F string `json:"request"`
+}
+type ResourceFieldSelector struct {
+	F string `json:"containerName"`
+	F string `json:"resource"`
+	F resource.Quantity `json:"divisor"`
+}
+type ResourceList map[ResourceName]resource.Quantity
+type ResourceName string
+type ResourceRequirements struct {
+	F ResourceList `json:"limits"`
+	F ResourceList `json:"requests"`
+	F []ResourceClaim `json:"claims"`
+}
+type ResourceResizeRestartPolicy string
+type RestartPolicy string
+type SELinuxOptions struct {
+	F string `json:"user"`
+	F string `json:"role"`
+	F string `json:"type"`
+	F string `json:"level"`
+}
+type ScaleIOVolumeSource struct {
+	F string `json:"gateway"`
+	F string `json:"system"`
+	F *LocalObjectReference `json:"secretRef"`
+	F bool `json:"sslEnabled"`
+	F string `json:"protectionDomain"`
+	F string `json:"storagePool"`
+	F string `json:"storageMode"`
+	F string `json:"volumeName"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+}
+type SeccompProfile struct {
+	F SeccompProfileType `json:"type"`
+	F *string `json:"localhostProfile"`
+}
+type SeccompProfileType string
+type SecretEnvSource struct {
+	LocalObjectReference `json:""`
+	F *bool `json:"optional"`
+}
+type SecretKeySelector struct {
+	LocalObjectReference `json:""`
+	F string `json:"key"`
+	F *bool `json:"optional"`
+}
+type SecretProjection struct {
+	LocalObjectReference `json:""`
+	F []KeyToPath `json:"items"`
+	F *bool `json:"optional"`
+}
+type SecretVolumeSource struct {
+	F string `json:"secretName"`
+	F []KeyToPath `json:"items"`
+	F *int32 `json:"defaultMode"`
+	F *bool `json:"optional"`
+	F *int64 `json:"defaultUser"`
+}
+type SecurityContext struct {
+	F *Capabilities `json:"capabilities"`
+	F *bool `json:"privileged"`
+	F *SELinuxOptions `json:"seLinuxOptions"`
+	F *WindowsSecurityContextOptions `json:"windowsOptions"`
+	F *int64 `json:"runAsUser"`
+	F *int64 `json:"runAsGroup"`
+	F *bool `json:"runAsNonRoot"`
+	F *bool `json:"readOnlyRootFilesystem"`
+	F *bool `json:"allowPrivilegeEscalation"`
+	F *ProcMountType `json:"procMount"`
+	F *SeccompProfile `json:"seccompProfile"`
+	F *AppArmorProfile `json:"appArmorProfile"`
+}
+type ServiceAccountTokenProjection struct {
+	F string `json:"audience"`
+	F *int64 `json:"expirationSeconds"`
+	F string `json:"path"`
+	F *int64 `json:"user"`
+}
+type Signal string
+type SleepAction struct {
+	F int64 `json:"seconds"`
+}
+type StorageMedium string
+type StorageOSVolumeSource struct {
+	F string `json:"volumeName"`
+	F string `json:"volumeNamespace"`
+	F string `json:"fsType"`
+	F bool `json:"readOnly"`
+	F *LocalObjectReference `json:"secretRef"`
+}
+type SupplementalGroupsPolicy string
+type Sysctl struct {
+	F string `json:"name"`
+	F string `json:"value"`
+}
+type TCPSocketAction struct {
+	F intstr.IntOrString `json:"port"`
+	F string `json:"host"`
+}
+type TaintEffect string
+type TerminationMessagePolicy string
+type Toleration struct {
+	F string `json:"key"`
+	F TolerationOperator `json:"operator"`
+	F string `json:"value"`
+	F TaintEffect `json:"effect"`
+	F *int64 `json:"tolerationSeconds"`
+}
+type TolerationOperator string
+type TopologySpreadConstraint struct {
+	F int32 `json:"maxSkew"`
+	F string `json:"topologyKey"`
+	F UnsatisfiableConstraintAction `json:"whenUnsatisfiable"`
+	F *metav1.LabelSelector `json:"labelSelector"`
+	F *int32 `json:"minDomains"`
+	F *NodeInclusionPolicy `json:"nodeAffinityPolicy"`
+	F *NodeInclusionPolicy `json:"nodeTaintsPolicy"`
+	F []string `json:"matchLabelKeys"`
+}
+type TypedLocalObjectReference struct {
+	F *string `json:"apiGroup"`
+	F string `json:"kind"`
+	F string `json:"name"`
+}
+type TypedObjectReference struct {
+	F *string `json:"apiGroup"`
+	F string `json:"kind"`
+	F string `json:"name"`
+	F *string `json:"namespace"`
+}
+type URIScheme string
+type UnsatisfiableConstraintAction string
+type Volume struct {
+	F string `json:"name"`
+	VolumeSource `json:""`
+}
+type VolumeDevice struct {
+	F string `json:"name"`
+	F string `json:"devicePath"`
+}
+type VolumeMount struct {
+	F string `json:"name"`
+	F bool `json:"readOnly"`
+	F *RecursiveReadOnlyMode `json:"recursiveReadOnly"`
+	F string `json:"mountPath"`
+	F string `json:"subPath"`
+	F *MountPropagationMode `json:"mountPropagation"`
+	F string `json:"subPathExpr"`
+	F []string `json:"bindMountOptions"`
+}
+type VolumeProjection struct {
+	F *SecretProjection `json:"secret"`
+	F *DownwardAPIProjection `json:"downwardAPI"`
+	F *ConfigMapProjection `json:"configMap"`
+	F *ServiceAccountTokenProjection `json:"serviceAccountToken"`
+	F *ClusterTrustBundleProjection `json:"clusterTrustBundle"`
+	F *PodCertificateProjection `json:"podCertificate"`
+}
+type VolumeResourceRequirements struct {
+	F ResourceList `json:"limits"`
+	F ResourceList `json:"requests"`
+}
+type VolumeSource struct {
+	F *HostPathVolumeSource `json:"hostPath"`
+	F *EmptyDirVolumeSource `json:"emptyDir"`
+	F *GCEPersistentDiskVolumeSource `json:"gcePersistentDisk"`
+	F *AWSElasticBlockStoreVolumeSource `json:"awsElasticBlockStore"`
+	F *GitRepoVolumeSource `json:"gitRepo"`
+	F *SecretVolumeSource `json:"secret"`
+	F *NFSVolumeSource `json:"nfs"`
+	F *ISCSIVolumeSource `json:"iscsi"`
+	F *GlusterfsVolumeSource `json:"glusterfs"`
+	F *PersistentVolumeClaimVolumeSource `json:"persistentVolumeClaim"`
+	F *RBDVolumeSource `json:"rbd"`
+	F *FlexVolumeSource `json:"flexVolume"`
+	F *CinderVolumeSource `json:"cinder"`
+	F *CephFSVolumeSource `json:"cephfs"`
+	F *FlockerVolumeSource `json:"flocker"`
+	F *DownwardAPIVolumeSource `json:"downwardAPI"`
+	F *FCVolumeSource `json:"fc"`
+	F *AzureFileVolumeSource `json:"azureFile"`
+	F *ConfigMapVolumeSource `json:"configMap"`
+	F *VsphereVirtualDiskVolumeSource `json:"vsphereVolume"`
+	F *QuobyteVolumeSource `json:"quobyte"`
+	F *AzureDiskVolumeSource `json:"azureDisk"`
+	F *PhotonPersistentDiskVolumeSource `json:"photonPersistentDisk"`
+	F *ProjectedVolumeSource `json:"projected"`
+	F *PortworxVolumeSource `json:"portworxVolume"`
+	F *ScaleIOVolumeSource `json:"scaleIO"`
+	F *StorageOSVolumeSource `json:"storageos"`
+	F *CSIVolumeSource `json:"csi"`
+	F *EphemeralVolumeSource `json:"ephemeral"`
+	F *ImageVolumeSource `json:"image"`
+}
+type VsphereVirtualDiskVolumeSource struct {
+	F string `json:"volumePath"`
+	F string `json:"fsType"`
+	F string `json:"storagePolicyName"`
+	F string `json:"storagePolicyID"`
+}
+type WeightedPodAffinityTerm struct {
+	F int32 `json:"weight"`
+	F PodAffinityTerm `json:"podAffinityTerm"`
+}
+type WindowsSecurityContextOptions struct {
+	F *string `json:"gmsaCredentialSpecName"`
+	F *string `json:"gmsaCredentialSpec"`
+	F *string `json:"runAsUserName"`
+	F *bool `json:"hostProcess"`
+}

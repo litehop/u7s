@@ -85,5 +85,62 @@ assert "missing file fails" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 rc=0; bash "$SCRIPT" >/dev/null 2>&1 || rc=$?
 assert "no version argument fails" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 
+cat > "$tmp/wrapped.md" <<'EOT'
+## [2.0.0] - 2026-01-01
+
+### Added
+
+- wrapped bullet first line
+  continues here and
+  keeps going.
+  - nested bullet wrapped
+    across two lines
+- second bullet
+  `inline code` wrapped
+
+Plain paragraph wrapped
+over two lines.
+
+```sh
+keep this
+  exact layout
+```
+
+| a | b |
+EOT
+out="$(bash "$SCRIPT" 2.0.0 "$tmp/wrapped.md" 2>/dev/null)"
+assert "wrapped bullet is joined (GitHub release bodies render single newlines as ragged hard breaks)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '- wrapped bullet first line continues here and keeps going.' && echo 1 || echo 0)"
+assert "nested bullet stays its own item and is joined" "$(printf '%s\n' "$out" | drain_grep -qxF -- '  - nested bullet wrapped across two lines' && echo 1 || echo 0)"
+assert "paragraph lines are joined" "$(printf '%s\n' "$out" | drain_grep -qxF -- 'Plain paragraph wrapped over two lines.' && echo 1 || echo 0)"
+assert "fenced code keeps its line breaks" "$(printf '%s\n' "$out" | drain_grep -qxF -- '  exact layout' && printf '%s\n' "$out" | drain_grep -qxF -- 'keep this' && echo 1 || echo 0)"
+assert "headings and list starts are not merged into neighbours" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Added' && printf '%s\n' "$out" | drain_grep -qxF -- '- second bullet `inline code` wrapped' && echo 1 || echo 0)"
+
+cat > "$tmp/adjacent.md" <<'EOT'
+## [3.0.0] - 2026-01-01
+
+### Changed
+text right after heading
+EOT
+out="$(bash "$SCRIPT" 3.0.0 "$tmp/adjacent.md" 2>/dev/null)"
+assert "paragraph directly after a heading is not appended to the heading (heading would render as one long title)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Changed' && printf '%s\n' "$out" | drain_grep -qxF -- 'text right after heading' && echo 1 || echo 0)"
+
+cat > "$tmp/issueref.md" <<'EOT'
+## [4.0.0] - 2026-01-01
+
+- fixed the race, see
+#123 for details
+EOT
+out="$(bash "$SCRIPT" 4.0.0 "$tmp/issueref.md" 2>/dev/null)"
+assert "continuation starting with an issue ref is joined (only ATX headings need a space after #)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '- fixed the race, see #123 for details' && echo 1 || echo 0)"
+
+cat > "$tmp/bare.md" <<'EOT'
+## [5.0.0] - 2026-01-01
+
+##
+text after bare hashes
+EOT
+out="$(bash "$SCRIPT" 5.0.0 "$tmp/bare.md" 2>/dev/null)"
+assert "a bare '##' line is a heading and is not merged with the next paragraph" "$(printf '%s\n' "$out" | drain_grep -qxF -- '##' && printf '%s\n' "$out" | drain_grep -qxF -- 'text after bare hashes' && echo 1 || echo 0)"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

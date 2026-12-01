@@ -9,13 +9,11 @@
 use super::Ctx;
 use crate::{
     informer::{Config, Event, Object},
-    narrow::namespaced_object,
-    time::parse_time,
+    narrow::Job,
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -25,45 +23,6 @@ use std::{
 pub const NAME: &str = "ttl-after-finished-controller";
 /// Upstream default of `--concurrent-ttl-after-finished-syncs`.
 const WORKERS: usize = 5;
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobMeta {
-    pub name: String,
-    pub namespace: Option<String>,
-    pub uid: Option<String>,
-    pub resource_version: Option<String>,
-    pub deletion_timestamp: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobSpec {
-    pub ttl_seconds_after_finished: Option<i64>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobCond {
-    #[serde(rename = "type")]
-    pub type_: String,
-    pub status: String,
-    pub last_transition_time: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Deserialize)]
-pub struct JobStatus {
-    pub conditions: Option<Vec<JobCond>>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct NarrowJob {
-    pub metadata: JobMeta,
-    pub spec: Option<JobSpec>,
-    pub status: Option<JobStatus>,
-}
-
-namespaced_object!(NarrowJob);
 
 #[derive(Debug, PartialEq)]
 pub enum Verdict {
@@ -76,30 +35,22 @@ pub enum Verdict {
 
 /// The first true Complete/Failed condition's lastTransitionTime, as upstream; `None` if the Job
 /// has not finished, `Some(None)` if it finished without a usable time.
-fn finish_time(job: &NarrowJob) -> Option<Option<i64>> {
-    job.status
-        .as_ref()?
-        .conditions
-        .as_ref()?
-        .iter()
-        .find(|c| (c.type_ == "Complete" || c.type_ == "Failed") && c.status == "True")
-        .map(|c| c.last_transition_time.as_deref().and_then(parse_time))
+fn finish_time(job: &Job) -> Option<Option<i64>> {
+    job.finished.map(|_| job.finished_at)
 }
 
 /// `now` is the time since the epoch.
-pub fn verdict(job: &NarrowJob, now: Duration) -> Result<Verdict, String> {
-    let ttl = job.spec.as_ref().and_then(|s| s.ttl_seconds_after_finished);
-    let (Some(ttl), Some(finish)) = (ttl, finish_time(job)) else {
+pub fn verdict(job: &Job, now: Duration) -> Result<Verdict, String> {
+    let (Some(ttl), Some(finish)) = (job.ttl_seconds_after_finished, finish_time(job)) else {
         return Ok(Verdict::Ignore);
     };
-    if job.metadata.deletion_timestamp.is_some() {
+    if job.deleting {
         return Ok(Verdict::Ignore);
     }
     let finish = finish.ok_or_else(|| {
         format!(
             "unable to find the time when the Job {}/{} finished",
-            job.metadata.namespace.as_deref().unwrap_or(""),
-            job.metadata.name
+            job.namespace, job.name
         )
     })?;
     let remaining = (finish + ttl) as i128 * 1_000_000_000 - now.as_nanos() as i128;
@@ -120,12 +71,12 @@ pub enum Outcome {
 /// `fetch` reads the live Job (None if gone). The cache can lag behind a TTL edit, so an expiry
 /// seen in the cache is confirmed against the live object before anything is deleted.
 pub async fn process<F>(
-    cached: Option<&NarrowJob>,
+    cached: Option<&Job>,
     now: Duration,
     fetch: impl FnOnce() -> F,
 ) -> Result<Outcome, String>
 where
-    F: Future<Output = Result<Option<NarrowJob>, String>>,
+    F: Future<Output = Result<Option<Job>, String>>,
 {
     let Some(cached) = cached else {
         return Ok(Outcome::Nothing);
@@ -141,9 +92,7 @@ where
     Ok(match verdict(&fresh, now)? {
         Verdict::Ignore => Outcome::Nothing,
         Verdict::Wait(d) => Outcome::Wait(d),
-        Verdict::Expired => Outcome::Delete {
-            uid: fresh.metadata.uid.unwrap_or_default(),
-        },
+        Verdict::Expired => Outcome::Delete { uid: fresh.uid },
     })
 }
 
@@ -158,7 +107,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let q_jobs = q.clone();
     let jobs = ctx
         .informers
-        .informer::<NarrowJob>(Config::new("/apis/batch/v1/jobs"));
+        .informer::<Job>(Config::new("/apis/batch/v1/jobs"));
     jobs.subscribe(move |ev| {
         if let Event::Applied { new, .. } = ev {
             q_jobs.add(format!("{}/{}", new.namespace(), new.name()));
@@ -190,7 +139,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     Err("work queue closed".into())
 }
 
-async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<NarrowJob>, String> {
+async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Job>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await
@@ -232,12 +181,13 @@ async fn delete(client: &HyperApiClient, path: &str, uid: &str) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::parse_time;
     use serde_json::{json, Value};
 
     const FINISHED: &str = "2026-01-02T03:04:05Z";
     const FINISHED_SECS: u64 = 1767323045;
 
-    fn job(ttl: Option<i64>, cond: Option<(&str, &str, Option<&str>)>) -> NarrowJob {
+    fn job(ttl: Option<i64>, cond: Option<(&str, &str, Option<&str>)>) -> Job {
         let conditions: Vec<Value> = cond
             .map(|(t, s, at)| json!({"type": t, "status": s, "lastTransitionTime": at}))
             .into_iter()
@@ -296,7 +246,7 @@ mod tests {
     #[test]
     fn job_already_being_deleted_is_ignored() {
         let mut j = job(Some(0), Some(("Complete", "True", Some(FINISHED))));
-        j.metadata.deletion_timestamp = Some(FINISHED.into());
+        j.deleting = true;
         assert_eq!(verdict(&j, at(FINISHED_SECS)), Ok(Verdict::Ignore));
     }
 
@@ -306,7 +256,7 @@ mod tests {
         assert!(verdict(&j, at(FINISHED_SECS)).is_err());
     }
 
-    async fn run_process(cached: &NarrowJob, fresh: Option<NarrowJob>, now: Duration) -> Outcome {
+    async fn run_process(cached: &Job, fresh: Option<Job>, now: Duration) -> Outcome {
         process(Some(cached), now, || async { Ok(fresh) })
             .await
             .unwrap()
@@ -336,7 +286,7 @@ mod tests {
     async fn confirmed_expiry_deletes_with_the_live_uid() {
         let stale = job(Some(0), Some(("Complete", "True", Some(FINISHED))));
         let mut live = stale.clone();
-        live.metadata.uid = Some("u2".into());
+        live.uid = "u2".into();
         assert_eq!(
             run_process(&stale, Some(live), at(FINISHED_SECS)).await,
             Outcome::Delete { uid: "u2".into() },
@@ -361,7 +311,7 @@ mod tests {
     async fn unexpired_cached_job_never_hits_the_apiserver() {
         let j = job(Some(30), Some(("Complete", "True", Some(FINISHED))));
         let out = process(Some(&j), at(FINISHED_SECS), || async {
-            Err::<Option<NarrowJob>, _>("fetched before expiry".to_string())
+            Err::<Option<Job>, _>("fetched before expiry".to_string())
         })
         .await;
         assert_eq!(out, Ok(Outcome::Wait(at(30))));

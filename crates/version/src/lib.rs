@@ -126,6 +126,13 @@ mod tests {
     }
 
     #[test]
+    fn long_release_stamp_is_never_truncated_because_upgrade_checks_match_the_full_suffix() {
+        let stamp = "0.4.10-snapshot.12-0123456789abcdef01234";
+        assert_eq!(stamp.len(), 40);
+        assert_eq!(version_core("1.37.3", stamp), format!("1.37.3+u7s-{stamp}"));
+    }
+
+    #[test]
     fn platform_uses_go_arch_names_because_kubectl_prints_it_verbatim() {
         let p = platform();
         let (os, arch) = p.split_once('/').unwrap();

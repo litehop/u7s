@@ -74,6 +74,54 @@ assert "report lists the u7s rule that fired" \
 assert "--github emits an annotation" \
   "$(grep -q '^::warning file=a.md,line=1' <<<"$OUT" && echo 1 || echo 0)"
 
+# Sync retry: run a copy of the script in a sandbox repo with no synced styles
+# so `vale sync` is always invoked, with a stub that fails the first N times.
+mkdir -p "$SANDBOX/repo/scripts"
+cp "$SCRIPT" "$SANDBOX/repo/scripts/vale-report.sh"
+cat > "$SANDBOX/bin/vale-flaky" <<'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "sync" ]; then
+  n=$(( $(cat "$SYNC_COUNT" 2>/dev/null || echo 0) + 1 ))
+  echo "$n" > "$SYNC_COUNT"
+  [ "$n" -gt "$SYNC_FAILS" ]
+  exit $?
+fi
+echo '{}'
+EOF
+chmod +x "$SANDBOX/bin/vale-flaky"
+mkdir "$SANDBOX/flaky"
+cp "$SANDBOX/bin/vale-flaky" "$SANDBOX/flaky/vale"
+
+sync_rc() { # failures-before-success
+  rm -f "$SANDBOX/count"
+  set +e
+  PATH="$SANDBOX/flaky:$PATH" SYNC_COUNT="$SANDBOX/count" SYNC_FAILS="$1" VALE_SYNC_BACKOFF=0 \
+    "$SANDBOX/repo/scripts/vale-report.sh" >/dev/null 2>&1
+  local rc=$?
+  set -e
+  echo "$rc"
+}
+assert "transient sync failures are retried (E100 download flakes must not fail the job)" \
+  "$([ "$(sync_rc 2)" = 0 ] && echo 1 || echo 0)"
+assert "persistent sync failure still exits 2 (a real outage must stay loud)" \
+  "$([ "$(sync_rc 99)" = 2 ] && echo 1 || echo 0)"
+
+mkdir "$SANDBOX/hung"
+cat > "$SANDBOX/hung/vale" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "sync" ] && exec sleep 60
+echo '{}'
+EOF
+chmod +x "$SANDBOX/hung/vale"
+start=$SECONDS
+set +e
+PATH="$SANDBOX/hung:$PATH" VALE_SYNC_TIMEOUT=1 VALE_SYNC_BACKOFF=0 \
+  "$SANDBOX/repo/scripts/vale-report.sh" >/dev/null 2>&1
+hung_rc=$?
+set -e
+assert "a hung vale sync is killed per attempt and exits 2 (a stalled download must not hang CI)" \
+  "$([ "$hung_rc" = 2 ] && [ $(( SECONDS - start )) -lt 30 ] && echo 1 || echo 0)"
+
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"
 [ "$FAIL" -eq 0 ]

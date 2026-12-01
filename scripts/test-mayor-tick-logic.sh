@@ -630,6 +630,7 @@ cat > "$STUB_EMPTY_BIN/gh" <<'EOF'
 #!/usr/bin/env bash
 # A successful --head lookup returning 0 is the one genuine "no PR" answer.
 if [[ " $* " == *" --head "* && " $* " == *" length"* ]]; then printf 0; exit 0; fi
+if [[ " $* " == *" headRefOid "* ]]; then printf '%s' "${STUB_OPEN_PR_OIDS:-}"; exit 0; fi
 exit 1
 EOF
 printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_EMPTY_BIN/bd"
@@ -1045,6 +1046,41 @@ assert "a --live-agents value with multiple comma-separated ids correctly matche
 run_full_tick "$STUB_EMPTY_BIN" "" "two" "one, two, three"
 assert "the SAME multi-id match still succeeds through the full main() pipeline when the mayor's --live-agents value is comma-SPACE joined -- a live worker in the middle of the list must not misreport exit 30 (stale) just because of list formatting" \
   "$([ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+
+# PR-less worker branches in a healthy end state must not escalate to exit 30:
+# a tip already in origin/main, or equal to an open PR's head (a fix round that
+# pushed to another PR's branch).
+build_scratch_repo "merged-agent"
+WTIP=$(git -C "$SCRATCH_REPO" rev-parse worker/agent-merged-agent)
+git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main "$WTIP"
+invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a PR-less worker branch whose tip is already in origin/main does not return exit 30 -- the work shipped, nothing for the mayor to do" \
+  "$([ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+assert "...and is not reported as a worktree anomaly at all" \
+  "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+
+build_scratch_repo "fixround-agent"
+WTIP=$(git -C "$SCRATCH_REPO" rev-parse worker/agent-fixround-agent)
+STUB_OPEN_PR_OIDS="$WTIP" invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a PR-less worker branch whose tip equals an open PR's head does not return exit 30 -- a fix round that pushed to another PR's branch is healthy" \
+  "$([ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+
+build_scratch_repo "nocommit-agent"
+git -C "$SCRATCH_REPO" worktree remove --force "$(dirname "$SCRATCH_REPO")/worker-worktree"
+git -C "$SCRATCH_REPO" branch -D worker/agent-nocommit-agent -q
+git -C "$SCRATCH_REPO" worktree add -q -b worker/agent-nocommit-agent "$(dirname "$SCRATCH_REPO")/worker-worktree"
+git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main HEAD
+invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a PR-less worker branch with ZERO commits (tip == fork point, trivially in origin/main) still returns exit 30 -- a crashed worker must not be hidden as 'merged'" \
+  "$([ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+
+build_scratch_repo "dirty-agent"
+WTIP=$(git -C "$SCRATCH_REPO" rev-parse worker/agent-dirty-agent)
+git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main "$WTIP"
+printf "wip\n" > "$(dirname "$SCRATCH_REPO")/worker-worktree/uncommitted.txt"
+invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a merged-tip worker branch with uncommitted files still returns exit 30 -- unsaved work must not be hidden" \
+  "$([ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 16. Stale-blocking-verdict reconcile -- pure-function building blocks.
