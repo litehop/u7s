@@ -686,8 +686,14 @@ gone_upstream_branches() {
   printf '%s' "$1" | awk '$2 == "[gone]" {print $1}'
 }
 
+# True iff an archive/*-findings tag points exactly at `branch`'s tip, so
+# deleting the branch loses nothing even though it is unmerged.
+branch_archived_as_tag() {
+  [ -n "$(git -C "$REPO_ROOT" tag -l 'archive/*-findings*' --points-at "refs/heads/$1")" ]
+}
+
 step_d_gone_upstream_branches() {
-  local refs branch checked_out
+  local refs branch checked_out rc=0
   load_open_prs || return 1
   refs=$(git -C "$REPO_ROOT" for-each-ref --format='%(refname:short) %(upstream:track)' refs/heads/)
   checked_out=$(checked_out_branches "$(git -C "$REPO_ROOT" worktree list --porcelain)")
@@ -704,8 +710,14 @@ step_d_gone_upstream_branches() {
     is_checked_out "$branch" "$checked_out" && continue
     has_open_pr "$branch" "$OPEN_PR_BRANCHES" && continue
     echo "worktree-hygiene: STEP D: deleting gone-upstream branch $branch"
-    run_cmd git -C "$REPO_ROOT" branch -d "$branch"
+    if branch_archived_as_tag "$branch"; then
+      run_cmd git -C "$REPO_ROOT" branch -D "$branch" || rc=1
+    elif ! run_cmd git -C "$REPO_ROOT" branch -d "$branch"; then
+      echo "worktree-hygiene: STEP D: $branch is unmerged and not archived as a tag; keeping it" >&2
+      rc=1
+    fi
   done < <(gone_upstream_branches "$refs")
+  return $rc
 }
 
 # ---------------------------------------------------------------------------
@@ -801,12 +813,16 @@ origin_worker_branches() {
 # Returns 0 when nothing needs archiving or the archive is in place; nonzero
 # when the archive could not be made, so the caller keeps the branch.
 archive_findings_branch() {
-  local branch="$1" files bead name tip
+  local branch="$1" files bead name tip f
   git -C "$REPO_ROOT" fetch -q origin "refs/heads/$branch" || return 1
   tip=$(git -C "$REPO_ROOT" rev-parse FETCH_HEAD)
   files=$(git -C "$REPO_ROOT" log --name-only --format= "$tip" --not origin/main -- ai/findings/ | sort -u)
   [ -n "$files" ] || return 0
-  bead=$(printf '%s\n' "$files" | { grep -oE 'mayor-[a-z0-9]+(\.[0-9]+)*' || true; } | head -1)
+  bead=""
+  while IFS= read -r f; do
+    bead=$(git -C "$REPO_ROOT" show "$tip:$f" 2>/dev/null | head -n 5 | { grep -m1 -E '^Bead: ' || true; } | sed -E 's/^Bead: *//' | awk '{print $1}')
+    [ -n "$bead" ] && break
+  done <<<"$files"
   [ -n "$bead" ] || bead="${branch//\//-}"
   name="archive/$bead-findings"
   if git -C "$REPO_ROOT" rev-parse -q --verify "refs/tags/$name" >/dev/null \
@@ -1212,6 +1228,13 @@ step_j_bd_gc() {
     echo "worktree-hygiene: STEP J: skipped -- a bd process is running (pid $(echo $running)); the embedded Dolt store is single-writer"
     return 0
   fi
+  local state="${HYGIENE_GC_STATE:-$REPO_ROOT/temp/hygiene-bd-gc-post-kb}" last_kb cur_kb
+  last_kb=$(cat "$state" 2>/dev/null || true)
+  cur_kb=$(bd_store_kb)
+  if [[ "$last_kb" =~ ^[0-9]+$ ]] && [[ "$cur_kb" =~ ^[0-9]+$ ]] && [ "$cur_kb" -lt $(( last_kb * 2 )) ]; then
+    echo "worktree-hygiene: STEP J: skipped -- store ${cur_kb}K is below 2x the last post-GC size (${last_kb}K); a GC with little garbage grows the store"
+    return 0
+  fi
   if [ "${DRY_RUN:-0}" = "1" ]; then
     echo "[dry-run] would run: bd gc --skip-decay --full --force"
     return 0
@@ -1241,6 +1264,10 @@ step_j_bd_gc() {
     return 1
   fi
   rm -f "$tmp_before" "$tmp_after"
+  if [[ "$after_kb" =~ ^[0-9]+$ ]]; then
+    mkdir -p "$(dirname "$state")"
+    echo "$after_kb" > "$state"
+  fi
   echo "worktree-hygiene: STEP J: bd gc ok, export unchanged (sha256 $before); store ${before_kb:-?}K -> ${after_kb:-?}K"
 }
 
@@ -1349,7 +1376,7 @@ main() {
   step_b_prune_worktrees
   step_l_merged_fix_round_worktrees || rc=1
   step_c_stale_worker_branches
-  step_d_gone_upstream_branches
+  step_d_gone_upstream_branches || rc=1
   step_e_stale_findings
   step_f_orphaned_origin_branches
   step_g_fix_round_worktrees || rc=1
