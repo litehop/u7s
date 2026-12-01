@@ -5,3 +5,5 @@ root-ca-certificate-publisher-controller
 serviceaccount-controller
 ttl-after-finished-controller
 endpointslice-mirroring-controller
+replicaset-controller
+replicationcontroller-controller

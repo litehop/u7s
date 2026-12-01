@@ -244,6 +244,20 @@ pub struct PodMeta {
         deserialize_with = "controller_ref"
     )]
     pub controller: Option<ControllerRef>,
+    /// `controller.kubernetes.io/pod-deletion-cost`, 0 when absent or not an int32.
+    #[serde(default, rename = "annotations", deserialize_with = "deletion_cost")]
+    pub deletion_cost: i32,
+}
+
+fn deletion_cost<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    let annotations: Option<BTreeMap<String, String>> = Deserialize::deserialize(d)?;
+    Ok(annotations
+        .and_then(|a| {
+            a.get("controller.kubernetes.io/pod-deletion-cost")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0))
 }
 
 /// A container port that has a name: the only ones a Service `targetPort` can refer to.
@@ -736,5 +750,25 @@ mod tests {
         assert!(p.metadata.deletion_timestamp.is_some());
         let live = pod(json!({"metadata": {"name": "p"}}));
         assert!(live.metadata.deletion_timestamp.is_none());
+    }
+
+    #[test]
+    fn pod_deletion_cost_annotation_is_read_and_junk_counts_as_zero() {
+        let cost = |a: serde_json::Value| {
+            pod(json!({"metadata": {"name": "p", "annotations": a}}))
+                .metadata
+                .deletion_cost
+        };
+        let key = "controller.kubernetes.io/pod-deletion-cost";
+        assert_eq!(cost(json!({ key: "-5" })), -5);
+        assert_eq!(cost(json!({ key: "2147483648" })), 0, "not an int32");
+        assert_eq!(cost(json!({ key: "high" })), 0);
+        assert_eq!(cost(json!({"other": "7"})), 0);
+        assert_eq!(
+            pod(json!({"metadata": {"name": "p"}}))
+                .metadata
+                .deletion_cost,
+            0
+        );
     }
 }

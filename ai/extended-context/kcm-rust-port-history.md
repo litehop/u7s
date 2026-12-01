@@ -67,6 +67,29 @@ its finalizers; no 15-retry drop.
 no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
 value, not hash; updates GET and PUT the live object.
 
+## Phase 3a: replicaset-controller and replicationcontroller-controller
+
+`controllers/replicaset/` serves both kinds, as upstream wraps its ReplicaSet controller for
+ReplicationControllers; `replicationcontroller.rs` only names the kind. One `Owner` shape
+decodes either (the RC label-map selector and the RS `matchExpressions` selector both become
+a `Selector`), the pod template is kept as JSON text, and pods come from the shared Pod cache
+with no owner index (a sync scans its namespace). Deviations:
+
+- No Events (creates, deletes and failures are logged and reported in the `ReplicaFailure`
+  condition).
+- No stale-controller consistency store (`StaleControllerConsistencyReplicaSet`): expectations
+  only.
+- No resourceVersion short-circuit on pod updates: a relist re-syncs every owner, which is
+  level-triggered and idempotent.
+- The eviction ranking skips the sidecar restart tie-break (the Pod projection keeps only the
+  regular containers' maximum).
+- A nil or invalid selector leaves the owner alone; a nil selector would otherwise release pods.
+- Status is written as a GET of the live object then a PUT of `/status` (the cache holds only
+  the fields read), not a PUT of the cached object.
+- Unchanged: expectations (5 min expiry, graceful-delete counted once), slow-start batches,
+  burst 500, adoption after a live owner re-read, release on label change, deletion ranking
+  with pod-deletion-cost and sibling-ReplicaSet node spreading, `terminatingReplicas`.
+
 ## Phase 2 gate
 
 Met (7 controllers, shared Endpoints informer, `632f318a`,
