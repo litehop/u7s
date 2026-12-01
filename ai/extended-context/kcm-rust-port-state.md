@@ -108,11 +108,12 @@ the Go KCM.
 ## Open and needs-data
 
 - Informer cost: each added informer with its controller (ReplicaSet, RC,
-  Deployment) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate; the
-  settled `u7s-kcm` with all nine controllers sits at 5520 kB idle and with 100
-  pods. Start-to-start noise is 1-2 MiB (bimodal, from LIST decode transients),
-  so measure paired alternating starts. A cached ReplicaSet (template text,
-  labels, annotations, controller ref) is about 1 kB, test limit 2048.
+  Deployment, CronJob) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate
+  (CronJobs 0.07 MiB, on the Jobs informer ttl-after-finished already runs); the
+  settled `u7s-kcm` with all eleven controllers sits at 5064 kB idle. Start-to-start
+  noise is 1-2 MiB (bimodal LIST decode transients), so measure paired
+  alternating starts. Cached: ReplicaSet about 1.5 kB (test limit 2048), CronJob 0.5 kB,
+  Job 0.4 kB; Jobs and CronJobs share one `narrow::Job` with ttl-after-finished.
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new
@@ -121,8 +122,8 @@ the Go KCM.
 - Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's grammar and hands
   croner 5 (jiff, no chrono) an explicit pattern; `testdata/robfig_schedule.tsv` (rows from
   robfig's tests plus robfig's own output) gates it. Hours carry a step so croner treats every
-  job as an interval job: robfig runs a 01:00 job twice on fall-back and skips 02:00 in a gap,
-  croner's fixed-time rule does neither (26 rows fail without it).
+  job as an interval job: robfig runs a 01:00 job twice on fall-back and skips 02:00 in a gap;
+  croner's fixed-time rule does neither (26 rows fail).
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
   `--controllers`; run-meta records `kcm_ported_controllers`.
