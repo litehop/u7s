@@ -199,6 +199,24 @@ pub(crate) async fn install_namespaced_crd(
     plural: &str,
     kind: &str,
 ) {
+    install_crd(state, group, version, plural, kind, "Namespaced", &[]).await;
+}
+
+/// [`install_namespaced_crd`] with a chosen scope and the `selectableFields` JSON paths the
+/// version declares.
+pub(crate) async fn install_crd(
+    state: &AppState,
+    group: &str,
+    version: &str,
+    plural: &str,
+    kind: &str,
+    scope: &str,
+    selectable_fields: &[&str],
+) {
+    let selectable: Vec<_> = selectable_fields
+        .iter()
+        .map(|p| serde_json::json!({ "jsonPath": p }))
+        .collect();
     let crd = serde_json::json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -211,12 +229,13 @@ pub(crate) async fn install_namespaced_crd(
                 "kind": kind,
                 "listKind": format!("{kind}List")
             },
-            "scope": "Namespaced",
+            "scope": scope,
             "versions": [{
                 "name": version, "served": true, "storage": true,
                 "schema": { "openAPIV3Schema": {
                     "type": "object", "x-kubernetes-preserve-unknown-fields": true
-                } }
+                } },
+                "selectableFields": selectable
             }]
         }
     });

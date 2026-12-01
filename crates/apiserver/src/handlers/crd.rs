@@ -860,43 +860,34 @@ pub async fn list_crds<S: Store>(
         .await;
     }
 
-    let resp = state
-        .store
-        .list(
+    let label_terms = query
+        .label_selector
+        .as_deref()
+        .map(super::generic::parse_label_selector)
+        .transpose()?
+        .unwrap_or_default();
+    let filter =
+        super::list_items::ListFilter::new(GROUP, PLURAL, &label_terms, &field_selector, None);
+    let (resp, list_revision) = filter
+        .list_page(
+            &state,
             &prefix,
-            ListOptions {
-                field_selector: field_selector.store_selector(),
-                ..ListOptions::default()
-            },
+            query.limit,
+            query.continue_token.as_deref(),
         )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-    let mut items = Vec::with_capacity(resp.items.len());
-    for obj in &resp.items {
-        let v: serde_json::Value =
-            serde_json::from_slice(&obj.value).map_err(|e| Status::internal(e.to_string()))?;
-        items.push(v);
-    }
-    let items = field_selector.filter(items);
-
-    let items = if let Some(ref sel) = query.label_selector {
-        let pairs = super::generic::parse_label_selector(sel)?;
-        super::generic::apply_label_selector(items, &pairs)
-    } else {
-        items
-    };
-
-    let mut body = serde_json::json!({
-        "kind": "CustomResourceDefinitionList",
-        "apiVersion": API_VERSION,
-        "metadata": { "resourceVersion": resp.revision.to_string() },
-        "items": items,
-    });
-    if pom {
-        body = super::generic::to_partial_object_metadata_list(body);
-    }
-    Ok(Json(body).into_response())
+        .await?;
+    filter.respond(
+        pom.then_some(super::list_items::ListFormat::PartialObjectMetadata),
+        &resp.items,
+        super::list_items::ListEnvelope {
+            kind: KIND,
+            version: "v1",
+            revision: list_revision,
+            continue_key: resp.continue_key,
+            remaining_count: resp.remaining_count,
+            signing_key: &state.continue_token_key,
+        },
+    )
 }
 
 /// Run the defaulting/validation/admission/status-stamping pipeline a brand-new CRD must go

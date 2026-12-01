@@ -17,8 +17,47 @@ use tower::ServiceExt;
 use u7s_store::{SqliteStore, Store};
 
 use crate::handlers::test_support::{
-    install_namespaced_crd, make_state_with_store, seed_namespace,
+    install_crd, install_namespaced_crd, make_state_with_store, seed_namespace,
 };
+
+/// A cluster-scoped list entry path. Objects `o-1` and `o-2` carry `keep=yes`; `o-0` does not.
+struct ClusterPath {
+    label: &'static str,
+    url: &'static str,
+    key: fn(&str) -> String,
+    body: fn(&str, bool) -> Value,
+}
+
+fn cluster_body(kind: &'static str, api_version: &'static str, name: &str, marked: bool) -> Value {
+    let mut obj = json!({
+        "apiVersion": api_version, "kind": kind, "metadata": {"name": name},
+    });
+    if marked {
+        obj["metadata"]["labels"] = json!({"keep": "yes"});
+    }
+    obj
+}
+
+const CLUSTER_PATHS: &[ClusterPath] = &[
+    ClusterPath {
+        label: "namespaces (list_namespaces)",
+        url: "/api/v1/namespaces",
+        key: |n| format!("/registry/namespaces/{n}"),
+        body: |n, m| cluster_body("Namespace", "v1", n, m),
+    },
+    ClusterPath {
+        label: "customresourcedefinitions (list_crds)",
+        url: "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        key: |n| format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{n}"),
+        body: |n, m| cluster_body("CustomResourceDefinition", "apiextensions.k8s.io/v1", n, m),
+    },
+    ClusterPath {
+        label: "cluster-scoped custom resource (list_cr)",
+        url: "/apis/cl.io/v1/gadgets",
+        key: |n| format!("/registry/cr/cl.io/gadgets/{n}"),
+        body: |n, m| cluster_body("Gadget", "cl.io/v1", n, m),
+    },
+];
 
 /// One list entry path: how to build its URLs and the stored objects it serves.
 struct Path {
@@ -30,8 +69,6 @@ struct Path {
     /// Store key of object `name` in `ns`.
     key: fn(&str, &str) -> String,
     body: fn(&str, &str, bool) -> Value,
-    /// Label selectors are not applied to this path's LIST at all.
-    ignores_label_selector: bool,
 }
 
 fn namespaced_body(
@@ -64,7 +101,6 @@ const PATHS: &[Path] = &[
         cluster_wide: Some("/api/v1/pods"),
         key: |ns, n| format!("/registry/pods/{ns}/{n}"),
         body: pod_body,
-        ignores_label_selector: false,
     },
     Path {
         label: "configmaps (core_list_namespaced_resource -> list_resource)",
@@ -72,7 +108,6 @@ const PATHS: &[Path] = &[
         cluster_wide: Some("/api/v1/configmaps"),
         key: |ns, n| format!("/registry/configmaps/{ns}/{n}"),
         body: |ns, n, m| namespaced_body("ConfigMap", "v1")(ns, n, m),
-        ignores_label_selector: false,
     },
     Path {
         label: "deployments (list_namespaced_resource / list_resource)",
@@ -80,7 +115,6 @@ const PATHS: &[Path] = &[
         cluster_wide: Some("/apis/apps/v1/deployments"),
         key: |ns, n| format!("/registry/apps/deployments/{ns}/{n}"),
         body: |ns, n, m| namespaced_body("Deployment", "apps/v1")(ns, n, m),
-        ignores_label_selector: false,
     },
     Path {
         label: "custom resource (list_cr_namespaced / list_cr)",
@@ -88,7 +122,6 @@ const PATHS: &[Path] = &[
         cluster_wide: Some("/apis/ex.io/v1/widgets"),
         key: |ns, n| format!("/registry/cr/ex.io/widgets/{ns}/{n}"),
         body: |ns, n, m| namespaced_body("Widget", "ex.io/v1")(ns, n, m),
-        ignores_label_selector: true,
     },
 ];
 
@@ -114,8 +147,36 @@ async fn fixture() -> (Router, Arc<SqliteStore>) {
             }
         }
     }
-    use crate::handlers::{core, csr, pods, resource};
+    install_crd(
+        &state,
+        "cl.io",
+        "v1",
+        "gadgets",
+        "Gadget",
+        "Cluster",
+        &[".spec.host"],
+    )
+    .await;
+    for p in CLUSTER_PATHS {
+        for i in 0..3 {
+            let obj = (p.body)(&format!("o-{i}"), i != 0);
+            store
+                .put(
+                    &(p.key)(&format!("o-{i}")),
+                    Bytes::from(serde_json::to_vec(&obj).unwrap()),
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+    }
+    use crate::handlers::{core, crd, csr, namespaces, pods, resource};
     let app = Router::new()
+        .route("/api/v1/namespaces", get(namespaces::list_namespaces))
+        .route(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            get(crd::list_crds),
+        )
         .route("/api/v1/namespaces/{ns}/pods", get(pods::list_pods))
         .route("/api/v1/{resource}", get(core::core_list_resource))
         .route(
@@ -338,7 +399,7 @@ async fn paging_a_namespace_walks_every_object_once() {
 #[tokio::test]
 async fn label_selector_pages_are_filled_to_limit() {
     let (app, _store) = fixture().await;
-    for p in PATHS.iter().filter(|p| !p.ignores_label_selector) {
+    for p in PATHS.iter() {
         let url = ns_url(p, "ns-a");
         let first = get_ok(&app, &format!("{url}?limit=1&labelSelector=keep%3Dyes")).await;
         assert_eq!(names(&first), ["o-1"], "{}", p.label);
@@ -400,4 +461,143 @@ async fn unfiltered_page_reports_remaining_item_count() {
             p.label
         );
     }
+}
+
+/// Walks `url?{query}` with `limit` per page until no token remains; returns the pages' names.
+async fn walk(app: &Router, url: &str, query: &str, limit: u32) -> Vec<Vec<String>> {
+    let mut pages = vec![];
+    let mut cont = String::new();
+    loop {
+        let page = get_ok(app, &format!("{url}?limit={limit}&{query}{cont}")).await;
+        pages.push(names(&page));
+        match token(&page) {
+            Some(t) => cont = format!("&continue={t}"),
+            None => return pages,
+        }
+        assert!(pages.len() < 50, "{url}: paging never terminated");
+    }
+}
+
+/// Namespace and CRD lists ignored `limit`/`continue`, so a client asking for chunks got the
+/// whole collection with no token (and kubectl --chunk-size silently fetched everything).
+#[tokio::test]
+async fn cluster_scoped_lists_honour_limit_and_continue() {
+    let (app, _store) = fixture().await;
+    for p in CLUSTER_PATHS {
+        let all = names(&get_ok(&app, p.url).await);
+        assert!(all.len() >= 3, "{}: {all:?}", p.label);
+        let first = get_ok(&app, &format!("{}?limit=2", p.url)).await;
+        assert_eq!(
+            names(&first).len(),
+            2,
+            "{}: limit must cap the page",
+            p.label
+        );
+        assert_eq!(
+            first["metadata"]["remainingItemCount"],
+            (all.len() - 2) as u64,
+            "{}: an unfiltered page keeps the store's exact remaining count",
+            p.label
+        );
+        let pages = walk(&app, p.url, "", 2).await;
+        assert!(pages.iter().all(|pg| pg.len() <= 2), "{}", p.label);
+        assert_eq!(
+            pages.concat(),
+            all,
+            "{}: paging must visit every object once, in list order",
+            p.label
+        );
+    }
+}
+
+/// Namespaces and CRDs also ignored a label selector in the first place for namespaces; CRs
+/// applied none. Every cluster-scoped path must filter and fill each page to `limit` matches.
+#[tokio::test]
+async fn cluster_scoped_label_selector_pages_are_filled_to_limit() {
+    let (app, _store) = fixture().await;
+    for p in CLUSTER_PATHS {
+        let q = "labelSelector=keep%3Dyes";
+        assert_eq!(
+            names(&get_ok(&app, &format!("{}?{q}", p.url)).await),
+            ["o-1", "o-2"],
+            "{}: an unpaged list must still apply the selector",
+            p.label
+        );
+        let first = get_ok(&app, &format!("{}?limit=1&{q}", p.url)).await;
+        assert_eq!(names(&first), ["o-1"], "{}", p.label);
+        assert!(token(&first).is_some(), "{}: o-2 still matches", p.label);
+        let pages = walk(&app, p.url, q, 1).await;
+        assert_eq!(pages[..2], [["o-1"], ["o-2"]], "{}", p.label);
+        assert!(
+            pages
+                .iter()
+                .all(|pg| !pg.is_empty() || pages.last() == Some(pg)),
+            "{}: only the final page may be empty: {pages:?}",
+            p.label
+        );
+    }
+}
+
+/// A field selector evaluated after the store page must also fill pages: `metadata.name!=o-0`
+/// cannot be pushed to the store, and the first object after `ns-b`/`o-0` boundaries is dropped.
+#[tokio::test]
+async fn cluster_scoped_field_selector_pages_are_filled_to_limit() {
+    let (app, _store) = fixture().await;
+    for p in CLUSTER_PATHS {
+        let q = "fieldSelector=metadata.name%21%3Do-0";
+        let unpaged = names(&get_ok(&app, &format!("{}?{q}", p.url)).await);
+        assert!(!unpaged.contains(&"o-0".to_string()), "{}", p.label);
+        assert!(unpaged.contains(&"o-1".to_string()), "{}", p.label);
+        let pages = walk(&app, p.url, q, 1).await;
+        assert_eq!(pages.concat(), unpaged, "{}", p.label);
+        for pg in &pages[..pages.len() - 1] {
+            assert_eq!(
+                pg.len(),
+                1,
+                "{}: a page that carries a continue token must hold `limit` matches: {pages:?}",
+                p.label
+            );
+        }
+    }
+}
+
+/// CR field selectors are evaluated on the decoded object (they may name converted fields),
+/// so the store cannot filter them; the page must still be filled to `limit`.
+#[tokio::test]
+async fn cr_field_selector_pages_are_filled_to_limit() {
+    let (app, store) = fixture().await;
+    for (name, host) in [("g-0", "x"), ("g-1", "a"), ("g-2", "x"), ("g-3", "a")] {
+        let mut obj = cluster_body("Gadget", "cl.io/v1", name, false);
+        obj["spec"] = json!({"host": host});
+        store
+            .put(
+                &format!("/registry/cr/cl.io/gadgets/{name}"),
+                Bytes::from(serde_json::to_vec(&obj).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    let url = "/apis/cl.io/v1/gadgets";
+    let pages = walk(&app, url, "fieldSelector=spec.host%3Da", 1).await;
+    assert_eq!(pages.concat(), ["g-1", "g-3"], "{pages:?}");
+    for pg in &pages[..pages.len() - 1] {
+        assert_eq!(
+            pg.len(),
+            1,
+            "a short page with a continue token makes clients stop early or loop: {pages:?}"
+        );
+    }
+    let both = walk(
+        &app,
+        url,
+        "fieldSelector=spec.host%3Da&labelSelector=keep%3Dyes",
+        1,
+    )
+    .await;
+    assert_eq!(
+        both.concat(),
+        Vec::<String>::new(),
+        "g-* carry no keep label, so label AND field selectors must exclude them"
+    );
 }
