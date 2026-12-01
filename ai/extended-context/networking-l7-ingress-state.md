@@ -22,8 +22,8 @@ the 1 GiB wedge is investigated. Phases 7/8 are undecided.
   80/443 firewall rule from the operator. The ArgoCD deferral still stands.
 - No PROXY protocol or TPROXY is needed behind beep: client IP arrives in
   `X-Forwarded-For`. Traefik measured ~45 MiB idle / ~54 MiB loaded on an
-  e2-micro. Findings: `git show
-  archive/mayor-s82zr.1-findings:ai/findings/2026-10-25-mayor-s82zr.1-ingress-tls-landscape.md`.
+  e2-micro. Findings: tag `archive/mayor-s82zr.1-findings`, file
+  `2026-10-25-mayor-s82zr.1-ingress-tls-landscape.md`.
 - kube-proxy replacement is a separate research bead (`mayor-31bz8`).
 
 ## CRD bugs the research surfaced
