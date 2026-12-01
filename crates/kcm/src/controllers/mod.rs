@@ -5,6 +5,7 @@ use crate::registry::Registry;
 use politeia::HyperApiClient;
 use std::sync::Arc;
 
+pub mod cronjob;
 pub mod deployment;
 pub mod endpoint;
 pub mod endpointslice;
@@ -27,6 +28,7 @@ pub struct Ctx {
 
 /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
 pub const NAMES: &[&str] = &[
+    cronjob::NAME,
     deployment::NAME,
     endpoint::NAME,
     endpointslice::NAME,
@@ -42,6 +44,7 @@ pub const NAMES: &[&str] = &[
 /// Runs the named controller until it fails; a healthy controller never returns.
 pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
     match name {
+        cronjob::NAME => cronjob::run(ctx).await,
         deployment::NAME => deployment::run(ctx).await,
         endpoint::NAME => endpoint::run(ctx).await,
         endpointslice::NAME => endpointslice::run(ctx).await,

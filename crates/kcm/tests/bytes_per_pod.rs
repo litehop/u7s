@@ -261,3 +261,100 @@ fn cached_replicaset_stays_small_enough_that_a_hundred_of_them_are_noise() {
         "{per} allocator bytes per ReplicaSet: the cached template grew past what 100 Deployments can afford in the 8 MiB target"
     );
 }
+
+/// A CronJob-created Job as the apiserver serves it, with a realistic pod template.
+fn job(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("backup-{}", 29_000_000 + i), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("1c9e3f5a-7d1c-4c55-9b0e-{i:012}"), "generation": 1,
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "labels": {"batch.kubernetes.io/job-name": format!("backup-{i}"), "app": "backup"},
+            "annotations": {"batch.kubernetes.io/cronjob-scheduled-timestamp": "2026-11-26T00:00:00Z"},
+            "ownerReferences": [{"apiVersion": "batch/v1", "kind": "CronJob",
+                "name": "backup", "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{i:012}"),
+                "controller": true, "blockOwnerDeletion": true}],
+            "managedFields": [{"manager": "kube-controller-manager", "operation": "Update",
+                "apiVersion": "batch/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {}}}]
+        },
+        "spec": {"completions": 1, "parallelism": 1, "backoffLimit": 6,
+            "selector": {"matchLabels": {"batch.kubernetes.io/controller-uid": "x"}},
+            "template": {"spec": {"restartPolicy": "OnFailure", "containers": [{
+                "name": "app", "image": "registry.k8s.io/pause:3.10",
+                "env": [{"name": "A", "value": "1"}],
+                "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}]}}},
+        "status": {"startTime": "2026-11-26T00:00:01Z", "completionTime": "2026-11-26T00:00:09Z",
+            "succeeded": 1, "conditions": [
+                {"type": "Complete", "status": "True", "lastTransitionTime": "2026-11-26T00:00:09Z"}]}
+    })
+}
+
+fn cron_job(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("backup-{i}"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{i:012}"), "generation": 1,
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "managedFields": [{"manager": "kubectl", "operation": "Update",
+                "apiVersion": "batch/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {}}}]
+        },
+        "spec": {"schedule": "*/5 * * * *", "timeZone": "America/New_York",
+            "concurrencyPolicy": "Forbid", "successfulJobsHistoryLimit": 3,
+            "failedJobsHistoryLimit": 1,
+            "jobTemplate": {"metadata": {"labels": {"app": "backup"}},
+                "spec": {"backoffLimit": 6, "template": {"spec": {
+                    "restartPolicy": "OnFailure", "containers": [{
+                        "name": "app", "image": "registry.k8s.io/pause:3.10",
+                        "env": [{"name": "A", "value": "1"}],
+                        "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}]}}}}},
+        "status": {"lastScheduleTime": "2026-11-26T00:00:00Z", "lastSuccessfulTime": "2026-11-26T00:00:09Z",
+            "active": [{"kind": "Job", "namespace": "bench-0", "name": "backup-1", "uid": "u",
+                "apiVersion": "batch/v1", "resourceVersion": "1"}]}
+    })
+}
+
+fn bytes_per_object<T: u7s_kcm::informer::Object>(
+    n: usize,
+    make: fn(usize) -> serde_json::Value,
+) -> usize {
+    let body = serde_json::json!({
+        "metadata": {"resourceVersion": "9999"},
+        "items": (0..n).map(make).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let before = LIVE.load(Relaxed);
+    let mut m: Store<T> = Store::new();
+    decode_page(&body, &mut m).unwrap();
+    assert_eq!(m.len(), n);
+    LIVE.load(Relaxed).saturating_sub(before) / n
+}
+
+/// Every Job in the cluster is cached (as upstream does), so the controller keeps only ownership,
+/// completion and timing, never the pod template.
+const MAX_BYTES_PER_JOB: usize = 640;
+const MAX_BYTES_PER_CRON_JOB: usize = 2048;
+
+#[test]
+fn cached_job_drops_its_pod_template() {
+    use u7s_kcm::narrow::Job;
+    let per = bytes_per_object::<Job>(500, job);
+    eprintln!("BYTES_PER_JOB allocator={per} limit={MAX_BYTES_PER_JOB}");
+    assert!(
+        per < MAX_BYTES_PER_JOB,
+        "{per} allocator bytes per cached Job: a cluster with thousands of finished Jobs pays this for each"
+    );
+}
+
+#[test]
+fn cached_cron_job_stays_small_enough_that_a_hundred_of_them_are_noise() {
+    use u7s_kcm::controllers::cronjob::types::CronJob;
+    let per = bytes_per_object::<CronJob>(200, cron_job);
+    eprintln!("BYTES_PER_CRONJOB allocator={per} limit={MAX_BYTES_PER_CRON_JOB}");
+    assert!(
+        per < MAX_BYTES_PER_CRON_JOB,
+        "{per} allocator bytes per CronJob: the cached template grew past what 100 CronJobs can afford in the 8 MiB target"
+    );
+}
