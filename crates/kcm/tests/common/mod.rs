@@ -82,7 +82,7 @@ pub fn spawn_guarded(cmd: &mut Command) -> Child {
         .args([
             "-c",
             "while kill -0 \"$1\" 2>/dev/null && kill -0 \"$2\" 2>/dev/null; do sleep 1; done; \
-             kill -0 \"$1\" 2>/dev/null || kill -KILL -- \"-$2\"",
+             kill -0 \"$1\" 2>/dev/null || kill -s KILL -- \"-$2\"",
             "sh",
             &std::process::id().to_string(),
             &child.id().to_string(),
