@@ -24,7 +24,7 @@ verification regime, not a shipping plan.
 | D5 | Metadata-only WATCH | Resolved: JSON PartialObjectMetadata works; gaps in `mayor-ju5k1`, `mayor-ynnoq` |
 | D6 | Drop specs the trim breaks | Moot until ship time |
 | D7 | Multi-node specs | Lima, locally; no CI investment yet |
-| D8 | Cadence | Local phases merge on `--focus` plus unit gates; full 2-node suite before shipping |
+| D8 | Cadence | Local phases merge on `--focus` plus unit gates; full 2-node suite plus security, performance and code-quality audits (`mayor-rq5k7`) before shipping |
 
 ## Memory gate (per phase)
 
