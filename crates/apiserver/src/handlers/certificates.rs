@@ -35,7 +35,7 @@ use crate::{
 };
 
 use super::generic::CollectionQuery;
-use super::json_patch::CreateQuery;
+use super::json_patch::{CreateQuery, PatchQuery, ReplaceQuery};
 
 const GROUP: &str = "certificates.k8s.io";
 const CTB_PLURAL: &str = "clustertrustbundles";
@@ -220,11 +220,142 @@ pub(crate) async fn create_cluster_trust_bundle<S: Store>(
     let obj = Object::from_bytes(&decoded)
         .map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
     validate_cluster_trust_bundle_spec(&obj.body)?;
+    require_ctb_attest(
+        &state,
+        &user,
+        obj.body["spec"]["signerName"].as_str().unwrap_or(""),
+    )?;
 
     super::resource::create_resource(
         State(state),
         Path((GROUP.to_string(), version, CTB_PLURAL.to_string())),
         Query(create_query),
+        Extension(user),
+        headers,
+        body,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+/// Upstream ClusterTrustBundleAttest admission: writing a signer-linked bundle requires
+/// `attest` on `signers/<signerName>`, so a principal holding only create/update on
+/// clustertrustbundles cannot plant trust anchors for a signer it does not own.
+/// Bundles without a signerName need no check.
+fn require_ctb_attest<S: Store>(
+    state: &AppState<S>,
+    user: &UserInfo,
+    signer_name: &str,
+) -> Result<(), crate::status::StatusError> {
+    if signer_name.is_empty() || user_may_for_signer(state, user, "attest", signer_name) {
+        return Ok(());
+    }
+    Err(Status::forbidden(format!(
+        "user not permitted to attest for signerName {signer_name:?}"
+    )))
+}
+
+async fn stored_ctb_signer_name<S: Store>(
+    state: &AppState<S>,
+    name: &str,
+) -> Result<String, crate::status::StatusError> {
+    let stored = state
+        .store
+        .get(&format!("/registry/{GROUP}/{CTB_PLURAL}/{name}"))
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
+    Ok(stored
+        .and_then(|s| serde_json::from_slice::<serde_json::Value>(&s.value).ok())
+        .and_then(|v| v["spec"]["signerName"].as_str().map(str::to_owned))
+        .unwrap_or_default())
+}
+
+/// GET /apis/certificates.k8s.io/{version}/clustertrustbundles/{name}
+///
+/// The named route is a hardcoded literal so PUT/PATCH can run the attest check; GET and
+/// DELETE must be re-registered on it for the same reason as the collection route.
+pub(crate) async fn get_cluster_trust_bundle<S: Store>(
+    State(state): State<AppState<S>>,
+    Path((version, name)): Path<(String, String)>,
+    Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
+) -> Result<Response, crate::status::StatusError> {
+    super::resource::get_resource_for_user(
+        State(state),
+        Path((GROUP.to_string(), version, CTB_PLURAL.to_string(), name)),
+        Extension(user),
+        headers,
+    )
+    .await
+}
+
+/// DELETE /apis/certificates.k8s.io/{version}/clustertrustbundles/{name}
+pub(crate) async fn delete_cluster_trust_bundle<S: Store>(
+    State(state): State<AppState<S>>,
+    Path((version, name)): Path<(String, String)>,
+    Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, crate::status::StatusError> {
+    super::resource::delete_resource(
+        State(state),
+        Path((GROUP.to_string(), version, CTB_PLURAL.to_string(), name)),
+        Extension(user),
+        headers,
+        body,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+/// PUT /apis/certificates.k8s.io/{version}/clustertrustbundles/{name}
+pub(crate) async fn replace_cluster_trust_bundle<S: Store>(
+    State(state): State<AppState<S>>,
+    Path((version, name)): Path<(String, String)>,
+    Query(replace_query): Query<ReplaceQuery>,
+    Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, crate::status::StatusError> {
+    let decoded = extract_body(&body, content_type(&headers))?;
+    let obj = Object::from_bytes(&decoded)
+        .map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
+    require_ctb_attest(
+        &state,
+        &user,
+        obj.body["spec"]["signerName"].as_str().unwrap_or(""),
+    )?;
+    require_ctb_attest(&state, &user, &stored_ctb_signer_name(&state, &name).await?)?;
+
+    super::resource::replace_resource(
+        State(state),
+        Path((GROUP.to_string(), version, CTB_PLURAL.to_string(), name)),
+        Query(replace_query),
+        Extension(user),
+        headers,
+        body,
+    )
+    .await
+    .map(IntoResponse::into_response)
+}
+
+/// PATCH /apis/certificates.k8s.io/{version}/clustertrustbundles/{name}
+///
+/// spec.signerName is immutable, so the stored signer is the one the patched object keeps.
+pub(crate) async fn patch_cluster_trust_bundle<S: Store>(
+    State(state): State<AppState<S>>,
+    Path((version, name)): Path<(String, String)>,
+    Query(patch_query): Query<PatchQuery>,
+    Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, crate::status::StatusError> {
+    require_ctb_attest(&state, &user, &stored_ctb_signer_name(&state, &name).await?)?;
+
+    super::resource::patch_resource(
+        State(state),
+        Path((GROUP.to_string(), version, CTB_PLURAL.to_string(), name)),
+        Query(patch_query),
         Extension(user),
         headers,
         body,
@@ -1222,6 +1353,29 @@ mod tests {
         }
     }
 
+    fn grant_attest_all(state: &crate::state::AppState, username: &str) {
+        let name = format!("attest-{username}");
+        state.rbac_index.apply_object(
+            &format!("/apis/rbac.authorization.k8s.io/v1/clusterroles/{name}"),
+            &serde_json::json!({"rules": [{
+                "apiGroups": ["certificates.k8s.io"],
+                "resources": ["signers"],
+                "verbs": ["attest"]
+            }]}),
+        );
+        state.rbac_index.apply_object(
+            &format!("/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{name}"),
+            &serde_json::json!({
+                "subjects": [{"kind": "User", "name": username}],
+                "roleRef": {
+                    "apiGroup": "rbac.authorization.k8s.io",
+                    "kind": "ClusterRole",
+                    "name": name
+                }
+            }),
+        );
+    }
+
     fn json_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
@@ -1431,6 +1585,7 @@ mod tests {
     #[tokio::test]
     async fn clustertrustbundle_list_returns_all_bundles_because_multiple_signers_may_coexist() {
         let state = make_state();
+        grant_attest_all(&state, "admin");
         let pem = valid_cert_pem();
         for (name, signer) in [
             ("example.com:a:bundle-a", "example.com/a"),
@@ -1622,6 +1777,7 @@ mod tests {
     async fn clustertrustbundle_create_rejects_names_the_read_path_would_reject_because_they_would_wedge_the_object(
     ) {
         let state = make_state();
+        grant_attest_all(&state, "admin");
         for (meta, field) in [
             (
                 serde_json::json!({"name": "example.com:s:BAD"}),
@@ -1695,6 +1851,7 @@ mod tests {
 
     async fn seeded_ctb_state() -> crate::state::AppState {
         let state = make_state();
+        grant_attest_all(&state, "admin");
         create_cluster_trust_bundle(
             State(state.clone()),
             Path("v1".to_string()),
@@ -1706,6 +1863,95 @@ mod tests {
         .await
         .unwrap_or_else(|e| panic!("seed create must succeed, got {}", e.0));
         state
+    }
+
+    fn writer() -> UserInfo {
+        UserInfo {
+            username: "writer".into(),
+            ..test_user()
+        }
+    }
+
+    /// A principal with write access to clustertrustbundles but no `attest` on the signer must
+    /// not be able to plant or alter trust anchors for that signer, or every pod selecting the
+    /// signer's bundles via a clusterTrustBundle projected volume would trust the attacker's CA.
+    #[tokio::test]
+    async fn clustertrustbundle_signer_bundle_writes_without_attest_are_forbidden_because_they_plant_trust_anchors_for_other_signers(
+    ) {
+        let state = seeded_ctb_state().await;
+        let (pem, v) = (valid_cert_pem(), "v1".to_string());
+
+        let err = create_cluster_trust_bundle(
+            State(state.clone()),
+            Path(v.clone()),
+            Query(CreateQuery::default()),
+            Extension(writer()),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&ctb_full("a.com/s", &pem)).unwrap()),
+        )
+        .await
+        .expect_err("create without attest must be refused");
+        assert_eq!(err.0, StatusCode::FORBIDDEN);
+
+        let put = replace_cluster_trust_bundle(
+            State(state.clone()),
+            Path((v.clone(), OLD_NAME.to_string())),
+            Query(ReplaceQuery::default()),
+            Extension(writer()),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&ctb_full("a.com/s", &pem)).unwrap()),
+        )
+        .await
+        .expect_err("PUT without attest must be refused");
+        assert_eq!(put.0, StatusCode::FORBIDDEN);
+
+        let mut patch_headers = HeaderMap::new();
+        patch_headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/merge-patch+json"),
+        );
+        let patch = patch_cluster_trust_bundle(
+            State(state.clone()),
+            Path((v.clone(), OLD_NAME.to_string())),
+            Query(PatchQuery::default()),
+            Extension(writer()),
+            patch_headers,
+            Bytes::from_static(br#"{"spec":{"trustBundle":""}}"#),
+        )
+        .await
+        .expect_err("PATCH without attest must be refused");
+        assert_eq!(patch.0, StatusCode::FORBIDDEN);
+
+        let signerless = serde_json::json!({
+            "apiVersion": "certificates.k8s.io/v1",
+            "kind": "ClusterTrustBundle",
+            "metadata": {"name": "plain"},
+            "spec": {"trustBundle": pem}
+        });
+        create_cluster_trust_bundle(
+            State(state.clone()),
+            Path(v.clone()),
+            Query(CreateQuery::default()),
+            Extension(writer()),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&signerless).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("signer-less bundle needs no attest, got {}", e.0));
+
+        grant_attest_all(&state, "writer");
+        let mut second = ctb_full("a.com/s", &pem);
+        second["metadata"]["name"] = "a.com:s:second".into();
+        create_cluster_trust_bundle(
+            State(state),
+            Path(v),
+            Query(CreateQuery::default()),
+            Extension(writer()),
+            json_headers(),
+            Bytes::from(serde_json::to_vec(&second).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create with attest must succeed, got {}", e.0));
     }
 
     /// `v` stamped with the stored object's resourceVersion (when it exists): PUT updates of
