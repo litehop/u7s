@@ -78,7 +78,7 @@ fn apiserver_bin() -> PathBuf {
 /// is SIGKILLed or aborts, and that leaked a real apiserver per occurrence.
 pub fn spawn_guarded(cmd: &mut Command) -> Child {
     let child = cmd.process_group(0).spawn().unwrap();
-    Command::new("sh")
+    let mut watchdog = Command::new("sh")
         .args([
             "-c",
             "while kill -0 \"$1\" 2>/dev/null && kill -0 \"$2\" 2>/dev/null; do sleep 1; done; \
@@ -93,6 +93,7 @@ pub fn spawn_guarded(cmd: &mut Command) -> Child {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    std::thread::spawn(move || watchdog.wait());
     child
 }
 

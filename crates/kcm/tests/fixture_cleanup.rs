@@ -27,9 +27,9 @@ fn probe_parent() {
     if std::env::var_os(PROBE_ENV).is_none() {
         return;
     }
-    let child = common::spawn_guarded(Command::new("sleep").arg("300"));
+    let mut child = common::spawn_guarded(Command::new("sleep").arg("300"));
     println!("CHILD {}", child.id());
-    std::thread::sleep(Duration::from_secs(300));
+    let _ = child.wait();
 }
 
 #[test]
