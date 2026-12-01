@@ -989,6 +989,19 @@ git -C "$F" push -q origin worker/agent-audit
 git -C "$F" checkout -q main
 git -C "$F" branch -D worker/agent-audit
 
+# Findings branches whose local worktree still exists: clean one is reaped
+# with its branch, dirty one is kept.
+mkdir -p "$F/ai/worktrees"
+for kind in clean dirty; do
+  git -C "$F" worktree add -q -b "worker/agent-wt$kind" "$F/ai/worktrees/agent-wt$kind" main
+  mkdir -p "$F/ai/worktrees/agent-wt$kind/ai/findings"
+  printf 'Bead: %swt%s\n' "$BEAD_PFX" "$kind" > "$F/ai/worktrees/agent-wt$kind/ai/findings/2026-01-01-${BEAD_PFX}wt${kind}-x.md"
+  git -C "$F/ai/worktrees/agent-wt$kind" add -A
+  git -C "$F/ai/worktrees/agent-wt$kind" -c user.email=t@example.com -c user.name=T commit -q -m findings
+  git -C "$F/ai/worktrees/agent-wt$kind" push -q origin "worker/agent-wt$kind"
+done
+printf 'scratch\n' > "$F/ai/worktrees/agent-wtdirty/scratch.txt"
+
 LIVE_AGENTS="liveagent" WORKTREE_HYGIENE_REPO_ROOT="$F" PATH="$STUB_GH_STEP_F:$PATH" \
   call step_f_orphaned_origin_branches >/dev/null 2>&1
 
@@ -996,8 +1009,12 @@ assert "STEP F tags an orphan branch whose commits touch ai/findings/ as archive
   "$([ "$(git -C "$BARE_F" rev-parse "refs/tags/archive/${BEAD_PFX}audit1-findings^{commit}" 2>/dev/null)" = "$AUDIT_TIP" ] && echo 1 || echo 0)"
 assert "...and only then deletes that branch from origin" \
   "$(! git -C "$F" ls-remote --heads origin 'worker/agent-audit' | drain_grep -q . && echo 1 || echo 0)"
+assert "STEP F removes the clean local worktree and branch of an archived findings branch -- otherwise the tick reports no-pr-for-branch and the mayor cleans by hand" \
+  "$([ ! -d "$F/ai/worktrees/agent-wtclean" ] && ! git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtclean >/dev/null && echo 1 || echo 0)"
+assert "STEP F keeps a DIRTY worktree of an archived findings branch -- uncommitted files are not in the tag" \
+  "$([ -d "$F/ai/worktrees/agent-wtdirty" ] && git -C "$F" rev-parse -q --verify refs/heads/worker/agent-wtdirty >/dev/null && echo 1 || echo 0)"
 assert "a findings-free orphan branch gets no archive tag -- tags are for branches with unique findings only" \
-  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "1" ] && echo 1 || echo 0)"
+  "$([ "$(git -C "$BARE_F" tag -l 'archive/*' | wc -l | tr -d ' ')" = "3" ] && echo 1 || echo 0)"
 
 origin_f_heads() {
   git -C "$F" ls-remote --heads origin 'worker/agent-*' | awk '{print $2}'

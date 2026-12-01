@@ -791,7 +791,31 @@ archive_findings_branch() {
   fi
   echo "worktree-hygiene: archiving $branch as tag $name before delete" >&2
   run_cmd git -C "$REPO_ROOT" tag -f "$name" "$tip" || return 1
-  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name"
+  run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name" || return 1
+  reap_archived_local_branch "$branch" "$tip"
+}
+
+# Once a findings branch is archived, its local branch and worktree only make
+# the tick report no-pr-for-branch. Removed only when the local branch holds
+# nothing beyond the archived tip and the worktree is clean; otherwise kept
+# loudly. Never fails the archive: the tag is already pushed.
+reap_archived_local_branch() {
+  local branch="$1" tip="$2" local_tip path
+  local_tip=$(git -C "$REPO_ROOT" rev-parse -q --verify "refs/heads/$branch") || return 0
+  if ! git -C "$REPO_ROOT" merge-base --is-ancestor "$local_tip" "$tip"; then
+    echo "worktree-hygiene: local $branch has commits beyond the archived tip; keeping local branch and worktree" >&2
+    return 0
+  fi
+  path=$(git -C "$REPO_ROOT" worktree list --porcelain | awk -v b="refs/heads/$branch" '/^worktree / {p=substr($0, 10)} $0 == "branch " b {print p}')
+  if [ -n "$path" ]; then
+    if [ -n "$(git -C "$path" status --porcelain 2>/dev/null)" ] || worktree_op_in_progress "$path"; then
+      echo "worktree-hygiene: archived $branch but worktree $path is dirty or mid-operation; keeping it and the local branch" >&2
+      return 0
+    fi
+    echo "worktree-hygiene: removing archived worktree $path"
+    run_cmd git -C "$REPO_ROOT" worktree remove "$path" || { echo "worktree-hygiene: could not remove $path; keeping it" >&2; return 0; }
+  fi
+  run_cmd git -C "$REPO_ROOT" branch -D "$branch" >/dev/null
 }
 
 step_f_orphaned_origin_branches() {
