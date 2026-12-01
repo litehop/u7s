@@ -319,6 +319,17 @@ SCHEDULER_UNIT_FILE=/etc/systemd/system/u7s-scheduler.service
 
 # --- Shared helpers (used by more than one mode) -----------------------------
 
+# write_private <dest>: stdin to <dest> as a 0600 file, root-owned (root reads
+# every file written this way). mktemp creates the temp file 0600, so there is
+# no window at a looser mode, and the rename replaces an older install's 0644 file.
+write_private() {
+  local dest="$1" tmp
+  tmp="$(mktemp "$dest.XXXXXX")" || return 1
+  if cat > "$tmp" && mv -f "$tmp" "$dest"; then return 0; fi
+  rm -f "$tmp"
+  return 1
+}
+
 # Poll the local apiserver's /healthz via its own admin kubeconfig. Polling
 # rather than assuming: apiserver's first-run bootstrap races its own listener
 # bind, so neither the kubeconfig nor a live listener exists when systemctl
@@ -502,7 +513,7 @@ download_mirror() {
     flags=(--speed-limit 1024 --speed-time 10 --connect-timeout 10 --max-time "$left")
     [ "$attempt" -lt 3 ] || flags+=(--http1.1)
     [ -z "$resume" ] || flags+=(-C -)
-    size0="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+    size0="$({ wc -c < "$dest"; } 2>/dev/null || echo 0)"
     rc=0
     code="$(curl --proto '=https,file' --proto-redir '=https' --tlsv1.2 -fsSL "${flags[@]}" -w '%{http_code}' -o "$dest" "$url" 2>"$err")" || rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -515,7 +526,7 @@ download_mirror() {
       4[0-9][0-9]) [ "$code" = 408 ] || [ "$code" = 429 ] || break ;;
     esac
     [ "$rc" -ne 33 ] || rm -f "$dest"
-    size1="$(wc -c < "$dest" 2>/dev/null || echo 0)"
+    size1="$({ wc -c < "$dest"; } 2>/dev/null || echo 0)"
     delay=$((attempt * DOWNLOAD_RETRY_DELAY))
     left=$(( DOWNLOAD_DEADLINE - SECONDS ))
     [ "$delay" -le "$left" ] || delay=$(( left > 0 ? left : 0 ))
@@ -556,6 +567,15 @@ fetch_tarball() {
   local part="$TARBALL.part"
   local checksum_url="$url.sha256"
   local checksum_file="$TARBALL.sha256"
+
+  case "$url" in
+    file://*)
+      if [ ! -f "${url#file://}.sig" ] || [ ! -f "${checksum_url#file://}.sig" ]; then
+        echo "error: ${url#file://}.sig and ${checksum_url#file://}.sig must exist: a tarball fetched by URL is always signature-verified, even a local file:// one." >&2
+        echo "       For an unsigned local build pass it as --tarball <path> (trusted as supplied) instead." >&2
+        exit 1
+      fi ;;
+  esac
 
   echo "Downloading release tarball from $url..."
   download_mirror "$url" "$part" resume || exit 1
@@ -1234,7 +1254,7 @@ write_kubelet_config_yaml() {
   if [ "$worker" -eq 1 ]; then
     client_ca="$STATE_DIR/ca.pem"
   fi
-  cat > "$STATE_DIR/kubelet-config.yaml" <<EOF
+  write_private "$STATE_DIR/kubelet-config.yaml" <<EOF
 apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 containerRuntimeEndpoint: unix:///var/run/crio/crio.sock
@@ -2560,7 +2580,7 @@ if [ "$WORKER_MODE" -eq 1 ]; then
     worker_upgrade_ipv6_forwarding
   fi
 
-  cat > /etc/systemd/system/kubelet.service <<EOF
+  write_private /etc/systemd/system/kubelet.service <<EOF
 [Unit]
 Description=Kubernetes kubelet
 After=network-online.target crio.service
@@ -2691,7 +2711,7 @@ fi
 # would keep authenticating forever, but is no longer passed to the apiserver.
 rm -f "$STATE_DIR/token-auth-file"
 
-cat > /etc/systemd/system/u7s-apiserver.service <<EOF
+write_private /etc/systemd/system/u7s-apiserver.service <<EOF
 [Unit]
 Description=u7s API server
 After=network-online.target
@@ -2718,7 +2738,7 @@ RestartSec=2
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/u7s-kcm.service <<EOF
+write_private /etc/systemd/system/u7s-kcm.service <<EOF
 [Unit]
 Description=u7s kube-controller-manager
 After=u7s-apiserver.service
@@ -2783,7 +2803,7 @@ EOF
 # Root CA succession hook: the apiserver rewrites ca-bundle.pem only when cluster trust
 # changes, and KCM reads --root-ca-file once, so restart it then and only then. Client
 # cert and CA reloads need no restart (kcm-kubeconfig references files).
-cat > /etc/systemd/system/u7s-kcm-restart.path <<EOF
+write_private /etc/systemd/system/u7s-kcm-restart.path <<EOF
 [Unit]
 Description=Restart u7s-kcm when the cluster CA bundle changes
 
@@ -2794,7 +2814,7 @@ PathChanged=$STATE_DIR/ca-bundle.pem
 WantedBy=multi-user.target
 EOF
 
-cat > /etc/systemd/system/u7s-kcm-restart.service <<EOF
+write_private /etc/systemd/system/u7s-kcm-restart.service <<EOF
 [Unit]
 Description=Restart u7s-kcm to re-read --root-ca-file
 
@@ -2803,7 +2823,7 @@ Type=oneshot
 ExecStart=/bin/systemctl restart u7s-kcm.service
 EOF
 
-cat > /etc/systemd/system/kubelet.service <<EOF
+write_private /etc/systemd/system/kubelet.service <<EOF
 [Unit]
 Description=Kubernetes kubelet
 After=network-online.target crio.service u7s-apiserver.service

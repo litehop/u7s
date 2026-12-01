@@ -160,7 +160,7 @@ assert "--help states --tarball is not signature-verified" \
 # Mutation self-check: with verification removed the tampered cases must be
 # accepted, proving the assertions above depend on it.
 MUTATED="$WORK/install-mutated.sh"
-sed '/download_mirror "\$url\.sig"/d; /download_mirror "\$checksum_url\.sig"/d; s/^  verify_release_signature "\$checksum_file" .*$/  :/; s/ && ( verify_release_signature "\$part" "\$TARBALL\.sig" ); then/ \&\& true; then/' "$INSTALL" > "$MUTATED"
+sed 's/^      if \[ ! -f "\${url#file:\/\/}\.sig" \].*; then$/      if false; then/; /download_mirror "\$url\.sig"/d; /download_mirror "\$checksum_url\.sig"/d; s/^  verify_release_signature "\$checksum_file" .*$/  :/; s/ && ( verify_release_signature "\$part" "\$TARBALL\.sig" ); then/ \&\& true; then/' "$INSTALL" > "$MUTATED"
 if diff -q "$INSTALL" "$MUTATED" > /dev/null 2>&1; then
   assert "mutation self-check: verify_release_signature call sites exist in fetch_tarball to mutate" 0
 else
