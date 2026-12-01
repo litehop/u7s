@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Test for scripts/evacuate-e2e-archive.sh against a fixture repo + linked worktree.
 # The script is the only sanctioned write into the mayor checkout, so the refuse cases
-# (source outside temp/e2e, traversal, symlink escape, overwrite, main checkout) are what
-# keep it from becoming an arbitrary-copy primitive.
+# (source outside temp/e2e, traversal, symlink escape, prefix lookalike, overwrite,
+# main checkout) are what keep it from becoming an arbitrary-copy primitive. Every
+# refuse case also asserts the mayor tree is byte-identical afterwards.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,21 +38,59 @@ assert "copies a run dir and prints its destination" "$([ "$rc" = 0 ] && [ "$out
 run "$wt" temp/e2e/run1.tar.gz >/dev/null && rc=0 || rc=$?
 assert "copies a tarball (evidence archives are usually tarred)" "$([ "$rc" = 0 ] && [ -f "$main/temp/e2e/run1.tar.gz" ] && echo 1 || echo 0)"
 
-out="$(run "$wt" temp/e2e/run1)" && rc=0 || rc=$?
-assert "refuses an existing destination so earlier evidence is never overwritten" "$([ "$rc" != 0 ] && [[ "$out" == *'already exists'* ]] && echo 1 || echo 0)"
+snap() { (cd "$main" && find . -path ./.git -prune -o -print | sort && find . -path ./.git -prune -o -type f -exec cksum {} + | sort); }
+# refused <expected-substring> <cwd> <args...>: sets rc, refusal (1 if non-zero exit with the message), untouched (1 if mayor tree identical after)
+refused() {
+  local want="$1" before
+  shift
+  before="$(snap)"
+  out="$(run "$@")" && rc=0 || rc=$?
+  untouched="$([ "$(snap)" = "$before" ] && echo 1 || echo 0)"
+  refusal="$([ "$rc" != 0 ] && [[ "$out" == *"$want"* ]] && echo 1 || echo 0)"
+}
 
-out="$(run "$wt" not-e2e)" && rc=0 || rc=$?
-assert "refuses a source outside temp/e2e" "$([ "$rc" != 0 ] && [ ! -e "$main/temp/e2e/not-e2e" ] && echo 1 || echo 0)"
+echo newer > "$wt/temp/e2e/run1/log"
+refused 'already exists' "$wt" temp/e2e/run1
+assert "refuses an existing destination so earlier evidence is never overwritten" "$refusal"
+assert "overwrite refusal leaves the existing archive content unchanged" \
+  "$([ "$untouched" = 1 ] && [ "$(cat "$main/temp/e2e/run1/log")" = data ] && echo 1 || echo 0)"
 
-out="$(run "$wt" temp/e2e/../../not-e2e)" && rc=0 || rc=$?
-assert "refuses ../ traversal that textually starts in temp/e2e" "$([ "$rc" != 0 ] && [ ! -e "$main/temp/e2e/not-e2e" ] && echo 1 || echo 0)"
+refused 'outside' "$wt" not-e2e
+assert "refuses a source outside temp/e2e" "$refusal"
+assert "outside-source refusal writes nothing to the mayor checkout" "$untouched"
 
-out="$(run "$wt" temp/e2e/escape)" && rc=0 || rc=$?
-assert "refuses a symlink in temp/e2e pointing outside it" "$([ "$rc" != 0 ] && [ ! -e "$main/temp/e2e/outside" ] && echo 1 || echo 0)"
+refused 'outside' "$wt" temp/e2e/../../not-e2e
+assert "refuses ../ traversal that textually starts in temp/e2e" "$refusal"
+assert "traversal refusal writes nothing to the mayor checkout" "$untouched"
+
+refused 'outside' "$wt" temp/e2e/escape
+assert "refuses a symlink in temp/e2e pointing outside it" "$refusal"
+assert "symlink-escape refusal writes nothing to the mayor checkout" "$untouched"
+
+mkdir -p "$wt/temp/e2e-evil/run"
+echo evil > "$wt/temp/e2e-evil/run/log"
+refused 'outside' "$wt" temp/e2e-evil/run
+assert "refuses temp/e2e-evil (a bare string-prefix check on temp/e2e would let lookalike dirs into the mayor checkout)" "$refusal"
+assert "prefix-lookalike refusal writes nothing to the mayor checkout" "$untouched"
+
+mkdir -p "$wt/temp/e2e/fresh"
+echo fresh > "$wt/temp/e2e/fresh/log"
+refused 'outside' "$wt" temp/e2e/fresh not-e2e
+assert "a refused second argument aborts the whole call" "$refusal"
+assert "multi-arg refusal copies nothing, not even the valid first argument (no partial evacuation)" \
+  "$([ "$untouched" = 1 ] && [ ! -e "$main/temp/e2e/fresh" ] && echo 1 || echo 0)"
+
+mkdir -p "$wt/temp/e2e/a" "$wt/temp/e2e/b"
+echo a > "$wt/temp/e2e/a/dup"
+echo b > "$wt/temp/e2e/b/dup"
+refused 'two sources' "$wt" temp/e2e/a/dup temp/e2e/b/dup
+assert "refuses two sources with the same basename (the second would clobber the first)" "$refusal"
+assert "duplicate-basename refusal writes nothing" "$untouched"
 
 mkdir -p "$main/temp/e2e/x"
-out="$(run "$main" temp/e2e/x)" && rc=0 || rc=$?
-assert "refuses to run from the main checkout" "$([ "$rc" != 0 ] && [[ "$out" == *'main checkout'* ]] && echo 1 || echo 0)"
+refused 'main checkout' "$main" temp/e2e/x
+assert "refuses to run from the main checkout" "$refusal"
+assert "main-checkout refusal writes nothing" "$untouched"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
