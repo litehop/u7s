@@ -40,4 +40,20 @@ if [ -z "$(printf '%s' "$body" | tr -d '[:space:]')" ]; then
   exit 1
 fi
 
-printf '%s\n' "$body" | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' | sed '/./,$!d'
+# GitHub release bodies render a single newline as a hard break, so join the
+# hard-wrapped continuation lines of each paragraph and list item. Headings,
+# blank lines, list-item starts, tables, quotes and fenced code stay as-is.
+printf '%s\n' "$body" | awk '
+  function flush() { if (cur != "") print cur; cur = "" }
+  /^[ \t]*(```|~~~)/ { flush(); print; fence = !fence; next }
+  fence { print; next }
+  /^[ \t]*$/ { flush(); print ""; next }
+  /^#/ { flush(); print; next }
+  /^[ \t]*([-*+]|[0-9]+[.)])[ \t]|^[ \t]*[|>]/ { flush(); cur = $0; next }
+  {
+    line = $0
+    sub(/^[ \t]+/, "", line)
+    cur = (cur == "") ? $0 : cur " " line
+  }
+  END { flush() }
+' | sed -e :a -e '/^[[:space:]]*$/{$d;N;ba' -e '}' | sed '/./,$!d'

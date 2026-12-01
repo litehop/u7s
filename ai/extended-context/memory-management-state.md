@@ -106,8 +106,8 @@ Levers: swapfile (`failSwapOn: false` set); CoreDNS memory requests; OS
 baseline trim (mayor-elrly). A KCM/kubelet Rust rewrite saves ~17-50 MB
 each and does not fix the burst failure; mayor-vc844 Phase 2 awaits the
 operator (mayor recommends no-go). CoreDNS ~145 MiB was a self-forward loop,
-fixed in #1706. Single run; aarch64 only (mayor-ed4dv). Write-up: `git show
-archive/mayor-g0qp7-findings:ai/findings/2026-10-01-mayor-g0qp7-1gib-vps-fit.md`
+fixed in #1706. Single run; aarch64 only (mayor-ed4dv). Write-up:
+tag `archive/mayor-g0qp7-findings`, file `2026-10-01-mayor-g0qp7-1gib-vps-fit.md`
 
 ## Go-runtime tuning (kubelet / KCM / kube-proxy)
 
