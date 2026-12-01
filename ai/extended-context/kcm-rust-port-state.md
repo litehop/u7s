@@ -111,13 +111,10 @@ the Go KCM.
   12-16 kB Pss_Anon with 0 objects and 12-68 kB with 21 objects (4 starts each, before
   and after read in the same process; start-to-start noise is 1-2 MiB, so cross-start
   deltas cannot resolve it). Gate was 0.25 MiB; Phase 3's about 9 informers fit.
-  With ReplicaSet and RC informers (Phase 3a): 10 alternating starts each of pod-gc alone
-  versus pod-gc plus the two controllers, Pss_Anon after 20-25 s, lima-node-2, glibc. Starts
-  are bimodal (about 2.95 or 4.7 MiB, from LIST decode transients); within a mode the two
-  extra informers and controllers add 0.13-0.25 MiB, so at most 0.12 MiB per informer.
-  The settled `u7s-kcm` with all nine controllers: 5520 kB idle and with 100 pods Running
-  (10 Deployments x 10 replicas). Pod cost on the same VM: 712 B/pod at 1000 pods, 685 at
-  10000, so N = 896 holds. A cached ReplicaSet with its template text costs about 1 kB.
+  The ReplicaSet and RC informers with their controllers add at most 0.12 MiB per informer
+  (start-to-start Pss_Anon is bimodal, about 2.95 or 4.7 MiB, from LIST decode transients).
+  The settled `u7s-kcm` with all nine controllers: 5520 kB idle and with 100 pods Running.
+  Pod cost: 712 B/pod at 1000 pods, 685 at 10000, so N = 896 holds. A cached ReplicaSet with its template text costs about 1 kB.
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new

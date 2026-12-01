@@ -92,3 +92,116 @@ fn each_kind_is_read_and_written_through_its_own_api_group() {
     );
     assert_eq!(ReplicaSet::KIND.collection(), "/apis/apps/v1/replicasets");
 }
+
+#[test]
+fn a_failed_adoption_is_an_error_so_the_pod_is_not_counted_as_owned() {
+    for st in [StatusCode::NOT_FOUND, StatusCode::UNPROCESSABLE_ENTITY] {
+        assert!(
+            patch_outcome("/p", st, "", false).is_err(),
+            "{st}: an adopt that did not land counted as owned makes the set under-create"
+        );
+        assert!(
+            patch_outcome("/p", st, "", true).is_ok(),
+            "{st}: releasing a pod that is gone is already the desired state"
+        );
+    }
+    assert!(patch_outcome("/p", StatusCode::OK, "", false).is_ok());
+    assert!(patch_outcome("/p", StatusCode::INTERNAL_SERVER_ERROR, "", true).is_err());
+}
+
+#[test]
+fn creates_never_attempted_after_a_failed_batch_do_not_wedge_the_set_for_five_minutes() {
+    let e = Expectations::default();
+    e.expect_creations("ns/rs", 5);
+    settle_creates(&e, "ns/rs", 5, 2);
+    assert!(
+        !e.satisfied("ns/rs"),
+        "the two created pods are still awaited"
+    );
+    e.creation_observed("ns/rs");
+    e.creation_observed("ns/rs");
+    assert!(
+        e.satisfied("ns/rs"),
+        "the three unattempted creates were not lowered; the watch never reports them"
+    );
+}
+
+#[test]
+fn a_failed_delete_is_not_awaited_so_the_set_is_not_wedged_for_five_minutes() {
+    let e = Expectations::default();
+    e.expect_deletions("ns/rs", ["ns/a".to_owned()]);
+    let err = settle_delete(&e, "ns/rs", "ns/a", Err("boom".into()));
+    assert_eq!(err.as_deref(), Some("boom"));
+    assert!(
+        e.satisfied("ns/rs"),
+        "a delete that failed never reaches the watch"
+    );
+}
+
+#[test]
+fn a_delete_answered_404_is_not_awaited_so_the_set_is_not_wedged_for_five_minutes() {
+    let e = Expectations::default();
+    e.expect_deletions("ns/rs", ["ns/a".to_owned()]);
+    assert_eq!(settle_delete(&e, "ns/rs", "ns/a", Ok(false)), None);
+    assert!(
+        e.satisfied("ns/rs"),
+        "an already-gone pod emits no new delete event"
+    );
+}
+
+#[test]
+fn a_successful_delete_stays_expected_until_the_watch_reports_it() {
+    let e = Expectations::default();
+    e.expect_deletions("ns/rs", ["ns/a".to_owned()]);
+    assert_eq!(settle_delete(&e, "ns/rs", "ns/a", Ok(true)), None);
+    assert!(
+        !e.satisfied("ns/rs"),
+        "lowering early would let a stale cache over-delete"
+    );
+}
+
+fn rs() -> ReplicaSet {
+    serde_json::from_value(serde_json::json!({
+        "metadata": {"name": "rs", "namespace": "ns", "uid": "u1"},
+        "spec": {"replicas": 2, "selector": {"matchLabels": {"a": "b"}}}
+    }))
+    .unwrap()
+}
+
+fn owned_pod(name: &str, deleting: bool) -> Pod {
+    let mut meta = serde_json::json!({
+        "name": name, "namespace": "ns", "uid": format!("uid-{name}"),
+        "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs",
+                             "uid": "u1", "controller": true}]
+    });
+    if deleting {
+        meta["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
+    }
+    serde_json::from_value(serde_json::json!({"metadata": meta})).unwrap()
+}
+
+#[tokio::test]
+async fn a_graceful_delete_then_removal_lowers_the_deletion_expectation_once() {
+    let c = Arc::new(Controller::<ReplicaSet, ()> {
+        client: (),
+        owners: Arc::new(Informer::detached()),
+        pods: Arc::new(Informer::detached()),
+        queue: workqueue::queue(),
+        expect: Expectations::default(),
+    });
+    c.subscribe();
+    c.owners.apply(rs());
+    c.pods.apply(owned_pod("a", false));
+    c.pods.apply(owned_pod("b", false));
+    c.expect
+        .expect_deletions("ns/rs", ["ns/a".to_owned(), "ns/b".to_owned()]);
+
+    c.pods.apply(owned_pod("a", true));
+    c.pods.remove(owned_pod("a", true));
+    assert!(
+        !c.expect.satisfied("ns/rs"),
+        "counting pod a at both the timestamp update and the removal hides that b is alive"
+    );
+    c.pods.remove(owned_pod("b", true));
+    assert!(c.expect.satisfied("ns/rs"));
+}
