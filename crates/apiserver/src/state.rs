@@ -267,8 +267,19 @@ pub const MAX_SCHEDULER_WATCHES: usize = 64;
 /// through the controller-manager identity, so the measured peak is 0.
 pub const MAX_CONTROLLER_SA_WATCHES: usize = 8;
 
-/// Concurrent watches each kubelet may hold (14 measured).
-pub const MAX_NODE_WATCHES: usize = 64;
+/// Concurrent watches each kubelet may hold (14 measured at idle). The kubelet's watch-based
+/// configmap/secret manager opens one watch per distinct object a pod references, so it
+/// grows with pod volume count: the "EmptyDir wrapper volumes ... race" conformance spec
+/// mounts 50 configmaps in 5 pods on one node. A cap of 64 429s the last few, and the
+/// kubelet never gets its reflector synced. The spec needs ~64-68 watches (14 idle + 50
+/// configmaps + a few per-pod objects); 128 is 2x that, and 4 fully busy nodes still fit the
+/// 512-watch node pool, so one heavy node cannot starve the others' baseline.
+pub const MAX_NODE_WATCHES: usize = 128;
+const KUBELET_IDLE_WATCHES: usize = 14;
+const EMPTYDIR_WRAPPER_CONFIGMAPS: usize = 50;
+// 2x headroom over the spec's idle + per-configmap watches.
+const _: () = assert!(MAX_NODE_WATCHES >= 2 * (KUBELET_IDLE_WATCHES + EMPTYDIR_WRAPPER_CONFIGMAPS));
+const _: () = assert!(4 * MAX_NODE_WATCHES <= MAX_NODE_WATCHES_GLOBAL);
 
 /// Control-plane pool: the sum of every identity's cap, so the controller-manager can never
 /// be starved by the scheduler or the ServiceAccounts, whatever they hold.
@@ -277,8 +288,8 @@ pub const MAX_CONTROL_PLANE_WATCHES_GLOBAL: usize = MAX_KCM_WATCHES
     + MAX_CONTROLLER_SA_WATCHES * KCM_CONTROLLER_SERVICE_ACCOUNTS.len();
 
 /// Node-only pool, separate from the control-plane pool so kubelets can never starve the
-/// controller-manager. 512 serves 36 nodes at the measured 14 watches each, or 8 at the
-/// 64-watch cap, against u7s's small-cluster target.
+/// controller-manager. 512 serves 36 nodes at the measured 14 watches each, or 4 at the
+/// 128-watch cap, against u7s's small-cluster target.
 pub const MAX_NODE_WATCHES_GLOBAL: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2368,8 +2379,58 @@ mod tests {
         assert_eq!(watch_caps("system:kube-controller-manager").0, 1024);
         assert_eq!(watch_caps("system:kube-scheduler").0, 64);
         assert_eq!(watch_caps(sa).0, 8);
-        assert_eq!(watch_caps("system:node:n1").0, 64);
+        assert_eq!(watch_caps("system:node:n1").0, MAX_NODE_WATCHES);
         assert_eq!(watch_caps("alice").0, MAX_WATCHES_PER_CLIENT);
+    }
+
+    #[test]
+    fn kubelet_can_watch_every_configmap_of_the_emptydir_wrapper_race_spec() {
+        // 14 idle watches + 50 per-configmap watches + 4 more for the pods' own
+        // kube-root-ca.crt/token objects: a 64 cap left the last mounts 429ed forever and the
+        // pods never started.
+        let limits = WatchLimitState::new();
+        let sem = limits.semaphore_for("system:node:n1");
+        let held: Vec<_> = (0..14 + 50 + 4)
+            .map(|_| {
+                sem.clone()
+                    .try_acquire_owned()
+                    .expect("kubelet watch rejected below the per-node cap")
+            })
+            .collect();
+        assert_eq!(held.len(), 68);
+    }
+
+    #[test]
+    fn busy_kubelets_at_their_cap_leave_room_for_another_nodes_baseline() {
+        // If the node pool were exhausted by heavy nodes, a fresh node's idle watches would
+        // 429 and its kubelet could never sync.
+        let limits = WatchLimitState::new();
+        let mut held = Vec::new();
+        for n in 0..3 {
+            let name = format!("system:node:busy{n}");
+            let sem = limits.semaphore_for(&name);
+            for _ in 0..MAX_NODE_WATCHES {
+                let global = limits
+                    .try_acquire_global(&name)
+                    .expect("node pool exhausted early");
+                held.push((
+                    sem.clone().try_acquire_owned().expect("below node cap"),
+                    global,
+                ));
+            }
+            assert!(
+                sem.clone().try_acquire_owned().is_err(),
+                "a node over its cap must be refused"
+            );
+        }
+        let name = "system:node:fresh";
+        let sem = limits.semaphore_for(name);
+        for _ in 0..KUBELET_IDLE_WATCHES {
+            let global = limits
+                .try_acquire_global(name)
+                .expect("busy nodes starved a fresh node's baseline watches");
+            held.push((sem.clone().try_acquire_owned().unwrap(), global));
+        }
     }
 
     #[test]
