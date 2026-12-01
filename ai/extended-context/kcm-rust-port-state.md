@@ -124,9 +124,8 @@ Pod projection.
 
 ## Phase 2b: endpointslice-mirroring-controller
 
-`controllers/endpointslice_mirroring/`; Go's name is
-`endpointslice-mirroring-controller`, and the managed-by value
-`endpointslicemirroring-controller.k8s.io`. Reuses endpointslice's Service and
+`controllers/endpointslice_mirroring/` (Go: `endpointslice-mirroring-controller`;
+managed-by `endpointslicemirroring-controller.k8s.io`). Reuses endpointslice's Service and
 Slice shapes and Tracker. The apiserver seeds `default/kubernetes` with
 `skip-mirror: true`. Deviations: subsets repack and endpoints keep key order
 (upstream hashes); no Warning events (logged); `targetRef` keeps kind,
@@ -135,15 +134,16 @@ its finalizers; no 15-retry drop.
 
 ## Phase 2c: endpoints-controller
 
-`controllers/endpoint/`; Go's name is `endpoints-controller`. Reads the
-mirroring `Endpoints` shape (the registry allows one per resource). Deviations:
+`controllers/endpoint/` (Go: `endpoints-controller`). Reads the mirroring
+`Endpoints` shape (one per resource). Deviations:
 no `last-change-trigger-time`, 15-retry drop or Events; subsets ordered by
 value, not hash; updates GET and PUT the live object.
 
 Phase 2 gate, met (7 controllers, shared Endpoints informer, `632f318a`,
 lima-node-2; Pss_Anon kB): idle 4600 / 3656; 100 pods via watch 4600 / 3792;
-restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192. D8 (full
-2-node suite) awaits an operator decision.
+restart with 100 pods 5376 / 5936 / 4948. Max 5936 is under 8192. D8 baseline
+(2-node, `632f318a`): Go-only and `--rust-kcm` each 461/462 passed, identical
+spec sets, same 1 failure (EmptyDir wrapper race), 0 KCM restarts.
 
 ## Open and needs-data
 
