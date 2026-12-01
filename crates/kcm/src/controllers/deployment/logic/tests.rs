@@ -942,6 +942,16 @@ fn empty_lists_and_maps_equal_absent_so_a_kubectl_round_trip_does_not_roll_out()
 }
 
 #[test]
+fn plain_zero_scalars_equal_absent_so_kubectl_rollout_undo_reuses_the_old_replica_set() {
+    assert!(
+        !differs_from_minimal(json!({"hostNetwork": false, "nodeName": "", "env": []})),
+        "kubectl's typed round trip drops non-pointer zero fields; seeing them as a change duplicates the ReplicaSet"
+    );
+    let with = json!({"containers": [{"name": "c", "image": "v1", "tty": false}]});
+    assert!(!differs_from_minimal(with));
+}
+
+#[test]
 fn a_zero_grace_period_is_a_real_change_from_the_default_so_it_rolls_out() {
     assert!(
         differs_from_minimal(json!({"terminationGracePeriodSeconds": 0})),
