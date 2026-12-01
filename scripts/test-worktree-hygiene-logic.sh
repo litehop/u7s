@@ -133,6 +133,18 @@ FILTERED_STALE=$(call filter_orphans_by_live_agents "$RAW_ORPHAN_LIVE_AGENT" "so
 assert "the SAME orphan record, with a --live-agents set that does NOT include its agent-id, survives filtering and remains a genuine kill target" \
   "$(printf '%s\n' "$FILTERED_STALE" | drain_grep -qF '2222|apiserver|/repo/ai/worktrees/agent-liveid123' && echo 1 || echo 0)"
 
+GONE_WT="$SANDBOX_ROOT/ai/worktrees/agent-gonewt"
+ALIVE_WT="$SANDBOX_ROOT/ai/worktrees/agent-alivewt"
+mkdir -p "$ALIVE_WT"
+PS_GONE_BIN="alice  7001   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $GONE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-1/state.db --listen 127.0.0.1:41000"
+PS_ALIVE_BIN="alice  7002   0.0  0.1  123456  1234 s001  S    10:00AM   0:00.05 $ALIVE_WT/target/debug/u7s-apiserver --db /tmp/u7s-kcm-x-2/state.db --listen 127.0.0.1:41001"
+assert "an apiserver whose binary lives under a deleted worktree is an orphan even with no /temp/u7s workdir -- the kcm test fixture leaked such processes for days" \
+  "$([ "$(call find_gone_worktree_apiservers "$PS_GONE_BIN")" = "7001|apiserver|$GONE_WT" ] && echo 1 || echo 0)"
+assert "an apiserver whose binary lives under an EXISTING worktree is never flagged by the gone-worktree check -- it may belong to a running worker" \
+  "$([ -z "$(call find_gone_worktree_apiservers "$PS_ALIVE_BIN")" ] && echo 1 || echo 0)"
+assert "a gone-worktree apiserver still goes through the live-agents filter in stale_records -- a --live-agents id protects it" \
+  "$([ -z "$(LIVE_AGENTS=gonewt call stale_records "$PS_GONE_BIN" "")" ] && [ -n "$(LIVE_AGENTS=other call stale_records "$PS_GONE_BIN" "")" ] && echo 1 || echo 0)"
+
 NESTED_REC='9001|apiserver|/repo/ai/worktrees/agent-liveid123/ai/worktrees/agent-decoy0000'
 assert "a process whose workdir is nested under a LIVE worker's worktree is protected -- a worker's own decoy stack was orphan-killed mid-session when only the innermost agent-<id> segment was checked" \
   "$([ -z "$(call filter_orphans_by_live_agents "$NESTED_REC" liveid123)" ] && echo 1 || echo 0)"

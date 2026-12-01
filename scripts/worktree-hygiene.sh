@@ -378,6 +378,25 @@ find_orphans() {
   done <<< "$ps_output"
 }
 
+# Emits a `pid|apiserver|worktree_path` record for every u7s-apiserver whose
+# executable lies under an ai/worktrees/agent-<id> directory that no longer
+# exists. Test fixtures start the apiserver with state under $TMPDIR, so the
+# `/temp/u7s` workdir signal never sees it; its binary path is the only
+# ownership evidence, and a gone worktree has no owner left to protect.
+find_gone_worktree_apiservers() {
+  local ps_output="$1"
+  local line exe wt
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    [ "$(proc_type_from_psline "$line")" = "apiserver" ] || continue
+    exe=$(printf '%s' "$line" | awk '{print $11}')
+    wt=$(printf '%s' "$exe" | { grep -oE '^.*/ai/worktrees/agent-[^/]+/' || true; } | sed 's#/$##')
+    [ -n "$wt" ] || continue
+    [ ! -d "$wt" ] || continue
+    printf '%s|apiserver|%s\n' "$(pid_from_psline "$line")" "$wt"
+  done <<< "$ps_output"
+}
+
 # Emits a `pid|konnectivity-server|worktree_path` record for every
 # konnectivity-server whose worktree is still live but which has no
 # u7s-apiserver of the same workdir in the scan. konnectivity-server only
@@ -480,7 +499,7 @@ filter_orphans_by_live_agents() {
 
 stale_records() {
   local ps_out="$1" live="$2"
-  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live")" "$LIVE_AGENTS"
+  filter_orphans_by_live_agents "$(find_orphans "$ps_out" "$live"; find_apiserverless_konnectivity "$ps_out" "$live"; find_mayor_worker_slot_squatters "$ps_out" "$live"; find_gone_worktree_apiservers "$ps_out")" "$LIVE_AGENTS"
 }
 
 scan_ps() {
