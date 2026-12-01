@@ -211,11 +211,16 @@ fn parse_field(field: &str, b: &Bounds) -> Result<Field, String> {
     Ok(out)
 }
 
+/// Whether `name` is a zone `load_zone` accepts, whatever the local zone is.
+pub fn zone_valid(name: &str) -> bool {
+    load_zone(name, &TimeZone::UTC).is_ok()
+}
+
 /// Go's `time.LoadLocation` for the names a schedule or `spec.timeZone` can carry. `Local` is the
-/// KCM process's zone upstream; a u7s KCM runs in UTC.
-pub fn load_zone(name: &str) -> Result<TimeZone, String> {
+/// KCM process's zone upstream, passed in as `local`.
+pub fn load_zone(name: &str, local: &TimeZone) -> Result<TimeZone, String> {
     if name.is_empty() || name == "Local" {
-        return Ok(TimeZone::UTC);
+        return Ok(local.clone());
     }
     match TimeZone::get(name) {
         Ok(tz) if tz.iana_name() == Some(name) => Ok(tz),
@@ -328,7 +333,7 @@ fn fields(f: &[&str], tz: TimeZone) -> Result<Schedule, String> {
 }
 
 /// `cron.ParseStandard`: five fields or a descriptor, optionally behind `TZ=` or `CRON_TZ=`.
-pub fn parse(spec: &str) -> Result<Schedule, String> {
+pub fn parse(spec: &str, local: &TimeZone) -> Result<Schedule, String> {
     if spec.is_empty() {
         return Err("empty spec string".into());
     }
@@ -336,11 +341,11 @@ pub fn parse(spec: &str) -> Result<Schedule, String> {
         let (Some(i), Some(eq)) = (spec.find(' '), spec.find('=')) else {
             return Err(format!("invalid schedule format: {spec}"));
         };
-        let tz = load_zone(&spec[eq + 1..i])
+        let tz = load_zone(&spec[eq + 1..i], local)
             .map_err(|e| format!("provided bad location {}: {e}", &spec[eq + 1..i]))?;
         (tz, spec[i..].trim())
     } else {
-        (TimeZone::UTC, spec)
+        (local.clone(), spec)
     };
     if spec.starts_with('@') {
         return descriptor(spec, tz);

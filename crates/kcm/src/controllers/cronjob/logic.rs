@@ -7,7 +7,7 @@ use super::{
     types::{ActiveRef, ConcurrencyPolicy, CronJob},
 };
 use crate::narrow::{Finished, Job};
-use jiff::Timestamp;
+use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
@@ -36,7 +36,7 @@ pub fn format_schedule(cj: &CronJob) -> String {
         return cj.schedule.clone();
     }
     match &cj.time_zone {
-        Some(tz) if schedule::load_zone(tz).is_ok() => format!("TZ={tz} {}", cj.schedule),
+        Some(tz) if schedule::zone_valid(tz) => format!("TZ={tz} {}", cj.schedule),
         _ => cj.schedule.clone(),
     }
 }
@@ -157,7 +157,7 @@ pub fn job_name(cj_name: &str, scheduled_ms: i64) -> String {
 
 /// The tail of upstream `syncCronJob`, from the time zone check to the concurrency policy, for a
 /// CronJob that is not being deleted.
-pub fn decide(cj: &CronJob, now_ms: i64) -> Plan {
+pub fn decide(cj: &CronJob, now_ms: i64, local: &TimeZone) -> Plan {
     let idle = |why, requeue_after_ms| Plan {
         decision: Decision::Idle {
             why,
@@ -168,14 +168,14 @@ pub fn decide(cj: &CronJob, now_ms: i64) -> Plan {
     if cj
         .time_zone
         .as_deref()
-        .is_some_and(|tz| schedule::load_zone(tz).is_err())
+        .is_some_and(|tz| !schedule::zone_valid(tz))
     {
         return idle(Idle::InvalidTimeZone, None);
     }
     if cj.suspend {
         return idle(Idle::Suspended, None);
     }
-    let sched = match schedule::parse(&format_schedule(cj)) {
+    let sched = match schedule::parse(&format_schedule(cj), local) {
         Ok(s) => s,
         Err(e) => return idle(Idle::UnparseableSchedule(e), None),
     };
@@ -395,10 +395,10 @@ pub fn format_in_zone(secs: i64, tz: &jiff::tz::TimeZone) -> String {
 
 /// Upstream `getJobFromTemplate2`: the Job a schedule time produces, named from the schedule
 /// time so a second attempt for the same time collides instead of running twice.
-pub fn job_body(cj: &CronJob, scheduled_ms: i64) -> Result<Value, String> {
+pub fn job_body(cj: &CronJob, scheduled_ms: i64, local: &TimeZone) -> Result<Value, String> {
     let template: Value = serde_json::from_str(&cj.job_template)
         .map_err(|e| format!("job template is unreadable: {e}"))?;
-    let tz = schedule::load_zone(cj.time_zone.as_deref().unwrap_or(""))?;
+    let tz = schedule::load_zone(cj.time_zone.as_deref().unwrap_or(""), local)?;
     let mut metadata = Map::new();
     metadata.insert("name".into(), json!(job_name(&cj.name, scheduled_ms)));
     let copy = |key: &str| -> Map<String, Value> {

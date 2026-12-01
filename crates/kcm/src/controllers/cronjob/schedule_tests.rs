@@ -1,5 +1,5 @@
 use super::schedule::{parse, Schedule};
-use jiff::Timestamp;
+use jiff::{tz::TimeZone, Timestamp};
 use std::collections::BTreeMap;
 
 const FIXTURE: &str = include_str!("testdata/robfig_schedule.tsv");
@@ -43,7 +43,7 @@ fn schedule_engine_matches_robfig_on_every_fixture_row() {
         assert_eq!(f.len(), 5, "malformed row {line:?}");
         let (cat, src, spec, start, want) = (f[0], f[1], f[2], f[3], f[4]);
         *per_category.entry(cat).or_default() += 1;
-        let s = match (parse(spec), want) {
+        let s = match (parse(spec, &TimeZone::UTC), want) {
             (Err(_), "ERR") => continue,
             (Err(e), _) => {
                 failures.push(format!("{src} {spec:?}: upstream accepts, we reject: {e}"));
@@ -76,4 +76,26 @@ fn schedule_engine_matches_robfig_on_every_fixture_row() {
         failures.len(),
         failures.join("\n")
     );
+}
+
+/// A schedule with no zone prefix runs in the KCM process's zone, so a daily midnight CronJob on a
+/// non-UTC control plane fires at local midnight, not UTC midnight; an explicit `TZ=` still wins.
+#[test]
+fn unprefixed_schedule_follows_the_injected_system_zone() {
+    let ny = jiff::tz::TimeZone::get("America/New_York").unwrap();
+    let start = rfc3339("2024-06-01T12:00:00Z");
+    let local = parse("0 0 * * *", &ny).unwrap();
+    assert_eq!(
+        show(&fire_times(&local, start, 2)),
+        "2024-06-02T04:00:00Z,2024-06-03T04:00:00Z"
+    );
+    let utc = parse("0 0 * * *", &TimeZone::UTC).unwrap();
+    assert_eq!(show(&fire_times(&utc, start, 1)), "2024-06-02T00:00:00Z");
+    let explicit = parse("TZ=UTC 0 0 * * *", &ny).unwrap();
+    assert_eq!(
+        show(&fire_times(&explicit, start, 1)),
+        "2024-06-02T00:00:00Z"
+    );
+    let named = parse("CRON_TZ=Local 0 0 * * *", &ny).unwrap();
+    assert_eq!(show(&fire_times(&named, start, 1)), "2024-06-02T04:00:00Z");
 }

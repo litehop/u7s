@@ -27,6 +27,7 @@ use crate::{
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
+use jiff::tz::TimeZone;
 use logic::{Decision, Delta, Idle, Work};
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
@@ -51,6 +52,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             .informers
             .informer::<Job>(Config::new("/apis/batch/v1/jobs")),
         queue: workqueue::queue(),
+        local: TimeZone::system(),
     });
     c.subscribe();
     c.cron_jobs.wait_synced().await;
@@ -86,6 +88,7 @@ struct Controller {
     cron_jobs: Arc<Informer<CronJob>>,
     jobs: Arc<Informer<Job>>,
     queue: Queue,
+    local: TimeZone,
 }
 
 impl Controller {
@@ -142,7 +145,7 @@ impl Controller {
         if old.schedule == cur.schedule && old.time_zone == cur.time_zone {
             return self.queue.add(cur.key());
         }
-        match schedule::parse(&logic::format_schedule(cur)) {
+        match schedule::parse(&logic::format_schedule(cur), &self.local) {
             Err(e) => tracing::warn!(
                 "unparseable schedule {:?} for {}: {e}",
                 cur.schedule,
@@ -238,7 +241,7 @@ impl Controller {
             return Ok(None);
         }
 
-        let plan = logic::decide(&work.cj, now);
+        let plan = logic::decide(&work.cj, now, &self.local);
         if plan.too_many_missed {
             tracing::warn!(
                 "too many missed start times for {}: set or decrease startingDeadlineSeconds or check clock skew",
@@ -265,7 +268,7 @@ impl Controller {
             return Ok(None);
         };
         work.add_active(job_ref, &rv, scheduled_ms / 1000);
-        let sched = schedule::parse(&logic::format_schedule(&work.cj))?;
+        let sched = schedule::parse(&logic::format_schedule(&work.cj), &self.local)?;
         Ok(Some(logic::next_schedule_delay_ms(&work.cj, now, &sched)))
     }
 
@@ -325,7 +328,7 @@ impl Controller {
         scheduled_ms: i64,
     ) -> Result<Option<(ActiveRef, String)>, String> {
         let cj = &work.cj;
-        let body = logic::job_body(cj, scheduled_ms)?;
+        let body = logic::job_body(cj, scheduled_ms, &self.local)?;
         let path = format!("/apis/batch/v1/namespaces/{}/jobs", cj.namespace);
         let (st, resp) = self
             .client

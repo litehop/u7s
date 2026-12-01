@@ -7,6 +7,7 @@ use super::{
     types::{ActiveRef, CronJob},
 };
 use crate::narrow::Job;
+use jiff::tz::TimeZone;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -61,7 +62,7 @@ fn active(uid: &str) -> Value {
 }
 
 fn start_decision(cj: &CronJob, now_secs: i64) -> logic::Plan {
-    decide(cj, ms(now_secs))
+    decide(cj, ms(now_secs), &TimeZone::UTC)
 }
 
 #[test]
@@ -396,13 +397,13 @@ fn spec_time_zone_moves_the_fire_time_and_the_job_annotation() {
             replace: false
         }
     );
-    let body = job_body(&ny, ms(T0 + 3 * HOUR)).unwrap();
+    let body = job_body(&ny, ms(T0 + 3 * HOUR), &TimeZone::UTC).unwrap();
     assert_eq!(
         body["metadata"]["annotations"][logic::SCHEDULED_ANNOTATION],
         "2016-05-19T09:00:00-04:00",
         "the annotation carries the schedule time in the CronJob's zone"
     );
-    let utc = job_body(&cron_job(json!({}), json!({})), ms(T0)).unwrap();
+    let utc = job_body(&cron_job(json!({}), json!({})), ms(T0), &TimeZone::UTC).unwrap();
     assert_eq!(
         utc["metadata"]["annotations"][logic::SCHEDULED_ANNOTATION],
         "2016-05-19T10:00:00Z"
@@ -418,7 +419,7 @@ fn created_job_is_owned_by_the_cron_job_and_carries_the_template() {
         }}),
         json!({}),
     );
-    let body = job_body(&cj, ms(T0 + 120)).unwrap();
+    let body = job_body(&cj, ms(T0 + 120), &TimeZone::UTC).unwrap();
     assert_eq!(body["metadata"]["name"], format!("cj-{}", (T0 + 120) / 60));
     assert_eq!(body["metadata"]["labels"]["app"], "x");
     assert_eq!(body["metadata"]["annotations"]["a"], "b");
@@ -438,7 +439,7 @@ fn created_job_is_owned_by_the_cron_job_and_carries_the_template() {
 // with `topOfTheHour` = T0 and the CronJob created at topOfTheHour.
 
 fn recent(cj: &CronJob, now: i64) -> Result<(i64, Option<i64>, Missed), String> {
-    let sched = schedule::parse(&format_schedule(cj)).unwrap();
+    let sched = schedule::parse(&format_schedule(cj), &TimeZone::UTC).unwrap();
     logic::most_recent_schedule_time(cj, ms(now), &sched, true)
         .map(|(e, r, m)| (e / 1000, r.map(|t| t / 1000), m))
 }
@@ -533,7 +534,7 @@ fn upstream_most_recent_schedule_time_rows() {
 
 #[test]
 fn upstream_next_schedule_time_rows() {
-    let sched = schedule::parse("0 * * * *").unwrap();
+    let sched = schedule::parse("0 * * * *", &TimeZone::UTC).unwrap();
     let cj = cron_job(
         json!({"schedule": "0 * * * *"}),
         json!({"lastScheduleTime": "2016-05-19T10:00:00Z"}),
@@ -560,7 +561,7 @@ fn upstream_next_schedule_time_rows() {
         "two starts needed: the latest is returned"
     );
     let rogue = cron_job(json!({"schedule": "59 23 31 2 *"}), json!({}));
-    let s = schedule::parse("59 23 31 2 *").unwrap();
+    let s = schedule::parse("59 23 31 2 *", &TimeZone::UTC).unwrap();
     assert!(
         logic::next_schedule_time(&rogue, ms(T0 + HOUR), &s).is_err(),
         "the error from mostRecentScheduleTime is surfaced"
@@ -569,7 +570,7 @@ fn upstream_next_schedule_time_rows() {
 
 #[test]
 fn wake_up_is_the_next_schedule_time_plus_100ms() {
-    let sched = schedule::parse("0 * * * *").unwrap();
+    let sched = schedule::parse("0 * * * *", &TimeZone::UTC).unwrap();
     let cj = cron_job(
         json!({"schedule": "0 * * * *"}),
         json!({"lastScheduleTime": "2016-05-19T10:00:00Z"}),
