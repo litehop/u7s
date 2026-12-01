@@ -1,7 +1,7 @@
 //! The one shape both ReplicaSets and ReplicationControllers decode into, so a single
 //! controller drives either kind. Only the fields the controller reads are kept.
 
-use crate::{informer::Object, narrow::PackedLabels};
+use crate::{informer::Object, narrow::PackedLabels, time::parse_time};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -139,6 +139,14 @@ pub struct Owner {
     pub deleting: bool,
     /// UID of the controller that owns this owner (a Deployment, for a ReplicaSet).
     pub owner_uid: Option<String>,
+    pub owner_kind: Option<String>,
+    pub owner_name: Option<String>,
+    pub resource_version: String,
+    /// Seconds since the epoch; 0 when absent.
+    pub creation: i64,
+    pub labels: PackedLabels,
+    /// In key order.
+    pub annotations: Vec<(Box<str>, Box<str>)>,
     pub replicas: i32,
     pub min_ready_seconds: i32,
     pub selector: Option<Selector>,
@@ -152,12 +160,21 @@ impl Owner {
     pub fn key(&self) -> String {
         format!("{}/{}", self.namespace, self.name)
     }
+
+    pub fn annotation(&self, key: &str) -> Option<&str> {
+        self.annotations
+            .iter()
+            .find(|(k, _)| &**k == key)
+            .map(|(_, v)| &**v)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawOwnerRef {
     uid: String,
+    kind: Option<String>,
+    name: Option<String>,
     controller: Option<bool>,
 }
 
@@ -167,8 +184,13 @@ struct RawMeta {
     name: String,
     namespace: Option<String>,
     uid: Option<String>,
+    resource_version: Option<String>,
     generation: Option<i64>,
+    creation_timestamp: Option<String>,
     deletion_timestamp: Option<String>,
+    #[serde(default)]
+    labels: PackedLabels,
+    annotations: Option<BTreeMap<String, String>>,
     owner_references: Option<Vec<RawOwnerRef>>,
 }
 
@@ -192,19 +214,36 @@ pub struct Raw<S> {
 impl<S: IntoSelector> From<Raw<S>> for Owner {
     fn from(r: Raw<S>) -> Owner {
         let spec = r.spec;
+        let controller = r
+            .metadata
+            .owner_references
+            .into_iter()
+            .flatten()
+            .find(|o| o.controller == Some(true));
         Owner {
             name: r.metadata.name,
             namespace: r.metadata.namespace.unwrap_or_default(),
             uid: r.metadata.uid.unwrap_or_default(),
+            resource_version: r.metadata.resource_version.unwrap_or_default(),
             generation: r.metadata.generation.unwrap_or(0),
-            deleting: r.metadata.deletion_timestamp.is_some(),
-            owner_uid: r
+            creation: r
                 .metadata
-                .owner_references
+                .creation_timestamp
+                .as_deref()
+                .and_then(parse_time)
+                .unwrap_or(0),
+            deleting: r.metadata.deletion_timestamp.is_some(),
+            labels: r.metadata.labels,
+            annotations: r
+                .metadata
+                .annotations
                 .into_iter()
                 .flatten()
-                .find(|o| o.controller == Some(true))
-                .map(|o| o.uid),
+                .map(|(k, v)| (k.into(), v.into()))
+                .collect(),
+            owner_kind: controller.as_ref().and_then(|c| c.kind.clone()),
+            owner_name: controller.as_ref().and_then(|c| c.name.clone()),
+            owner_uid: controller.map(|o| o.uid),
             replicas: spec.as_ref().and_then(|s| s.replicas).unwrap_or(1),
             min_ready_seconds: spec.as_ref().and_then(|s| s.min_ready_seconds).unwrap_or(0),
             template_labels: spec
