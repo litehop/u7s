@@ -40,6 +40,6 @@ done
 
 mkdir -p "$dest_root"
 for i in "${!srcs[@]}"; do
-  cp -n -R -- "${srcs[$i]}" "${dests[$i]}"
+  cp -R -- "${srcs[$i]}" "${dests[$i]}"
   echo "${dests[$i]}"
 done
