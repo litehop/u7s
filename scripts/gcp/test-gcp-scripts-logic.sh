@@ -214,6 +214,15 @@ for args in "$SETUP --dry-run" "$SETUP" "$VPS list" "$VPS gc" "$VPS up t1" "$VPS
     "$([ "$RC" != 0 ] && [ -z "$(grep -E ' (create|delete|enable)( |$)' <<<"$LOG")" ] && echo 1 || echo 0)"
 done
 
+# A verified caller's vps.sh calls skip the re-check (two gcloud round trips each), but only for
+# the same named configuration, and never for a configuration that was not verified.
+run bash -c '. "$1"; gcp_require_config; "$2" list; "$2" list' _ "$HERE/lib.sh" "$VPS"
+assert "a verified configuration is not re-checked by nested vps.sh calls (each repeat is two gcloud round trips)" \
+  "$([ "$RC" = 0 ] && [ "$(grep -c 'config configurations describe' <<<"$LOG")" = 1 ] && echo 1 || echo 0)"
+run env U7S_GCP_CONFIG_VERIFIED=another-config STUB_NO_CONFIG=1 "$VPS" list
+assert "a verification recorded for another configuration does not excuse this one (else a missing config falls through to gcloud's default project)" \
+  "$([ "$RC" != 0 ] && echo 1 || echo 0)"
+
 # --- vps.sh up
 unset STUB_EXISTING
 run "$VPS" up t1
