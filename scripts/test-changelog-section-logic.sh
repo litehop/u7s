@@ -85,5 +85,35 @@ assert "missing file fails" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 rc=0; bash "$SCRIPT" >/dev/null 2>&1 || rc=$?
 assert "no version argument fails" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 
+cat > "$tmp/wrapped.md" <<'EOT'
+## [2.0.0] - 2026-01-01
+
+### Added
+
+- wrapped bullet first line
+  continues here and
+  keeps going.
+  - nested bullet wrapped
+    across two lines
+- second bullet
+  `inline code` wrapped
+
+Plain paragraph wrapped
+over two lines.
+
+```sh
+keep this
+  exact layout
+```
+
+| a | b |
+EOT
+out="$(bash "$SCRIPT" 2.0.0 "$tmp/wrapped.md" 2>/dev/null)"
+assert "wrapped bullet is joined (GitHub release bodies render single newlines as ragged hard breaks)" "$(printf '%s\n' "$out" | grep -qxF -- '- wrapped bullet first line continues here and keeps going.' && echo 1 || echo 0)"
+assert "nested bullet stays its own item and is joined" "$(printf '%s\n' "$out" | grep -qxF -- '  - nested bullet wrapped across two lines' && echo 1 || echo 0)"
+assert "paragraph lines are joined" "$(printf '%s\n' "$out" | grep -qxF -- 'Plain paragraph wrapped over two lines.' && echo 1 || echo 0)"
+assert "fenced code keeps its line breaks" "$(printf '%s\n' "$out" | grep -qxF -- '  exact layout' && printf '%s\n' "$out" | grep -qxF -- 'keep this' && echo 1 || echo 0)"
+assert "headings and list starts are not merged into neighbours" "$(printf '%s\n' "$out" | grep -qxF -- '### Added' && printf '%s\n' "$out" | grep -qxF -- '- second bullet `inline code` wrapped' && echo 1 || echo 0)"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
