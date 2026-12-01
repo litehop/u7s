@@ -48,7 +48,7 @@ printf '%s\n' "$body" | awk '
   /^[ \t]*(```|~~~)/ { flush(); print; fence = !fence; next }
   fence { print; next }
   /^[ \t]*$/ { flush(); print ""; next }
-  /^#+[ \t]/ { flush(); print; next }
+  /^#+([ \t]|$)/ { flush(); print; next }
   /^[ \t]*([-*+]|[0-9]+[.)])[ \t]|^[ \t]*[|>]/ { flush(); cur = $0; next }
   {
     line = $0

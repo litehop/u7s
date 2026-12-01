@@ -48,11 +48,17 @@ for i in "${!srcs[@]}"; do
 done
 moved=()
 for i in "${!srcs[@]}"; do
-  # The exists-check above ran before the copy; mv -n never clobbers a destination that
-  # appeared since, and a source left in the stage means the move did not happen.
+  # The exists-check above ran before the copy. A directory source moved with mv -n onto
+  # a destination directory that appeared since nests inside it and exits 0, so refuse
+  # again right before the move and treat a nested "$dest/$i" as a failed move. BSD mv
+  # exits 0 on a -n skip and GNU mv 9.x exits 1, so success is judged by the stage.
   rc=0
-  mv -n -- "$stage/$i" "${dests[$i]}" || rc=$?
-  if [ "$rc" != 0 ] || [ -e "$stage/$i" ] || [ -L "$stage/$i" ]; then
+  if [ -e "${dests[$i]}" ] || [ -L "${dests[$i]}" ]; then
+    rc=1
+  else
+    mv -n -- "$stage/$i" "${dests[$i]}" || rc=$?
+  fi
+  if [ "$rc" != 0 ] || [ -e "$stage/$i" ] || [ -L "$stage/$i" ] || [ -e "${dests[$i]}/$i" ]; then
     for d in ${moved[@]+"${moved[@]}"}; do rm -rf -- "$d"; done
     echo "failed moving ${dests[$i]} (destination appeared or mv failed); rolled back" >&2
     exit 1

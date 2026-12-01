@@ -124,6 +124,19 @@ out="$(cd "$wt" && PATH="$tmp/racebin:$PATH" bash "$SCRIPT" temp/e2e/racy.tar.gz
 assert "a destination that appears between the exists-check and the move is not clobbered and fails the call" \
   "$([ "$rc" != 0 ] && [ "$(cat "$main/temp/e2e/racy.tar.gz")" = theirs ] && echo 1 || echo 0)"
 
+mkdir -p "$wt/temp/e2e/racydir"
+echo mine > "$wt/temp/e2e/racydir/log"
+cat > "$tmp/racebin/mv" <<EOF2
+#!/bin/sh
+for last; do :; done
+mkdir -p "\$last"
+echo theirs > "\$last/log"
+exec /bin/mv "\$@"
+EOF2
+out="$(cd "$wt" && PATH="$tmp/racebin:$PATH" bash "$SCRIPT" temp/e2e/racydir 2>&1)" && rc=0 || rc=$?
+assert "a directory destination that appears before the move fails the call (BSD mv -n would nest the source inside it and exit 0, silently losing the archive)" \
+  "$([ "$rc" != 0 ] && [ "$(cat "$main/temp/e2e/racydir/log")" = theirs ] && echo 1 || echo 0)"
+
 mkdir -p "$wt/temp/e2e/with space"
 echo s > "$wt/temp/e2e/with space/log"
 out="$(run "$wt" "temp/e2e/with space/")" && rc=0 || rc=$?

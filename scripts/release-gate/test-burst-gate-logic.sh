@@ -122,14 +122,10 @@ assert "one victim per oom-kill line (the 'Killed process' companion line is not
 assert "host process classified by cgroup even if comm is unknown (e.g. renamed unit binary)" \
   "$([ "$(rg_classify_oom mystery /system.slice/crio.service "$UIDS")" = host ] && echo 1 || echo 0)"
 
-# burst-gate.sh stages the WordPress manifests from the repo root; a scripts-only copy of the
-# repo (e.g. copied into a VM) makes every VM-count assertion below fail for that reason alone.
 for m in wordpress mariadb; do
   if [ ! -f "$HERE/../../examples/e2e/wordpress/$m.yaml" ]; then
-    echo "SKIP: examples/e2e/wordpress/$m.yaml is missing relative to $HERE (copy examples/ along with scripts/); the burst-gate.sh driver assertions did NOT run" >&2
-    echo "---- $PASS passed, $FAIL failed, driver assertions SKIPPED ----"
-    [ "$FAIL" -eq 0 ]
-    exit
+    echo "FAIL: $HERE/../../examples/e2e/wordpress/$m.yaml is missing; burst-gate.sh stages it from the repo root" >&2
+    exit 1
   fi
 done
 
