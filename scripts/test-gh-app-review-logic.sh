@@ -202,6 +202,26 @@ RUN_OUT=$(printf '' | PATH="$STUBDIR:$PATH" "$SCRATCH/gh-app-review.sh" 9 --even
 assert "an empty body is refused -- the merge loop keys off the findings header in the body" \
   "$([ "$RUN_RC" -ne 0 ] && [ ! -e "$CURL_CALLED_MARKER" ] && echo 1 || echo 0)"
 
+BODY_IN=$'## critical-reviewer findings\n\n**Verdict**: needs-changes\n\n- first finding\n- second finding\n  continued line\n- unanchored finding\n\n**Meta**: x'
+rm -f "$CURL_BODY_CAPTURE"
+printf '%s\n' "$BODY_IN" | PATH="$STUBDIR:$PATH" "$SCRATCH/gh-app-review.sh" 9 --event REQUEST_CHANGES \
+  --comment a.rs 1 RIGHT 'first finding' --comment b.rs 2 RIGHT $'second finding\n  continued line' >/dev/null 2>&1 && RUN_RC=0 || RUN_RC=$?
+GOT=$(jq -r .body "$CURL_BODY_CAPTURE")
+WANT=$'## critical-reviewer findings\n\n**Verdict**: needs-changes\n\n- unanchored finding\n\n**Meta**: x'
+assert "bullets promoted to inline comments are removed from the body -- otherwise every anchored finding shows up twice in the posted review" \
+  "$([ "$RUN_RC" -eq 0 ] && [ "$GOT" = "$WANT" ] && echo 1 || echo 0)"
+
+printf '%s\n' $'## critical-reviewer findings\n\n- only finding' | PATH="$STUBDIR:$PATH" "$SCRATCH/gh-app-review.sh" 9 --event APPROVE \
+  --comment a.rs 1 RIGHT 'not in body' >/dev/null 2>&1 || true
+assert "a --comment whose text is not a body bullet leaves the body untouched -- unrelated bullets must never be dropped" \
+  "$([ "$(jq -r .body "$CURL_BODY_CAPTURE")" = $'## critical-reviewer findings\n\n- only finding' ] && echo 1 || echo 0)"
+
+for TERM_LINE in "FINDINGS_EOF" "  FINDINGS_EOF"; do
+  printf '%s\n%s\n' $'## critical-reviewer findings\n\n**Verdict**: LGTM' "$TERM_LINE" | PATH="$STUBDIR:$PATH" "$SCRATCH/gh-app-review.sh" 9 --event APPROVE >/dev/null 2>&1 || true
+  assert "a trailing '$TERM_LINE' line is stripped -- the heredoc terminator must not leak into the posted review body" \
+    "$([ "$(jq -r .body "$CURL_BODY_CAPTURE")" = $'## critical-reviewer findings\n\n**Verdict**: LGTM' ] && echo 1 || echo 0)"
+done
+
 # ---------------------------------------------------------------------------
 # 7. Token-mint failure must abort before curl runs.
 # ---------------------------------------------------------------------------
