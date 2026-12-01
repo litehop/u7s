@@ -566,12 +566,15 @@ fn is_outage<E: std::fmt::Display>(res: &Result<(), E>, end: Option<End>) -> boo
     }
 }
 
-/// An in-stream ERROR event by its Status code, as client-go's reflector: 429, 5xx and a missing
-/// code are outage-class (keep the resume point); any other 4xx, 410 included, relists at once.
+/// An in-stream ERROR event by its Status code. Matches upstream for 410, other non-429 4xx, 429
+/// and a missing code (relist, except 429 which retries). Deliberately more patient for 5xx:
+/// upstream relists 500 unless `MaxInternalErrorRetryDuration` (zero by default) allows a retry,
+/// and 503 relists via `default:`; here they keep the resume point to avoid a relist storm after
+/// an apiserver restart.
 fn error_event_end(code: Option<u64>) -> End {
     match code {
-        Some(c) if (400..500).contains(&c) && c != 429 => End::Gone,
-        _ => End::Bad,
+        Some(c) if c == 429 || (500..600).contains(&c) => End::Bad,
+        _ => End::Gone,
     }
 }
 
@@ -774,13 +777,13 @@ mod tests {
         );
     }
 
-    fn in_stream_error_failures_until_relist(code: u64) -> u32 {
+    fn in_stream_error_failures_until_relist(status: serde_json::Value) -> u32 {
         let (shared, stats) = (Shared::new(), Stats::default());
         let mut backoff = Backoff::new(Duration::from_millis(1), Duration::from_millis(4));
         let mut stuck = 0;
         for n in 1..=(2 * MAX_STUCK_WATCHES) {
             let mut s = state(&shared, &stats);
-            s.handle(serde_json::json!({"type":"ERROR","object":{"kind":"Status","code":code}}));
+            s.handle(serde_json::json!({"type":"ERROR","object":status}));
             let step = after_watch_end::<String>(
                 &mut backoff,
                 &mut stuck,
@@ -800,7 +803,9 @@ mod tests {
     fn in_stream_non_retriable_4xx_error_relists_on_the_first_failure() {
         for code in [400, 403, 404] {
             assert_eq!(
-                in_stream_error_failures_until_relist(code),
+                in_stream_error_failures_until_relist(
+                    serde_json::json!({"kind":"Status","code":code})
+                ),
                 1,
                 "{code}: a rejected watch will never succeed on this RV; waiting out the bound leaves the cache stale for minutes"
             );
@@ -808,10 +813,21 @@ mod tests {
     }
 
     #[test]
-    fn in_stream_429_and_5xx_errors_count_toward_the_bound() {
+    fn in_stream_error_without_status_code_relists_on_the_first_failure() {
+        assert_eq!(
+            in_stream_error_failures_until_relist(serde_json::json!({"kind":"Status"})),
+            1,
+            "an undecodable ERROR carries no evidence the resume point is valid; upstream relists"
+        );
+    }
+
+    #[test]
+    fn in_stream_429_and_5xx_errors_are_not_over_corrected_into_relists() {
         for code in [429, 500, 503] {
             assert_eq!(
-                in_stream_error_failures_until_relist(code),
+                in_stream_error_failures_until_relist(
+                    serde_json::json!({"kind":"Status","code":code})
+                ),
                 MAX_STUCK_WATCHES,
                 "{code}: an overloaded or restarting server must not make every informer relist at once"
             );
