@@ -3036,6 +3036,7 @@ async fn list_cr_page<S: Store>(
         desired_api_version,
         field_selector,
         terms: &terms,
+        kept: Default::default(),
     };
     let selective = !terms.is_empty() || !field_selector.is_empty();
     let (resp, revision) = super::generic::list_page(
@@ -3047,8 +3048,14 @@ async fn list_cr_page<S: Store>(
         selective.then_some(&selection as &dyn super::generic::PageFilter),
     )
     .await?;
-    let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
-    items.retain(|item| selection.matches(item));
+    let items = match selection.take_kept(&resp.items) {
+        Some(items) => items,
+        None => {
+            let mut items = decode_cr_page(state, ctx, desired_api_version, &resp.items).await?;
+            items.retain(|item| selection.matches(item));
+            items
+        }
+    };
     Ok(CrListPage {
         items,
         continue_key: resp.continue_key,
@@ -3063,12 +3070,22 @@ struct CrSelection<'a, S: Store> {
     desired_api_version: &'a str,
     field_selector: &'a FieldSelector,
     terms: &'a [super::generic::LabelSelectorTerm<'a>],
+    /// Converted items that matched, by store key, so the response reuses them instead of
+    /// converting a second time.
+    kept: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
 }
 
 impl<S: Store> CrSelection<'_, S> {
     fn matches(&self, item: &serde_json::Value) -> bool {
         self.field_selector.matches(item)
             && super::generic::item_matches_label_terms(item, self.terms)
+    }
+
+    /// The converted form of `raw`, if every item was judged by `verdicts`; `None` when the
+    /// page was not filtered through this selection (no `limit`).
+    fn take_kept(&self, raw: &[u7s_store::StoreObject]) -> Option<Vec<serde_json::Value>> {
+        let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+        raw.iter().map(|obj| kept.remove(&obj.key)).collect()
     }
 }
 
@@ -3079,7 +3096,16 @@ impl<S: Store> super::generic::PageFilter for CrSelection<'_, S> {
     ) -> futures_util::future::BoxFuture<'p, Result<Vec<bool>, crate::status::StatusError>> {
         Box::pin(async move {
             let items = decode_cr_page(self.state, self.ctx, self.desired_api_version, raw).await?;
-            Ok(items.iter().map(|item| self.matches(item)).collect())
+            let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
+            let mut verdicts = Vec::with_capacity(items.len());
+            for (obj, item) in raw.iter().zip(items) {
+                let wanted = self.matches(&item);
+                if wanted {
+                    kept.insert(obj.key.clone(), item);
+                }
+                verdicts.push(wanted);
+            }
+            Ok(verdicts)
         })
     }
 }
@@ -9580,6 +9606,120 @@ mod tests {
              apiVersion/kind on the raw v1 body and filtered that against the v2 selector, so \
              a v1-stored CR never matched a v2 fieldSelector and was silently dropped, exactly \
              the CustomResourceFieldSelectors watch failure (got: {body_str})"
+        );
+    }
+
+    /// A selector LIST must send each scanned item to the conversion webhook once and stop
+    /// converting when the page is full. Converting twice (selector, then response) or
+    /// converting the tail past the fill point multiplies webhook load on every paged list.
+    /// The cache holds one entry, so a second conversion pass cannot hide behind cache hits.
+    #[tokio::test]
+    async fn selector_list_converts_each_scanned_item_once_and_stops_at_page_end() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let objects_converted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&objects_converted);
+        let router = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(move |axum::Json(review): axum::Json<serde_json::Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let desired = review["request"]["desiredAPIVersion"]
+                        .as_str()
+                        .unwrap_or("");
+                    let converted: Vec<serde_json::Value> = review["request"]["objects"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|mut o| {
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            if let Some((host, port)) = o["hostPort"]
+                                .as_str()
+                                .and_then(|hp| hp.split_once(':'))
+                                .map(|(h, p)| (h.to_string(), p.to_string()))
+                            {
+                                o["host"] = host.into();
+                                o["port"] = port.into();
+                                o.as_object_mut().unwrap().remove("hostPort");
+                            }
+                            o["apiVersion"] = desired.into();
+                            o
+                        })
+                        .collect();
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": "u",
+                            "result": { "status": "Success" },
+                            "convertedObjects": converted
+                        }
+                    }))
+                }
+            }),
+        );
+        let (base_url, _h) = start_mock_conversion_server(router).await;
+        let mut state = make_state();
+        state.cr_conversion_cache = Arc::new(crate::state::CrConversionCache::new_with_capacity(1));
+        install_gizmo_crd(&state, hostport_crd_bytes(&base_url)).await;
+        for (name, hp) in [
+            ("g-1", "h:80"),
+            ("g-2", "h:81"),
+            ("g-3", "h:80"),
+            ("g-4", "h:80"),
+        ] {
+            create_cr_namespaced(
+                State(state.clone()),
+                Path((
+                    HOSTPORT_CRD_GROUP.into(),
+                    "v1".into(),
+                    "default".into(),
+                    "gizmos".into(),
+                )),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                gizmo_v1_body(name, "default", hp),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("seed create {name}: {e:?}"));
+        }
+        assert_eq!(objects_converted.load(Ordering::SeqCst), 0);
+
+        let resp = list_cr_namespaced(
+            State(state.clone()),
+            Path((
+                HOSTPORT_CRD_GROUP.into(),
+                "v2".into(),
+                "default".into(),
+                "gizmos".into(),
+            )),
+            axum::http::HeaderMap::new(),
+            super::super::generic::CollectionQuery {
+                field_selector: Some("port=80".into()),
+                limit: Some(2),
+                ..no_watch_query()
+            },
+            "test-user".to_string(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("selector list must succeed: {e:?}"));
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let names: Vec<&str> = val["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["metadata"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["g-1", "g-3"]);
+        assert_eq!(
+            objects_converted.load(Ordering::SeqCst),
+            3,
+            "g-1 and g-3 kept (once each) plus g-2 rejected; g-4 lies past the full page and \
+             must not be converted"
         );
     }
 

@@ -510,8 +510,9 @@ async fn cluster_scoped_lists_honour_limit_and_continue() {
     }
 }
 
-/// Namespaces and CRDs also ignored a label selector in the first place for namespaces; CRs
-/// applied none. Every cluster-scoped path must filter and fill each page to `limit` matches.
+/// Cluster-scoped Namespaces, CRDs and CRs each once ignored a label selector. Every
+/// cluster-scoped path must filter and fill each page to `limit` matches, or a client gets
+/// unselected objects or short pages.
 #[tokio::test]
 async fn cluster_scoped_label_selector_pages_are_filled_to_limit() {
     let (app, _store) = fixture().await;

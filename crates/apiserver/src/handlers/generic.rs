@@ -1058,19 +1058,23 @@ pub(crate) async fn list_page<S: Store>(
         let limit = limit as usize;
         let next_page = resp.continue_key.take();
         let mut examined_last = None;
-        let mut full_mid_page = false;
-        let page = std::mem::take(&mut resp.items);
-        let verdicts = keep.verdicts(&page).await?;
-        for (obj, wanted) in page.into_iter().zip(verdicts) {
-            if kept.len() >= limit {
-                full_mid_page = true;
-                break;
-            }
-            examined_last = Some(obj.key.clone());
-            if wanted {
-                kept.push(obj);
-            }
+        let mut rest = std::mem::take(&mut resp.items);
+        // Judge only as many items as the page still needs: each verdict may cost a conversion,
+        // and a chunk of `needed` items cannot overshoot `limit`.
+        while !rest.is_empty() && kept.len() < limit {
+            let n = (limit - kept.len()).min(rest.len());
+            let tail = rest.split_off(n);
+            let chunk = std::mem::replace(&mut rest, tail);
+            let verdicts = keep.verdicts(&chunk).await?;
+            examined_last = chunk.last().map(|o| o.key.clone());
+            kept.extend(
+                chunk
+                    .into_iter()
+                    .zip(verdicts)
+                    .filter_map(|(obj, wanted)| wanted.then_some(obj)),
+            );
         }
+        let full_mid_page = !rest.is_empty();
         let more = if full_mid_page {
             examined_last
         } else {
