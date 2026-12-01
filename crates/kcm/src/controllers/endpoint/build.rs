@@ -12,7 +12,7 @@ use crate::{
         reconcile::{find_port, pod_ips, pod_ready},
         types::Service,
     },
-    narrow::Pod,
+    narrow::{Phase, Pod},
 };
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, net::IpAddr};
@@ -34,8 +34,8 @@ pub fn wants_endpoints(svc: &Service) -> bool {
 /// Finished pods and pods without an IP never serve. A terminating pod is dropped unless the
 /// Service publishes not-ready addresses, in which case it stays (and counts as ready).
 pub fn should_be_in_endpoints(p: &Pod, include_terminating: bool) -> bool {
-    let phase = p.status.as_ref().and_then(|s| s.phase.as_deref());
-    if matches!(phase, Some("Failed" | "Succeeded")) || pod_ips(p).is_empty() {
+    let phase = p.status.as_ref().map(|s| s.phase);
+    if matches!(phase, Some(Phase::Failed | Phase::Succeeded)) || pod_ips(p).is_empty() {
         return false;
     }
     include_terminating || p.metadata.deletion_timestamp.is_none()
@@ -63,7 +63,7 @@ fn address_for(svc: &Service, pod: &Pod) -> Option<Address> {
         .filter_map(|ip| ip.parse::<IpAddr>().ok())
         .find(|ip| ip.is_ipv6() == v6)?;
     let spec = pod.spec.as_ref();
-    let ns = pod.metadata.namespace.clone().unwrap_or_default();
+    let ns = pod.metadata.namespace.as_deref().unwrap_or("");
     let hostname = spec
         .and_then(|s| s.hostname.as_deref())
         .filter(|h| !h.is_empty())
@@ -74,12 +74,16 @@ fn address_for(svc: &Service, pod: &Pod) -> Option<Address> {
     Some(Address {
         ip: ip.to_string(),
         hostname: hostname.map(str::to_owned),
-        node_name: Some(spec.and_then(|s| s.node_name.clone()).unwrap_or_default()),
+        node_name: Some(
+            spec.and_then(|s| s.node_name.as_deref())
+                .unwrap_or("")
+                .to_owned(),
+        ),
         target_ref: Some(ObjectRef {
             kind: "Pod".into(),
-            namespace: ns,
-            name: pod.metadata.name.clone(),
-            uid: pod.metadata.uid.clone().unwrap_or_default(),
+            namespace: ns.to_owned(),
+            name: pod.metadata.name.to_string(),
+            uid: pod.metadata.uid.as_deref().unwrap_or("").to_owned(),
         }),
     })
 }

@@ -36,10 +36,7 @@ pub struct Delete {
 }
 
 fn phase(p: &Pod) -> &str {
-    p.status
-        .as_ref()
-        .and_then(|s| s.phase.as_deref())
-        .unwrap_or("")
+    p.status.as_ref().map(|s| s.phase.as_str()).unwrap_or("")
 }
 
 fn node_name(p: &Pod) -> &str {
@@ -115,11 +112,7 @@ fn status_patch(p: &Pod, cond: Option<(&str, &str)>, now: &str) -> Option<Value>
         let already_true = p
             .status
             .as_ref()
-            .and_then(|s| s.conditions.as_ref())
-            .is_some_and(|cs| {
-                cs.iter()
-                    .any(|c| c.type_ == "DisruptionTarget" && c.status == "True")
-            });
+            .is_some_and(|s| s.conditions.is_true("DisruptionTarget"));
         if !already_true {
             c["lastTransitionTime"] = json!(now);
         }
@@ -148,11 +141,11 @@ pub fn plan(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: &Pod, cond: Option<(&str, &str)>| {
-        let namespace = p.metadata.namespace.clone().unwrap_or_default();
-        if seen.insert((namespace.clone(), p.metadata.name.clone())) {
+        let namespace = p.metadata.namespace.as_deref().unwrap_or("").to_owned();
+        if seen.insert((namespace.clone(), p.metadata.name.to_string())) {
             out.push(Delete {
                 namespace,
-                name: p.metadata.name.clone(),
+                name: p.metadata.name.to_string(),
                 status_patch: status_patch(p, cond, now),
             });
         }

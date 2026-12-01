@@ -30,8 +30,10 @@ conformance. Until then nothing ships in `install.sh` or releases.
 | Rewrite-only residual after flags | 10-22 |
 
 Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
-restart with 100 pods present (operator, 2026-11-30); Pod cache at most N bytes/pod (provisionally 1024,
-unmeasured).
+restart with 100 pods present (operator, 2026-11-30); Pod cache at most N = 896
+bytes/pod (`scripts/conformance/kcm-pod-bytes.txt`): 1.25 x 708 B/pod Pss_Anon, measured in-process
+on glibc (aarch64 VM) by decoding 1000 pods through the LIST path; 10000 pods gave 685; the
+allocator count is 501-530 (a lower bound). `tests/bytes_per_pod.rs` enforces N on both.
 
 ## Phase plan
 
@@ -102,7 +104,15 @@ the Go KCM.
 
 ## Open and needs-data
 
-- Bytes/pod at scale: unmeasured on the registry.
+- Per-informer fixed cost: a ReplicaSet informer started in a settled `u7s-kcm` adds
+  12-16 kB Pss_Anon with 0 objects and 12-68 kB with 21 objects (4 starts each, before
+  and after read in the same process; start-to-start noise is 1-2 MiB, so cross-start
+  deltas cannot resolve it). Gate was 0.25 MiB; Phase 3's about 9 informers fit.
+- Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
+  namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
+  with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new
+  Pod field must be derived or interned, never a `String` or `BTreeMap`; the next
+  savings are the pod uid (36 B), the Store's duplicated name key and podIPs.
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
   `--controllers`; run-meta records `kcm_ported_controllers`.
