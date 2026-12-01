@@ -2,6 +2,7 @@
 //! ReplicaSet is the new one, how a rollout steps, how a scale is spread, and what the status and
 //! conditions report. The controller only executes the steps these return.
 
+use super::template::normalize;
 use super::types::{Condition, Deployment, IntOrStr, Status, StrategyType};
 use crate::{
     controllers::{
@@ -79,72 +80,6 @@ pub fn replica_set_name(deployment: &str, hash: &str) -> String {
         format!("{}-{hash}", &deployment[..max])
     } else {
         format!("{deployment}-{hash}")
-    }
-}
-
-/// Map-typed fields and non-pointer structs (`Container.resources`, `PodTemplateSpec.metadata`)
-/// of a pod template that Go decodes to the same value whether absent or `{}`. Pointer fields
-/// (`emptyDir: {}`, `securityContext: {}`) differ from absent in Go's semantic equality.
-const EMPTY_IS_ABSENT: &[&str] = &[
-    "resources",
-    "labels",
-    "annotations",
-    "nodeSelector",
-    "limits",
-    "requests",
-    "metadata",
-];
-
-/// Pointer-typed scalars of the pod template: Go distinguishes nil from a pointer to the zero
-/// value, so `terminationGracePeriodSeconds: 0` or `automountServiceAccountToken: false` is a
-/// real change from absent. Every other zero scalar is a plain field (`hostNetwork: false`)
-/// that Go cannot tell from absent, and that a typed client round trip (`kubectl rollout undo`)
-/// omits.
-const ZERO_IS_SIGNIFICANT: &[&str] = &[
-    "terminationGracePeriodSeconds",
-    "activeDeadlineSeconds",
-    "automountServiceAccountToken",
-    "shareProcessNamespace",
-    "enableServiceLinks",
-    "setHostnameAsFQDN",
-    "hostUsers",
-    "runAsUser",
-    "runAsGroup",
-    "runAsNonRoot",
-    "privileged",
-    "allowPrivilegeEscalation",
-    "readOnlyRootFilesystem",
-    "fsGroup",
-    "defaultMode",
-    "mode",
-    "optional",
-    "expirationSeconds",
-];
-
-/// The value with what Go's semantic equality ignores removed: nulls, empty lists, empty
-/// objects under `EMPTY_IS_ABSENT` and zero scalars outside `ZERO_IS_SIGNIFICANT`. Without it
-/// every `kubectl rollout undo` would create a new ReplicaSet, because kubectl re-serialises
-/// the template through typed structs that omit those fields.
-fn normalize(v: &mut Value) {
-    match v {
-        Value::Object(m) => {
-            for x in m.values_mut() {
-                normalize(x);
-            }
-            m.retain(|k, x| match x {
-                Value::Null => false,
-                Value::Array(a) => !a.is_empty(),
-                Value::Object(o) => !(o.is_empty() && EMPTY_IS_ABSENT.contains(&k.as_str())),
-                Value::Bool(false) => ZERO_IS_SIGNIFICANT.contains(&k.as_str()),
-                Value::Number(n) if n.as_f64() == Some(0.0) => {
-                    ZERO_IS_SIGNIFICANT.contains(&k.as_str())
-                }
-                Value::String(s) if s.is_empty() => ZERO_IS_SIGNIFICANT.contains(&k.as_str()),
-                _ => true,
-            });
-        }
-        Value::Array(a) => a.iter_mut().for_each(normalize),
-        _ => {}
     }
 }
 
