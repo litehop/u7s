@@ -82,8 +82,11 @@ pub fn replica_set_name(deployment: &str, hash: &str) -> String {
     }
 }
 
-/// Struct- and map-typed fields of a pod template that Go decodes to the same value whether
-/// absent or `{}`; a `{}` under any other key (`emptyDir: {}`) is meaningful.
+/// Map-typed fields and non-pointer structs (`Container.resources`, `PodTemplateSpec.metadata`)
+/// of a pod template that Go decodes to the same value whether absent or `{}`. Pointer fields
+/// (`emptyDir: {}`, `securityContext: {}`) and scalars (`terminationGracePeriodSeconds: 0`,
+/// `automountServiceAccountToken: false`) differ from absent in Go's semantic equality, so a
+/// change to them is a real rollout and must not be normalised away.
 const EMPTY_IS_ABSENT: &[&str] = &[
     "resources",
     "labels",

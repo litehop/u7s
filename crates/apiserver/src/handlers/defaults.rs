@@ -6779,4 +6779,53 @@ mod typed_struct_migration_tests {
              as a standalone ResourceClaim, since the created claim inherits this spec verbatim"
         );
     }
+
+    /// The Deployment controller matches a Deployment's template against ReplicaSets it
+    /// created by structural equality, so any pod-template defaulting or serialization applied
+    /// to one kind and not the other makes every Deployment create duplicate ReplicaSets.
+    #[test]
+    fn workload_kinds_store_identical_pod_templates_or_deployments_create_duplicate_replicasets() {
+        let template = serde_json::json!({
+            "metadata": { "labels": { "app": "t" } },
+            "spec": {
+                "containers": [{ "name": "c", "image": "i", "resources": {} }],
+                "terminationGracePeriodSeconds": 0,
+                "automountServiceAccountToken": false,
+                "hostNetwork": false,
+                "securityContext": {},
+                "volumes": [{ "name": "v", "emptyDir": {} }],
+                "nodeSelector": {},
+                "tolerations": []
+            }
+        });
+        let stored = |plural: &str, kind: &str| {
+            let mut obj = serde_json::json!({
+                "apiVersion": "apps/v1",
+                "kind": kind,
+                "metadata": { "name": "t", "namespace": "default" },
+                "spec": { "template": template.clone() }
+            });
+            apply_defaults("apps", plural, &mut obj);
+            let wire = serde_json::to_string(&obj).unwrap();
+            let back: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            serde_json::to_string(&back["spec"]["template"]).unwrap()
+        };
+        let deployment = stored("deployments", "Deployment");
+        for (plural, kind) in [
+            ("replicasets", "ReplicaSet"),
+            ("statefulsets", "StatefulSet"),
+            ("daemonsets", "DaemonSet"),
+        ] {
+            assert_eq!(
+                deployment,
+                stored(plural, kind),
+                "{kind} must store the pod template exactly as Deployment does"
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&deployment).unwrap(),
+            template,
+            "defaulting must leave the pod template as sent"
+        );
+    }
 }

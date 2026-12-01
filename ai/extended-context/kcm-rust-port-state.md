@@ -107,21 +107,12 @@ the Go KCM.
 
 ## Open and needs-data
 
-- Per-informer fixed cost: a ReplicaSet informer started in a settled `u7s-kcm` adds
-  12-16 kB Pss_Anon with 0 objects and 12-68 kB with 21 objects (4 starts each, before
-  and after read in the same process; start-to-start noise is 1-2 MiB, so cross-start
-  deltas cannot resolve it). Gate was 0.25 MiB; Phase 3's about 9 informers fit.
-  The ReplicaSet and RC informers with their controllers add at most 0.12 MiB per informer
-  (start-to-start Pss_Anon is bimodal, about 2.95 or 4.7 MiB, from LIST decode transients).
-  The settled `u7s-kcm` with all nine controllers: 5520 kB idle and with 100 pods Running.
-  Pod cost: 712 B/pod at 1000 pods, 685 at 10000, so N = 896 holds. A cached ReplicaSet with its template text costs about 1 kB.
-  Deployment (Phase 3b): the Deployment informer and controller add at most 0.12 MiB
-  (pod-gc + RS + RC versus the same plus deployment, 6 alternating starts each, 25 s,
-  lima-node-2: low mode 3186 to 3305 kB, high mode 4827 to 4914 kB). The Pod projection is
-  unchanged, so N = 896 holds (allocator 538 B/pod on macOS at 5000 pods). The shared
-  ReplicaSet shape now also carries labels, annotations, creation time, resourceVersion and
-  controller kind/name for the Deployment controller; a cached ReplicaSet measures 994 B
-  allocator (test limit 2048).
+- Informer cost: each added informer with its controller (ReplicaSet, RC,
+  Deployment) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate; the
+  settled `u7s-kcm` with all nine controllers sits at 5520 kB idle and with 100
+  pods. Start-to-start noise is 1-2 MiB (bimodal, from LIST decode transients),
+  so measure paired alternating starts. A cached ReplicaSet (template text,
+  labels, annotations, controller ref) is about 1 kB, test limit 2048.
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new

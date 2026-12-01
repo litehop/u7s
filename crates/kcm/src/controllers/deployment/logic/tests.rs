@@ -917,6 +917,64 @@ fn an_empty_emptydir_is_not_the_same_as_no_volume_source() {
     assert!(!equal_ignore_hash(with, without));
 }
 
+fn differs_from_minimal(extra_spec: Value) -> bool {
+    let minimal = r#"{"metadata":{"labels":{"app":"web"}},"spec":{"containers":[{"name":"c","image":"v1"}]}}"#;
+    let mut t: Value = serde_json::from_str(minimal).unwrap();
+    for (k, v) in extra_spec.as_object().unwrap() {
+        t["spec"][k] = v.clone();
+    }
+    let differs = !equal_ignore_hash(minimal, &t.to_string());
+    let min: Value = serde_json::from_str(minimal).unwrap();
+    assert_eq!(
+        differs,
+        pod_template_hash(&min, None) != pod_template_hash(&t, None),
+        "equality and the ReplicaSet name must agree"
+    );
+    differs
+}
+
+#[test]
+fn empty_lists_and_maps_equal_absent_so_a_kubectl_round_trip_does_not_roll_out() {
+    assert!(
+        !differs_from_minimal(json!({"nodeSelector": {}, "tolerations": [], "volumes": []})),
+        "Go treats nil and empty slices/maps as equal"
+    );
+}
+
+#[test]
+fn a_zero_grace_period_is_a_real_change_from_the_default_so_it_rolls_out() {
+    assert!(
+        differs_from_minimal(json!({"terminationGracePeriodSeconds": 0})),
+        "0 differs from absent (default 30); hiding it would swallow a user's edit"
+    );
+}
+
+#[test]
+fn automount_false_is_a_real_change_from_absent_so_it_rolls_out() {
+    assert!(
+        differs_from_minimal(json!({"automountServiceAccountToken": false})),
+        "false differs from absent (default true); hiding it would swallow a user's edit"
+    );
+}
+
+#[test]
+fn a_new_replica_set_carries_the_deployment_template_verbatim_plus_the_hash_label() {
+    let d = dep(json!({"spec": {"template": {"spec": {
+        "terminationGracePeriodSeconds": 0, "hostNetwork": false,
+        "securityContext": {}, "volumes": [{"name": "v", "emptyDir": {}}]}}}}));
+    let rs = new_replica_set(&d, "abc", 1, &BTreeMap::new()).unwrap();
+    let mut got = rs["spec"]["template"].clone();
+    got["metadata"]["labels"]
+        .as_object_mut()
+        .unwrap()
+        .remove(HASH_LABEL);
+    let want: Value = serde_json::from_str(&d.template).unwrap();
+    assert_eq!(
+        got, want,
+        "a template that is not a verbatim copy never matches the Deployment again and duplicates ReplicaSets"
+    );
+}
+
 #[test]
 fn unhealthy_old_pods_are_cleaned_up_only_within_the_new_sets_unavailability_budget() {
     let d = dep(json!({}));
