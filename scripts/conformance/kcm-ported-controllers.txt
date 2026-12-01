@@ -7,3 +7,4 @@ ttl-after-finished-controller
 endpointslice-mirroring-controller
 replicaset-controller
 replicationcontroller-controller
+deployment-controller

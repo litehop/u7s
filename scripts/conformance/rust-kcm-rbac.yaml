@@ -44,6 +44,17 @@ rules:
   - apiGroups: [""]
     resources: ["replicationcontrollers/status", "replicationcontrollers/finalizers"]
     verbs: ["update"]
+  # deployment-controller (ReplicaSets: create, scale and annotate by patch, delete old history;
+  # the Deployment itself: update for rollback, status, finalizers for blockOwnerDeletion)
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["create", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "update"]
+  - apiGroups: ["apps"]
+    resources: ["deployments/status", "deployments/finalizers"]
+    verbs: ["update"]
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]

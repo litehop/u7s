@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset and replicationcontroller (done), then deployment, statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller and deployment (done), then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -115,6 +115,13 @@ the Go KCM.
   (start-to-start Pss_Anon is bimodal, about 2.95 or 4.7 MiB, from LIST decode transients).
   The settled `u7s-kcm` with all nine controllers: 5520 kB idle and with 100 pods Running.
   Pod cost: 712 B/pod at 1000 pods, 685 at 10000, so N = 896 holds. A cached ReplicaSet with its template text costs about 1 kB.
+  Deployment (Phase 3b): the Deployment informer and controller add at most 0.12 MiB
+  (pod-gc + RS + RC versus the same plus deployment, 6 alternating starts each, 25 s,
+  lima-node-2: low mode 3186 to 3305 kB, high mode 4827 to 4914 kB). The Pod projection is
+  unchanged, so N = 896 holds (allocator 538 B/pod on macOS at 5000 pods). The shared
+  ReplicaSet shape now also carries labels, annotations, creation time, resourceVersion and
+  controller kind/name for the Deployment controller; a cached ReplicaSet measures 994 B
+  allocator (test limit 2048).
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new

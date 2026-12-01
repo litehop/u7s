@@ -59,7 +59,9 @@ pub fn pod_template_hash(template: &Value, collision_count: Option<i32>) -> Stri
             h = h.wrapping_mul(0x0100_0193);
         }
     };
-    feed(template.to_string().as_bytes());
+    let mut canonical = template.clone();
+    normalize(&mut canonical);
+    feed(canonical.to_string().as_bytes());
     if let Some(c) = collision_count {
         feed(&(c as u32).to_le_bytes());
     }
@@ -80,6 +82,40 @@ pub fn replica_set_name(deployment: &str, hash: &str) -> String {
     }
 }
 
+/// Struct- and map-typed fields of a pod template that Go decodes to the same value whether
+/// absent or `{}`; a `{}` under any other key (`emptyDir: {}`) is meaningful.
+const EMPTY_IS_ABSENT: &[&str] = &[
+    "resources",
+    "labels",
+    "annotations",
+    "nodeSelector",
+    "limits",
+    "requests",
+    "metadata",
+];
+
+/// The value with what Go's semantic equality ignores removed: nulls, empty lists, and empty
+/// objects under `EMPTY_IS_ABSENT`. A client that sends `resources: {}` and the apiserver that
+/// stored the same template without it must compare equal, or every `kubectl rollout undo`
+/// would create a new ReplicaSet.
+fn normalize(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            for x in m.values_mut() {
+                normalize(x);
+            }
+            m.retain(|k, x| match x {
+                Value::Null => false,
+                Value::Array(a) => !a.is_empty(),
+                Value::Object(o) => !(o.is_empty() && EMPTY_IS_ABSENT.contains(&k.as_str())),
+                _ => true,
+            });
+        }
+        Value::Array(a) => a.iter_mut().for_each(normalize),
+        _ => {}
+    }
+}
+
 fn template_without_hash(template: &str) -> Value {
     let mut v: Value = serde_json::from_str(template).unwrap_or(Value::Null);
     if let Some(labels) = v
@@ -87,12 +123,8 @@ fn template_without_hash(template: &str) -> Value {
         .and_then(Value::as_object_mut)
     {
         labels.remove(HASH_LABEL);
-        if labels.is_empty() {
-            if let Some(m) = v.pointer_mut("/metadata").and_then(Value::as_object_mut) {
-                m.remove("labels");
-            }
-        }
     }
+    normalize(&mut v);
     v
 }
 
@@ -127,7 +159,11 @@ pub fn is_rolling(d: &Deployment) -> bool {
 /// `ResolveFenceposts`; both zero after rounding means one pod may be unavailable.
 fn fenceposts(d: &Deployment) -> (i32, i32) {
     let zero = IntOrStr::Int(0);
-    let surge = scaled(d.strategy.max_surge.as_ref().unwrap_or(&zero), d.replicas, true);
+    let surge = scaled(
+        d.strategy.max_surge.as_ref().unwrap_or(&zero),
+        d.replicas,
+        true,
+    );
     let unavailable = scaled(
         d.strategy.max_unavailable.as_ref().unwrap_or(&zero),
         d.replicas,
@@ -201,11 +237,16 @@ pub fn find_old(rss: &[Rs], new: Option<&Rs>) -> Vec<Rs> {
 }
 
 pub fn revision(o: &Owner) -> Result<i64, ()> {
-    o.annotation(REVISION).map_or(Ok(0), |v| v.parse().map_err(|_| ()))
+    o.annotation(REVISION)
+        .map_or(Ok(0), |v| v.parse().map_err(|_| ()))
 }
 
 pub fn max_revision(rss: &[Rs]) -> i64 {
-    rss.iter().filter_map(|r| revision(&r.0).ok()).max().unwrap_or(0).max(0)
+    rss.iter()
+        .filter_map(|r| revision(&r.0).ok())
+        .max()
+        .unwrap_or(0)
+        .max(0)
 }
 
 /// The second-highest revision, the one a rollback with no target goes back to.
@@ -244,11 +285,7 @@ fn copy_annotations(d: &Deployment, rs: &mut BTreeMap<String, String>) -> bool {
 }
 
 /// `SetReplicasAnnotations`: true if either changed.
-pub fn set_replicas_annotations(
-    rs: &mut BTreeMap<String, String>,
-    desired: i32,
-    max: i32,
-) -> bool {
+pub fn set_replicas_annotations(rs: &mut BTreeMap<String, String>, desired: i32, max: i32) -> bool {
     let mut changed = false;
     for (k, v) in [(DESIRED_REPLICAS, desired), (MAX_REPLICAS, max)] {
         let v = v.to_string();
@@ -424,14 +461,15 @@ pub fn new_rs_new_replicas(
 /// Every pod of the new ReplicaSet is available and Deployment and ReplicaSet agree on the size.
 pub fn is_saturated(d: &Deployment, rs: Option<&Rs>) -> bool {
     let Some(rs) = rs else { return false };
-    let Some(desired) = rs
-        .0
-        .annotation(DESIRED_REPLICAS)
-        .and_then(|v| v.parse::<i32>().ok())
+    let Some(desired) =
+        rs.0.annotation(DESIRED_REPLICAS)
+            .and_then(|v| v.parse::<i32>().ok())
     else {
         return false;
     };
-    rs.0.replicas == d.replicas && desired == d.replicas && rs.0.status.available_replicas == d.replicas
+    rs.0.replicas == d.replicas
+        && desired == d.replicas
+        && rs.0.status.available_replicas == d.replicas
 }
 
 // ---- scaling --------------------------------------------------------------------------------
@@ -491,7 +529,8 @@ fn proportion(rs: &Owner, d: &Deployment, to_add: i32, added: i32) -> i32 {
         if before == 0 {
             0
         } else {
-            let size = f64::from(rs.replicas) * f64::from(d.replicas + max_surge(d)) / f64::from(before);
+            let size =
+                f64::from(rs.replicas) * f64::from(d.replicas + max_surge(d)) / f64::from(before);
             round_to_i32(size) - rs.replicas
         }
     };
@@ -710,13 +749,7 @@ pub fn cleanup_victims(d: &Deployment, old: &[Rs]) -> Vec<Rs> {
     if diff <= 0 {
         return Vec::new();
     }
-    alive.sort_by_key(|r| {
-        (
-            revision(&r.0).unwrap_or(0),
-            r.0.creation,
-            r.0.name.clone(),
-        )
-    });
+    alive.sort_by_key(|r| (revision(&r.0).unwrap_or(0), r.0.creation, r.0.name.clone()));
     alive
         .into_iter()
         .take(diff as usize)
@@ -731,7 +764,13 @@ pub fn cleanup_victims(d: &Deployment, old: &[Rs]) -> Vec<Rs> {
 
 // ---- conditions and status ------------------------------------------------------------------
 
-pub fn new_condition(type_: &str, status: &str, reason: &str, message: &str, now: i64) -> Condition {
+pub fn new_condition(
+    type_: &str,
+    status: &str,
+    reason: &str,
+    message: &str,
+    now: i64,
+) -> Condition {
     let t = rfc3339(now);
     Condition {
         type_: type_.into(),
@@ -797,7 +836,10 @@ pub fn calculate_status(d: &Deployment, old: &[Rs], new: Option<&Rs>, now: i64) 
     let total: i32 = rss.iter().map(|r| r.0.replicas).sum();
     let mut terminating = Some(0);
     for r in &rss {
-        match (r.0.status.terminating_replicas, r.0.status.observed_generation) {
+        match (
+            r.0.status.terminating_replicas,
+            r.0.status.observed_generation,
+        ) {
             (None, 0) => {}
             (None, _) => {
                 terminating = None;
@@ -856,7 +898,10 @@ fn is_progressing(d: &Deployment, new: &Status) -> bool {
 }
 
 fn timed_out(d: &Deployment, new: &Status, now: i64) -> bool {
-    let Some(deadline) = d.progress_deadline_seconds.filter(|_| has_progress_deadline(d)) else {
+    let Some(deadline) = d
+        .progress_deadline_seconds
+        .filter(|_| has_progress_deadline(d))
+    else {
         return false;
     };
     let Some(cond) = get_condition(new, PROGRESSING) else {
@@ -956,9 +1001,21 @@ pub fn paused_condition(d: &Deployment, now: i64) -> Option<Condition> {
     }
     let paused_cond = cond.is_some_and(|c| c.reason.as_deref() == Some(PAUSED));
     if d.paused && !paused_cond {
-        Some(new_condition(PROGRESSING, "Unknown", PAUSED, "Deployment is paused", now))
+        Some(new_condition(
+            PROGRESSING,
+            "Unknown",
+            PAUSED,
+            "Deployment is paused",
+            now,
+        ))
     } else if !d.paused && paused_cond {
-        Some(new_condition(PROGRESSING, "Unknown", RESUMED, "Deployment is resumed", now))
+        Some(new_condition(
+            PROGRESSING,
+            "Unknown",
+            RESUMED,
+            "Deployment is resumed",
+            now,
+        ))
     } else {
         None
     }
@@ -1000,25 +1057,7 @@ pub fn status_json(s: &Status) -> Value {
 // ---- write outcomes -------------------------------------------------------------------------
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Patched {
-    Applied,
-    /// A ReplicaSet being released that is gone or was replaced (404, 422): nothing left to do.
-    Gone,
-    Failed,
-}
-
-/// Adopting must succeed or the ReplicaSet would be missing from the rollout, so only a
-/// release tolerates the object having vanished.
-pub fn claim_patch_outcome(status: u16, adopting: bool) -> Patched {
-    match status {
-        200..=299 => Patched::Applied,
-        404 | 422 if !adopting => Patched::Gone,
-        _ => Patched::Failed,
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum Created {
+pub enum CreateOutcome {
     Created,
     /// The deterministic name is taken: ours from a slow cache, or a hash collision.
     AlreadyExists,
@@ -1026,17 +1065,17 @@ pub enum Created {
     Failed,
 }
 
-pub fn classify_create(status: u16, body: &str) -> Created {
+pub fn classify_create(status: u16, body: &str) -> CreateOutcome {
     let reason = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v["reason"].as_str().map(str::to_owned));
     match status {
-        200..=299 => Created::Created,
-        409 if reason.as_deref() == Some("AlreadyExists") => Created::AlreadyExists,
+        200..=299 => CreateOutcome::Created,
+        409 if reason.as_deref() == Some("AlreadyExists") => CreateOutcome::AlreadyExists,
         _ if crate::controllers::replicaset::namespace_terminating(body) => {
-            Created::NamespaceTerminating
+            CreateOutcome::NamespaceTerminating
         }
-        _ => Created::Failed,
+        _ => CreateOutcome::Failed,
     }
 }
 

@@ -637,7 +637,12 @@ pub(crate) fn api_error(what: &str, st: StatusCode, body: &str) -> String {
     }
 }
 
-fn patch_outcome(path: &str, st: StatusCode, body: &str, release: bool) -> Result<(), String> {
+pub(crate) fn patch_outcome(
+    path: &str,
+    st: StatusCode,
+    body: &str,
+    release: bool,
+) -> Result<(), String> {
     let gone = st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY;
     if st.is_success() || (release && gone) {
         Ok(())

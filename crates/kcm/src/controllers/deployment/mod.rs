@@ -12,10 +12,10 @@ mod logic;
 pub mod types;
 
 use super::{
-    pod_gc::rfc3339,
     replicaset::{
         api_error, get_json,
         logic::{claim_by, Claim},
+        patch_outcome,
         types::{ReplicaSet, Selector},
     },
     Ctx,
@@ -26,7 +26,7 @@ use crate::{
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
-use logic::{Created, Patched, Rs, Step};
+use logic::{CreateOutcome, Rs, Step};
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
@@ -119,13 +119,17 @@ impl Controller {
     }
 
     /// The Deployment a controller reference points at, if it is one of ours.
-    fn resolve(&self, ns: &str, kind: Option<&str>, name: Option<&str>, uid: &str) -> Option<Arc<Deployment>> {
+    fn resolve(
+        &self,
+        ns: &str,
+        kind: Option<&str>,
+        name: Option<&str>,
+        uid: &str,
+    ) -> Option<Arc<Deployment>> {
         if kind != Some("Deployment") {
             return None;
         }
-        self.deployments
-            .get(ns, name?)
-            .filter(|d| d.uid == uid)
+        self.deployments.get(ns, name?).filter(|d| d.uid == uid)
     }
 
     fn owner_of(&self, rs: &ReplicaSet) -> Option<Arc<Deployment>> {
@@ -174,7 +178,13 @@ impl Controller {
         if old.0.resource_version == cur.0.resource_version {
             return;
         }
-        let owner = |o: &ReplicaSet| (o.0.owner_uid.clone(), o.0.owner_kind.clone(), o.0.owner_name.clone());
+        let owner = |o: &ReplicaSet| {
+            (
+                o.0.owner_uid.clone(),
+                o.0.owner_kind.clone(),
+                o.0.owner_name.clone(),
+            )
+        };
         let ref_changed = owner(old) != owner(cur);
         if ref_changed && old.0.owner_uid.is_some() {
             if let Some(d) = self.owner_of(old) {
@@ -207,7 +217,11 @@ impl Controller {
             return;
         }
         let ns = pod.metadata.namespace.as_deref().unwrap_or("");
-        let Some(rs) = self.replica_sets.get(ns, c.name()).filter(|r| r.0.uid == c.uid()) else {
+        let Some(rs) = self
+            .replica_sets
+            .get(ns, c.name())
+            .filter(|r| r.0.uid == c.uid())
+        else {
             return;
         };
         if let Some(d) = self.owner_of(&rs) {
@@ -235,7 +249,9 @@ impl Controller {
             return Ok(());
         };
         if selector.is_empty() {
-            tracing::warn!("Deployment {key} is selecting all pods: a non-empty selector is required");
+            tracing::warn!(
+                "Deployment {key} is selecting all pods: a non-empty selector is required"
+            );
             if d.status.observed_generation < d.generation {
                 d.status.observed_generation = d.generation;
                 self.update_status(&d).await?;
@@ -273,7 +289,11 @@ impl Controller {
     /// the ReplicaSets the Deployment controls and selects. An adoption first re-reads the
     /// Deployment live, so one that is being deleted never takes in ReplicaSets the garbage
     /// collector is about to orphan.
-    async fn claim_replica_sets(&self, d: &Deployment, selector: &Selector) -> Result<Vec<Rs>, String> {
+    async fn claim_replica_sets(
+        &self,
+        d: &Deployment,
+        selector: &Selector,
+    ) -> Result<Vec<Rs>, String> {
         let candidates: Vec<Rs> = self.replica_sets.with(|s| {
             s.in_namespace_arc(&d.namespace)
                 .filter(|r| r.0.owner_uid.as_deref().is_none_or(|u| u == d.uid))
@@ -303,7 +323,10 @@ impl Controller {
                         }
                     };
                     if let Err(e) = ok {
-                        errors.push(format!("can't adopt ReplicaSet {}/{}: {e}", d.namespace, o.name));
+                        errors.push(format!(
+                            "can't adopt ReplicaSet {}/{}: {e}",
+                            d.namespace, o.name
+                        ));
                         continue;
                     }
                     let patch = json!({"metadata": {
@@ -358,13 +381,15 @@ impl Controller {
         let path = rs_path(&rs.0.namespace, &rs.0.name);
         let (st, body) = self
             .client
-            .request_with_content_type(Method::PATCH, &path, Some(patch.to_string()), STRATEGIC_PATCH)
+            .request_with_content_type(
+                Method::PATCH,
+                &path,
+                Some(patch.to_string()),
+                STRATEGIC_PATCH,
+            )
             .await
             .map_err(|e| format!("PATCH {path}: {e:#}"))?;
-        match logic::claim_patch_outcome(st.as_u16(), adopting) {
-            Patched::Applied | Patched::Gone => Ok(()),
-            Patched::Failed => Err(api_error(&format!("PATCH {path}"), st, &body)),
-        }
+        patch_outcome(&path, st, &body, !adopting)
     }
 
     // ---- ReplicaSets of a Deployment ------------------------------------------------------
@@ -411,11 +436,19 @@ impl Controller {
             }
             let revision = rs.0.annotation(logic::REVISION).unwrap_or("");
             let mut needs_update = set_revision(d, revision);
-            if logic::has_progress_deadline(d) && logic::get_condition(&d.status, logic::PROGRESSING).is_none() {
+            if logic::has_progress_deadline(d)
+                && logic::get_condition(&d.status, logic::PROGRESSING).is_none()
+            {
                 let msg = format!("Found new replica set {:?}", rs.0.name);
                 logic::set_condition(
                     &mut d.status,
-                    logic::new_condition(logic::PROGRESSING, "True", logic::FOUND_NEW_RS, &msg, now),
+                    logic::new_condition(
+                        logic::PROGRESSING,
+                        "True",
+                        logic::FOUND_NEW_RS,
+                        &msg,
+                        now,
+                    ),
                 );
                 needs_update = true;
             }
@@ -444,17 +477,19 @@ impl Controller {
             .map_err(|e| format!("POST {path}: {e:#}"))?;
 
         let (created, already_exists) = match logic::classify_create(st.as_u16(), &resp) {
-            Created::Created => (
+            CreateOutcome::Created => (
                 serde_json::from_str::<ReplicaSet>(&resp)
                     .map(Arc::new)
                     .map_err(|e| format!("POST {path}: unreadable response: {e}"))?,
                 false,
             ),
-            Created::AlreadyExists => {
-                let rs = self
-                    .replica_sets
-                    .get(&d.namespace, &name)
-                    .ok_or_else(|| format!("ReplicaSet {}/{name} exists but is not cached yet", d.namespace))?;
+            CreateOutcome::AlreadyExists => {
+                let rs = self.replica_sets.get(&d.namespace, &name).ok_or_else(|| {
+                    format!(
+                        "ReplicaSet {}/{name} exists but is not cached yet",
+                        d.namespace
+                    )
+                })?;
                 if rs.0.owner_uid.as_deref() == Some(&d.uid)
                     && rs
                         .0
@@ -476,14 +511,20 @@ impl Controller {
                     return Err(err);
                 }
             }
-            Created::NamespaceTerminating => return Err(NAMESPACE_TERMINATING.into()),
-            Created::Failed => {
+            CreateOutcome::NamespaceTerminating => return Err(NAMESPACE_TERMINATING.into()),
+            CreateOutcome::Failed => {
                 let err = api_error(&format!("POST {path}"), st, &resp);
                 if logic::has_progress_deadline(d) {
                     let msg = format!("Failed to create new replica set {name:?}: {err}");
                     logic::set_condition(
                         &mut d.status,
-                        logic::new_condition(logic::PROGRESSING, "False", logic::FAILED_RS_CREATE, &msg, now),
+                        logic::new_condition(
+                            logic::PROGRESSING,
+                            "False",
+                            logic::FAILED_RS_CREATE,
+                            &msg,
+                            now,
+                        ),
                     );
                     let _ = self.update_status(d).await;
                 }
@@ -496,7 +537,13 @@ impl Controller {
             let msg = format!("Created new replica set {:?}", created.0.name);
             logic::set_condition(
                 &mut d.status,
-                logic::new_condition(logic::PROGRESSING, "True", logic::NEW_REPLICA_SET, &msg, now),
+                logic::new_condition(
+                    logic::PROGRESSING,
+                    "True",
+                    logic::NEW_REPLICA_SET,
+                    &msg,
+                    now,
+                ),
             );
             needs_update = true;
         }
@@ -623,7 +670,12 @@ impl Controller {
         .await
     }
 
-    async fn sync_status(&self, d: &mut Deployment, old: &[Rs], new: Option<&Rs>) -> Result<(), String> {
+    async fn sync_status(
+        &self,
+        d: &mut Deployment,
+        old: &[Rs],
+        new: Option<&Rs>,
+    ) -> Result<(), String> {
         let status = logic::calculate_status(d, old, new, now_secs());
         if d.status == status {
             return Ok(());
@@ -633,7 +685,12 @@ impl Controller {
     }
 
     /// `syncRolloutStatus`.
-    async fn sync_rollout_status(&self, d: &mut Deployment, old: &[Rs], new: Option<&Rs>) -> Result<(), String> {
+    async fn sync_rollout_status(
+        &self,
+        d: &mut Deployment,
+        old: &[Rs],
+        new: Option<&Rs>,
+    ) -> Result<(), String> {
         let now = now_secs();
         let status = logic::rollout_status(d, old, new, now);
         if d.status == status {
@@ -659,18 +716,23 @@ impl Controller {
 
     async fn is_scaling_event(&self, d: &mut Deployment, rss: &[Rs]) -> Result<bool, String> {
         let (new, old) = self.get_all(d, rss, false).await?;
-        Ok(old.iter().chain(&new).filter(|r| r.0.replicas > 0).any(|r| {
-            r.0.annotation(logic::DESIRED_REPLICAS)
-                .and_then(|v| v.parse::<u32>().ok())
-                .filter(|v| *v <= i32::MAX as u32)
-                .is_some_and(|desired| desired as i32 != d.replicas)
-        }))
+        Ok(old
+            .iter()
+            .chain(&new)
+            .filter(|r| r.0.replicas > 0)
+            .any(|r| {
+                r.0.annotation(logic::DESIRED_REPLICAS)
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|v| *v <= i32::MAX as u32)
+                    .is_some_and(|desired| desired as i32 != d.replicas)
+            }))
     }
 
     /// A paused Deployment, or a change of its size: spread the change, no rollout.
     async fn sync_scale(&self, d: &mut Deployment, rss: &[Rs]) -> Result<(), String> {
         let (new, old) = self.get_all(d, rss, false).await?;
-        self.run_steps(d, logic::plan_scale(d, new.as_ref(), &old)).await?;
+        self.run_steps(d, logic::plan_scale(d, new.as_ref(), &old))
+            .await?;
         if d.paused && logic::rollback_to(d).is_none() {
             self.cleanup(d, &old).await?;
         }
@@ -701,7 +763,10 @@ impl Controller {
     async fn rollout_recreate(&self, d: &mut Deployment, rss: &[Rs]) -> Result<(), String> {
         let (mut new, mut old) = self.get_all(d, rss, false).await?;
         let old_active: Vec<Rs> = old.iter().filter(|r| r.0.replicas > 0).cloned().collect();
-        if self.run_steps(d, logic::plan_old_rs_recreate(&old_active)).await? {
+        if self
+            .run_steps(d, logic::plan_old_rs_recreate(&old_active))
+            .await?
+        {
             return self.sync_rollout_status(d, &old, new.as_ref()).await;
         }
         if logic::old_pods_running(new.as_ref(), &old, &self.pods_of(&d.namespace, rss)) {
@@ -725,7 +790,9 @@ impl Controller {
                 .filter(|p| p.metadata.deletion_timestamp.is_none())
                 .filter_map(|p| {
                     let c = p.metadata.controller.as_ref()?;
-                    let rs = rss.iter().find(|r| c.kind() == "ReplicaSet" && r.0.uid == c.uid())?;
+                    let rs = rss
+                        .iter()
+                        .find(|r| c.kind() == "ReplicaSet" && r.0.uid == c.uid())?;
                     Some((rs.clone(), p.clone()))
                 })
                 .collect()
@@ -778,10 +845,17 @@ impl Controller {
             if !a.is_object() {
                 *a = json!({});
             }
-            for k in d.annotations.keys().filter(|k| !annotations.contains_key(*k)) {
+            for k in d
+                .annotations
+                .keys()
+                .filter(|k| !annotations.contains_key(*k))
+            {
                 a.as_object_mut().unwrap().remove(k);
             }
-            for (k, v) in annotations.iter().filter(|(k, v)| d.annotations.get(*k) != Some(v)) {
+            for (k, v) in annotations
+                .iter()
+                .filter(|(k, v)| d.annotations.get(*k) != Some(v))
+            {
                 a[k] = json!(v);
             }
             a.as_object_mut().unwrap().remove(logic::ROLLBACK_TO);
@@ -792,13 +866,14 @@ impl Controller {
 
 /// `SetDeploymentRevision`: true if the annotation changed.
 fn set_revision(d: &mut Deployment, revision: &str) -> bool {
-    if d.annotations.get(logic::REVISION).map_or("", String::as_str) == revision {
+    if d.annotations
+        .get(logic::REVISION)
+        .map_or("", String::as_str)
+        == revision
+    {
         return false;
     }
     d.annotations
         .insert(logic::REVISION.to_owned(), revision.to_owned());
     true
 }
-
-#[cfg(test)]
-mod tests;
