@@ -1,38 +1,40 @@
 ---
-updated: 2026-11-30T21:55 JST
+updated: 2026-12-01T14:50 JST
 ---
-# Dashboard — session 2026-11-30 closed, main `19c40879`
-**Stance:** alpha (no compat); correctness > security > perf > features; upstream **1.37.3**; merge queue on green, never `--admin`; security PRs drafted for operator; no advisories while zero users.
-**Resume:** paste `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-36orq mayor-oyjd6`.
+# Dashboard — session 2026-12-01 CLOSED, main `c97b476e`
+**Stance:** alpha (no compat); correctness > security > perf > features; upstream **1.37.3**; merge queue on green, never `--admin`; security/API PRs drafted for operator.
+**Resume:** paste `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-x3pt9 mayor-rq5k7`.
 
 ## 🎯 Next session, operator first
-- **Focus (operator 11-30): KCM port, implement + optimize thoroughly.** Other drain areas parked.
-- Phase 2 decisions (operator): shared registry (done) · replay tests only where upstream e2e is silent · gate ≤ 8 MiB Pss_Anon at idle, 100 stabilized pods, restart with 100 pods.
-- politeia (sibling repo) is changeable by workers; operator merges + tags releases. No release needed for test-only #37.
+- **Focus: KCM Phase 3** (epic `mayor-x3pt9`), implement + optimize thoroughly.
+- **Deadline 12-18:** `chrono`/`chrono-tz` audit ignores expire — renew, or land `m4t4x` once `cel` drops chrono.
 
-## ⏭ KCM queue, in order (epic `mayor-36orq`)
-1. `36orq.7` concurrent per-key workers on current_thread (endpointslice 5) + 1000-pod / 100-Service benchmark; absorbs `.6` timer race.
-2. `36orq.3` endpoints ∥ `36orq.4` mirroring → Phase 2 done.
-3. `f3lzz` empty `resourceVersion=` may be rejected (P2) · `oyjd6.9` remaining hygiene · `oyjd6.13` rotation-check false passes.
-- Tooling: `h6wpp` hygiene STEP A kills under live worktrees · `mnayl` tighten kill-scope static check.
-- Parked: `31j5i` · `k48qg` · `2o546` · `c0wwu` · `nxiev` · `7s6az`.
+## ⏭ KCM Phase 3, in order
+1. Done: PR0 #2377 — Pod cache 708 B/pod (was 2355), budget N = 896.
+2. Next: ReplicaSet + ReplicationController, then Deployment, CronJob, DaemonSet, StatefulSet, Job. Each PR extends the bytes/pod fixture and re-measures.
+3. Decisions D1-D6 in `x3pt9` notes (CronJob = `jiff` + `croner`; informers like upstream; no Go-revision compat). Design: tag `archive/mayor-x3pt9.1-findings`.
+- **Ship gate** `mayor-rq5k7`: measured benefit + full 2-node conformance + security, perf and code-quality audits.
 
-## ✅ merged 2026-11-30 (18 u7s PRs + politeia #35/#36/#37, v0.4.0)
-- **KCM:** Phase 1 done (root-ca #2335, ttl #2336, pod-gc #2338, serviceaccount #2337); shared registry #2345; endpointslice #2349; ttl parity #2348. **5 controllers, ≤ 5 MiB at 100 pods; Go KCM ~45 MiB.** Phase 0 closed.
-- **Client:** politeia 0.4 connection reuse + timeouts #2342; watch bookmark/resume tests #2344; bad-RV 504/422 + informer relist bound #2350; rotation tests #2343.
-- **Other:** boon → jsonschema #2325; node slice GET #2328; tick gh timeouts #2334 #2339; hygiene STEP G #2333; script suite no longer kills live stacks #2346; CI cost #2347.
-- Lessons: `ai/extended-context/kcm-rust-port-state.md`, `ai/extended-context/mayor-worker-operational-lessons.md` + bd memories.
+## 🧰 Small, ready
+- Hygiene cluster, one PR: `h6wpp` (P3, STEP A can kill live-worker processes) · `cjj58` · `ak8e4` · `gk4z2` (kcm tests leak apiserver children).
+- `b7hxg` · `6dw0q` · `mnayl`. Parked: apiserver `bbgr6` `rfc2m` `h629u` `rnr5q`.
+
+## ✅ merged 2026-12-01 (15 PRs)
+- **KCM:** #2363 #2365 #2366 #2368 · #2369 2-node baseline, Go = Rust · #2370 + #2374 Rust KCM in required `e2e-focus` · #2373 + #2375 docs · #2377 PR0. Epic `36orq` closed.
+- **apiserver:** #2367 list pagination · #2372 kubelet watch cap 128.
+- **Tooling/deps:** #2376 · #2371 · #2364.
 
 <!-- BEGIN AUTO: open-prs -->
 None open.
 <!-- END AUTO: open-prs -->
 <!-- BEGIN AUTO: worktrees -->
+None (no active worker worktrees).
 <!-- END AUTO: worktrees -->
 <!-- BEGIN AUTO: cron-loops -->
 15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
 <!-- END AUTO: cron-loops -->
 <!-- BEGIN AUTO: repo-state -->
-As of 2026-11-30T12:53:39Z (last tick) — Branch `main` @ `19c40879`, dirty, up to date with origin/main.
+As of 2026-12-01T05:40:31Z (last tick) — Branch `main` @ `c97b476e`, dirty, up to date with origin/main.
 <!-- END AUTO: repo-state -->
 <!-- BEGIN AUTO: review-queue -->
 0 pending review-queue entries.
