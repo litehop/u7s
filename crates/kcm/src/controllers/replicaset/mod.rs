@@ -522,27 +522,53 @@ impl<T: Workload> Controller<T> {
     async fn update_status(&self, owner: &Owner, status: &types::Status) -> Result<(), String> {
         let path = T::KIND.path(&owner.namespace, &owner.name);
         let url = format!("{path}/status");
-        let mut attempt = 0;
-        loop {
-            let Some(mut live) = get_json(&self.client, &path).await? else {
-                return Ok(());
-            };
-            if live["metadata"]["uid"].as_str().unwrap_or("") != owner.uid {
-                return Ok(());
-            }
-            live["status"] = logic::status_json(status, owner.generation);
-            let (st, body) = self
-                .client
-                .request(Method::PUT, &url, Some(live.to_string()))
-                .await
-                .map_err(|e| format!("PUT {url}: {e:#}"))?;
-            if st.is_success() || st == StatusCode::NOT_FOUND {
-                return Ok(());
-            }
-            attempt += 1;
-            if st != StatusCode::CONFLICT || attempt > STATUS_UPDATE_RETRIES {
-                return Err(api_error(&format!("PUT {url}"), st, &body));
-            }
+        let (client, url_ref) = (&self.client, &url);
+        put_status(
+            &url,
+            owner,
+            status,
+            || get_json(client, &path),
+            |live| async move {
+                client
+                    .request(Method::PUT, url_ref, Some(live.to_string()))
+                    .await
+                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
+            },
+        )
+        .await
+    }
+}
+
+/// GETs the live object and PUTs `status` onto it, repeating the pair once on a conflict.
+async fn put_status<G, GF, P, PF>(
+    url: &str,
+    owner: &Owner,
+    status: &types::Status,
+    get: G,
+    put: P,
+) -> Result<(), String>
+where
+    G: Fn() -> GF,
+    GF: Future<Output = Result<Option<Value>, String>>,
+    P: Fn(Value) -> PF,
+    PF: Future<Output = Result<(StatusCode, String), String>>,
+{
+    let mut attempt = 0;
+    loop {
+        let Some(mut live) = get().await? else {
+            return Ok(());
+        };
+        if live["metadata"]["uid"].as_str().unwrap_or("") != owner.uid {
+            return Ok(());
+        }
+        live["status"] = logic::status_json(status, owner.generation);
+        let (st, body) = put(live).await?;
+        if st.is_success() || st == StatusCode::NOT_FOUND {
+            return Ok(());
+        }
+        attempt += 1;
+        if st != StatusCode::CONFLICT || attempt > STATUS_UPDATE_RETRIES {
+            return Err(api_error(&format!("PUT {url}"), st, &body));
         }
     }
 }

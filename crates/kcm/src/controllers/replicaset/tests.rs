@@ -160,6 +160,48 @@ fn a_successful_delete_stays_expected_until_the_watch_reports_it() {
     );
 }
 
+#[tokio::test]
+async fn a_conflicting_status_write_is_retried_once_so_a_stale_read_does_not_stall_the_status() {
+    let puts = AtomicUsize::new(0);
+    let gets = AtomicUsize::new(0);
+    let owner = rs().0;
+    let run = |conflicts: usize| {
+        let owner = &owner;
+        puts.store(0, SeqCst);
+        gets.store(0, SeqCst);
+        let (puts, gets) = (&puts, &gets);
+        async move {
+            put_status(
+                "/s",
+                owner,
+                &types::Status::default(),
+                || async {
+                    gets.fetch_add(1, SeqCst);
+                    Ok(Some(serde_json::json!({"metadata": {"uid": "u1"}})))
+                },
+                |_| async move {
+                    let n = puts.fetch_add(1, SeqCst);
+                    let st = if n < conflicts {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::OK
+                    };
+                    Ok((st, String::new()))
+                },
+            )
+            .await
+        }
+    };
+    assert_eq!(run(1).await, Ok(()), "one 409 must be absorbed in place");
+    assert_eq!(
+        (gets.load(SeqCst), puts.load(SeqCst)),
+        (2, 2),
+        "re-GET then re-PUT"
+    );
+    assert!(run(2).await.is_err(), "a second 409 is left to the requeue");
+    assert_eq!(puts.load(SeqCst), 2, "only one retry");
+}
+
 fn rs() -> ReplicaSet {
     serde_json::from_value(serde_json::json!({
         "metadata": {"name": "rs", "namespace": "ns", "uid": "u1"},
