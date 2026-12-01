@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, then statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision (order and ownership pending `mayor-x3pt9.1`) |
+| 3 | replicaset and replicationcontroller (done), then deployment, statefulset, daemonset, job, cronjob (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -111,6 +111,13 @@ the Go KCM.
   12-16 kB Pss_Anon with 0 objects and 12-68 kB with 21 objects (4 starts each, before
   and after read in the same process; start-to-start noise is 1-2 MiB, so cross-start
   deltas cannot resolve it). Gate was 0.25 MiB; Phase 3's about 9 informers fit.
+  With ReplicaSet and RC informers (Phase 3a): 10 alternating starts each of pod-gc alone
+  versus pod-gc plus the two controllers, Pss_Anon after 20-25 s, lima-node-2, glibc. Starts
+  are bimodal (about 2.95 or 4.7 MiB, from LIST decode transients); within a mode the two
+  extra informers and controllers add 0.13-0.25 MiB, so at most 0.12 MiB per informer.
+  The settled `u7s-kcm` with all nine controllers: 5520 kB idle and with 100 pods Running
+  (10 Deployments x 10 replicas). Pod cost on the same VM: 712 B/pod at 1000 pods, 685 at
+  10000, so N = 896 holds. A cached ReplicaSet with its template text costs about 1 kB.
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned (`Arc<str>`),
   with phase, conditions and times derived at decode: 2300 to 708 B/pod Pss_Anon. A new

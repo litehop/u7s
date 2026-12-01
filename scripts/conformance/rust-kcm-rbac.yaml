@@ -27,6 +27,23 @@ rules:
   - apiGroups: [""]
     resources: ["nodes"]
     verbs: ["get"]
+  # replicaset-controller, replicationcontroller-controller (pods: create from the template,
+  # delete on scale-down, patch to adopt and release; finalizers: blockOwnerDeletion)
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["replicasets/status", "replicasets/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["replicationcontrollers"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["replicationcontrollers/status", "replicationcontrollers/finalizers"]
+    verbs: ["update"]
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]

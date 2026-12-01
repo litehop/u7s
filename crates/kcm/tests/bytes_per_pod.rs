@@ -15,6 +15,8 @@ use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
+/// The live-byte counter is process-wide, so measurements must not overlap.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
@@ -128,6 +130,7 @@ struct Measured {
 /// Decodes `pods` Pods through the informer's LIST path into a Store. The JSON pages are built
 /// before the baseline is read, so the deltas cover decode and the cache only.
 fn measure(pods: usize) -> Measured {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let bodies: Vec<String> = (0..pods.div_ceil(500))
         .map(|page| {
             let items: Vec<_> = (page * 500..((page + 1) * 500).min(pods))
@@ -199,4 +202,62 @@ fn scale_1000() {
 #[ignore]
 fn scale_10000() {
     measure(10000);
+}
+
+/// A Deployment-created ReplicaSet as the apiserver serves it, with a realistic pod template.
+fn replica_set(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("web-{i}-6f7d8c9b5"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("1c9e3f5a-7d1c-4c55-9b0e-{i:012}"), "generation": 2,
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "labels": {"app": format!("web-{i}"), "pod-template-hash": "6f7d8c9b5"},
+            "annotations": {"deployment.kubernetes.io/desired-replicas": "10",
+                "deployment.kubernetes.io/max-replicas": "13", "deployment.kubernetes.io/revision": "1"},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment",
+                "name": format!("web-{i}"), "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{i:012}"),
+                "controller": true, "blockOwnerDeletion": true}],
+            "managedFields": [{"manager": "kube-controller-manager", "operation": "Update",
+                "apiVersion": "apps/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {}}}]
+        },
+        "spec": {
+            "replicas": 10, "minReadySeconds": 5,
+            "selector": {"matchLabels": {"app": format!("web-{i}"), "pod-template-hash": "6f7d8c9b5"}},
+            "template": {
+                "metadata": {"labels": {"app": format!("web-{i}"), "pod-template-hash": "6f7d8c9b5"}},
+                "spec": {"containers": [{"name": "app", "image": "registry.k8s.io/pause:3.10",
+                    "ports": [{"name": "http", "containerPort": 8080, "protocol": "TCP"}],
+                    "env": [{"name": "A", "value": "1"}],
+                    "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}]}}
+        },
+        "status": {"replicas": 10, "fullyLabeledReplicas": 10, "readyReplicas": 10,
+            "availableReplicas": 10, "observedGeneration": 2}
+    })
+}
+
+/// Workload objects are few (one per Deployment), but each keeps its pod template, so a cached
+/// owner is far larger than a cached pod; this pins what it costs.
+const MAX_BYTES_PER_REPLICA_SET: usize = 2048;
+
+#[test]
+fn cached_replicaset_stays_small_enough_that_a_hundred_of_them_are_noise() {
+    use u7s_kcm::controllers::replicaset::types::ReplicaSet;
+    let n = 200;
+    let body = serde_json::json!({
+        "metadata": {"resourceVersion": "9999"},
+        "items": (0..n).map(replica_set).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let before = LIVE.load(Relaxed);
+    let mut m: Store<ReplicaSet> = Store::new();
+    decode_page(&body, &mut m).unwrap();
+    assert_eq!(m.len(), n);
+    let per = LIVE.load(Relaxed).saturating_sub(before) / n;
+    eprintln!("BYTES_PER_REPLICASET allocator={per} limit={MAX_BYTES_PER_REPLICA_SET}");
+    assert!(
+        per < MAX_BYTES_PER_REPLICA_SET,
+        "{per} allocator bytes per ReplicaSet: the cached template grew past what 100 Deployments can afford in the 8 MiB target"
+    );
 }

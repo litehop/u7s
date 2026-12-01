@@ -9,6 +9,8 @@ pub mod endpoint;
 pub mod endpointslice;
 pub mod endpointslice_mirroring;
 pub mod pod_gc;
+pub mod replicaset;
+pub mod replicationcontroller;
 pub mod root_ca_cert_publisher;
 pub mod serviceaccount;
 pub mod ttl_after_finished;
@@ -28,6 +30,8 @@ pub const NAMES: &[&str] = &[
     endpointslice::NAME,
     endpointslice_mirroring::NAME,
     pod_gc::NAME,
+    replicaset::NAME,
+    replicationcontroller::NAME,
     root_ca_cert_publisher::NAME,
     serviceaccount::NAME,
     ttl_after_finished::NAME,
@@ -40,6 +44,8 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
         endpointslice::NAME => endpointslice::run(ctx).await,
         endpointslice_mirroring::NAME => endpointslice_mirroring::run(ctx).await,
         pod_gc::NAME => pod_gc::run(ctx).await,
+        replicaset::NAME => replicaset::run(ctx).await,
+        replicationcontroller::NAME => replicationcontroller::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
         serviceaccount::NAME => serviceaccount::run(ctx).await,
         ttl_after_finished::NAME => ttl_after_finished::run(ctx).await,
