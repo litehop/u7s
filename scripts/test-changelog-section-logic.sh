@@ -115,5 +115,14 @@ assert "paragraph lines are joined" "$(printf '%s\n' "$out" | drain_grep -qxF --
 assert "fenced code keeps its line breaks" "$(printf '%s\n' "$out" | drain_grep -qxF -- '  exact layout' && printf '%s\n' "$out" | drain_grep -qxF -- 'keep this' && echo 1 || echo 0)"
 assert "headings and list starts are not merged into neighbours" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Added' && printf '%s\n' "$out" | drain_grep -qxF -- '- second bullet `inline code` wrapped' && echo 1 || echo 0)"
 
+cat > "$tmp/adjacent.md" <<'EOT'
+## [3.0.0] - 2026-01-01
+
+### Changed
+text right after heading
+EOT
+out="$(bash "$SCRIPT" 3.0.0 "$tmp/adjacent.md" 2>/dev/null)"
+assert "paragraph directly after a heading is not appended to the heading (heading would render as one long title)" "$(printf '%s\n' "$out" | drain_grep -qxF -- '### Changed' && printf '%s\n' "$out" | drain_grep -qxF -- 'text right after heading' && echo 1 || echo 0)"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

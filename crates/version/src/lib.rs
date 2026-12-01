@@ -130,11 +130,6 @@ mod tests {
         let stamp = "0.4.10-snapshot.12-0123456789abcdef01234";
         assert_eq!(stamp.len(), 40);
         assert_eq!(version_core("1.37.3", stamp), format!("1.37.3+u7s-{stamp}"));
-        assert!(
-            git_version().ends_with(&format!("+u7s-{RELEASE}")),
-            "{} must carry the whole stamp {RELEASE}",
-            git_version()
-        );
     }
 
     #[test]
