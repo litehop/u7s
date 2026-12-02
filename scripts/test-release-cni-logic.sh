@@ -103,6 +103,9 @@ assert "the arm64 release-gate build stages kubectl (sha256 + cosign) and the pi
   "$(grep -q '^fetch_k8s_binary "\$STAGE" arm64 kubectl$' "$ARM" && grep -q 'fetch_cni_plugins_for_arch "\$STAGE/cni-plugins" arm64' "$ARM" && grep -q 'release-fetch.sh' "$ARM" && echo 1 || echo 0)"
 assert "the arm64 gate build never reuses a cached kubectl, so a binary swapped in the cache is not shipped unverified" \
   "$(grep -q 'CACHE/kubectl' "$ARM" && echo 0 || echo 1)"
+assert "the arm64 gate build ships install.sh unmodified and bakes no file:// URL (always signature-verified, never satisfiable by an unsigned gate tarball); callers pass --tarball <path>" \
+  "$(grep -v "^#" "$ARM" | grep -q "file://\|DEFAULT_TARBALL_URL" && echo 0 || echo 1)"
+
 
 echo ""
 echo "Results: ${PASS} passed, ${FAIL} failed"

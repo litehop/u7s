@@ -3460,8 +3460,8 @@ run_file_fetch() { # prints output; VERIFY_CALLS=<n> counts verify_release_signa
     rm -rf "$DOWNLOAD_DIR"' _ "$FL_DIR" 2>&1
 }
 rc=0; out="$(run_file_fetch)" || rc=$?
-assert "a file:// tarball with no .sig is refused up front with a message naming the .sig path and --tarball -- not a bare curl 'file not found' on a signature the operator never knew was required" \
-  "$([ "$rc" -ne 0 ] && printf '%s\n' "$out" | drain_grep -q 'u7s-test.tar.gz.sig and .*must exist' && printf '%s\n' "$out" | drain_grep -q -- '--tarball <path>' && ! printf '%s\n' "$out" | drain_grep -q 'Downloading release tarball' && echo 1 || echo 0)"
+assert "a file:// tarball with no .sig is refused up front with a message naming the .sig path and telling the operator to pass an unsigned local tarball via --tarball <path> -- not a bare curl 'file not found' on a signature the operator never knew was required" \
+  "$([ "$rc" -ne 0 ] && printf '%s\n' "$out" | drain_grep -q 'u7s-test.tar.gz.sig and .*must exist' && printf '%s\n' "$out" | drain_grep -q -- 'unsigned local tarball, pass it as --tarball <path>' && ! printf '%s\n' "$out" | drain_grep -q 'Downloading release tarball' && echo 1 || echo 0)"
 echo sig > "$FL_DIR/u7s-test.tar.gz.sig"; echo sig > "$FL_DIR/u7s-test.tar.gz.sha256.sig"
 rc=0; out="$(run_file_fetch)" || rc=$?
 assert "a file:// tarball that has signatures still gets them verified -- present signatures must never be silently ignored" \

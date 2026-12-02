@@ -572,7 +572,7 @@ fetch_tarball() {
     file://*)
       if [ ! -f "${url#file://}.sig" ] || [ ! -f "${checksum_url#file://}.sig" ]; then
         echo "error: ${url#file://}.sig and ${checksum_url#file://}.sig must exist: a tarball fetched by URL is always signature-verified, even a local file:// one." >&2
-        echo "       For an unsigned local build pass it as --tarball <path> (trusted as supplied) instead." >&2
+        echo "       To install an unsigned local tarball, pass it as --tarball <path> (trusted as supplied) instead." >&2
         exit 1
       fi ;;
   esac
