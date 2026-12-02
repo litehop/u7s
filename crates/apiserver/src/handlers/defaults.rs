@@ -174,11 +174,14 @@ pub fn defaults_may_change(group: &str, plural: &str, raw: &[u8]) -> bool {
     }
 }
 
-/// Whether `apply_defaults` can rewrite `metadata.labels` for this kind. Only a
-/// ReplicationController does (it inherits the template's labels), so LIST may not match label
+/// Whether `apply_defaults` can rewrite `metadata.labels` for this kind. Only a Job and a
+/// ReplicationController do (they inherit the template's labels), so LIST may not match label
 /// selectors against its stored bytes.
 pub fn defaults_may_alter_labels(group: &str, plural: &str) -> bool {
-    matches!((group, plural), ("", "replicationcontrollers"))
+    matches!(
+        (group, plural),
+        ("", "replicationcontrollers") | ("batch", "jobs")
+    )
 }
 
 /// Returns true when the group/plural pair is a workload resource that KCM
@@ -1165,6 +1168,9 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
     if group == "batch" && plural == "cronjobs" {
         validate_cronjob_timezone(obj)?;
     }
+    if group == "batch" && plural == "jobs" {
+        validate_job(obj)?;
+    }
     if group == "certificates.k8s.io" && plural == "clustertrustbundles" {
         super::certificates::validate_cluster_trust_bundle_spec(obj).map_err(|e| e.1.message)?;
     }
@@ -1250,6 +1256,133 @@ pub(crate) fn validate_priority_class_update(
         return Err(format!(
             "preemptionPolicy: Invalid value: \"{new_policy}\": field is immutable"
         ));
+    }
+    Ok(())
+}
+
+const MAX_PARALLELISM_FOR_INDEXED_JOB: i64 = 100_000;
+const MAX_FAILED_INDEXES_FOR_INDEXED_JOB: i64 = 100_000;
+const COMPLETIONS_SOFT_LIMIT: i64 = 100_000;
+const PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS: i64 = 10_000;
+const MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS: i64 = 10_000;
+
+/// Job `spec` rules from upstream `validateJobSpec` that govern the fields
+/// `SetDefaults_Job` fills in: non-negative counters, `completionMode` and its
+/// Indexed-only companions, `podReplacementPolicy`, and the manual-selector requirement.
+/// Runs after `default_job`, so `completionMode` is never absent here.
+fn validate_job(obj: &serde_json::Value) -> Result<(), String> {
+    let spec = &obj["spec"];
+    let int = |k: &str| spec[k].as_i64();
+
+    for field in [
+        "parallelism",
+        "completions",
+        "activeDeadlineSeconds",
+        "backoffLimit",
+        "ttlSecondsAfterFinished",
+        "backoffLimitPerIndex",
+        "maxFailedIndexes",
+    ] {
+        if let Some(v) = int(field).filter(|v| *v < 0) {
+            return Err(format!(
+                "spec.{field}: Invalid value: {v}: must be greater than or equal to 0"
+            ));
+        }
+    }
+    let (completions, parallelism) = (int("completions"), int("parallelism"));
+    let (per_index, max_failed) = (int("backoffLimitPerIndex"), int("maxFailedIndexes"));
+    if max_failed.is_some() && per_index.is_none() {
+        return Err(
+            "spec.backoffLimitPerIndex: Required value: when maxFailedIndexes is specified"
+                .to_owned(),
+        );
+    }
+
+    match spec["completionMode"].as_str().unwrap_or("NonIndexed") {
+        "Indexed" => {
+            let Some(completions) = completions else {
+                return Err(
+                    "spec.completions: Required value: when completion mode is Indexed".to_owned(),
+                );
+            };
+            if let Some(p) = parallelism.filter(|p| *p > MAX_PARALLELISM_FOR_INDEXED_JOB) {
+                return Err(format!(
+                    "spec.parallelism: Invalid value: {p}: must be less than or equal to \
+                     {MAX_PARALLELISM_FOR_INDEXED_JOB} when completion mode is Indexed"
+                ));
+            }
+            if let Some(m) = max_failed {
+                if m > completions {
+                    return Err(format!(
+                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to completions"
+                    ));
+                }
+                if m > MAX_FAILED_INDEXES_FOR_INDEXED_JOB {
+                    return Err(format!(
+                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to {MAX_FAILED_INDEXES_FOR_INDEXED_JOB}"
+                    ));
+                }
+            }
+            if completions > COMPLETIONS_SOFT_LIMIT && per_index.is_some() {
+                let Some(m) = max_failed else {
+                    return Err(format!(
+                        "spec.maxFailedIndexes: Required value: must be specified when completions is above {COMPLETIONS_SOFT_LIMIT}"
+                    ));
+                };
+                if let Some(p) = parallelism.filter(|p| *p > PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS)
+                {
+                    return Err(format!(
+                        "spec.parallelism: Invalid value: {p}: must be less than or equal to \
+                         {PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS} when completions are above \
+                         {COMPLETIONS_SOFT_LIMIT} and used with backoff limit per index"
+                    ));
+                }
+                if m > MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS {
+                    return Err(format!(
+                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to \
+                         {MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS} when completions are above \
+                         {COMPLETIONS_SOFT_LIMIT} and used with backoff limit per index"
+                    ));
+                }
+            }
+        }
+        "NonIndexed" => {
+            if let Some(v) = per_index {
+                return Err(format!(
+                    "spec.backoffLimitPerIndex: Invalid value: {v}: requires indexed completion mode"
+                ));
+            }
+            if let Some(v) = max_failed {
+                return Err(format!(
+                    "spec.maxFailedIndexes: Invalid value: {v}: requires indexed completion mode"
+                ));
+            }
+        }
+        other => {
+            return Err(format!(
+                "spec.completionMode: Unsupported value: \"{other}\": supported values: \"NonIndexed\", \"Indexed\""
+            ));
+        }
+    }
+
+    if let Some(policy) = spec["podReplacementPolicy"].as_str() {
+        let (valid, supported): (bool, &str) = if spec["podFailurePolicy"].is_null() {
+            (
+                matches!(policy, "Failed" | "TerminatingOrFailed"),
+                "\"Failed\", \"TerminatingOrFailed\"",
+            )
+        } else {
+            (policy == "Failed", "\"Failed\"")
+        };
+        if !valid {
+            return Err(format!(
+                "spec.podReplacementPolicy: Unsupported value: \"{policy}\": supported values: {supported}"
+            ));
+        }
+    }
+
+    if spec["manualSelector"].as_bool() == Some(true) && spec["selector"].is_null() {
+        return Err("spec.selector: Required value".to_owned());
     }
     Ok(())
 }
@@ -1632,6 +1765,16 @@ fn default_job(obj: &mut serde_json::Value) {
             .unwrap_or_default();
     default_pod_template_fields(&mut template);
 
+    // Mirrors upstream SetDefaults_Job: a Job that sets neither completions nor
+    // parallelism is a single-pod Job (1/1); setting only one leaves the other alone
+    // except that parallelism always ends up non-nil.
+    let completions_unset = spec.rest["completions"].is_null();
+    if completions_unset && spec.parallelism.is_none() {
+        spec.rest["completions"] = serde_json::json!(1);
+    }
+    if spec.parallelism.is_none() {
+        spec.parallelism = Some(1);
+    }
     if spec.backoff_limit.is_none() {
         spec.backoff_limit = Some(if spec.backoff_limit_per_index.is_some() {
             i32::MAX
@@ -1639,8 +1782,38 @@ fn default_job(obj: &mut serde_json::Value) {
             6
         });
     }
-    if spec.parallelism.is_none() {
-        spec.parallelism = Some(1);
+    if spec.rest["completionMode"].is_null() {
+        spec.rest["completionMode"] = serde_json::json!("NonIndexed");
+    }
+    if spec.rest["suspend"].is_null() {
+        spec.rest["suspend"] = serde_json::json!(false);
+    }
+    if spec.rest["podReplacementPolicy"].is_null() {
+        let policy = if spec.rest["podFailurePolicy"].is_null() {
+            "TerminatingOrFailed"
+        } else {
+            "Failed"
+        };
+        spec.rest["podReplacementPolicy"] = serde_json::json!(policy);
+    }
+    if spec.manual_selector.is_none() {
+        spec.manual_selector = Some(false);
+    }
+    let rules = spec
+        .rest
+        .get_mut("podFailurePolicy")
+        .and_then(|p| p.get_mut("rules"))
+        .and_then(serde_json::Value::as_array_mut);
+    for pattern in rules
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.get_mut("onPodConditions")?.as_array_mut())
+        .flatten()
+        .filter_map(serde_json::Value::as_object_mut)
+    {
+        if pattern.get("status").is_none_or(serde_json::Value::is_null) {
+            pattern.insert("status".to_owned(), serde_json::json!("True"));
+        }
     }
 
     // Generate selector and inject controller-uid/job-name labels into the pod template
@@ -1683,6 +1856,15 @@ fn default_job(obj: &mut serde_json::Value) {
                     "batch.kubernetes.io/controller-uid": uid
                 }
             }));
+        }
+    }
+
+    let job_labels_empty = obj["metadata"]["labels"]
+        .as_object()
+        .is_none_or(|l| l.is_empty());
+    if job_labels_empty {
+        if let Some(labels) = template.metadata.labels.as_ref().filter(|l| !l.is_empty()) {
+            obj["metadata"]["labels"] = serde_json::Value::Object(labels.clone());
         }
     }
 
@@ -5652,6 +5834,225 @@ mod tests {
             serde_json::Value::Number(1.into()),
             "spec.parallelism must default to 1"
         );
+    }
+
+    fn defaulted_job(spec: serde_json::Value) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "test", "namespace": "default" },
+            "spec": spec,
+        });
+        obj["spec"]["template"] = serde_json::json!({ "spec": { "containers": [] } });
+        apply_defaults("batch", "jobs", &mut obj);
+        obj
+    }
+
+    /// A bare Job is a single-pod Job; leaving completions nil makes it a work-queue Job
+    /// that never reports Complete on its own.
+    #[test]
+    fn job_without_completions_or_parallelism_defaults_both_to_1() {
+        let obj = defaulted_job(serde_json::json!({}));
+        assert_eq!(obj["spec"]["completions"], 1);
+        assert_eq!(obj["spec"]["parallelism"], 1);
+    }
+
+    /// Setting only parallelism is the work-queue pattern: completions must stay nil.
+    #[test]
+    fn job_with_only_parallelism_keeps_completions_unset() {
+        let obj = defaulted_job(serde_json::json!({ "parallelism": 3 }));
+        assert!(
+            obj["spec"]["completions"].is_null(),
+            "work-queue Job must not gain completions"
+        );
+        assert_eq!(obj["spec"]["parallelism"], 3);
+    }
+
+    /// Setting only completions defaults parallelism to 1, not to completions.
+    #[test]
+    fn job_with_only_completions_defaults_parallelism_to_1() {
+        let obj = defaulted_job(serde_json::json!({ "completions": 5 }));
+        assert_eq!(obj["spec"]["completions"], 5);
+        assert_eq!(obj["spec"]["parallelism"], 1);
+    }
+
+    /// completionMode, suspend and manualSelector default so `kubectl get job -o yaml` matches
+    /// upstream and clients/controllers never see nil where upstream guarantees a value.
+    #[test]
+    fn job_defaults_completion_mode_suspend_and_manual_selector() {
+        let obj = defaulted_job(serde_json::json!({}));
+        assert_eq!(obj["spec"]["completionMode"], "NonIndexed");
+        assert_eq!(obj["spec"]["suspend"], false);
+        assert_eq!(obj["spec"]["manualSelector"], false);
+    }
+
+    /// An explicit suspend=true must survive defaulting or a suspended Job would start pods.
+    #[test]
+    fn job_defaulting_keeps_explicit_suspend_and_completion_mode() {
+        let obj = defaulted_job(serde_json::json!({
+            "suspend": true, "completionMode": "Indexed", "completions": 2
+        }));
+        assert_eq!(obj["spec"]["suspend"], true);
+        assert_eq!(obj["spec"]["completionMode"], "Indexed");
+    }
+
+    /// With a podFailurePolicy, pods must be replaced only once Failed so failure-policy
+    /// rules see the final pod status; without one, replacement is eager.
+    #[test]
+    fn job_pod_replacement_policy_depends_on_pod_failure_policy() {
+        let plain = defaulted_job(serde_json::json!({}));
+        assert_eq!(plain["spec"]["podReplacementPolicy"], "TerminatingOrFailed");
+        let with_policy = defaulted_job(serde_json::json!({
+            "podFailurePolicy": { "rules": [{ "action": "Ignore", "onExitCodes": { "operator": "In", "values": [1] } }] }
+        }));
+        assert_eq!(with_policy["spec"]["podReplacementPolicy"], "Failed");
+        let explicit = defaulted_job(serde_json::json!({ "podReplacementPolicy": "Failed" }));
+        assert_eq!(explicit["spec"]["podReplacementPolicy"], "Failed");
+    }
+
+    /// onPodConditions patterns without a status mean "True" upstream; a nil status would
+    /// make the rule never match.
+    #[test]
+    fn job_pod_failure_policy_condition_status_defaults_to_true() {
+        let obj = defaulted_job(serde_json::json!({
+            "podFailurePolicy": { "rules": [
+                { "action": "Ignore", "onPodConditions": [{ "type": "DisruptionTarget" }, { "type": "X", "status": "False" }] }
+            ] }
+        }));
+        let pats = &obj["spec"]["podFailurePolicy"]["rules"][0]["onPodConditions"];
+        assert_eq!(pats[0]["status"], "True");
+        assert_eq!(pats[1]["status"], "False");
+    }
+
+    /// Upstream copies the pod template labels onto a Job that has none, so
+    /// `kubectl get job -l` finds it.
+    #[test]
+    fn job_without_labels_inherits_pod_template_labels() {
+        let tmpl = serde_json::json!({
+            "metadata": { "labels": { "app": "x" } }, "spec": { "containers": [] }
+        });
+        let mut obj = serde_json::json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": { "name": "test", "namespace": "default" },
+            "spec": { "template": tmpl }
+        });
+        apply_defaults("batch", "jobs", &mut obj);
+        assert_eq!(obj["metadata"]["labels"]["app"], "x");
+
+        let mut own = serde_json::json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": { "name": "test", "namespace": "default", "labels": { "mine": "1" } },
+            "spec": { "template": tmpl }
+        });
+        apply_defaults("batch", "jobs", &mut own);
+        assert!(
+            own["metadata"]["labels"]["app"].is_null(),
+            "existing Job labels must win"
+        );
+    }
+
+    fn job_validation(spec: serde_json::Value) -> Result<(), String> {
+        let obj = defaulted_job(spec);
+        validate_resource("batch", "jobs", &obj)
+    }
+
+    /// backoffLimitPerIndex without Indexed mode would be silently ignored by the controller.
+    #[test]
+    fn job_backoff_limit_per_index_requires_indexed_mode() {
+        let err = job_validation(serde_json::json!({ "backoffLimitPerIndex": 1 })).unwrap_err();
+        assert!(
+            err.contains("spec.backoffLimitPerIndex")
+                && err.contains("requires indexed completion mode"),
+            "{err}"
+        );
+        let err = job_validation(serde_json::json!({
+            "completionMode": "NonIndexed", "backoffLimitPerIndex": 1, "maxFailedIndexes": 1
+        }))
+        .unwrap_err();
+        assert!(err.contains("requires indexed completion mode"), "{err}");
+        assert!(job_validation(serde_json::json!({
+            "completionMode": "Indexed", "completions": 3, "backoffLimitPerIndex": 1
+        }))
+        .is_ok());
+    }
+
+    #[test]
+    fn job_indexed_mode_requires_completions_and_bounded_parallelism() {
+        let err =
+            job_validation(serde_json::json!({ "completionMode": "Indexed", "parallelism": 2 }))
+                .unwrap_err();
+        assert!(err.contains("spec.completions: Required value"), "{err}");
+        let err = job_validation(serde_json::json!({
+            "completionMode": "Indexed", "completions": 5, "parallelism": 100001
+        }))
+        .unwrap_err();
+        assert!(err.contains("spec.parallelism"), "{err}");
+    }
+
+    #[test]
+    fn job_max_failed_indexes_rules() {
+        let err = job_validation(serde_json::json!({
+            "completionMode": "Indexed", "completions": 3, "maxFailedIndexes": 1
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("backoffLimitPerIndex: Required value"),
+            "{err}"
+        );
+        let err = job_validation(serde_json::json!({
+            "completionMode": "Indexed", "completions": 3, "backoffLimitPerIndex": 1, "maxFailedIndexes": 4
+        }))
+        .unwrap_err();
+        assert!(err.contains("less than or equal to completions"), "{err}");
+        let err = job_validation(serde_json::json!({
+            "completionMode": "Indexed", "completions": 100001, "backoffLimitPerIndex": 1
+        }))
+        .unwrap_err();
+        assert!(
+            err.contains("spec.maxFailedIndexes: Required value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn job_rejects_negative_counters_and_unknown_completion_mode() {
+        for field in [
+            "parallelism",
+            "completions",
+            "backoffLimit",
+            "activeDeadlineSeconds",
+        ] {
+            let err = job_validation(serde_json::json!({ field: -1 })).unwrap_err();
+            assert!(
+                err.starts_with(&format!("spec.{field}: Invalid value: -1")),
+                "{err}"
+            );
+        }
+        let err = job_validation(serde_json::json!({ "completionMode": "Bogus" })).unwrap_err();
+        assert!(
+            err.contains("spec.completionMode: Unsupported value"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn job_pod_replacement_policy_validation() {
+        let err =
+            job_validation(serde_json::json!({ "podReplacementPolicy": "Nope" })).unwrap_err();
+        assert!(err.contains("spec.podReplacementPolicy"), "{err}");
+        let err = job_validation(serde_json::json!({
+            "podReplacementPolicy": "TerminatingOrFailed",
+            "podFailurePolicy": { "rules": [{ "action": "Ignore", "onExitCodes": { "operator": "In", "values": [1] } }] }
+        }))
+        .unwrap_err();
+        assert!(err.contains("supported values: \"Failed\""), "{err}");
+    }
+
+    /// A manualSelector Job without a selector would match no pods and orphan its own.
+    #[test]
+    fn job_manual_selector_requires_selector() {
+        let err = job_validation(serde_json::json!({ "manualSelector": true })).unwrap_err();
+        assert!(err.contains("spec.selector: Required value"), "{err}");
     }
 
     /// Existing Job spec fields must not be overwritten (idempotency).
