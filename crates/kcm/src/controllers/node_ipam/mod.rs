@@ -309,7 +309,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     }
     let mut allocator = RangeAllocator::new(&ctx.node_ipam.params()?)?;
     let nodes = ctx.informers.informer::<Node>(Config::new("/api/v1/nodes"));
-    nodes.wait_synced().await;
+    nodes.wait_synced().await?;
     nodes.with(|store| allocator.occupy_all(store.iter()))?;
     let allocator = Arc::new(Mutex::new(allocator));
 

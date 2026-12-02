@@ -99,8 +99,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let configmaps = ctx.informers.informer::<NarrowCm>(cfg);
     let q_cm = q.clone();
     configmaps.subscribe(move |ev| q_cm.add(ev.object().namespace()));
-    namespaces.wait_synced().await;
-    configmaps.wait_synced().await;
+    namespaces.wait_synced().await?;
+    configmaps.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (client, root_ca) = (&ctx.client, &root_ca);

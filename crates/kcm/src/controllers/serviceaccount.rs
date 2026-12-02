@@ -67,8 +67,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             q_sa.add(sa.namespace());
         }
     });
-    accounts.wait_synced().await;
-    namespaces.wait_synced().await;
+    accounts.wait_synced().await?;
+    namespaces.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let client = &ctx.client;

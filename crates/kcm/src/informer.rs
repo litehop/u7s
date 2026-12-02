@@ -211,7 +211,9 @@ pub struct Informer<T> {
     shared: Arc<Shared<T>>,
     stats: Arc<Stats>,
     synced: watch::Receiver<bool>,
-    task: tokio::task::JoinHandle<()>,
+    task: tokio::task::AbortHandle,
+    stopped: watch::Receiver<Option<String>>,
+    path: String,
 }
 
 impl<T: Object> Informer<T> {
@@ -219,18 +221,53 @@ impl<T: Object> Informer<T> {
         let shared = Arc::new(Shared::new());
         let stats = Arc::new(Stats::default());
         let (tx, synced) = watch::channel(false);
-        let task = tokio::spawn(run(client, cfg, shared.clone(), stats.clone(), tx));
+        let path = cfg.path.clone();
+        let inner = tokio::spawn(run(client, cfg, shared.clone(), stats.clone(), tx));
+        let task = inner.abort_handle();
+        let (stop_tx, stopped) = watch::channel(None);
+        let name = path.clone();
+        tokio::spawn(async move {
+            let why = match inner.await {
+                Ok(()) => "returned".to_string(),
+                Err(e) if e.is_cancelled() => return,
+                Err(e) => format!("panicked: {e}"),
+            };
+            stop_tx.send_replace(Some(format!("informer {name} {why}")));
+        });
         Informer {
             shared,
             stats,
             synced,
             task,
+            stopped,
+            path,
         }
     }
 
-    pub async fn wait_synced(&self) {
+    /// Errs when the informer task died before its first sync completed.
+    pub async fn wait_synced(&self) -> Result<(), String> {
         let mut rx = self.synced.clone();
-        let _ = rx.wait_for(|s| *s).await;
+        rx.wait_for(|s| *s)
+            .await
+            .map(|_| ())
+            .map_err(|_| format!("informer {} died before initial sync", self.path))
+    }
+
+    /// Resolves with the reason once the informer task has ended or panicked; pends forever if
+    /// the informer is dropped. An ended informer leaves its cache frozen, so callers must treat
+    /// this as fatal.
+    pub fn stopped(&self) -> impl std::future::Future<Output = String> + Send + 'static {
+        let mut rx = self.stopped.clone();
+        async move {
+            let why = rx
+                .wait_for(|s| s.is_some())
+                .await
+                .map(|s| s.clone().unwrap_or_default());
+            match why {
+                Ok(s) => s,
+                Err(_) => std::future::pending().await,
+            }
+        }
     }
 
     /// Registers a handler for every change from now on, after replaying the cache as `Applied`
@@ -267,7 +304,9 @@ impl<T: Object> Informer<T> {
             shared: Arc::new(Shared::new()),
             stats: Arc::default(),
             synced,
-            task: tokio::spawn(std::future::pending()),
+            task: tokio::spawn(std::future::pending::<()>()).abort_handle(),
+            stopped: watch::channel(None).1,
+            path: String::new(),
         }
     }
 

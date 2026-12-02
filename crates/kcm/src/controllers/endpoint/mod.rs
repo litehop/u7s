@@ -83,9 +83,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
 
-    state.services.wait_synced().await;
-    state.pods.wait_synced().await;
-    state.endpoints.wait_synced().await;
+    state.services.wait_synced().await?;
+    state.pods.wait_synced().await?;
+    state.endpoints.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     for key in state.endpoints.with(|eps| {
