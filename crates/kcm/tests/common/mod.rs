@@ -115,7 +115,7 @@ impl Apiserver {
 
     /// `free_port()` releases the port before the apiserver binds it, so another
     /// process can take it in between; `boot` recovers by re-picking. `restart` keeps
-    /// its port (proxies dial it) and retries the same port while the old socket clears.
+    /// its port (proxies dial it) and fails loud if it cannot bind it.
     pub async fn start_on(name: &str, bin: PathBuf, port: u16) -> Apiserver {
         let dir = std::env::temp_dir().join(format!("u7s-kcm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -148,15 +148,11 @@ impl Apiserver {
                 l.contains("binding --listen") && l.contains("Address already in use")
             });
             assert!(
-                lost_port_race && attempt < BIND_ATTEMPTS,
+                repick && lost_port_race && attempt < BIND_ATTEMPTS,
                 "apiserver exited before ready ({status}, attempt {attempt}/{BIND_ATTEMPTS}):\n{}",
                 self.log_tail()
             );
-            if repick {
-                self.port = free_port();
-            } else {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
+            self.port = free_port();
         }
     }
 
