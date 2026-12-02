@@ -943,9 +943,11 @@ rg_pass_reachable() { [ "$1" = "$2" ]; }
 # --- install stage ---
 # Watches an install.sh that runs in the background writing RG_INSTALL_LOG and its exit code to
 # RG_INSTALL_RC. Progress: install log growth (apt's own output, incl. the 404 re-update retry
-# lines, is part of it), dpkg.log growth (a legitimate dpkg lock holder), and each unit's state
-# and journal tail. Stuck: install.sh exited non-zero, a unit failed or auto-restarted
-# RG_STUCK_RESTARTS times. A missing/failing systemctl or journalctl is a harness error.
+# lines, is part of it), dpkg.log growth, a foreign apt/dpkg lock holder (install.sh's apt waits
+# for it silently), each unit's state and journal tail, and once install.sh exited 0 the node
+# conditions and kube-system pod phases. Stuck: install.sh exited non-zero or died without an
+# exit status, a unit failing/restarting for RG_UNIT_BAD_POLLS consecutive polls. A
+# missing/failing systemctl or journalctl is a harness error.
 RG_INSTALL_UNITS="${RG_INSTALL_UNITS:-u7s-apiserver u7s-kcm kubelet crio}"
 RG_INSTALL_STALL_SECS="${RG_INSTALL_STALL_SECS:-120}"
 RG_INSTALL_BACKSTOP_SECS="${RG_INSTALL_BACKSTOP_SECS:-900}"
@@ -957,19 +959,78 @@ rg_install_ready() {
   [ "$(k get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]
 }
 
+rg_descendants() {
+  local pids="$1" p i=1
+  while [ "$i" -le "$(wc -w <<<"$pids")" ]; do
+    p="$(cut -d' ' -f"$i" <<<"$pids")"
+    pids="$pids $(pgrep -P "$p" 2>/dev/null | tr '\n' ' ')"
+    i=$((i + 1))
+  done
+  echo "$pids"
+}
+
+# PIDs holding an apt/dpkg lock that are not install.sh's own tree (RG_INSTALL_PID). install.sh's
+# apt waits up to 300 s for such a holder (unattended-upgrades on a fresh VM) without printing
+# anything; that wait is healthy and counts as progress, bounded by the backstop. Prints nothing
+# without fuser or lsof.
+rg_foreign_lock_pids() {
+  local l p out own=" $(rg_descendants "${RG_INSTALL_PID:-0}") "
+  for l in $RG_DPKG_LOCKS; do
+    [ -e "$l" ] || continue
+    if command -v fuser > /dev/null 2>&1; then out="$(fuser "$l" 2> /dev/null)"
+    elif command -v lsof > /dev/null 2>&1; then out="$(lsof -t "$l" 2> /dev/null)"
+    else return 0; fi
+    for p in $out; do
+      case "$own" in *" $p "*) ;; *) echo "$p" ;; esac
+    done
+  done
+}
+
+# Per unit: counted only once install.sh has started it (seen active/activating) or has exited,
+# so a stale state from before the install is ignored. A poll is bad when the unit is failed, in
+# auto-restart, or NRestarts rose since the last poll; the unit is stuck after
+# RG_UNIT_BAD_POLLS consecutive bad polls, so a few quick restarts that settle are not a loop
+# (Restart=always, RestartSec=2). Streak state lives in files because the probe runs in a
+# subshell.
+RG_UNIT_BAD_POLLS="${RG_UNIT_BAD_POLLS:-3}"
+rg_install_unit_streak() { # unit ActiveState SubState NRestarts
+  local f="$RG_INSTALL_RC.units/$1" started=0 last="" bad=0 isbad=0
+  mkdir -p "$RG_INSTALL_RC.units"
+  [ ! -f "$f" ] || read -r started last bad < "$f"
+  case "$2" in active | activating | reloading) started=1 ;; esac
+  if [ "$started" = 1 ] || [ -e "$RG_INSTALL_RC" ]; then
+    if [ "$2" = failed ] || [ "$3" = auto-restart ]; then isbad=1
+    elif _rg_is_num "$4" && _rg_is_num "$last" && [ "$4" -gt "$last" ]; then isbad=1; fi
+  fi
+  if [ "$isbad" = 1 ]; then bad=$((bad + 1)); else bad=0; fi
+  echo "$started ${4:-} $bad" > "$f"
+  echo "$bad"
+}
+
 rg_install_probe() {
-  local t u out rc kv
+  local t u out rc kv st sub n
   for t in systemctl journalctl; do
     command -v "$t" > /dev/null 2>&1 || { echo "install error|$t not found"; return 0; }
   done
   echo "log $(cat "$RG_INSTALL_LOG" 2>/dev/null | wc -lc | tr -s ' ')"
   echo "dpkg $(cat "$RG_DPKG_LOG" 2>/dev/null | wc -c | tr -d ' ')"
+  [ -z "$(rg_foreign_lock_pids)" ] || echo "lockwait $(date +%s)"
   echo "install rc|$(cat "$RG_INSTALL_RC" 2>/dev/null)"
+  if [ ! -e "$RG_INSTALL_RC" ] && [ -n "${RG_INSTALL_PID:-}" ] && ! kill -0 "$RG_INSTALL_PID" 2> /dev/null; then
+    echo "install died|"
+  fi
+  if [ "$(cat "$RG_INSTALL_RC" 2>/dev/null)" = 0 ]; then
+    echo "node $(k get nodes -o jsonpath='{range .items[*]}{.metadata.name} {range .status.conditions[*]}{.type}={.status}@{.lastTransitionTime};{end}{end}' 2>/dev/null)"
+    echo "kube-system $(k -n kube-system get pods -o jsonpath='{range .items[*]}{.metadata.name}={.status.phase};{end}' 2>/dev/null)"
+  fi
   for u in $RG_INSTALL_UNITS; do
     rc=0; out="$(systemctl show -p ActiveState,SubState,NRestarts "$u" 2>&1)" || rc=$?
     [ "$rc" = 0 ] || { echo "install error|systemctl show $u rc=$rc: $(printf '%s\n' "$out" | head -n 1)"; return 0; }
     kv="$(printf '%s\n' "$out" | tr '\n' ' ')"
-    echo "unit|$u|$kv"
+    st="${kv##*ActiveState=}"; st="${st%% *}"
+    sub="${kv##*SubState=}"; sub="${sub%% *}"
+    n="${kv##*NRestarts=}"; n="${n%% *}"
+    echo "unit|$u|$kv|$(rg_install_unit_streak "$u" "$st" "$sub" "$n")"
     rc=0; out="$(journalctl -u "$u" --no-pager -q -o cat -n 200 2>&1)" || rc=$?
     [ "$rc" = 0 ] || { echo "install error|journalctl -u $u rc=$rc: $(printf '%s\n' "$out" | head -n 1)"; return 0; }
     echo "journal $u $(printf '%s\n' "$out" | cksum)"
@@ -977,19 +1038,18 @@ rg_install_probe() {
 }
 
 rg_install_stuck() {
-  local line u kv state n
+  local line u kv bad
   while IFS= read -r line; do
     case "$line" in
       "install error|"*) echo "HARNESS ${line#install error|}"; return 0 ;;
       "install rc|"[1-9]*)
         echo "install.sh exited ${line#install rc|}: $(tail -n 3 "$RG_INSTALL_LOG" 2>/dev/null | tr '\n' '|')"; return 0 ;;
+      "install died|"*)
+        echo "install.sh died without an exit status: $(tail -n 3 "$RG_INSTALL_LOG" 2>/dev/null | tr '\n' '|')"; return 0 ;;
       "unit|"*)
-        IFS='|' read -r _ u kv <<< "$line"
-        state="${kv##*ActiveState=}"; state="${state%% *}"
-        n="${kv##*NRestarts=}"; n="${n%% *}"
-        if [ "$state" = failed ]; then echo "unit $u failed ($kv)"; return 0; fi
-        if _rg_is_num "$n" && [ "$n" -ge "$RG_STUCK_RESTARTS" ]; then
-          echo "unit $u auto-restarted ${n}x (limit $RG_STUCK_RESTARTS)"; return 0
+        IFS='|' read -r _ u kv bad <<< "$line"
+        if [ "${bad:-0}" -ge "$RG_UNIT_BAD_POLLS" ]; then
+          echo "unit $u failing or restarting for $bad consecutive polls ($kv)"; return 0
         fi ;;
     esac
   done <<< "$1"
@@ -1008,12 +1068,13 @@ rg_dpkg_lock_holder() {
   done
 }
 
-# rg_wait_install LOG RCFILE: return codes and RG_WAIT_* as rg_wait_progress; a non-zero reason
+# rg_wait_install LOG RCFILE [PID]: PID is the background install.sh subshell; a dead PID with no
+# rc file is stuck. Return codes and RG_WAIT_* as rg_wait_progress; a non-zero reason
 # carries the last install log line and the apt/dpkg lock holder when the lock is held. Needs
 # the caller's k().
 rg_wait_install() {
   local rc=0 holder
-  RG_INSTALL_LOG="$1"; RG_INSTALL_RC="$2"
+  RG_INSTALL_LOG="$1"; RG_INSTALL_RC="$2"; RG_INSTALL_PID="${3:-}"
   rg_wait_progress rg_install_ready rg_install_probe rg_install_stuck "$RG_INSTALL_STALL_SECS" "$RG_INSTALL_BACKSTOP_SECS" || rc=$?
   if [ "$rc" != 0 ]; then
     holder="$(rg_dpkg_lock_holder)"

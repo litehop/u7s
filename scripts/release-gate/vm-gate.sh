@@ -236,11 +236,12 @@ fi
 phase install
 CPU_RUN0="$(head -1 /proc/stat)"
 calibrate_boundary
-WATCH_PID=""; CAPTURE_PID=""; MONITOR_PID=""
+WATCH_PID=""; CAPTURE_PID=""; MONITOR_PID=""; INSTALL_PID=""
 stop_bg() {
   touch "$OUT/watch-stop"
   [ -n "$WATCH_PID" ] && pkill -P "$WATCH_PID" 2>/dev/null
   kill $WATCH_PID $SAMPLER_PID $CAPTURE_PID $MONITOR_PID 2>/dev/null
+  [ -z "$INSTALL_PID" ] || rg_kill_tree "$INSTALL_PID"
 }
 trap stop_bg EXIT
 bash "$RG/vm-sampler.sh" "$OUT" 5 </dev/null >> "$OUT/sampler.log" 2>&1 &
@@ -253,7 +254,7 @@ rm -f "$OUT/install.rc"
 ( bash "$RG/install.sh" ${install_args[@]+"${install_args[@]}"} > "$OUT/install.log" 2>&1; echo $? > "$OUT/install.rc" ) &
 INSTALL_PID=$!
 install_rc=0
-rg_wait_install "$OUT/install.log" "$OUT/install.rc" || install_rc=$?
+rg_wait_install "$OUT/install.log" "$OUT/install.rc" "$INSTALL_PID" || install_rc=$?
 if [ "$install_rc" != 0 ]; then
   rg_kill_tree "$INSTALL_PID"
   log "install failed: $RG_WAIT_REASON (tail of $OUT/install.log):"; tail -20 "$OUT/install.log" | tee -a "$OUT/run.log"

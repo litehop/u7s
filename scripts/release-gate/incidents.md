@@ -30,10 +30,12 @@ to a `//&unconfined` peer, seccomp kills (audit type 1326, KILL actions), `oom-k
 
 Install stage (`rg_wait_install`; install.sh runs in the background, log + exit code files):
 progress is install-log growth (apt output incl. the 404 re-update retry lines), `dpkg.log`
-growth, and each of `u7s-apiserver u7s-kcm kubelet crio` changing state or journal tail. Stuck at
-once: install.sh exited non-zero (last 3 log lines are the evidence), a unit `failed` or
-`NRestarts >= RG_STUCK_RESTARTS`. A stall or backstop reason names the apt/dpkg lock holder
-(`fuser`/`lsof`) when the lock is held. A missing or failing `systemctl`/`journalctl` is a harness
+growth, a foreign apt/dpkg lock holder (install.sh's apt waits up to 300 s for it, silently), each
+of `u7s-apiserver u7s-kcm kubelet crio` changing state or journal tail, and after install.sh exits 0
+the node conditions and kube-system pod phases. Stuck at once: install.sh exited non-zero or died
+without an exit status (last 3 log lines are the evidence); a unit failed, in auto-restart or with
+rising `NRestarts` for `RG_UNIT_BAD_POLLS` (3) consecutive polls, counted only once install.sh has
+started it. A backstop reason names the apt/dpkg lock holder (`fuser`/`lsof`) when the lock is held. A missing or failing `systemctl`/`journalctl` is a harness
 error. Stall window `RG_INSTALL_STALL_SECS` (120): a healthy 1 GiB install is Ready in 1-2 min
 (operator figure; no recorded per-run durations exist yet, `phase_secs_install` will provide
 them), so 120 s of nothing changing is longer than a whole healthy install. Backstop
