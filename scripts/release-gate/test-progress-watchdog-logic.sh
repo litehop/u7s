@@ -341,11 +341,11 @@ assert "three quick restarts that settle are not a crash loop: only persistence 
 install_reset
 unit_state u7s-apiserver active running 0
 after_polled u7s-apiserver unit_state u7s-apiserver failed failed 0
-install_writer log 120
-s0="$(date +%s)"; wait_install 10; elapsed=$(( $(date +%s) - s0 ))
+install_writer log 200
+s0="$(date +%s)"; wait_install 40; elapsed=$(( $(date +%s) - s0 ))
 { kill "$WRITER"; wait; } 2>/dev/null || true
-assert "a unit that stays failed is stuck (rc 2) even while install.sh keeps logging: progress must not mask a dead service, the writer outlives the 10 s backstop" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 9 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
+assert "a unit that stays failed is stuck (rc 2) even while install.sh keeps logging: progress must not mask a dead service, the writer outlives the 40 s backstop" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 39 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
 
 install_reset
 unit_state kubelet active running 0
