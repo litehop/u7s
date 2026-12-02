@@ -61,8 +61,8 @@ runs:
         mkdir -p ~/k8s-bins
         for bin in kubelet kube-controller-manager kubectl; do
           url="https://dl.k8s.io/release/v${K8S_VERSION}/bin/linux/amd64/${bin}"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused -o "$HOME/k8s-bins/$bin" "$url"
-          expected="$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused "${url}.sha256")"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused --retry-all-errors -o "$HOME/k8s-bins/$bin" "$url"
+          expected="$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused --retry-all-errors "${url}.sha256")"
           actual="$(sha256_of "$HOME/k8s-bins/$bin")"
           if [ "$expected" != "$actual" ]; then
             echo "error: checksum mismatch for $bin: expected $expected, got $actual" >&2
@@ -133,8 +133,9 @@ runs:
       shell: bash
       run: |
         mkdir -p ~/bin
-        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_amd64.tar.gz" \
-          | tar -xz -C ~/bin sonobuoy
+        tgz="$(mktemp)"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_amd64.tar.gz"
+        tar -xz -C ~/bin -f "$tgz" sonobuoy
         chmod +x ~/bin/sonobuoy
 
     - name: Install skopeo
@@ -156,7 +157,7 @@ runs:
       if: steps.cache-conformance-image.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        skopeo copy \
+        skopeo copy --retry-times 5 \
           "docker://registry.k8s.io/conformance:v${{ inputs.k8s_version }}" \
           "docker-archive:/tmp/conformance-image-${{ inputs.k8s_version }}.tar:registry.k8s.io/conformance:v${{ inputs.k8s_version }}"
 
