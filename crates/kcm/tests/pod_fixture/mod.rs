@@ -1,3 +1,7 @@
+#![allow(dead_code)]
+
+use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
+
 pub fn budget() -> usize {
     include_str!("../../../../scripts/conformance/kcm-pod-bytes.txt")
         .lines()
@@ -63,4 +67,77 @@ pub fn pod(i: usize) -> serde_json::Value {
                  "lastState": {"terminated": {"exitCode": 137, "reason": "Error"}}}]
         }
     })
+}
+
+/// A pod the Job controller tracks: Job owner, the tracking finalizer and the index annotations
+/// its projection reads, on top of the ReplicaSet-shaped pod.
+pub fn job_pod(i: usize) -> serde_json::Value {
+    let mut p = pod(i);
+    let job = format!("batch-{}", i / 10);
+    p["metadata"]["ownerReferences"][0] = serde_json::json!({
+        "apiVersion": "batch/v1", "kind": "Job", "name": job,
+        "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{:012}", i / 10),
+        "controller": true, "blockOwnerDeletion": true});
+    p["metadata"]["finalizers"] = serde_json::json!(["batch.kubernetes.io/job-tracking"]);
+    p["metadata"]["annotations"] = serde_json::json!({
+        "batch.kubernetes.io/job-completion-index": (i % 10).to_string(),
+        "batch.kubernetes.io/job-index-failure-count": "2",
+        "batch.kubernetes.io/job-index-ignored-failure-count": "1"});
+    p["metadata"]["labels"]["batch.kubernetes.io/job-name"] = job.into();
+    p
+}
+
+/// `Pss_Anon` in kB from `/proc/self/smaps_rollup`; None off Linux.
+pub fn pss_anon_kb() -> Option<usize> {
+    let s = std::fs::read_to_string("/proc/self/smaps_rollup").ok()?;
+    s.lines()
+        .find_map(|l| l.strip_prefix("Pss_Anon:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Number of tests in `src` that cargo would run by default.
+pub fn runnable_tests(src: &str) -> usize {
+    src.split("#[test]\n")
+        .skip(1)
+        .filter(|rest| !rest.trim_start().starts_with("#[ignore]"))
+        .count()
+}
+
+/// Decodes `pods` Pods through the informer's LIST path into a Store and returns the Pss_Anon
+/// growth per pod. The JSON pages are built before the baseline is read.
+pub fn pss_per_pod(pods: usize, make: fn(usize) -> serde_json::Value) -> Option<usize> {
+    let bodies: Vec<String> = (0..pods.div_ceil(500))
+        .map(|page| {
+            let items: Vec<_> = (page * 500..((page + 1) * 500).min(pods))
+                .map(make)
+                .collect();
+            serde_json::json!({"metadata": {"resourceVersion": "9999"}, "items": items}).to_string()
+        })
+        .collect();
+    // Fixture garbage would otherwise be reused by the decode and hide its Pss_Anon cost.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        unsafe { malloc_trim(0) };
+    }
+    let before = pss_anon_kb();
+    let mut m: Store<Pod> = Store::new();
+    for body in &bodies {
+        decode_page(body, &mut m).unwrap();
+    }
+    assert_eq!(m.len(), pods);
+    let per_pod = before
+        .zip(pss_anon_kb())
+        .map(|(a, b)| b.saturating_sub(a) * 1024 / pods);
+    eprintln!(
+        "BYTES_PER_POD pods={pods} pss_anon={per_pod:?} budget={}",
+        budget()
+    );
+    per_pod
 }
