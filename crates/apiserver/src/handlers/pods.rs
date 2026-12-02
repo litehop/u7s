@@ -13709,6 +13709,65 @@ mod handler_tests {
         );
     }
 
+    /// A namespace-wide DeleteCollection over an already-Terminating pod that no kubelet owns,
+    /// held only by a finalizer, must shorten its remaining grace to 0 even with no
+    /// gracePeriodSeconds in the request: nothing will confirm the shutdown, so a leftover 120s
+    /// grace would keep the pod (and the controller waiting to replace it) around that long.
+    ///
+    /// Fails on revert: passing only the request's (absent) grace to the shortening rule in
+    /// soft_delete_update makes the sweep a no-op and the stored 120s grace survives.
+    #[tokio::test]
+    async fn delete_collection_pods_terminating_unscheduled_pod_shortens_grace_to_zero() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let key = "/registry/pods/default/unscheduled";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "unscheduled",
+                "namespace": "default",
+                "resourceVersion": "1",
+                "generation": 2,
+                "finalizers": ["batch.kubernetes.io/job-tracking"],
+                "deletionTimestamp": "2099-01-01T00:00:00Z",
+                "deletionGracePeriodSeconds": 120
+            },
+            "spec": {},
+            "status": {"phase": "Pending"}
+        });
+        store
+            .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods",
+                delete(delete_collection_pods),
+            )
+            .layer(auth_layer())
+            .with_state(state.clone());
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/namespaces/default/pods")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = store.get(key).await.unwrap().expect("finalizer still held");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            v["metadata"]["deletionGracePeriodSeconds"], 0,
+            "an unscheduled pod's grace is 0, so DeleteCollection must shorten 120s to 0"
+        );
+        assert_eq!(
+            v["metadata"]["deletionTimestamp"], "2098-12-31T23:58:00Z",
+            "deletionTimestamp must move back by the stored 120s grace"
+        );
+    }
+
     /// `DeleteCollection` with an explicit `gracePeriodSeconds: 0` (e.g. a cleanup script's
     /// `kubectl delete pods --all --grace-period=0 --force`) must hard-delete a not-yet-
     /// terminating, finalizer-free pod immediately — mirroring delete_pod's own
