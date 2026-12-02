@@ -56,8 +56,9 @@ jobs:
       - name: Build apiserver with pki-test-knobs and the scheduler
         if: steps.release-bin-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --release -p u7s-apiserver --features pki-test-knobs && cargo build --locked --release -p u7s-scheduler
-      # Split restore/save so a failed build is never cached. Not saved from the merge queue
-      # (its ref's caches are readable by nothing but itself); main saves, PRs read it.
+      # Split restore/save so a failed build is never cached. Main and branch
+      # refs save, so a re-push with unchanged crates hits. Merge-queue runs read but never save
+      # (their ref's caches are readable by nothing but itself). Cache GC bounds quota.
       - name: Save release binary cache
         if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
