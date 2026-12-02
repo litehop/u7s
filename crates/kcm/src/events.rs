@@ -12,8 +12,9 @@
 //!
 //! The message is cut to `MESSAGE_MAX` bytes before it is keyed or queued, with the same
 //! `" ..."` suffix kube-scheduler's `truncateMessage` uses. client-go's recorder does not truncate;
-//! the apiserver rejects a `message` over `NoteLengthLimit` (1024, `pkg/apis/core/validation/
-//! events.go`, release-1.37), so a longer one would only be posted to fail. The filter keys on the
+//! upstream's apiserver rejects a `message` over `NoteLengthLimit` (1024, `pkg/apis/core/validation/
+//! events.go`, release-1.37); truncating is for parity and to bound memory (u7s's apiserver does
+//! not enforce the limit yet). The filter keys on the
 //! uid, reason and a 64-bit hash of the message, never the message itself. A shed Event is not
 //! recorded in the filter, so the next sync retries it.
 //!
@@ -21,7 +22,7 @@
 //! header, +16 `Instant`, +~16 table slack, about 240 B, times 512 keys is ~120 KiB (reasons are
 //! short literals, so ~75 KiB in practice). A queued Event is the 1 KiB message, ~0.7 KiB of fixed
 //! JSON and, at the name limits (253 B name three times, 63 B namespace three times, uid), ~1.2
-//! KiB of names, plus the path: ~3 KiB, times 48 slots is ~144 KiB. Total ~264 KiB worst, ~170 KiB
+//! KiB of names, plus the path: ~3 KiB, times 128 slots is ~384 KiB. Total ~500 KiB worst, ~190 KiB
 //! typical. Before, with the message uncapped, neither bound held. (A message of control
 //! characters JSON-escapes up to 6x; no call site produces one.)
 
@@ -42,7 +43,7 @@ use tokio::sync::mpsc;
 
 const REPEAT_WINDOW: Duration = Duration::from_secs(600);
 const REMEMBERED_MAX: usize = 512;
-const QUEUE_MAX: usize = 48;
+const QUEUE_MAX: usize = 128;
 const MESSAGE_MAX: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,6 +392,16 @@ mod tests {
         }
         assert_eq!(*seen.lock().unwrap(), ["0", "1", "2", "3", "4"]);
         assert_eq!(q.dropped.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_cut_inside_a_multibyte_char_backs_up_to_the_boundary_so_the_body_stays_valid_utf8() {
+        // 1020 is the cut point; the 3-byte char at 1019..1022 straddles it.
+        let m = format!("{}€{}", "a".repeat(1019), "b".repeat(100));
+        assert!(!m.is_char_boundary(MESSAGE_MAX - " ...".len()));
+        let t = truncate_message(m);
+        assert!(t.len() <= MESSAGE_MAX, "len {}", t.len());
+        assert_eq!(t, format!("{} ...", "a".repeat(1019)));
     }
 
     fn recorder_with(queue: PostQueue) -> Recorder {
