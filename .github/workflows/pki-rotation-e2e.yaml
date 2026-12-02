@@ -52,7 +52,7 @@ jobs:
           path: |
             target/release/u7s-apiserver
             target/release/u7s-scheduler
-          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', 'crates/**/*.proto') }}
+          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/pki-rotation-e2e.yaml') }}
       - name: Build apiserver with pki-test-knobs and the scheduler
         if: steps.release-bin-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --release -p u7s-apiserver --features pki-test-knobs && cargo build --locked --release -p u7s-scheduler
@@ -65,7 +65,7 @@ jobs:
           path: |
             target/release/u7s-apiserver
             target/release/u7s-scheduler
-          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', 'crates/**/*.proto') }}
+          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/pki-rotation-e2e.yaml') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pki-rotation-binaries
