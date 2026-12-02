@@ -17,6 +17,7 @@ pub mod replicaset;
 pub mod replicationcontroller;
 pub mod root_ca_cert_publisher;
 pub mod serviceaccount;
+pub mod statefulset;
 pub mod ttl_after_finished;
 
 #[derive(Clone)]
@@ -42,6 +43,7 @@ pub const NAMES: &[&str] = &[
     replicationcontroller::NAME,
     root_ca_cert_publisher::NAME,
     serviceaccount::NAME,
+    statefulset::NAME,
     ttl_after_finished::NAME,
 ];
 
@@ -60,6 +62,7 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
         replicationcontroller::NAME => replicationcontroller::run(ctx).await,
         root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
         serviceaccount::NAME => serviceaccount::run(ctx).await,
+        statefulset::NAME => statefulset::run(ctx).await,
         ttl_after_finished::NAME => ttl_after_finished::run(ctx).await,
         _ => Err(format!("unknown controller {name:?}")),
     }

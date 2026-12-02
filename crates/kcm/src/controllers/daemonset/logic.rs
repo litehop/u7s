@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     controllers::{
-        deployment::logic::scaled,
+        deployment::{logic::scaled, template::add_value_structs},
         replicaset::logic::{is_available, is_ready, is_terminal},
     },
     narrow::{Node, Phase, Pod},
@@ -694,23 +694,6 @@ fn template_labels(template: &Value) -> serde_json::Map<String, Value> {
         .unwrap_or_default()
 }
 
-/// Go marshals a container's non-pointer `resources` struct even when empty, and
-/// `daemon.Match` (which the e2e suite calls) compares the revision's bytes with Go's own
-/// marshalling of the DaemonSet's template.
-fn add_go_zero_structs(template: &mut Value) {
-    for list in ["containers", "initContainers"] {
-        let Some(containers) = template
-            .pointer_mut(&format!("/spec/{list}"))
-            .and_then(Value::as_array_mut)
-        else {
-            continue;
-        };
-        for c in containers.iter_mut().filter_map(Value::as_object_mut) {
-            c.entry("resources").or_insert_with(|| json!({}));
-        }
-    }
-}
-
 /// The ControllerRevision recording `template`: its labels carry the hash, its data is a
 /// strategic merge patch that restores the template.
 pub fn revision_body(
@@ -723,7 +706,7 @@ pub fn revision_body(
     t.as_object_mut()
         .ok_or("the pod template is not an object")?
         .insert("$patch".into(), json!("replace"));
-    add_go_zero_structs(&mut t);
+    add_value_structs(&mut t);
     let mut labels = template_labels(template);
     labels.insert(HASH_LABEL.into(), json!(hash));
     let mut metadata = json!({

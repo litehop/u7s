@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset and job (done), then statefulset (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job and statefulset (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -107,6 +107,9 @@ only arrives when Go is removed.
   trusting the cache; the sidecar restart tie-break in pod ranking is skipped.
   Every pod-termination path removes the tracking finalizer once and counts once
   (`Sim` tests in `controllers/job/logic/tests.rs`).
+- StatefulSet deviations: no Events, no consistency store; claims are read live per pod
+  per sync (`mayor-iks3w`); pod `volumes` drift is not repaired; the current revision
+  is read live for pods below the partition. Cached: about 5 kB (limit 6144).
 - DaemonSet deviations: no Events, no StaleControllerConsistency store;
   `last-applied` dropped from the cache; a status write is skipped when counts
   are unchanged; Node `spec.unschedulable` is honoured only via the unschedulable

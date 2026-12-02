@@ -1,0 +1,1087 @@
+//! Runs each StatefulSet's pods by ordinal: `<name>-0` to `<name>-<replicas-1>` (from
+//! `ordinals.start`), created one at a time and only after the previous is running, ready and
+//! available (OrderedReady) or all at once (Parallel), scaled down from the highest ordinal, and
+//! replaced revision by revision under `partition` and `maxUnavailable` (RollingUpdate) or when
+//! deleted (OnDelete). Each pod gets a PVC per `volumeClaimTemplates`; the claims are owned by
+//! the set or the pod as `persistentVolumeClaimRetentionPolicy` says. Template changes are
+//! recorded as ControllerRevisions.
+//!
+//! Matches upstream's `statefulset` controller (release-1.37) with `MaxUnavailableStatefulSet`
+//! on. The StatefulSet, ControllerRevision and Pod caches are the
+//! shared ones; claims are read live. Revision hashes are this port's own (see
+//! `deployment::logic::pod_template_hash`), not Go's.
+
+pub(crate) mod logic;
+pub mod types;
+
+use super::{
+    daemonset::types::ControllerRevision,
+    deployment::logic::{classify_create, pod_template_hash, CreateOutcome},
+    replicaset::{
+        api_error, create_pod, delete_pod, get_json,
+        logic::{claim_by, next_availability_check, Claim, NANOS},
+        patch_outcome, slow_start_batch,
+        types::Selector,
+    },
+    Ctx,
+};
+use crate::{
+    informer::{Config, Event, Informer},
+    narrow::{PackedLabels, Pod},
+    workqueue::{self, Queue},
+};
+use hyper::{Method, StatusCode};
+use logic::{Condemned, NewStatus, PodRef, PodView, RevisionAction};
+use politeia::HyperApiClient;
+use serde_json::{json, Value};
+use std::{
+    collections::HashSet,
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use types::{Retention, StatefulSet, StrategyType, REVISION_LABEL};
+
+pub const NAME: &str = "statefulset-controller";
+/// Upstream default of `--concurrent-statefulset-syncs`.
+const WORKERS: usize = 5;
+/// Upstream `retry.DefaultRetry`: how often a conflicting status write is repeated.
+const STATUS_UPDATE_ATTEMPTS: usize = 5;
+const NAMESPACE_TERMINATING: &str = "namespace is terminating";
+const STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
+const MERGE_PATCH: &str = "application/merge-patch+json";
+
+pub async fn run(ctx: Ctx) -> Result<(), String> {
+    let c = Arc::new(Controller {
+        client: ctx.client.clone(),
+        sets: ctx
+            .informers
+            .informer::<StatefulSet>(Config::new("/apis/apps/v1/statefulsets")),
+        revisions: ctx
+            .informers
+            .informer::<ControllerRevision>(Config::new("/apis/apps/v1/controllerrevisions")),
+        pods: ctx.informers.informer::<Pod>(Config::new("/api/v1/pods")),
+        queue: workqueue::queue(),
+    });
+    c.subscribe();
+    c.sets.wait_synced().await;
+    c.revisions.wait_synced().await;
+    c.pods.wait_synced().await;
+    tracing::info!("{NAME} started");
+
+    let c1 = c.clone();
+    workqueue::run(c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
+        let c = c1.clone();
+        async move { c.sync(&key).await }
+    })
+    .await;
+    Err("work queue closed".into())
+}
+
+fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as i64
+}
+
+fn set_path(set: &StatefulSet) -> String {
+    format!(
+        "/apis/apps/v1/namespaces/{}/statefulsets/{}",
+        set.namespace, set.name
+    )
+}
+
+fn revision_path(ns: &str, name: &str) -> String {
+    format!("/apis/apps/v1/namespaces/{ns}/controllerrevisions/{name}")
+}
+
+fn claim_path(ns: &str, name: &str) -> String {
+    format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{name}")
+}
+
+fn template_value(set: &StatefulSet) -> Result<Value, String> {
+    let t: Value = serde_json::from_str(&set.template)
+        .map_err(|e| format!("the pod template is unreadable: {e}"))?;
+    if t.is_object() {
+        Ok(t)
+    } else {
+        Err("the pod template is missing".into())
+    }
+}
+
+struct Controller {
+    client: Arc<HyperApiClient>,
+    sets: Arc<Informer<StatefulSet>>,
+    revisions: Arc<Informer<ControllerRevision>>,
+    pods: Arc<Informer<Pod>>,
+    queue: Queue,
+}
+
+/// What `claim` needs to know about an object it may adopt or release.
+struct Claimable {
+    matches: bool,
+    controller_uid: Option<String>,
+    deleting: bool,
+    uid: String,
+    path: String,
+}
+
+/// The revisions one sync works against.
+struct Revs {
+    current: String,
+    update: String,
+    collision: i32,
+}
+
+/// One ordinal of a set, or a condemned pod: the pod if it exists, and what is known of it.
+struct Slot {
+    ordinal: i32,
+    name: String,
+    pod: Option<Arc<Pod>>,
+    view: PodView,
+}
+
+/// Everything one sync's workers share.
+struct Run {
+    set: Arc<StatefulSet>,
+    template: Value,
+    revs: Revs,
+    monotonic: bool,
+    first_unavailable: Option<i32>,
+}
+
+impl Controller {
+    fn subscribe(self: &Arc<Self>) {
+        let c = self.clone();
+        self.sets
+            .subscribe(move |ev| c.queue.add(ev.object().key()));
+        let c = self.clone();
+        self.pods.subscribe(move |ev| match ev {
+            Event::Applied { old: None, new } => c.add_pod(new),
+            Event::Applied {
+                old: Some(old),
+                new,
+            } => c.update_pod(old, new),
+            Event::Deleted(p) => c.delete_pod(p),
+        });
+    }
+
+    fn resolve_pod(&self, pod: &Pod) -> Option<Arc<StatefulSet>> {
+        let r = pod.metadata.controller.as_ref()?;
+        if r.kind() != "StatefulSet" {
+            return None;
+        }
+        self.sets
+            .get(pod.metadata.namespace.as_deref().unwrap_or(""), r.name())
+            .filter(|s| s.uid == r.uid())
+    }
+
+    /// StatefulSets in `ns` whose selector picks `labels`, to offer an orphan for adoption.
+    fn wake_selecting(&self, ns: &str, labels: &PackedLabels) {
+        self.sets.with(|s| {
+            for d in s.in_namespace(ns) {
+                if d.selector
+                    .as_ref()
+                    .is_some_and(|sel| !sel.is_empty() && sel.matches(labels))
+                {
+                    self.queue.add(d.key());
+                }
+            }
+        });
+    }
+
+    fn add_pod(&self, pod: &Pod) {
+        if pod.metadata.deletion_timestamp.is_some() {
+            return self.delete_pod(pod);
+        }
+        if pod.metadata.controller.is_some() {
+            if let Some(s) = self.resolve_pod(pod) {
+                self.queue.add(s.key());
+            }
+        } else {
+            self.wake_selecting(
+                pod.metadata.namespace.as_deref().unwrap_or(""),
+                &pod.metadata.labels,
+            );
+        }
+    }
+
+    fn update_pod(&self, old: &Pod, cur: &Pod) {
+        let ref_changed = old.metadata.controller != cur.metadata.controller;
+        if ref_changed && old.metadata.controller.is_some() {
+            if let Some(s) = self.resolve_pod(old) {
+                self.queue.add(s.key());
+            }
+        }
+        if cur.metadata.controller.is_some() {
+            if let Some(s) = self.resolve_pod(cur) {
+                self.queue.add(s.key());
+                let ready = crate::controllers::replicaset::logic::is_ready;
+                if !ready(old) && ready(cur) && s.min_ready_seconds > 0 {
+                    // A second more than minReadySeconds avoids a sub-second skew.
+                    self.queue
+                        .add_after(s.key(), Duration::from_secs(s.min_ready_seconds as u64 + 1));
+                }
+            }
+        } else if old.metadata.labels != cur.metadata.labels || ref_changed {
+            self.wake_selecting(
+                cur.metadata.namespace.as_deref().unwrap_or(""),
+                &cur.metadata.labels,
+            );
+        }
+    }
+
+    fn delete_pod(&self, pod: &Pod) {
+        if pod.metadata.controller.is_none() {
+            return;
+        }
+        if let Some(s) = self.resolve_pod(pod) {
+            self.queue.add(s.key());
+        }
+    }
+
+    // ---- sync ---------------------------------------------------------------------------------
+
+    async fn sync(self: &Arc<Self>, key: &str) -> Result<(), String> {
+        match self.sync_key(key).await {
+            Err(e) if e == NAMESPACE_TERMINATING => Ok(()),
+            r => r,
+        }
+    }
+
+    async fn sync_key(self: &Arc<Self>, key: &str) -> Result<(), String> {
+        let (ns, name) = key.split_once('/').ok_or(format!("bad key {key:?}"))?;
+        let Some(set) = self.sets.get(ns, name) else {
+            return Ok(());
+        };
+        let Some(selector) = set.selector.as_ref() else {
+            // Not retryable: the selector stays as invalid as it is.
+            tracing::error!("StatefulSet {key} has no valid pod selector");
+            return Ok(());
+        };
+        self.adopt_orphan_revisions(&set, selector).await?;
+        let pods = self.claim_pods(&set, selector).await?;
+        self.sync_set(&set, selector, &pods).await
+    }
+
+    async fn sync_set(
+        self: &Arc<Self>,
+        set: &Arc<StatefulSet>,
+        selector: &Selector,
+        pods: &[Arc<Pod>],
+    ) -> Result<(), String> {
+        let now = now_ns();
+        let template = template_value(set)?;
+        let revisions = self.list_revisions(set, selector);
+        let revs = self.get_revisions(set, &template, &revisions).await?;
+        let (mut status, mut errors) = self
+            .update_stateful_set(set, template, pods, revs, now)
+            .await;
+        if let Some(s) = status.as_mut() {
+            s.complete(set.replicas);
+            if s.differs_from(set) {
+                if let Err(e) = self.put_status(set, s).await {
+                    errors.push(format!(
+                        "error storing status for StatefulSet {}: {e}",
+                        set.key()
+                    ));
+                }
+            }
+        }
+        let live: HashSet<&str> = pods
+            .iter()
+            .filter_map(|p| p.metadata.labels.get(REVISION_LABEL))
+            .chain(status.iter().map(|s| s.current_revision.as_str()))
+            .chain(status.iter().map(|s| s.update_revision.as_str()))
+            .collect();
+        if let Err(e) = self.truncate_history(set, &revisions, &live).await {
+            errors.push(e);
+        }
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        if let Some(s) = status {
+            if set.min_ready_seconds > 0 && s.counts.ready != s.counts.available {
+                // Last line of defence against queue preemption and clock skew.
+                let fallback = i64::from(set.min_ready_seconds) * NANOS;
+                let next = next_availability_check(pods, set.min_ready_seconds, now, now_ns())
+                    .unwrap_or(fallback);
+                self.queue
+                    .add_after(set.key(), Duration::from_nanos(next.max(0) as u64));
+            }
+        }
+        Ok(())
+    }
+    // ---- the update loop ----------------------------------------------------------------------
+
+    /// Upstream `updateStatefulSet`: makes the pods match the set. Returns the status to record
+    /// (None when nothing was decided) and every error met on the way; a blocked OrderedReady
+    /// set is not an error.
+    async fn update_stateful_set(
+        self: &Arc<Self>,
+        set: &Arc<StatefulSet>,
+        template: Value,
+        pods: &[Arc<Pod>],
+        revs: Revs,
+        now: i64,
+    ) -> (Option<NewStatus>, Vec<String>) {
+        if let StrategyType::Unknown(t) = &set.strategy {
+            return (
+                None,
+                vec![format!(
+                    "StatefulSet {} uses the unsupported update strategy {t}",
+                    set.key()
+                )],
+            );
+        }
+        let view_of = |ordinal, pod: Option<&Pod>, revision: &str| {
+            logic::view(ordinal, pod, revision, set.min_ready_seconds, now)
+        };
+        let start = set.start_ordinal;
+        let mut replicas: Vec<Slot> = (0..set.replicas.max(0))
+            .map(|i| {
+                let ordinal = start + i;
+                let at = if logic::created_at_current(set, ordinal) {
+                    &revs.current
+                } else {
+                    &revs.update
+                };
+                Slot {
+                    ordinal,
+                    name: logic::pod_name(set, ordinal),
+                    pod: None,
+                    view: view_of(ordinal, None, at),
+                }
+            })
+            .collect();
+        let mut condemned: Vec<Slot> = Vec::new();
+        for p in pods {
+            let ordinal = logic::ordinal(&p.metadata.name);
+            let slot = Slot {
+                ordinal,
+                name: p.metadata.name.to_string(),
+                pod: Some(p.clone()),
+                view: view_of(ordinal, Some(p), ""),
+            };
+            if logic::in_range(set, ordinal) {
+                replicas[(ordinal - start) as usize] = slot;
+            } else if ordinal >= 0 {
+                condemned.push(slot);
+            }
+        }
+        condemned.sort_by_key(|s| std::cmp::Reverse(s.ordinal));
+
+        let counts = if set.deleting {
+            let all: Vec<PodView> = pods
+                .iter()
+                .map(|p| view_of(logic::ordinal(&p.metadata.name), Some(p), ""))
+                .collect();
+            logic::counts(&all, &revs.current, &revs.update)
+        } else {
+            let all = replicas.iter().chain(&condemned).map(|s| &s.view);
+            logic::counts(all, &revs.current, &revs.update)
+        };
+        let mut status = NewStatus {
+            observed_generation: set.generation,
+            counts,
+            current_revision: revs.current.clone(),
+            update_revision: revs.update.clone(),
+            collision_count: revs.collision,
+        };
+        if set.deleting {
+            return (Some(status), Vec::new());
+        }
+        let views =
+            |slots: &[Slot]| -> Vec<PodView> { slots.iter().map(|s| s.view.clone()).collect() };
+        let run = Arc::new(Run {
+            set: set.clone(),
+            template,
+            first_unavailable: logic::first_unavailable(&views(&replicas), &views(&condemned)),
+            monotonic: !set.parallel,
+            revs,
+        });
+        let errors = self
+            .drive(&run, Arc::new(replicas), Arc::new(condemned), &mut status)
+            .await;
+        (Some(status), errors.into_iter().collect())
+    }
+
+    /// The steps of a sync, each of which may end it: replicas, condemned pods' claims,
+    /// condemned pods, then the rolling update.
+    async fn drive(
+        self: &Arc<Self>,
+        run: &Arc<Run>,
+        replicas: Arc<Vec<Slot>>,
+        condemned: Arc<Vec<Slot>>,
+        status: &mut NewStatus,
+    ) -> Option<String> {
+        let (set, monotonic) = (&run.set, run.monotonic);
+        macro_rules! step {
+            ($slots:expr, $method:ident) => {{
+                let (c, run, slots) = (self.clone(), run.clone(), $slots.clone());
+                let r = run_for_all($slots.len(), monotonic, move |i| {
+                    let (c, run, slots) = (c.clone(), run.clone(), slots.clone());
+                    async move { c.$method(&run, &slots[i]).await }
+                })
+                .await;
+                match r {
+                    Err(e) => return Some(e),
+                    Ok(true) => return None,
+                    Ok(false) => {}
+                }
+            }};
+        }
+        step!(replicas, process_replica);
+        step!(condemned, fix_condemned_claims);
+        step!(condemned, process_condemned);
+
+        if set.strategy == StrategyType::OnDelete {
+            return None;
+        }
+        let max_unavailable = match logic::max_unavailable(set) {
+            Ok(m) => m,
+            Err(e) => return Some(e),
+        };
+        let partition = set
+            .rolling
+            .as_ref()
+            .map_or(0, |r| r.partition.max(0) as usize);
+        let views: Vec<PodView> = replicas.iter().map(|s| s.view.clone()).collect();
+        let deletes = logic::rolling_deletes(
+            &views,
+            partition.min(views.len()),
+            max_unavailable,
+            set.parallel,
+            &run.revs.update,
+        );
+        for i in deletes {
+            tracing::debug!("{}: deleting {} for update", set.key(), replicas[i].name);
+            if let Err(e) = delete_pod(&self.client, &set.namespace, &replicas[i].name).await {
+                return Some(e);
+            }
+            status.counts.current -= 1;
+        }
+        None
+    }
+
+    /// Upstream `processReplica`; `Ok(true)` stops OrderedReady from going on to the next ordinal.
+    async fn process_replica(&self, run: &Run, slot: &Slot) -> Result<bool, String> {
+        let (set, v) = (&run.set, &slot.view);
+        if v.terminal {
+            // The pod is replaced on the sync after it is gone.
+            if slot
+                .pod
+                .as_ref()
+                .is_some_and(|p| p.metadata.deletion_timestamp.is_none())
+            {
+                delete_pod(&self.client, &set.namespace, &slot.name).await?;
+            }
+            return Ok(true);
+        }
+        let mut created_now = false;
+        if !v.created {
+            if self.claim_is_stale(set, slot).await? {
+                // The garbage collector has yet to remove the claim of the pod's last life.
+                return Ok(true);
+            }
+            self.create_stateful_pod(run, slot).await?;
+            if run.monotonic {
+                return Ok(true);
+            }
+            created_now = true;
+        }
+        if let (true, Some(p)) = (v.pending, &slot.pod) {
+            self.create_missing_claims(set, p).await?;
+        }
+        if logic::replica_blocks(v, run.monotonic) {
+            tracing::debug!("{}: waiting for {} to be available", set.key(), slot.name);
+            return Ok(true);
+        }
+        let Some(pod) = slot.pod.as_ref().filter(|_| !created_now) else {
+            return Ok(false);
+        };
+        let pod_ref = pod_ref(pod);
+        // An error is expected while the pod is being updated, so it counts as a match.
+        let retention_match = self
+            .claims_match_retention(set, &pod_ref)
+            .await
+            .unwrap_or(true);
+        let identity_match = logic::identity_matches(set, pod);
+        if identity_match && retention_match {
+            return Ok(false);
+        }
+        if !identity_match {
+            let path = format!("/api/v1/namespaces/{}/pods/{}", set.namespace, slot.name);
+            self.patch(
+                &path,
+                &logic::identity_patch(set, slot.ordinal),
+                MERGE_PATCH,
+            )
+            .await?;
+        }
+        if !retention_match {
+            self.update_claims_retention(set, &pod_ref).await?;
+        }
+        Ok(false)
+    }
+
+    async fn fix_condemned_claims(&self, run: &Run, slot: &Slot) -> Result<bool, String> {
+        if let Some(pod) = &slot.pod {
+            let pod_ref = pod_ref(pod);
+            if !self.claims_match_retention(&run.set, &pod_ref).await? {
+                self.update_claims_retention(&run.set, &pod_ref).await?;
+            }
+        }
+        Ok(false)
+    }
+
+    async fn process_condemned(&self, run: &Run, slot: &Slot) -> Result<bool, String> {
+        let first = run.first_unavailable == Some(slot.ordinal);
+        match logic::condemned_step(&slot.view, run.monotonic, first) {
+            Condemned::Skip => Ok(false),
+            Condemned::Wait => Ok(true),
+            Condemned::Delete => {
+                tracing::debug!("{}: deleting {} for scale down", run.set.key(), slot.name);
+                delete_pod(&self.client, &run.set.namespace, &slot.name).await?;
+                Ok(true)
+            }
+        }
+    }
+
+    // ---- pods and claims ----------------------------------------------------------------------
+
+    /// Upstream `CreateStatefulPod`: the claims first, then the pod, then the claims' owners.
+    async fn create_stateful_pod(&self, run: &Run, slot: &Slot) -> Result<(), String> {
+        let set = &run.set;
+        self.create_claims(set, slot.ordinal).await?;
+        let (revision, template) = if logic::created_at_current(set, slot.ordinal) {
+            (run.revs.current.as_str(), self.current_template(run).await?)
+        } else {
+            (run.revs.update.as_str(), run.template.clone())
+        };
+        let body = logic::pod_body(set, &template, slot.ordinal, revision)?;
+        create_pod(
+            &self.client,
+            &format!("/api/v1/namespaces/{}/pods", set.namespace),
+            body.to_string(),
+        )
+        .await?;
+        let pod_ref = PodRef {
+            name: &slot.name,
+            uid: "",
+            ordinal: slot.ordinal,
+        };
+        self.update_claims_retention(set, &pod_ref).await
+    }
+
+    /// The template of the current revision, as recorded.
+    async fn current_template(&self, run: &Run) -> Result<Value, String> {
+        if run.revs.current == run.revs.update {
+            return Ok(run.template.clone());
+        }
+        let path = revision_path(&run.set.namespace, &run.revs.current);
+        let mut rev = get_json(&self.client, &path)
+            .await?
+            .ok_or_else(|| format!("current revision {} is gone", run.revs.current))?;
+        let mut t = rev["data"]["spec"]["template"].take();
+        if let Some(m) = t.as_object_mut() {
+            m.remove("$patch");
+            return Ok(t);
+        }
+        Err(format!("revision {} has no pod template", run.revs.current))
+    }
+
+    async fn get_claim(&self, ns: &str, name: &str) -> Result<Option<Value>, String> {
+        get_json(&self.client, &claim_path(ns, name)).await
+    }
+
+    /// Upstream `createPersistentVolumeClaims`: errors are collected, so every claim is tried.
+    async fn create_claims(&self, set: &StatefulSet, ordinal: i32) -> Result<(), String> {
+        let mut errors = Vec::new();
+        for vct in &set.volume_claim_templates {
+            let name = logic::claim_name(set, logic::template_name(vct), ordinal);
+            match self.get_claim(&set.namespace, &name).await {
+                Err(e) => errors.push(format!("failed to retrieve PVC {name}: {e}")),
+                Ok(Some(c)) => {
+                    if c["metadata"]["deletionTimestamp"].is_string() {
+                        errors.push(format!("pvc {name} is being deleted"));
+                    }
+                }
+                Ok(None) => {
+                    let path = format!(
+                        "/api/v1/namespaces/{}/persistentvolumeclaims",
+                        set.namespace
+                    );
+                    let body = logic::claim_body(set, vct, ordinal).to_string();
+                    let (st, resp) = self
+                        .client
+                        .request(Method::POST, &path, Some(body))
+                        .await
+                        .map_err(|e| format!("POST {path}: {e:#}"))?;
+                    if !st.is_success() {
+                        errors.push(format!(
+                            "failed to create PVC {name}: {}",
+                            api_error(&format!("POST {path}"), st, &resp)
+                        ));
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    /// Upstream `createMissingPersistentVolumeClaims`: for a pod stuck pending on its claims.
+    async fn create_missing_claims(&self, set: &StatefulSet, pod: &Pod) -> Result<(), String> {
+        self.create_claims(set, logic::ordinal(&pod.metadata.name))
+            .await?;
+        self.update_claims_retention(set, &pod_ref(pod)).await
+    }
+
+    async fn claim_is_stale(&self, set: &StatefulSet, slot: &Slot) -> Result<bool, String> {
+        if set.retention.when_scaled != Retention::Delete {
+            return Ok(false);
+        }
+        for vct in &set.volume_claim_templates {
+            let name = logic::claim_name(set, logic::template_name(vct), slot.ordinal);
+            if let Some(c) = self.get_claim(&set.namespace, &name).await? {
+                if logic::claim_is_stale(&owner_refs(&c), set, &slot.name) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn claims_match_retention(
+        &self,
+        set: &StatefulSet,
+        pod: &PodRef<'_>,
+    ) -> Result<bool, String> {
+        for vct in &set.volume_claim_templates {
+            let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
+            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
+                format!(
+                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
+                    pod.name
+                )
+            })?;
+            if let Some(c) = claim {
+                if !logic::claim_owner_up_to_date(&owner_refs(&c), set, pod) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Upstream `UpdatePodClaimForRetentionPolicy`; a claim not yet created is picked up on a
+    /// later sync.
+    async fn update_claims_retention(
+        &self,
+        set: &StatefulSet,
+        pod: &PodRef<'_>,
+    ) -> Result<(), String> {
+        for vct in &set.volume_claim_templates {
+            let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
+            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
+                format!(
+                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
+                    pod.name
+                )
+            })?;
+            let Some(c) = claim else { continue };
+            let refs = owner_refs(&c);
+            if logic::claim_owner_up_to_date(&refs, set, pod) {
+                continue;
+            }
+            let patch = json!({"metadata": {
+                "resourceVersion": c["metadata"]["resourceVersion"],
+                "ownerReferences": logic::updated_claim_refs(&refs, set, pod),
+            }});
+            self.patch(&claim_path(&set.namespace, &name), &patch, MERGE_PATCH)
+                .await
+                .map_err(|e| {
+                    format!("could not update claim {name} for delete policy ownerRefs: {e}")
+                })?;
+        }
+        Ok(())
+    }
+
+    async fn patch(&self, path: &str, patch: &Value, content_type: &str) -> Result<(), String> {
+        let (st, body) = self
+            .client
+            .request_with_content_type(Method::PATCH, path, Some(patch.to_string()), content_type)
+            .await
+            .map_err(|e| format!("PATCH {path}: {e:#}"))?;
+        if st.is_success() {
+            Ok(())
+        } else {
+            Err(api_error(&format!("PATCH {path}"), st, &body))
+        }
+    }
+
+    // ---- ownership ----------------------------------------------------------------------------
+
+    /// Adopts matching orphans and releases owned objects that stopped matching; returns the
+    /// ones the set controls and selects. An adoption first re-reads the set live, so one that
+    /// is being deleted never takes in objects the garbage collector is about to orphan, and a
+    /// failed adoption is an error, never a silently unowned object.
+    async fn claim<T>(
+        &self,
+        set: &StatefulSet,
+        items: Vec<Arc<T>>,
+        view: impl Fn(&T) -> Claimable,
+    ) -> Result<Vec<Arc<T>>, String> {
+        let mut claimed = Vec::new();
+        let mut errors = Vec::new();
+        let mut can_adopt: Option<Result<(), String>> = None;
+        for item in items {
+            let v = view(&item);
+            match claim_by(
+                (&set.uid, set.deleting),
+                v.matches,
+                v.controller_uid.as_deref(),
+                v.deleting,
+            ) {
+                Claim::Keep => claimed.push(item),
+                Claim::Ignore => {}
+                Claim::Adopt => {
+                    if can_adopt.is_none() {
+                        can_adopt = Some(self.recheck_set(set).await);
+                    }
+                    if let Some(Err(e)) = &can_adopt {
+                        errors.push(format!("can't adopt {}: {e}", v.path));
+                        continue;
+                    }
+                    match self.adopt(set, &v).await {
+                        Ok(()) => claimed.push(item),
+                        Err(e) => errors.push(e),
+                    }
+                }
+                Claim::Release => {
+                    let patch = json!({"metadata": {
+                        "ownerReferences": [{"$patch": "delete", "uid": set.uid}],
+                        "uid": v.uid,
+                    }});
+                    if let Err(e) = self.claim_patch(&v.path, &patch, true).await {
+                        errors.push(e);
+                    }
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(claimed)
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    async fn adopt(&self, set: &StatefulSet, v: &Claimable) -> Result<(), String> {
+        let patch = json!({"metadata": {
+            "ownerReferences": [{
+                "apiVersion": "apps/v1", "kind": "StatefulSet", "name": set.name,
+                "uid": set.uid, "controller": true, "blockOwnerDeletion": true,
+            }],
+            "uid": v.uid,
+        }});
+        self.claim_patch(&v.path, &patch, false).await
+    }
+
+    async fn recheck_set(&self, set: &StatefulSet) -> Result<(), String> {
+        let fresh = get_json(&self.client, &set_path(set))
+            .await?
+            .ok_or_else(|| format!("original StatefulSet {} is gone", set.key()))?;
+        let uid = fresh["metadata"]["uid"].as_str().unwrap_or("");
+        if uid != set.uid {
+            return Err(format!(
+                "original StatefulSet {} is gone: got uid {uid}, wanted {}",
+                set.key(),
+                set.uid
+            ));
+        }
+        match fresh["metadata"]["deletionTimestamp"].as_str() {
+            Some(t) => Err(format!("{} has just been deleted at {t}", set.key())),
+            None => Ok(()),
+        }
+    }
+
+    /// A release tolerates an object that is gone or was replaced (404, 422).
+    async fn claim_patch(&self, path: &str, patch: &Value, release: bool) -> Result<(), String> {
+        let (st, body) = self
+            .client
+            .request_with_content_type(
+                Method::PATCH,
+                path,
+                Some(patch.to_string()),
+                STRATEGIC_PATCH,
+            )
+            .await
+            .map_err(|e| format!("PATCH {path}: {e:#}"))?;
+        patch_outcome(path, st, &body, release)
+    }
+
+    /// The pods the set controls: its own that still select, and orphans it adopts. Only a pod
+    /// named `<set>-<ordinal>` is a member.
+    async fn claim_pods(
+        &self,
+        set: &StatefulSet,
+        selector: &Selector,
+    ) -> Result<Vec<Arc<Pod>>, String> {
+        let candidates: Vec<Arc<Pod>> = self.pods.with(|s| {
+            s.in_namespace_arc(&set.namespace)
+                .filter(|p| match &p.metadata.controller {
+                    None => true,
+                    Some(c) => c.kind() == "StatefulSet" && c.uid() == set.uid,
+                })
+                .cloned()
+                .collect()
+        });
+        let ns = set.namespace.clone();
+        self.claim(set, candidates, |p| Claimable {
+            matches: selector.matches(&p.metadata.labels)
+                && logic::is_member_of(set, &p.metadata.name),
+            controller_uid: p.metadata.controller.as_ref().map(|c| c.uid().to_owned()),
+            deleting: p.metadata.deletion_timestamp.is_some(),
+            uid: p.metadata.uid.as_deref().unwrap_or("").to_owned(),
+            path: format!("/api/v1/namespaces/{ns}/pods/{}", p.metadata.name),
+        })
+        .await
+    }
+
+    // ---- history ------------------------------------------------------------------------------
+
+    /// The set's revisions, oldest first: those it controls and orphans its selector picks.
+    fn list_revisions(
+        &self,
+        set: &StatefulSet,
+        selector: &Selector,
+    ) -> Vec<Arc<ControllerRevision>> {
+        let mut revisions: Vec<Arc<ControllerRevision>> = self.revisions.with(|s| {
+            s.in_namespace_arc(&set.namespace)
+                .filter(|r| {
+                    selector.matches(&r.labels)
+                        && r.controller.as_ref().is_none_or(|c| c.uid == set.uid)
+                })
+                .cloned()
+                .collect()
+        });
+        logic::sort_revisions(&mut revisions);
+        revisions
+    }
+
+    async fn adopt_orphan_revisions(
+        &self,
+        set: &StatefulSet,
+        selector: &Selector,
+    ) -> Result<(), String> {
+        let orphans: Vec<_> = self
+            .list_revisions(set, selector)
+            .into_iter()
+            .filter(|r| r.controller.is_none())
+            .collect();
+        if orphans.is_empty() {
+            return Ok(());
+        }
+        self.recheck_set(set)
+            .await
+            .map_err(|e| format!("can't adopt ControllerRevisions: {e}"))?;
+        for r in orphans {
+            let v = Claimable {
+                matches: true,
+                controller_uid: None,
+                deleting: r.deleting,
+                uid: r.uid.clone(),
+                path: revision_path(&set.namespace, &r.name),
+            };
+            self.adopt(set, &v).await?;
+        }
+        Ok(())
+    }
+
+    /// Upstream `getStatefulSetRevisions`: finds or creates the revision of the current
+    /// template (renumbering an older equal one on a rollback) and the current revision.
+    async fn get_revisions(
+        &self,
+        set: &StatefulSet,
+        template: &Value,
+        sorted: &[Arc<ControllerRevision>],
+    ) -> Result<Revs, String> {
+        let canonical = logic::canonical_template(template);
+        let mut collision = set.status.collision_count.unwrap_or(0);
+        let next = logic::next_revision(sorted);
+        let update = match logic::revision_action(sorted, &canonical) {
+            RevisionAction::Keep(name) => name,
+            RevisionAction::Renumber(name) => {
+                self.patch(
+                    &revision_path(&set.namespace, &name),
+                    &json!({"revision": next}),
+                    MERGE_PATCH,
+                )
+                .await?;
+                name
+            }
+            RevisionAction::Create => {
+                self.create_revision(set, template, &canonical, next, &mut collision)
+                    .await?
+            }
+        };
+        let current = sorted
+            .iter()
+            .find(|r| r.name == set.status.current_revision)
+            .map_or_else(|| update.clone(), |r| r.name.clone());
+        Ok(Revs {
+            current,
+            update,
+            collision,
+        })
+    }
+
+    /// Upstream `CreateControllerRevision`: a name taken by a revision of another template is a
+    /// hash collision, answered by hashing again with a higher collision count.
+    async fn create_revision(
+        &self,
+        set: &StatefulSet,
+        template: &Value,
+        canonical: &str,
+        revision: i64,
+        collision: &mut i32,
+    ) -> Result<String, String> {
+        let path = format!(
+            "/apis/apps/v1/namespaces/{}/controllerrevisions",
+            set.namespace
+        );
+        loop {
+            let hash = pod_template_hash(template, Some(*collision));
+            let body = logic::revision_body(set, template, &hash, revision)?;
+            let name = logic::revision_name(set, &hash);
+            let (st, resp) = self
+                .client
+                .request(Method::POST, &path, Some(body.to_string()))
+                .await
+                .map_err(|e| format!("POST {path}: {e:#}"))?;
+            match classify_create(st.as_u16(), &resp) {
+                CreateOutcome::Created => return Ok(name),
+                CreateOutcome::NamespaceTerminating => return Err(NAMESPACE_TERMINATING.into()),
+                CreateOutcome::Failed => return Err(api_error(&format!("POST {path}"), st, &resp)),
+                CreateOutcome::AlreadyExists => {
+                    let existing = get_json(&self.client, &revision_path(&set.namespace, &name))
+                        .await?
+                        .and_then(|v| serde_json::from_value::<ControllerRevision>(v).ok());
+                    if existing.is_some_and(|e| e.template.as_deref() == Some(canonical)) {
+                        return Ok(name);
+                    }
+                    *collision += 1;
+                }
+            }
+        }
+    }
+
+    /// Deletes the oldest revisions beyond `revisionHistoryLimit` that neither the status nor
+    /// a pod refers to.
+    async fn truncate_history(
+        &self,
+        set: &StatefulSet,
+        sorted: &[Arc<ControllerRevision>],
+        live: &HashSet<&str>,
+    ) -> Result<(), String> {
+        for name in logic::truncate_victims(sorted, live, set.revision_history_limit) {
+            let path = revision_path(&set.namespace, &name);
+            let (st, body) = self
+                .client
+                .request(Method::DELETE, &path, None)
+                .await
+                .map_err(|e| format!("DELETE {path}: {e:#}"))?;
+            if !st.is_success() && st != StatusCode::NOT_FOUND {
+                return Err(api_error(&format!("DELETE {path}"), st, &body));
+            }
+        }
+        Ok(())
+    }
+
+    // ---- status -------------------------------------------------------------------------------
+
+    /// Writes the counts onto the live object (the cache holds only the fields read) and
+    /// repeats on a conflict. A live set that is gone or was replaced needs no status.
+    async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
+        let path = set_path(set);
+        let url = format!("{path}/status");
+        for _ in 0..STATUS_UPDATE_ATTEMPTS {
+            let Some(mut live) = get_json(&self.client, &path).await? else {
+                return Ok(());
+            };
+            if live["metadata"]["uid"].as_str().unwrap_or("") != set.uid {
+                return Ok(());
+            }
+            if !live["status"].is_object() {
+                live["status"] = json!({});
+            }
+            for (k, v) in status.json().as_object().into_iter().flatten() {
+                live["status"][k] = v.clone();
+            }
+            let (st, body) = self
+                .client
+                .request(Method::PUT, &url, Some(live.to_string()))
+                .await
+                .map_err(|e| format!("PUT {url}: {e:#}"))?;
+            if st.is_success() || st == StatusCode::NOT_FOUND {
+                return Ok(());
+            }
+            if st != StatusCode::CONFLICT {
+                return Err(api_error(&format!("PUT {url}"), st, &body));
+            }
+        }
+        Err(format!(
+            "PUT {url}: conflict after {STATUS_UPDATE_ATTEMPTS} attempts"
+        ))
+    }
+}
+
+fn pod_ref(p: &Pod) -> PodRef<'_> {
+    PodRef {
+        name: &p.metadata.name,
+        uid: p.metadata.uid.as_deref().unwrap_or(""),
+        ordinal: logic::ordinal(&p.metadata.name),
+    }
+}
+
+fn owner_refs(claim: &Value) -> Vec<Value> {
+    claim["metadata"]["ownerReferences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Upstream `runForAll`: OrderedReady goes through `0..len` in order and stops at the first
+/// `Ok(true)` or error; Parallel runs them in slow-start batches and ignores `Ok(true)`.
+async fn run_for_all<F, Fut>(len: usize, monotonic: bool, f: F) -> Result<bool, String>
+where
+    F: Fn(usize) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<bool, String>> + Send + 'static,
+{
+    if monotonic {
+        for i in 0..len {
+            if f(i).await? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let next = Arc::new(AtomicUsize::new(0));
+    let (_, err) = slow_start_batch(len, 1, || {
+        let (f, next) = (f.clone(), next.clone());
+        async move { f(next.fetch_add(1, SeqCst)).await.map(|_| ()) }
+    })
+    .await;
+    match err {
+        Some(e) => Err(e),
+        None => Ok(false),
+    }
+}

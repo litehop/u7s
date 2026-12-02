@@ -325,6 +325,48 @@ fn cached_controller_revision_keeps_only_the_canonical_template() {
     );
 }
 
+fn stateful_set(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("db-{i}"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("4f9e3f5a-7d1c-4c55-9b0e-{i:012}"), "generation": 2,
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "managedFields": [{"manager": "kubectl", "operation": "Update",
+                "apiVersion": "apps/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {}}}]
+        },
+        "spec": {"replicas": 3, "serviceName": "db", "minReadySeconds": 5,
+            "revisionHistoryLimit": 10, "podManagementPolicy": "OrderedReady",
+            "selector": {"matchLabels": {"app": "agent"}},
+            "updateStrategy": {"type": "RollingUpdate",
+                "rollingUpdate": {"partition": 0, "maxUnavailable": 1}},
+            "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Retain", "whenDeleted": "Retain"},
+            "volumeClaimTemplates": [{"metadata": {"name": "data"},
+                "spec": {"accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}}}}],
+            "template": daemon_set_template()},
+        "status": {"replicas": 3, "readyReplicas": 3, "currentReplicas": 3, "updatedReplicas": 3,
+            "availableReplicas": 3, "observedGeneration": 2,
+            "currentRevision": "db-6f7d8c9b5", "updateRevision": "db-6f7d8c9b5"}
+    })
+}
+
+/// Each StatefulSet keeps its template string (about 1.5 kB with the rest of the projection) and
+/// its claim templates parsed (about 3.5 kB for one), which is why the limit sits above a
+/// DaemonSet's.
+const MAX_BYTES_PER_STATEFUL_SET: usize = 6144;
+
+#[test]
+fn cached_stateful_set_stays_small_enough_that_a_hundred_of_them_are_noise() {
+    use u7s_kcm::controllers::statefulset::types::StatefulSet;
+    let per = bytes_per_object::<StatefulSet>(200, stateful_set);
+    eprintln!("BYTES_PER_STATEFULSET allocator={per} limit={MAX_BYTES_PER_STATEFUL_SET}");
+    assert!(
+        per < MAX_BYTES_PER_STATEFUL_SET,
+        "{per} allocator bytes per StatefulSet: the cached template grew past what 100 StatefulSets can afford in the 8 MiB target"
+    );
+}
+
 /// A pod the Job controller tracks: Job owner, the tracking finalizer and the index annotations
 /// its projection reads, on top of the ReplicaSet-shaped pod.
 fn job_pod(i: usize) -> serde_json::Value {

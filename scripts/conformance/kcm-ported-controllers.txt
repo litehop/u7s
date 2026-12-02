@@ -11,3 +11,4 @@ deployment-controller
 cronjob-controller
 daemonset-controller
 job-controller
+statefulset-controller
