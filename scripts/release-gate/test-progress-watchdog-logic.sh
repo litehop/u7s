@@ -307,8 +307,11 @@ assert "install.sh exiting non-zero is stuck at once (rc 2, no stall wait) with 
 
 install_reset
 unit_state() { printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$FAKE_DIR/unit.$1"; }
+# Runs the rest after the watchdog has polled the unit once in its healthy state, so a slow runner
+# cannot show the bad state on the first poll (a unit never seen started is ignored).
+after_polled() { local u="$1"; shift; ( until [ -f "$IRC.units/$u" ]; do sleep 0.02; done; "$@" ) & LATER=$!; }
 unit_state kubelet active running 0
-later 0.4 unit_state kubelet activating auto-restart 3
+after_polled kubelet unit_state kubelet activating auto-restart 3
 s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
 wait
 assert "a unit that stays in auto-restart across consecutive polls is stuck (rc 2): waiting out the stall window cannot fix a crash loop" \
@@ -316,21 +319,21 @@ assert "a unit that stays in auto-restart across consecutive polls is stuck (rc 
 
 install_reset
 unit_state u7s-apiserver active running 0
-later 0.4 unit_state u7s-apiserver failed failed 0
+after_polled u7s-apiserver unit_state u7s-apiserver failed failed 0
 wait_install 60; wait
 assert "a started unit that stays failed is stuck (rc 2)" "$([ "$RC" = 2 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
 
 # Restart=always RestartSec=2: NRestarts is cumulative and a healthy bring-up can bounce a unit.
 install_reset
 unit_state kubelet active running 0
-later 0.6 unit_state kubelet active running 3
+after_polled kubelet unit_state kubelet active running 3
 install_writer log; wait_install 60; wait
 assert "three quick restarts that settle are not a crash loop: only persistence across polls is stuck, else a transient restart FAILs a healthy release" \
   "$([ "$RC" = 0 ] && echo 1 || echo 0)"
 
 install_reset
 unit_state kubelet active running 0
-( for i in $(seq 1 60); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
+( until [ -f "$IRC.units/kubelet" ]; do sleep 0.02; done; for i in $(seq 1 600); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
 LOOPER=$!
 install_writer log
 s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
