@@ -231,6 +231,7 @@ assert "the timer installs even when install.sh is piped (no saved copy needed),
 assert "the timer fires hourly with jitter, survives reboots (Persistent) and is wanted by timers.target" \
   "$(grep -qx 'OnCalendar=hourly' "$TMR" && grep -qx 'Persistent=true' "$TMR" && grep -q '^RandomizedDelaySec=' "$TMR" && grep -qx 'WantedBy=timers.target' "$TMR" && echo 1 || echo 0)"
 if command -v systemd-analyze >/dev/null 2>&1; then
+  mkdir -p "$BD"; printf '#!/bin/sh\n' > "$BD/u7s-ca-refresh"; chmod +x "$BD/u7s-ca-refresh"
   VRC=0
   VOUT="$(systemd-analyze verify "$SVC" "$TMR" 2>&1)" || VRC=$?
   [ "$VRC" -eq 0 ] || printf 'systemd-analyze verify (rc=%s):\n%s\n' "$VRC" "$VOUT" >&2
