@@ -27,6 +27,7 @@ pub struct Ctx {
     pub informers: Arc<Registry>,
     pub root_ca_file: String,
     pub terminated_pod_gc_threshold: i32,
+    pub node: crate::flags::NodeFlags,
 }
 
 /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.

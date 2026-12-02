@@ -1,5 +1,5 @@
 //! u7s-kcm --kubeconfig <path> --root-ca-file <path> --controllers <name>[,<name>...]
-//!         [--terminated-pod-gc-threshold <n>]
+//!         [--terminated-pod-gc-threshold <n>] [node flags: see `flags::NodeFlags`]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
@@ -7,18 +7,24 @@
 use std::sync::Arc;
 use u7s_kcm::{
     controllers::{self, Ctx},
+    flags::NodeFlags,
     registry::Registry,
 };
 
-fn flags() -> Result<(String, String, Vec<String>, i32), String> {
+fn flags() -> Result<(String, String, Vec<String>, i32, NodeFlags), String> {
     let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
     let mut threshold = controllers::pod_gc::DEFAULT_THRESHOLD;
+    let mut node = NodeFlags::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
             Some((k, v)) => (k.to_owned(), v.to_owned()),
+            None if NodeFlags::is_bool(&a) => (a, "true".to_owned()),
             None => (a.clone(), args.next().ok_or(format!("{a} needs a value"))?),
         };
+        if node.set(&k, &v)? {
+            continue;
+        }
         match k.as_str() {
             "--kubeconfig" => kubeconfig = Some(v),
             "--root-ca-file" => root_ca = Some(v),
@@ -41,11 +47,13 @@ fn flags() -> Result<(String, String, Vec<String>, i32), String> {
             controllers::NAMES.join(",")
         ));
     }
+    node.validate()?;
     Ok((
         kubeconfig.ok_or("--kubeconfig is required")?,
         root_ca.ok_or("--root-ca-file is required")?,
         names,
         threshold,
+        node,
     ))
 }
 
@@ -69,8 +77,8 @@ async fn run() {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let (kubeconfig, root_ca_file, names, terminated_pod_gc_threshold) =
-        flags().unwrap_or_else(|e| {
+    let (kubeconfig, root_ca_file, names, terminated_pod_gc_threshold, node) = flags()
+        .unwrap_or_else(|e| {
             eprintln!("u7s-kcm: {e}");
             std::process::exit(2);
         });
@@ -85,6 +93,7 @@ async fn run() {
         client,
         root_ca_file,
         terminated_pod_gc_threshold,
+        node,
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {

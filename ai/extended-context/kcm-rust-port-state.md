@@ -1,23 +1,22 @@
 ---
-as_of: 2026-12-01
+as_of: 2026-12-02
 kind: initiative-state
 ---
 
 # KCM Rust port state
 
-**AS OF 2026-12-01.** Decision record:
-`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 0 harness
-and trim validation are done; Phases 1 and 2 are done and run on the shared
-informer registry. Finished-phase measurements and per-controller deviations:
+**AS OF 2026-12-02.** Decision record:
+`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phases 0-3 are
+done. Finished-phase measurements and per-controller deviations:
 `kcm-rust-port-history.md`. Decision table D1-D8, memory gate, verification
 protocol and trim validation: `kcm-rust-port-gates.md`.
 
 ## Operator decision (2026-11-25) and what follows
 
-Operator wording and the mapping to D1-D8: `kcm-rust-port-gates.md`. The gates
-and phases here are a local verification regime, not a shipping plan.
+Wording and the mapping to D1-D8: `kcm-rust-port-gates.md`. Gates and phases
+are a local verification regime, not a shipping plan.
 
-Ship gate: measured benefit versus the shipped Go KCM and full 2-node
+Ship gate: measured benefit versus the shipped Go KCM, full 2-node
 conformance, plus three independent audits of the ship candidate: security
 (red-team, apiserver method of `mayor-s851y`), performance (Pss_Anon, CPU) and
 code quality (epic `mayor-rq5k7`). Until then nothing ships in `install.sh` or
@@ -47,15 +46,40 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job and statefulset (all done; epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
-| 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
+| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job, statefulset (done) | core workload; owns the Pod cache decision |
+| 4 | node-ipam, disruption, resourcequota, namespace, garbage-collector, node-lifecycle + taint-eviction (epic `mayor-x65t2`) | race-sensitive, mostly integration-only coverage |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
-Decision 2026-12-01: namespace, garbage-collector and node-lifecycle are ported
-before Phase 6. With the 7 Phase 1-2 controllers excluded the Go KCM stays at
-about 63 MiB Pss_Anon while Rust adds about 6 MiB; the ship-gate memory benefit
-only arrives when Go is removed.
+## Phase 4 (operator decisions 2026-12-02, epic `mayor-x65t2`)
+
+Design: tag `archive/mayor-x65t2.1-findings`. D1 order as the table, after PR0.
+D2 garbage-collector reads a u7s-only apiserver metadata feed (one chunked
+stream of ownerRefs and deletion state, graph in KCM; apiserver cost budgeted
+in `mayor-x65t2.7`), not per-kind informers. D3 quota = ResourceQuota informer,
+shared Pod cache, paginated live LISTs, quota math in one crate shared with
+apiserver admission. D4 `mayor-lxvxm` lands before disruption. D5 bytes/object
+test per new shape (`tests/bytes_phase4.rs`), Pod N re-derived after
+tolerations (`mayor-x65t2.9`). D6 this doc. D7 namespace and quota specs lean
+on Go until their PRs land.
+
+PR0 plumbing: Node (podCIDR(s), unschedulable, conditions with times, deletion
+mark) and Namespace (finalizers, conditions, deletion mark) projections;
+`flags.rs` parses the node-ipam and `--node-monitor-*` flags into `Ctx.node`.
+
+node-ipam: an unwired controller is loud (no `spec.podCIDRs`, `_lib.sh` times
+out); a wrong allocation after restart (overlap, service-CIDR overlap,
+occupation order) is silent and breaks pod networking. L1 tests target that.
+
+## Phase 6 needs more than Phase 4
+
+Phase 4 does not remove Go: the Go KCM stays about 63 MiB Pss_Anon while Rust
+adds about 6, so the memory benefit arrives only at removal. Also needed:
+taint-eviction (separate from node-lifecycle in 1.37) and 16 Go controllers no
+phase lists (default-on state unverified): serviceaccount-token,
+csr-signing/approving/cleaner, pv-binder, attach-detach, expander,
+pvc/pv-protection, ephemeral-volume, resourceclaim, bootstrap-signer,
+token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after Phase 4 is an unmeasured guess of 20-40 MiB.
 
 ## Memory traps (Phase 1)
 
@@ -74,70 +98,56 @@ only arrives when Go is removed.
   owns a private informer. A resource has one cached shape: controllers needing
   different fields share a projection holding the union, and asking for a
   second shape panics at startup.
-- Objects are `Arc<T>` in a namespace-partitioned `Store`. Events carry the
-  replaced object (`Applied{old,new}`), so endpointslice can resync the
-  Services a pod's old labels matched.
+- Objects are `Arc<T>` in a namespace-partitioned `Store`; events carry the
+  replaced object (`Applied{old,new}`) so endpointslice can resync the Services
+  a pod's old labels matched.
 - Fan-out is inline callbacks on the informer task: no threads, no buffers. A
-  handler must only queue a key; a slow one stalls that informer's watch. A
-  stall past the server's retained history recovers via the 410 relist
-  (`slow_consumer_converges`). A late subscriber gets the cache replayed.
-- Workqueue retries use upstream's `DefaultControllerRateLimiter`: per-item
-  exponential 5 ms to 1000 s and a 10 qps / 100 burst bucket, taking the larger
-  delay.
-- Verification is a pure `desired = f(service, pods, nodes)` function plus L1
-  plus `--focus`; replay corpora only for behaviour upstream e2e does not
-  assert.
+  handler must only queue a key; a slow one stalls that watch, and a stall past
+  retained history recovers via the 410 relist. A late subscriber gets the
+  cache replayed.
+- Workqueue retries use upstream's `DefaultControllerRateLimiter` (per-item
+  exponential 5 ms to 1000 s, 10 qps / 100 burst bucket, the larger delay).
+- Verification: a pure `desired = f(...)` function, L1 and `--focus`; replay
+  corpora only for behaviour upstream e2e does not assert.
 
-## Open and needs-data
+## Measured cells (2026-12-02, VM lima-node-2, Pss_Anon)
 
-- Informer cost: each added informer with its controller (ReplicaSet, RC,
-  Deployment, CronJob) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate;
-  the settled `u7s-kcm` with all eleven controllers sat at 5064 kB idle (before
-  daemonset); with job, 4556 kB idle.
-  Start-to-start noise is 1-2 MiB, so measure
-  paired alternating starts. Cached: ReplicaSet about 1.5 kB (test limit 2048),
-  CronJob 0.5 kB, Job 0.6 kB (limit 640), DaemonSet 1.3 kB (limit 2048),
-  ControllerRevision 0.7 kB (canonical template only; limit 1536); Jobs and
-  CronJobs share one `narrow::Job` with ttl-after-finished.
-- Job deviations: no Events, no metrics, no `WorkloadWithJob`, no consistency
-  store or finished-job expectations; each sync GETs the live Job instead of
-  trusting the cache; the sidecar restart tie-break in pod ranking is skipped.
-  Every pod-termination path removes the tracking finalizer once and counts once
-  (`Sim` tests in `controllers/job/logic/tests.rs`).
-- StatefulSet deviations: no Events, no consistency store; claims come from a narrowed
-  `narrow::Pvc` informer (0.65 kB, limit 768; name, version, deletion mark, ownerReferences),
-  so a create racing the cache fails AlreadyExists and retries; pod `volumes` drift is not
-  repaired; a revision's template is compared canonically; the current revision is read
-  live for pods below the partition; ControllerRevision bodies get Go's zero-value structs
-  (`add_value_structs`). Cached set: 1.6 kB (limit 2048), claim templates kept as JSON text.
-- DaemonSet deviations: no Events, no StaleControllerConsistency store;
-  `last-applied` dropped from the cache; a status write is skipped when counts
-  are unchanged; Node `spec.unschedulable` is honoured only via the unschedulable
-  taint's default toleration; affinity requirement syntax is not re-validated.
-  Pods are pinned by `metadata.name In [node]` affinity; the cache keeps that
-  node (`affinity_node`, +16 B/pod).
-- Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one
-  string and namespace, node, labels, controller ref and container names are
-  interned (`Arc<str>`): 2300 to 757 B/pod Pss_Anon (708 before the Job fields:
-  annotations, finalizer, restart and finish times). A new Pod field must be
-  derived or interned, never a `String` or `BTreeMap`.
-- Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's
-  grammar and hands croner 5 an explicit pattern; the zone-less default is the
-  KCM process's zone (`TimeZone::system()`, resolved once in `run`).
-  `testdata/robfig_schedule.tsv` gates it; the `gen:` rows come from
-  `testdata/gen/`. Hours carry a step so croner treats every job as an interval
-  job: robfig runs a 01:00 job twice on fall-back and skips 02:00 in a gap.
+- Idle watch (`tests/idle_watch_cost.rs`, 7 starts, 15 s settle, empty
+  selectors): 0 informers 0.36 MiB; the first adds 2.3 MiB once; marginal
+  0.05-0.07 MiB per watch; 12 informers 3.2 MiB (one start 4.9); 70 informers
+  5.8-7.6 MiB. 65 more watches add 3.0-4.6 MiB, so per-kind GC informers
+  (option A, needs at most 0.03) do not fit.
+- u7s `kubectl api-resources --verbs=list,watch,delete`: 67 (65 without the two
+  `events`), plus one per CRD.
+- Restart with 100 pods, 14 controllers: 4584, 5748, 5320 kB (3 starts, 60-70 s
+  up); pods created while running: 6300 kB.
+- GC graph prototype (`tests/bytes_phase4.rs`): 203 B/object at 390 objects, 234
+  at 1470 (N = 300); 0.08 MiB at the 100-pod fixture, 0.33 MiB at 1000 pods.
+- Node 1.9 kB (limit 2560), Namespace 0.9 kB (limit 1280).
+- MODELED, apiserver side of the feed: one root-shard watch is about 40 KB of
+  channel plus up to 512 retained events (about 0.75 MiB); 65 per-type shards
+  would be 2.5 MiB of channels. `mayor-x65t2.7` must measure apiserver Pss_Anon
+  with the feed attached versus not at 390 and 1470 objects, LIST projection
+  CPU, and broadcast lag at 200 ev/s.
+
+## Open
+
+- Measure memory with paired alternating starts (noise 1-2 MiB). Cached sizes
+  and limits: `kcm-rust-port-history.md`.
+- Pod projection (`narrow::Pod`): labels are packed into one string and
+  namespace, node, labels, controller ref and container names are interned
+  (`Arc<str>`): 2300 to 757 B/pod Pss_Anon. A new Pod field must be derived or
+  interned, never a `String` or `BTreeMap`.
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
   `--controllers`.
-- Embedded-in-apiserver alternative: re-measure each phase end; raise to the
-  operator if the estimated saving is at least 4 MiB.
-- Wedged-but-alive controller detection: `mayor-n6njd`.
-- Nightly multi-node job: `mayor-iv2yg`, deferred until the ship gate.
+- Embedded-in-apiserver alternative: re-measure each phase end; tell the
+  operator if the saving is at least 4 MiB.
+- Wedged-controller detection: `mayor-n6njd`. Nightly multi-node job:
+  `mayor-iv2yg`, deferred until the ship gate.
 
 ## Kubelet
 
 Not decided. The Phase 1 audit judged a Rust kubelet not viable absent new
 evidence (about 139k LOC, no Rust CRI prior art, loses the conformance-oracle
 role). Revisit after `mayor-jedol`; reduced-gate prerequisite `mayor-omxmp`.
-Provenance: `900097c6`.
