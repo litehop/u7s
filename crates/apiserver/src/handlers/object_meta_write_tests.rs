@@ -406,7 +406,10 @@ fn set_template_label(v: &mut Value, path: &[&str], value: Value) {
     for p in path {
         cur = &mut cur[*p];
     }
-    cur["metadata"]["labels"] = value;
+    // Merged, not replaced: a Job's generated selector must keep matching its template labels.
+    for (k, val) in value.as_object().unwrap() {
+        cur["metadata"]["labels"][k] = val.clone();
+    }
 }
 
 fn nested(path: &[&str], leaf: Value) -> Value {
