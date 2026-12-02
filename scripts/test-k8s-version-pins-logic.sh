@@ -31,8 +31,8 @@ check "e2e-focus matrix newest entry" "$tarball" "$matrix_newest"
 kcm_default="$(sed -n 's/^DEFAULT_VERSION="\([0-9.]*\)"$/\1/p' "$REPO/scripts/conformance/04-start-kcm.sh")"
 check "04-start-kcm.sh DEFAULT_VERSION" "$tarball" "$kcm_default"
 
-kubelet_pkg="$(sed -n 's/^ *KUBELET_PKG_VERSION="\([0-9.]*\)-.*"$/\1/p' "$REPO/lima/kubelet.yaml")"
-check "lima/kubelet.yaml KUBELET_PKG_VERSION" "$tarball" "$kubelet_pkg"
+kubelet_pkg="$(sed -n 's/^ *KUBELET_VERSION="\([0-9.]*\)"$/\1/p' "$REPO/lima/kubelet.yaml")"
+check "lima/kubelet.yaml KUBELET_VERSION" "$tarball" "$kubelet_pkg"
 
 crio_pkg="$(sed -n 's/^ *CRIO_VERSION="\([0-9]*\.[0-9]*\)\..*"$/\1/p' "$REPO/lima/kubelet.yaml")"
 check "lima/kubelet.yaml CRIO_VERSION minor" "$minor" "$crio_pkg"

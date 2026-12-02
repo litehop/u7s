@@ -709,23 +709,24 @@ lima_yaml_pin() {
 assert_vm_package_pins() {
   local vm="$1" yaml="$2" fetch="$3" crio_pin kubelet_pin cni_pin have bad=0 pair pkg pin
   crio_pin="$(lima_yaml_pin "$yaml" CRIO_VERSION)"
-  kubelet_pin="$(lima_yaml_pin "$yaml" KUBELET_PKG_VERSION)"
+  kubelet_pin="$(lima_yaml_pin "$yaml" KUBELET_VERSION)"
   cni_pin="$(sed -n 's/^CNI_PLUGINS_VERSION="\([^"]*\)"$/\1/p' "$fetch")"
   if [ -z "$crio_pin" ] || [ -z "$kubelet_pin" ] || [ -z "$cni_pin" ]; then
-    echo "error: could not read CRIO_VERSION/KUBELET_PKG_VERSION from $yaml or CNI_PLUGINS_VERSION from $fetch" >&2
+    echo "error: could not read CRIO_VERSION/KUBELET_VERSION from $yaml or CNI_PLUGINS_VERSION from $fetch" >&2
     return 1
   fi
-  for pair in "cri-o=$crio_pin" "kubelet=$kubelet_pin" "kubernetes-cni=$cni_pin"; do
+  for pair in "cri-o=$crio_pin" "kubelet=$kubelet_pin" "cni-plugins=$cni_pin"; do
     pkg="${pair%%=*}"
     pin="${pair#*=}"
-    have="$(limactl shell "$vm" dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)"
-    # The CNI pin is the upstream plugin version; the apt package adds a revision suffix.
-    case "$pkg:$have" in
-      kubernetes-cni:"$pin"-*) ;;
-      "$pkg:$pin") ;;
-      *) echo "error: $vm runs $pkg '${have:-not installed}' but the rig pins '$pin'; the provision script that applies pins runs at boot (limactl stop $vm, then re-run), or re-bake lima-golden (scripts/conformance/lima-golden-bake.sh --force)" >&2
-         bad=1 ;;
+    case "$pkg" in
+      cri-o) have="$(limactl shell "$vm" dpkg-query -W -f='${Version}' cri-o 2>/dev/null || true)" ;;
+      kubelet) have="$(limactl shell "$vm" /usr/bin/kubelet --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sed -n 1p || true)" ;;
+      cni-plugins) have="$(limactl shell "$vm" cat /opt/cni/bin/.u7s-cni-plugins-version 2>/dev/null || true)" ;;
     esac
+    if [ "$have" != "$pin" ]; then
+      echo "error: $vm runs $pkg '${have:-not installed}' but the rig pins '$pin'; the provision script that applies pins runs at boot (limactl stop $vm, then re-run), or re-bake lima-golden (scripts/conformance/lima-golden-bake.sh --force)" >&2
+      bad=1
+    fi
   done
   return "$bad"
 }

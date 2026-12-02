@@ -112,6 +112,10 @@ provision:
         exit 1
       }
 
+      # A VM cloned from an older golden still carries the pkgs.k8s.io source, whose
+      # signing key expires 2026-12-29 and would then fail every apt-get update below.
+      rm -f /etc/apt/sources.list.d/kubernetes.list /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
       apt-get update -qq
       apt-get install -y apt-transport-https ca-certificates curl gpg
 
@@ -154,19 +158,54 @@ provision:
       systemctl disable --now containerd containerd.service 2>/dev/null || true
       systemctl mask containerd 2>/dev/null || true
 
-      # Install kubelet 1.37 from pkgs.k8s.io
-      curl -fsSL https://pkgs.k8s.io/core:/stable:/v1.37/deb/Release.key \
-        | gpg --batch --yes --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-      echo 'deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v1.37/deb/ /' \
-        > /etc/apt/sources.list.d/kubernetes.list
-      apt-get update -qq
-      # Pinned: this script re-runs on every boot, and an unpinned install against
-      # the held package aborts it (set -e) as soon as upstream publishes a newer
-      # patch. Keep in sync with the KUBELET_VERSION fallback in
-      # scripts/conformance/lima-start.sh.
-      KUBELET_PKG_VERSION="1.37.3-1.1"
-      apt-get install -y --allow-change-held-packages "kubelet=${KUBELET_PKG_VERSION}"
-      apt-mark hold kubelet
+      # kubelet and the CNI plugins are plain binaries from the same sources as
+      # install tarballs (dl.k8s.io; containernetworking/plugins at
+      # scripts/lib/release-fetch.sh's CNI_PLUGINS_VERSION): the rig writes its own
+      # kubelet.service and install.sh stages the same files. Every artifact is
+      # sha256-pinned (the kubelet digests are the dl.k8s.io .sha256 sidecars,
+      # cosign-verified when pinned), so this re-run on every boot is idempotent and a
+      # changed artifact needs a reviewed commit. Keep the CNI pins equal to
+      # release-fetch.sh's (scripts/conformance/test-lima-package-pins-logic.sh asserts it).
+      case "$(uname -m)" in
+        aarch64) K8S_ARCH="arm64" ;;
+        x86_64)  K8S_ARCH="amd64" ;;
+        *) echo "unsupported arch: $(uname -m)" >&2; exit 1 ;;
+      esac
+      KUBELET_VERSION="1.37.3"
+      KUBELET_SHA256_AMD64="2e70bce3577027e4c841a960cf357f6225995deb7e00a3b1a411723a820f36ae"
+      KUBELET_SHA256_ARM64="6cee0b602c761034f9327b448bef5ce9e1312d3960b8c9c95bf049d58a14f016"
+      CNI_PLUGINS_VERSION="1.9.1"
+      CNI_PLUGINS_SHA256_AMD64="b98f74a0f8522f0a83867178729c1aa70f2158f90c45a2ca8fa791db1c76b303"
+      CNI_PLUGINS_SHA256_ARM64="56171987d3947707c3563db2f4001bccaf50fd63468611b9f3cbecb1375ee7ec"
+      case "$K8S_ARCH" in
+        amd64) KUBELET_SHA256="$KUBELET_SHA256_AMD64"; CNI_PLUGINS_SHA256="$CNI_PLUGINS_SHA256_AMD64" ;;
+        arm64) KUBELET_SHA256="$KUBELET_SHA256_ARM64"; CNI_PLUGINS_SHA256="$CNI_PLUGINS_SHA256_ARM64" ;;
+      esac
+      # fetch_verified <url> <sha256> <dest>: dest is only written once the pin matches.
+      fetch_verified() {
+        local tmp
+        tmp="$(mktemp)"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-connrefused -o "$tmp" "$1"
+        if [ "$(sha256sum "$tmp" | cut -d' ' -f1)" != "$2" ]; then
+          echo "checksum mismatch for $1 (expected $2)" >&2
+          rm -f "$tmp"
+          exit 1
+        fi
+        mv "$tmp" "$3"
+      }
+      if [ "$(sha256sum /usr/bin/kubelet 2>/dev/null | cut -d' ' -f1)" != "$KUBELET_SHA256" ]; then
+        fetch_verified "https://dl.k8s.io/release/v${KUBELET_VERSION}/bin/linux/${K8S_ARCH}/kubelet" "$KUBELET_SHA256" /tmp/kubelet.new
+        install -m 0755 /tmp/kubelet.new /usr/bin/kubelet
+        rm -f /tmp/kubelet.new
+      fi
+      # The marker records the installed plugin version for lima-start.sh's pin assertion.
+      if [ "$(cat /opt/cni/bin/.u7s-cni-plugins-version 2>/dev/null)" != "$CNI_PLUGINS_VERSION" ]; then
+        fetch_verified "https://github.com/containernetworking/plugins/releases/download/v${CNI_PLUGINS_VERSION}/cni-plugins-linux-${K8S_ARCH}-v${CNI_PLUGINS_VERSION}.tgz" "$CNI_PLUGINS_SHA256" /tmp/cni-plugins.tgz
+        install -d -m 0755 /opt/cni/bin
+        tar -xzf /tmp/cni-plugins.tgz -C /opt/cni/bin ./bridge ./host-local ./loopback ./portmap
+        rm -f /tmp/cni-plugins.tgz
+        echo "$CNI_PLUGINS_VERSION" > /opt/cni/bin/.u7s-cni-plugins-version
+      fi
 
       # Install crictl — CLI for the CRI runtime; lets workers inspect containers when debugging.
       # Detect VM arch: aarch64 → arm64, x86_64 → amd64.
@@ -205,11 +244,9 @@ provision:
       # (same branch) — the CSI hostpath driver pod that inline-ephemeral-volume
       # tests deploy, whose sidecar image pulls were found to genuinely never
       # recover within a test's own timeout budget in one audited run.
-      # The conformance image tag tracks whatever kubelet version pkgs.k8s.io
-      # actually installed above, rather than a second hardcoded version string.
-      KUBELET_INSTALLED_VERSION=$(kubelet --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+      # The conformance image tag follows the pinned KUBELET_VERSION above.
       for IMG in \
-        "registry.k8s.io/conformance:v${KUBELET_INSTALLED_VERSION}" \
+        "registry.k8s.io/conformance:v${KUBELET_VERSION}" \
         "registry.k8s.io/e2e-test-images/agnhost:2.55" \
         "registry.k8s.io/e2e-test-images/agnhost:2.63.0" \
         "registry.k8s.io/e2e-test-images/apparmor-loader:1.4" \
@@ -250,10 +287,9 @@ provision:
         | tar -xz -C /usr/local/bin sonobuoy
       chmod +x /usr/local/bin/sonobuoy
 
-      # The rig starts kubelet itself once lima-start.sh has written its config, drop-in
-      # and kubeconfig; none of that is written here. /var/lib/u7s exists only after
-      # install.sh ran, whose enabled kubelet.service this boot-time script must not undo.
-      [ -d /var/lib/u7s ] || systemctl disable kubelet
+      # The rig starts kubelet itself once lima-start.sh has written its config, unit and
+      # kubeconfig; none of that is written here, and this script never enables a kubelet
+      # unit, so install.sh's is left as it is.
 
 probes:
   - description: cri-o is running
