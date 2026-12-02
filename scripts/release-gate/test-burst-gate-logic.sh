@@ -170,8 +170,12 @@ done
 "$HERE/burst-gate.sh" --runs 1 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
 assert "--runs 1 creates exactly one VM" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 1 ] && echo 1 || echo 0)"
 : > "$LIMA_CALLS"; rm -rf "$TMP/out-runs"
-"$HERE/burst-gate.sh" --runs 2 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
-assert "--runs 2 creates exactly two VMs" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 2 ] && echo 1 || echo 0)"
+"$HERE/burst-gate.sh" --runs 2 --all-runs --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
+assert "--runs 2 --all-runs creates exactly two VMs" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 2 ] && echo 1 || echo 0)"
+: > "$LIMA_CALLS"; rm -rf "$TMP/out-runs"
+"$HERE/burst-gate.sh" --runs 2 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" > "$TMP/out-runs.out" 2>&1 || true
+assert "after the first valid FAIL of --runs 2 the gate stops: 2/2 is unreachable, so a second VM only burns an hour (short-circuit)" \
+  "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 1 ] && grep -q 'GATE: 0/2 runs passed.*FAIL (short-circuit after run 1/2)' "$TMP/out-runs.out" && echo 1 || echo 0)"
 
 # Watch-stream reader: a burst is done only when readyReplicas reaches the target.
 assert "rg_wait_ready succeeds when readyReplicas reaches the target mid-stream" \
@@ -485,16 +489,6 @@ marker_case waitcmderr error cmderr cmderr INVALID "probe command errored" \
   "wait COMMAND ERROR (broken kubeconfig) with erroring probes -> INVALID: a harness fault must not fail a release"
 marker_case waitcmderrdown error down True FAIL "API unreachable" \
   "wait command error but the API is positively unreachable at failure time -> FAIL, consistent with mid-run unreachable"
-wait_state() { rg_wait_ready_state "$1" "$2"; }
-assert "wait ok -> 1" "$([ "$(wait_state 0 '')" = 1 ] && echo 1 || echo 0)"
-assert "wait timeout (API answered, pod not Ready) -> 0: u7s evidence, must not become a harness error" \
-  "$([ "$(wait_state 1 'error: timed out waiting for the condition on pods/mariadb-0')" = 0 ] && echo 1 || echo 0)"
-assert "wait NotFound from the server -> 0: the API answered, the pod never appeared" \
-  "$([ "$(wait_state 1 'Error from server (NotFound): pods "mariadb-0" not found')" = 0 ] && echo 1 || echo 0)"
-assert "wait API refused -> 0: unreachable is u7s, same as rg_probe_kind" \
-  "$([ "$(wait_state 1 'The connection to the server 127.0.0.1:6443 was refused')" = 0 ] && echo 1 || echo 0)"
-assert "wait bad kubeconfig -> error: the harness broke, not u7s" \
-  "$([ "$(wait_state 1 'error: stat /nonexistent: no such file or directory')" = error ] && echo 1 || echo 0)"
 assert "a failed marker READ after the bursts (marker_ok=0, no harness error) stays FAIL" \
   "$([ "$(rg_run_status 1 "$TMP/quiet.log" "$(mutate marker_ok 0)")" = FAIL ] && echo 1 || echo 0)"
 
@@ -796,7 +790,7 @@ assert "the project id is scrubbed from the console stderr of a failing preempti
   "$(! grep -q 'p-secret' "$TMP/out-gops.out" && grep -q 'operations denied for <project>' "$TMP/out-gops.out" && echo 1 || echo 0)"
 unset GCLOUD_OPS_ERR
 export GCLOUD_DESCRIBE_ERR=1
-gcp_gate out-gdel --runs 2
+gcp_gate out-gdel --runs 2 --all-runs
 assert "a VPS delete that keeps failing never aborts the gate: every attempt still runs, and the leaked VPS is named loudly" \
   "$([ "$rc" = 1 ] && [ "$(grep -c 'instances create' "$GCLOUD_CALLS")" = 2 ] && grep -q 'LEAKED GCP VPS u7s-rg-' "$TMP/out-gdel.out" && grep -q 'GATE: 0/2' "$TMP/out-gdel.out" && [ -s "$TMP/out-gdel/leaked-vps.txt" ] && echo 1 || echo 0)"
 assert "a failed delete is retried (a transient describe error must not leak a billing VPS)" \

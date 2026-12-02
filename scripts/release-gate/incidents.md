@@ -1,0 +1,24 @@
+# Release-gate stuck-pattern catalogue
+
+Each real incident adds its signature to the watchdog (`lib.sh`: `rg_known_signature`,
+`rg_stuck_reason`) and a case to `test-progress-watchdog-logic.sh`. A signature classifies a
+stall or stuck report; it does not by itself end a wait unless listed under "Immediate".
+
+## mariadb-apparmor-signal-hang (2026-11-16)
+
+- Symptom: `mariadb-0` never Ready on Ubuntu 26.04, kernel 7.0.0-1017-gcp (7.0.0-1014 was
+  fine); the first-init bootstrap sits at 0% CPU, 8 threads asleep, until the wait cap.
+- Log signature: last lines are `Initializing database files` then
+  `[Warning] Signal handler thread did not exit in a timely manner. Continuing to wait for it to stop..`
+  and nothing after. Pod stays Running/not Ready, no restarts, no new events: the stall watchdog
+  fires after `RG_STALL_SECS` and tags the reason `known incident: mariadb-apparmor-signal-hang`.
+- Kernel signature (not yet matched): `dmesg` repeats every ~100 ms
+  `apparmor="DENIED" operation="signal" class="signal" profile="crio-default" comm="mariadbd" requested_mask="send" signal=term peer="crio-default//&unconfined"`.
+- Cause: CRI-O's built-in `crio-default` profile does not cover the stacked peer label on that
+  kernel. Fixed by shipping the `u7s-default` profile with the upstream stacked-peer rules
+  (shipped in install.sh).
+
+## Immediate (stuck) signals
+
+Workload pods: `CrashLoopBackOff`, `ImagePullBackOff`, `ErrImagePull`, last termination
+`OOMKilled`, or `restartCount >= RG_STUCK_RESTARTS` (default 3).
