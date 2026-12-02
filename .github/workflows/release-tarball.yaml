@@ -92,6 +92,8 @@ jobs:
       # No rust-cache: a cache restored from main-branch CI would feed
       # attacker-controlled build output into the release.
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
 
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4

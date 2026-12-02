@@ -133,13 +133,13 @@ runs:
       shell: bash
       run: |
         mkdir -p ~/bin
-        curl -fsSL "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_amd64.tar.gz" \
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_amd64.tar.gz" \
           | tar -xz -C ~/bin sonobuoy
         chmod +x ~/bin/sonobuoy
 
     - name: Install skopeo
       shell: bash
-      run: sudo apt-get install -y skopeo
+      run: sudo apt-get install -y -o Acquire::Retries=5 skopeo
 
     - name: Restore conformance image cache
       id: cache-conformance-image
