@@ -44,7 +44,7 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn apiserver_bin() -> PathBuf {
+pub fn apiserver_bin() -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
         let out = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".into()))
@@ -110,12 +110,18 @@ impl Apiserver {
     }
 
     pub async fn start_with_bin(name: &str, bin: PathBuf) -> Apiserver {
+        Self::start_on(name, bin, free_port()).await
+    }
+
+    /// `free_port()` releases the port before the apiserver binds it, so another
+    /// process can take it in between; `boot` recovers by re-picking.
+    pub async fn start_on(name: &str, bin: PathBuf, port: u16) -> Apiserver {
         let dir = std::env::temp_dir().join(format!("u7s-kcm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut s = Apiserver {
             dir,
-            port: free_port(),
+            port,
             child: None,
             bin,
         };
@@ -128,6 +134,28 @@ impl Apiserver {
         // so a loaded runner blew the readiness deadline.
         static BOOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let _boot = BOOT.lock().await;
+        const BIND_ATTEMPTS: u32 = 5;
+        for attempt in 1..=BIND_ATTEMPTS {
+            let log_start = std::fs::metadata(self.dir.join("apiserver.log"))
+                .map(|m| m.len() as usize)
+                .unwrap_or(0);
+            let Err(status) = self.boot_once().await else {
+                return;
+            };
+            let log = std::fs::read_to_string(self.dir.join("apiserver.log")).unwrap_or_default();
+            let lost_port_race = log
+                .get(log_start..)
+                .is_some_and(|l| l.contains("binding --listen"));
+            assert!(
+                lost_port_race && attempt < BIND_ATTEMPTS,
+                "apiserver exited before ready ({status}, attempt {attempt}/{BIND_ATTEMPTS}):\n{}",
+                self.log_tail()
+            );
+            self.port = free_port();
+        }
+    }
+
+    async fn boot_once(&mut self) -> Result<(), std::process::ExitStatus> {
         let d = |f: &str| self.dir.join(f).to_string_lossy().into_owned();
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -165,15 +193,12 @@ impl Apiserver {
             if let Ok(c) = self.admin_at(self.port) {
                 if let Ok((st, _)) = c.request(Method::GET, "/readyz", None).await {
                     if st.is_success() {
-                        return;
+                        return Ok(());
                     }
                 }
             }
             if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
-                panic!(
-                    "apiserver exited before ready ({status}):\n{}",
-                    self.log_tail()
-                );
+                return Err(status);
             }
             assert!(
                 Instant::now() < deadline,
