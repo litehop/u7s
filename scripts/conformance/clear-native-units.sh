@@ -10,7 +10,7 @@
 # unit is gone), which exposes the distro unit the rig's drop-in configures.
 set -u
 unit_dir="${U7S_UNIT_DIR:-/etc/systemd/system}"
-units="u7s-kcm-restart.path u7s-kcm-restart.service u7s-kcm.service u7s-apiserver.service u7s-scheduler.service"
+units="u7s-ca-refresh.timer u7s-ca-refresh.service u7s-kcm-restart.path u7s-kcm-restart.service u7s-kcm.service u7s-apiserver.service u7s-scheduler.service"
 found=""
 for u in $units; do
   if systemctl is-active --quiet "$u" 2>/dev/null || systemctl is-enabled --quiet "$u" 2>/dev/null \

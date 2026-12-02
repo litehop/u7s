@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, cronjob and daemonset (done), then statefulset, job (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset and job (done), then statefulset (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -95,12 +95,18 @@ only arrives when Go is removed.
 - Informer cost: each added informer with its controller (ReplicaSet, RC,
   Deployment, CronJob) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate;
   the settled `u7s-kcm` with all eleven controllers sits at 5064 kB idle (before
-  daemonset).
+  daemonset); with job, 4556 kB idle and 4560 kB after 3 Jobs and 8 pods
+  (lima-node-3, one start).
   Start-to-start noise is 1-2 MiB (bimodal LIST decode transients), so measure
   paired alternating starts. Cached: ReplicaSet about 1.5 kB (test limit 2048),
-  CronJob 0.5 kB, Job 0.4 kB, DaemonSet 1.3 kB (limit 2048), ControllerRevision
-  0.7 kB (canonical template only; limit 1536); Jobs and CronJobs share one
-  `narrow::Job` with ttl-after-finished.
+  CronJob 0.5 kB, Job 0.6 kB (limit 640), DaemonSet 1.3 kB (limit 2048),
+  ControllerRevision 0.7 kB (canonical template only; limit 1536); Jobs and
+  CronJobs share one `narrow::Job` with ttl-after-finished.
+- Job deviations: no Events, no metrics, no `WorkloadWithJob`, no consistency
+  store or finished-job expectations; each sync GETs the live Job instead of
+  trusting the cache; the sidecar restart tie-break in pod ranking is skipped.
+  Every pod-termination path removes the tracking finalizer once and counts once
+  (`Sim` tests in `controllers/job/logic/tests.rs`).
 - DaemonSet deviations: no Events, no StaleControllerConsistency store;
   `last-applied` dropped from the cache; a status write is skipped when counts
   are unchanged; Node `spec.unschedulable` is honoured only via the unschedulable
@@ -109,7 +115,8 @@ only arrives when Go is removed.
   node (`affinity_node`, +16 B/pod).
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one
   string and namespace, node, labels, controller ref and container names are
-  interned (`Arc<str>`): 2300 to 708 B/pod Pss_Anon. A new Pod field must be
+  interned (`Arc<str>`): 2300 to 757 B/pod Pss_Anon (708 before the Job fields:
+  annotations, finalizer, restart and finish times). A new Pod field must be
   derived or interned, never a `String` or `BTreeMap`; the next savings are the
   pod uid (36 B), the Store's duplicated name key and podIPs.
 - Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's

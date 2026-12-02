@@ -1633,7 +1633,11 @@ fn default_job(obj: &mut serde_json::Value) {
     default_pod_template_fields(&mut template);
 
     if spec.backoff_limit.is_none() {
-        spec.backoff_limit = Some(6);
+        spec.backoff_limit = Some(if spec.backoff_limit_per_index.is_some() {
+            i32::MAX
+        } else {
+            6
+        });
     }
     if spec.parallelism.is_none() {
         spec.parallelism = Some(1);
@@ -5600,6 +5604,33 @@ mod tests {
             serde_json::Value::Number(6.into()),
             "spec.backoffLimit must default to 6 — Kubernetes default for job retry limit"
         );
+    }
+
+    /// A per-index Job with no explicit backoffLimit must be effectively unbounded overall;
+    /// stamping 6 would fail the whole Job after 7 total failures across indexes, even though
+    /// each index has its own retry budget.
+    #[test]
+    fn job_with_backoff_limit_per_index_does_not_cap_total_failures_at_6() {
+        let mut obj = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "test", "namespace": "default" },
+            "spec": {
+                "completionMode": "Indexed",
+                "completions": 3,
+                "backoffLimitPerIndex": 1,
+                "template": { "spec": { "containers": [] } }
+            }
+        });
+
+        apply_defaults("batch", "jobs", &mut obj);
+
+        assert_eq!(
+            obj["spec"]["backoffLimit"],
+            i32::MAX,
+            "backoffLimit must default to MaxInt32 when backoffLimitPerIndex is set"
+        );
+        assert_eq!(obj["spec"]["backoffLimitPerIndex"], 1);
     }
 
     /// A Job must have spec.parallelism defaulted to 1.

@@ -11,6 +11,7 @@ pub mod deployment;
 pub mod endpoint;
 pub mod endpointslice;
 pub mod endpointslice_mirroring;
+pub mod job;
 pub mod pod_gc;
 pub mod replicaset;
 pub mod replicationcontroller;
@@ -35,6 +36,7 @@ pub const NAMES: &[&str] = &[
     endpoint::NAME,
     endpointslice::NAME,
     endpointslice_mirroring::NAME,
+    job::NAME,
     pod_gc::NAME,
     replicaset::NAME,
     replicationcontroller::NAME,
@@ -52,6 +54,7 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
         endpoint::NAME => endpoint::run(ctx).await,
         endpointslice::NAME => endpointslice::run(ctx).await,
         endpointslice_mirroring::NAME => endpointslice_mirroring::run(ctx).await,
+        job::NAME => job::run(ctx).await,
         pod_gc::NAME => pod_gc::run(ctx).await,
         replicaset::NAME => replicaset::run(ctx).await,
         replicationcontroller::NAME => replicationcontroller::run(ctx).await,
