@@ -121,40 +121,56 @@ runs:
         done
         exit 1
 
-    - name: Cache sonobuoy CLI
-      id: cache-sonobuoy
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: ~/bin/sonobuoy
-        key: sonobuoy-0.57.3-${{ runner.arch }}
-
-    - name: Install sonobuoy CLI
-      if: steps.cache-sonobuoy.outputs.cache-hit != 'true'
-      shell: bash
+    - name: Resolve pinned sonobuoy tarball
+      id: sonobuoy-pin
       env:
         RUNNER_ARCH_NAME: ${{ runner.arch }}
         # From sonobuoy_0.57.3_checksums.txt in the v0.57.3 release.
         SONOBUOY_SHA256_AMD64: 6728e04f62068465c56e2d317f4a5392520bf00c836aeaba970ae913f943718c
         SONOBUOY_SHA256_ARM64: 958edd774ff6a23f8eaefc2ea2c361b05caa8d7980ab8443e552e7f7bf100ab1
+      shell: bash
+      run: |
+        case "$RUNNER_ARCH_NAME" in
+          X64) arch=amd64; sha="$SONOBUOY_SHA256_AMD64" ;;
+          ARM64) arch=arm64; sha="$SONOBUOY_SHA256_ARM64" ;;
+          *) echo "error: unsupported runner arch $RUNNER_ARCH_NAME" >&2; exit 1 ;;
+        esac
+        {
+          echo "arch=$arch"
+          echo "sha256=$sha"
+        } >> "$GITHUB_OUTPUT"
+
+    # The key embeds the verified tarball digest and the entry is only saved
+    # after the install step's sha check passed, so a cache hit is a binary
+    # that came from a verified tarball and a pin change cannot hit an old entry.
+    - name: Cache sonobuoy CLI
+      id: cache-sonobuoy
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/bin/sonobuoy
+        key: sonobuoy-0.57.3-${{ steps.sonobuoy-pin.outputs.arch }}-${{ steps.sonobuoy-pin.outputs.sha256 }}
+
+    - name: Install sonobuoy CLI
+      if: steps.cache-sonobuoy.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        SONOBUOY_ARCH: ${{ steps.sonobuoy-pin.outputs.arch }}
+        SONOBUOY_SHA256: ${{ steps.sonobuoy-pin.outputs.sha256 }}
       run: |
         set -euo pipefail
         . scripts/lib/release-fetch.sh
-        case "$RUNNER_ARCH_NAME" in
-          X64) arch=amd64; want="$SONOBUOY_SHA256_AMD64" ;;
-          ARM64) arch=arm64; want="$SONOBUOY_SHA256_ARM64" ;;
-          *) echo "error: unsupported runner arch $RUNNER_ARCH_NAME" >&2; exit 1 ;;
-        esac
+        arch="$SONOBUOY_ARCH"
+        want="$SONOBUOY_SHA256"
         mkdir -p ~/bin
         tgz="$(mktemp)"
+        trap 'rm -f "$tgz"' EXIT
         curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_${arch}.tar.gz"
         got="$(sha256_of "$tgz")"
         if [ "$got" != "$want" ]; then
-          rm -f "$tgz"
           echo "error: sonobuoy tarball sha256 mismatch (got $got, want $want)" >&2
           exit 1
         fi
         tar -xz -C ~/bin -f "$tgz" sonobuoy
-        rm -f "$tgz"
         chmod +x ~/bin/sonobuoy
 
     - name: Install skopeo
