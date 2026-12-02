@@ -1305,6 +1305,7 @@ pub(crate) fn clear_server_owned_on_create(body: &mut serde_json::Value) {
 /// - `creationTimestamp`: silently pinned to the stored value when it has one.
 /// - `deletionTimestamp`: silently pinned once set; setting it on a live object is a 422.
 /// - `deletionGracePeriodSeconds`: restored when the body omits it; any other difference is 422.
+/// - Namespace `spec.finalizers`: always the stored value (only `/finalize` changes it).
 ///
 /// Without this a caller holding only update/patch could hard-delete, terminate or un-terminate
 /// an object without the delete verb. Callers pin right after applying the client's write and
@@ -1321,6 +1322,9 @@ pub(crate) fn pin_server_owned_metadata(
     };
     check_immutable_metadata(group, kind, &stored["metadata"], &body["metadata"])?;
     pin_server_owned_fields(body, Some(&stored["metadata"]));
+    if group.is_empty() && kind == "Namespace" {
+        pin_namespace_spec_finalizers(body, &stored["spec"]["finalizers"]);
+    }
     if let Some(uid) = stored["metadata"]["uid"].as_str().filter(|u| !u.is_empty()) {
         if let Some(meta) = body.get_mut("metadata").and_then(|m| m.as_object_mut()) {
             meta.insert("uid".to_string(), uid.into());
@@ -1399,7 +1403,23 @@ pub(crate) fn snapshot_server_owned_metadata(body: &serde_json::Value) -> serde_
         "deletionTimestamp": body["metadata"]["deletionTimestamp"],
         "deletionGracePeriodSeconds": body["metadata"]["deletionGracePeriodSeconds"],
         "creationTimestamp": body["metadata"]["creationTimestamp"],
-    }})
+    }, "spec": {"finalizers": body["spec"]["finalizers"]}})
+}
+
+/// Upstream `namespaceStrategy.PrepareForUpdate`: `spec.finalizers` is owned by the `/finalize`
+/// subresource, so the main resource always keeps the stored value. A client that could clear it
+/// would make DELETE hard-delete the namespace and orphan its content.
+fn pin_namespace_spec_finalizers(body: &mut serde_json::Value, stored: &serde_json::Value) {
+    if stored.is_null() {
+        if let Some(spec) = body.get_mut("spec").and_then(|s| s.as_object_mut()) {
+            spec.remove("finalizers");
+        }
+        return;
+    }
+    if !body["spec"].is_object() {
+        body["spec"] = serde_json::json!({});
+    }
+    body["spec"]["finalizers"] = stored.clone();
 }
 
 fn pin_server_owned_fields(body: &mut serde_json::Value, stored: Option<&serde_json::Value>) {
