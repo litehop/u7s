@@ -57,6 +57,17 @@ impl Default for ServeLimits {
     }
 }
 
+/// Receive-side buffering a client can force before the handler reads. A request body is
+/// pulled by the handler, so these bound what an upload parks in the server regardless of
+/// its size (h2: one stream window per request in flight; h1: one read buffer per
+/// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
+/// pinned (not left to hyper's 1 MiB defaults, not adaptive) so those totals stay well
+/// under the memory target.
+pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
+pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
+pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 = 64 * 1024;
+const H2_MAX_CONCURRENT_STREAMS: u32 = 200;
+
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
 }
@@ -203,10 +214,15 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
     conn_builder
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(limits.header_read_timeout);
+        .header_read_timeout(limits.header_read_timeout)
+        .max_buf_size(H1_MAX_BUF_BYTES);
     conn_builder
         .http2()
-        .timer(hyper_util::rt::TokioTimer::new());
+        .timer(hyper_util::rt::TokioTimer::new())
+        .initial_stream_window_size(H2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW_BYTES)
+        .adaptive_window(false)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
 
     crate::log_limit::spawn_flush();
     let permits = Arc::new(Semaphore::new(limits.max_connections));
@@ -374,14 +390,14 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const SHORT: Duration = Duration::from_millis(200);
 
-    fn test_limits() -> ServeLimits {
+    pub(crate) fn test_limits() -> ServeLimits {
         ServeLimits {
             max_connections: 1024,
             max_connections_per_ip: 1024,
@@ -391,13 +407,13 @@ mod tests {
         }
     }
 
-    struct TestTls {
-        server: Arc<rustls::ServerConfig>,
-        connector: tokio_rustls::TlsConnector,
-        h2_connector: tokio_rustls::TlsConnector,
+    pub(crate) struct TestTls {
+        pub(crate) server: Arc<rustls::ServerConfig>,
+        pub(crate) connector: tokio_rustls::TlsConnector,
+        pub(crate) h2_connector: tokio_rustls::TlsConnector,
     }
 
-    fn test_tls() -> TestTls {
+    pub(crate) fn test_tls() -> TestTls {
         rustls_post_quantum::provider().install_default().ok();
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = key.cert.der().clone();
@@ -1070,6 +1086,70 @@ mod tests {
             "a dual-stack listener reports IPv4 peers as v4-mapped; they must count against \
              the same cap or one client doubles its allowance"
         );
+    }
+
+    /// Handlers that never read their body (a stalled upstream, a slow disk) must not let a
+    /// client park more than one stream window per request: h2 flow control, not the kernel,
+    /// is what stops the sender. Counts bytes the client's body streams were asked for,
+    /// which hyper does only when the server has granted window. At hyper's 1 MiB default
+    /// windows each stream would take 1 MiB and this fails. (Measured: the connection window
+    /// does not bound the total across streams, so the stream window is the cap.)
+    #[tokio::test]
+    async fn h2_receive_windows_cap_what_an_unread_upload_can_park_per_connection() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/up",
+            axum::routing::post(|_body: axum::body::Body| async {
+                std::future::pending::<()>().await;
+            }),
+        );
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        const CHUNK: usize = 16 * 1024;
+        let produced = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let streams = 4usize;
+        for _ in 0..streams {
+            let produced = Arc::clone(&produced);
+            let body =
+                axum::body::Body::from_stream(futures_util::stream::unfold(0usize, move |n| {
+                    let produced = Arc::clone(&produced);
+                    async move {
+                        if n >= 64 {
+                            return None;
+                        }
+                        produced.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                        Some((
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; CHUNK])),
+                            n + 1,
+                        ))
+                    }
+                }));
+            let req = axum::http::Request::post("https://localhost/up")
+                .body(body)
+                .unwrap();
+            let mut sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send_request(req).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let parked = produced.load(Ordering::SeqCst);
+        let limit = (streams * (H2_STREAM_WINDOW_BYTES as usize + CHUNK)) as u64;
+        assert!(
+            parked <= limit,
+            "{streams} unread uploads took {parked} B, over the {limit} B the stream window \
+             plus one in-hand chunk per stream allows: the h2 receive window is not what \
+             limits a client"
+        );
+        assert!(parked > 0, "no upload started; the test measured nothing");
     }
 
     #[test]

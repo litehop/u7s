@@ -48,15 +48,30 @@ use crate::status::Status;
 /// pod creates) cost a few KiB each and never notice the budget.
 const BODY_BUDGET_BYTES: usize = 6 * 1024 * 1024;
 
+/// Streamed proxy uploads that may run at once. Streaming holds a bounded pipeline per
+/// upload (h2 window + one chunk + the upstream client's write queue, under
+/// `STREAMED_UPLOAD_PIPELINE_BYTES`) instead of a share of the byte budget, so without a
+/// count cap N uploads would cost N pipelines. 16 x 1 MiB keeps all uploads at 16 MiB, an
+/// eighth of the 128 MiB control-plane target.
+pub(crate) const MAX_STREAMED_UPLOADS: usize = 16;
+
+/// Upper bound on the apiserver memory one streamed proxy upload holds at any moment,
+/// whatever the body size: the h2 stream window, one body chunk, hyper's client write
+/// queue (~400 KiB default, not configurable through reqwest) and rustls' write buffer.
+#[cfg(test)]
+pub(crate) const STREAMED_UPLOAD_PIPELINE_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone)]
 pub struct BodyBudgetLayer {
     budget: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
 impl BodyBudgetLayer {
     pub fn new() -> Self {
         BodyBudgetLayer {
             budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES)),
+            uploads: Arc::new(Semaphore::new(MAX_STREAMED_UPLOADS)),
         }
     }
 }
@@ -75,6 +90,7 @@ impl<S> Layer<S> for BodyBudgetLayer {
         BodyBudgetService {
             inner,
             budget: Arc::clone(&self.budget),
+            uploads: Arc::clone(&self.uploads),
         }
     }
 }
@@ -83,6 +99,7 @@ impl<S> Layer<S> for BodyBudgetLayer {
 pub struct BodyBudgetService<S> {
     inner: S,
     budget: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
 fn declared_length(req: &Request<Body>) -> Option<usize> {
@@ -190,6 +207,25 @@ where
             return Box::pin(async move { Ok(resp) });
         }
 
+        // A bodyless proxy request (a GET) streams nothing, and must keep its end-of-stream
+        // flag: re-wrapping it in a stream body would make the proxy send it chunked.
+        let upload_slot = if proxy && !req.body().is_end_stream() {
+            match Arc::clone(&self.uploads).try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    crate::metrics::INFLIGHT_REJECTED_TOTAL
+                        .with_label_values(&["proxy_uploads"])
+                        .inc();
+                    let resp =
+                        Status::too_many_requests_retry_after("Too many requests".to_owned(), 1)
+                            .into_response();
+                    return Box::pin(async move { Ok(resp) });
+                }
+            }
+        } else {
+            None
+        };
+
         let held = Arc::new(Held {
             permit: Mutex::new(None),
             exhausted: AtomicBool::new(false),
@@ -206,6 +242,7 @@ where
         };
 
         Box::pin(async move {
+            let _upload_slot = upload_slot;
             let mut resp = inner.call(req).await;
             if held.exhausted.load(Ordering::SeqCst) {
                 crate::metrics::INFLIGHT_REJECTED_TOTAL
@@ -619,5 +656,80 @@ mod tests {
         *req.uri_mut() = "/api/v1/namespaces/default/pods/p/proxy/x".parse().unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    const PROXY_URI: &str = "/api/v1/namespaces/default/pods/p/proxy/x";
+
+    fn proxy_upload_req() -> Request<Body> {
+        let mut req = post_req(
+            Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                Bytes::from_static(b"x"),
+            )])),
+            Some(1),
+        );
+        *req.uri_mut() = PROXY_URI.parse().unwrap();
+        req
+    }
+
+    /// Streamed uploads cost a pipeline each rather than a share of the byte budget, so the
+    /// count cap is what keeps N concurrent uploads inside the memory target: past it the
+    /// client must get a retryable 429, a finished upload must free its slot, and a
+    /// bodyless proxy GET (which streams nothing) must not need one.
+    #[tokio::test]
+    async fn streamed_proxy_uploads_beyond_the_cap_get_429_and_slots_are_returned() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let gate = Arc::clone(&gate);
+            Router::new()
+                .fallback(move |req: Request<Body>| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        if req.method() != Method::GET {
+                            gate.notified().await;
+                        }
+                        "done"
+                    }
+                })
+                .layer(BodyBudgetLayer::new())
+        };
+        let held: Vec<_> = (0..MAX_STREAMED_UPLOADS)
+            .map(|_| tokio::spawn(router.clone().oneshot(proxy_upload_req())))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let over = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            router.clone().oneshot(proxy_upload_req()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "upload number {} was admitted: concurrent streamed uploads are unbounded",
+                MAX_STREAMED_UPLOADS + 1
+            )
+        })
+        .unwrap();
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(over.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+        let get = Request::get(PROXY_URI).body(Body::empty()).unwrap();
+        assert_eq!(
+            router.clone().oneshot(get).await.unwrap().status(),
+            StatusCode::OK,
+            "a bodyless proxy GET streams nothing and must not need an upload slot"
+        );
+
+        gate.notify_waiters();
+        for h in held {
+            assert_eq!(h.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+        let again = tokio::spawn(router.clone().oneshot(proxy_upload_req()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.notify_one();
+        assert_eq!(
+            again.await.unwrap().unwrap().status(),
+            StatusCode::OK,
+            "finished uploads leaked their slots"
+        );
     }
 }
