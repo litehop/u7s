@@ -322,9 +322,11 @@ SCHEDULER_UNIT_FILE=/etc/systemd/system/u7s-scheduler.service
 # write_private <dest>: stdin to <dest> as a 0600 file, root-owned (root reads
 # every file written this way). mktemp creates the temp file 0600, so there is
 # no window at a looser mode, and the rename replaces an older install's 0644 file.
+# The temp is a dotfile beside <dest> (same filesystem, so mv stays an atomic rename)
+# so a half-written copy never carries a unit-file name in /etc/systemd/system.
 write_private() {
   local dest="$1" tmp
-  tmp="$(mktemp "$dest.XXXXXX")" || return 1
+  tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").XXXXXX")" || return 1
   if cat > "$tmp" && mv -f "$tmp" "$dest"; then return 0; fi
   rm -f "$tmp"
   return 1

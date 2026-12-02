@@ -3638,7 +3638,27 @@ bash "$PRIV_WORK/runner.sh" "$PRIV_WORK"
 assert "write_private creates 0600 even under umask 022 -- kubelet-config and unit files must not be world-readable (CIS 4.1.1/4.1.9)" \
   "$([ "$(mode_of "$PRIV_WORK/new")" = 600 ] && [ "$(cat "$PRIV_WORK/new")" = fresh ] && echo 1 || echo 0)"
 assert "write_private tightens a 0644 file left by an older install on upgrade -- otherwise existing hosts stay exposed" \
-  "$([ "$(mode_of "$PRIV_WORK/old")" = 600 ] && [ "$(cat "$PRIV_WORK/old")" = replaced ] && [ "$(ls "$PRIV_WORK" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+  "$([ "$(mode_of "$PRIV_WORK/old")" = 600 ] && [ "$(cat "$PRIV_WORK/old")" = replaced ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+FAIL_RUNNER="$PRIV_WORK/fail.sh"
+{
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
+  cat <<'RUN'
+d="$1"
+echo keep > "$d/dest"
+mv() { echo "tmpname=$(basename "$2")"; return 1; }
+rc=0; echo new | write_private "$d/dest" || rc=$?
+echo "mv_rc=$rc"
+unset -f mv
+mktemp() { return 1; }
+rc=0; echo new | write_private "$d/dest" || rc=$?
+echo "mktemp_rc=$rc"
+RUN
+} > "$FAIL_RUNNER"
+FAIL_OUT="$(bash "$FAIL_RUNNER" "$PRIV_WORK" 2>&1)"
+assert "write_private fails nonzero when mv or mktemp fails, removes its temp file and leaves the old destination intact -- a half-written unit or kubelet-config must never replace a working one" \
+  "$(printf '%s\n' "$FAIL_OUT" | grep -qx 'mv_rc=1' && printf '%s\n' "$FAIL_OUT" | grep -qx 'mktemp_rc=1' && [ "$(cat "$PRIV_WORK/dest")" = keep ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 5 ] && echo 1 || echo 0)"
+assert "write_private stages through a dotfile beside the destination, so no half-written <unit>.XXXXXX appears in /etc/systemd/system" \
+  "$(printf '%s\n' "$FAIL_OUT" | grep -qE '^tmpname=\.dest\.[A-Za-z0-9]+$' && echo 1 || echo 0)"
 assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"
