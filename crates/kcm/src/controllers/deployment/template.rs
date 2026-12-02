@@ -48,6 +48,44 @@ pub fn normalize(v: &mut Value) {
     walk(v, "");
 }
 
+/// Adds the `{}` Go's encoder writes for every non-pointer struct (`ValueStruct` in the table)
+/// that is absent below an object that exists, so a stored copy of a template is byte-equal to
+/// what Go marshals from the typed object.
+pub fn add_value_structs(v: &mut Value) {
+    for (path, c) in table::FIELDS {
+        if *c == Class::ValueStruct {
+            fill(v, &path.split('.').collect::<Vec<_>>());
+        }
+    }
+}
+
+fn fill(v: &mut Value, segs: &[&str]) {
+    let Some((seg, rest)) = segs.split_first() else {
+        return;
+    };
+    let Some(m) = v.as_object_mut() else {
+        return;
+    };
+    if rest.is_empty() {
+        if m.get(*seg).is_none_or(Value::is_null) {
+            m.insert((*seg).into(), Value::Object(Default::default()));
+        }
+        return;
+    }
+    match seg.strip_suffix("[]") {
+        Some(key) => {
+            if let Some(items) = m.get_mut(key).and_then(Value::as_array_mut) {
+                items.iter_mut().for_each(|x| fill(x, rest));
+            }
+        }
+        None => {
+            if let Some(child) = m.get_mut(*seg) {
+                fill(child, rest);
+            }
+        }
+    }
+}
+
 fn walk(v: &mut Value, path: &str) {
     match v {
         Value::Object(m) if class(path) == Some(Class::Map) => {

@@ -103,6 +103,15 @@ per sync, no sidecar restart tie-break in pod ranking, the apiserver does not de
 `completions` or skip the `backoffLimit` default of 6 when `backoffLimitPerIndex` is set
 (`Spec::backoff_limit` compensates).
 
+## Phase 3c: statefulset-controller
+
+`controllers/statefulset/`: pure decisions in `logic.rs` (ordinals, replica gating, rolling
+deletes under `partition`/`maxUnavailable` for OrderedReady and Parallel, PVC ownership under
+`persistentVolumeClaimRetentionPolicy`, revision choice and history trimming), IO in `mod.rs`.
+Pods are named `<set>-<ordinal>` from `ordinals.start` and carry their ControllerRevision's name
+in `controller-revision-hash`; revisions carry the hash in `controller.kubernetes.io/hash`. No
+Pod projection change (N unchanged). Deviations: Phase 3 state doc, "StatefulSet deviations".
+
 ## Phase 2 gate
 
 Met (7 controllers, shared Endpoints informer, `632f318a`,

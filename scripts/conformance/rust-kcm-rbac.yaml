@@ -84,6 +84,18 @@ rules:
   - apiGroups: ["apps"]
     resources: ["daemonsets/status", "daemonsets/finalizers"]
     verbs: ["update"]
+  # statefulset-controller (pods: create, delete, patch as above; ControllerRevisions as
+  # above; claims: read, create, patch owner references; the StatefulSet itself: live read
+  # before a status write, finalizers for blockOwnerDeletion)
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets/status", "statefulsets/finalizers"]
+    verbs: ["update"]
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]

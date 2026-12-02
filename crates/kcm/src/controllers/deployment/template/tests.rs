@@ -56,3 +56,53 @@ fn every_field_reachable_from_the_template_is_classified_and_the_table_is_search
     }
     assert_eq!(paths.len(), table::FIELDS.len());
 }
+
+/// The smallest template that has every ancestor of `segs` but not the last segment itself.
+fn parent_chain(segs: &[&str]) -> Value {
+    match segs.split_first() {
+        None | Some((_, [])) => serde_json::json!({}),
+        Some((seg, rest)) => match seg.strip_suffix("[]") {
+            Some(key) => serde_json::json!({ key: [parent_chain(rest)] }),
+            None => serde_json::json!({ *seg: parent_chain(rest) }),
+        },
+    }
+}
+
+fn dig<'a>(v: &'a Value, segs: &[&str]) -> Option<&'a Value> {
+    match segs.split_first() {
+        None => Some(v),
+        Some((seg, rest)) => match seg.strip_suffix("[]") {
+            Some(key) => dig(v.get(key)?.as_array()?.first()?, rest),
+            None => dig(v.get(*seg)?, rest),
+        },
+    }
+}
+
+/// A stored revision of a template that lacks a `{}` Go would write fails `daemon.Match` and
+/// its StatefulSet twin, which compare bytes; every non-pointer struct in the table must be
+/// emitted wherever its parent exists, and only there.
+#[test]
+fn every_value_struct_in_the_table_is_emitted_under_an_existing_parent_only() {
+    let value_structs: Vec<_> = table::FIELDS
+        .iter()
+        .filter(|(_, c)| *c == Class::ValueStruct)
+        .map(|(p, _)| *p)
+        .collect();
+    assert!(value_structs.len() >= 11, "{value_structs:?}");
+    for path in value_structs {
+        let segs: Vec<_> = path.split('.').collect();
+        let mut t = parent_chain(&segs);
+        add_value_structs(&mut t);
+        assert!(
+            dig(&t, &segs).is_some_and(Value::is_object),
+            "{path} is not emitted: {t}"
+        );
+    }
+    let mut bare = serde_json::json!({});
+    add_value_structs(&mut bare);
+    assert_eq!(
+        bare,
+        serde_json::json!({"metadata": {}, "spec": {}}),
+        "a struct below a pointer that is absent must not be conjured"
+    );
+}
