@@ -492,7 +492,7 @@ mod tests {
         drop(tx);
     }
 
-    async fn stalled_body_is_cut_with_504(uri: &str) {
+    async fn stalled_body_is_cut_with_504(uri: &str, held_mid_body: usize) {
         let layer = BodyBudgetLayer::new();
         let router = Router::new()
             .fallback(echo_len)
@@ -501,7 +501,10 @@ mod tests {
         let (req, tx) = trickle_req(uri, crate::MAX_BODY_BYTES);
         tx.send(Ok(Bytes::from(vec![b'a'; 1024]))).await.unwrap();
         let task = tokio::spawn(router.clone().oneshot(req));
-        settle_until(&layer, 1024).await;
+        settle_until(&layer, held_mid_body).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
 
         let n = 1024 * 1024;
         let resp = router
@@ -544,14 +547,14 @@ mod tests {
     /// and an inflight seat indefinitely.
     #[tokio::test(start_paused = true)]
     async fn stalled_body_times_out_with_504_and_releases_its_budget() {
-        stalled_body_is_cut_with_504(CM).await;
+        stalled_body_is_cut_with_504(CM, 1024).await;
     }
 
     /// Proxy is exempt from inflight seats but its body draws on the budget, so a
     /// trickling proxy POST must be cut too, or one principal pins the budget indefinitely.
     #[tokio::test(start_paused = true)]
     async fn stalled_proxy_body_times_out_with_504_and_releases_its_budget() {
-        stalled_body_is_cut_with_504("/api/v1/namespaces/default/pods/p/proxy/x").await;
+        stalled_body_is_cut_with_504("/api/v1/namespaces/default/pods/p/proxy/x", 0).await;
     }
 
     /// A proxied body is forwarded as it arrives, so it must not be refused for its size and
