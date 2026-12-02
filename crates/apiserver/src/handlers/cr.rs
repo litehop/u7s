@@ -23124,10 +23124,10 @@ mod tests {
         );
     }
 
-    /// A malformed JSON Patch (not an array) must return 422 Unprocessable Entity,
-    /// matching core resource behaviour — controllers must get a clear error, not 500.
+    /// A JSON Patch that is not an array fails to decode: 400 BadRequest, as upstream —
+    /// controllers must get a clear error, not 500.
     #[tokio::test]
-    async fn cluster_cr_malformed_json_patch_returns_422() {
+    async fn cluster_cr_malformed_json_patch_returns_400() {
         let state = make_state();
         install_cluster_crd(&state).await;
 
@@ -23171,8 +23171,8 @@ mod tests {
 
         let json = serde_json::to_value(&err.1).unwrap();
         assert_eq!(
-            json["code"], 422,
-            "malformed JSON Patch (non-array body) must return 422 — \
+            json["code"], 400,
+            "malformed JSON Patch (non-array body) must return 400 — \
              returning 200/500 would hide client errors from controllers"
         );
     }
