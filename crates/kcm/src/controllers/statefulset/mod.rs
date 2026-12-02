@@ -7,8 +7,8 @@
 //! recorded as ControllerRevisions.
 //!
 //! Matches upstream's `statefulset` controller (release-1.37) with `MaxUnavailableStatefulSet`
-//! on. The StatefulSet, ControllerRevision and Pod caches are the
-//! shared ones; claims are read live. Revision hashes are this port's own (see
+//! on. The StatefulSet, ControllerRevision, Pod and PersistentVolumeClaim
+//! caches are the shared ones. Revision hashes are this port's own (see
 //! `deployment::logic::pod_template_hash`), not Go's.
 
 pub(crate) mod logic;
@@ -27,7 +27,7 @@ use super::{
 };
 use crate::{
     informer::{Config, Event, Informer},
-    narrow::{PackedLabels, Pod},
+    narrow::{OwnerRef, PackedLabels, Pod, Pvc},
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
@@ -64,12 +64,16 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             .informers
             .informer::<ControllerRevision>(Config::new("/apis/apps/v1/controllerrevisions")),
         pods: ctx.informers.informer::<Pod>(Config::new("/api/v1/pods")),
+        claims: ctx
+            .informers
+            .informer::<Pvc>(Config::new("/api/v1/persistentvolumeclaims")),
         queue: workqueue::queue(),
     });
     c.subscribe();
     c.sets.wait_synced().await;
     c.revisions.wait_synced().await;
     c.pods.wait_synced().await;
+    c.claims.wait_synced().await;
     tracing::info!("{NAME} started");
 
     let c1 = c.clone();
@@ -118,6 +122,7 @@ struct Controller {
     sets: Arc<Informer<StatefulSet>>,
     revisions: Arc<Informer<ControllerRevision>>,
     pods: Arc<Informer<Pod>>,
+    claims: Arc<Informer<Pvc>>,
     queue: Queue,
 }
 
@@ -595,8 +600,8 @@ impl Controller {
         Err(format!("revision {} has no pod template", run.revs.current))
     }
 
-    async fn get_claim(&self, ns: &str, name: &str) -> Result<Option<Value>, String> {
-        get_json(&self.client, &claim_path(ns, name)).await
+    fn get_claim(&self, ns: &str, name: &str) -> Option<Arc<Pvc>> {
+        self.claims.get(ns, name)
     }
 
     /// Upstream `createPersistentVolumeClaims`: errors are collected, so every claim is tried.
@@ -604,14 +609,13 @@ impl Controller {
         let mut errors = Vec::new();
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), ordinal);
-            match self.get_claim(&set.namespace, &name).await {
-                Err(e) => errors.push(format!("failed to retrieve PVC {name}: {e}")),
-                Ok(Some(c)) => {
-                    if c["metadata"]["deletionTimestamp"].is_string() {
+            match self.get_claim(&set.namespace, &name) {
+                Some(c) => {
+                    if c.metadata.deletion_timestamp.is_some() {
                         errors.push(format!("pvc {name} is being deleted"));
                     }
                 }
-                Ok(None) => {
+                None => {
                     let path = format!(
                         "/api/v1/namespaces/{}/persistentvolumeclaims",
                         set.namespace
@@ -651,7 +655,7 @@ impl Controller {
         }
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), slot.ordinal);
-            if let Some(c) = self.get_claim(&set.namespace, &name).await? {
+            if let Some(c) = self.get_claim(&set.namespace, &name) {
                 if logic::claim_is_stale(&owner_refs(&c), set, &slot.name) {
                     return Ok(true);
                 }
@@ -667,13 +671,7 @@ impl Controller {
     ) -> Result<bool, String> {
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
-            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
-                format!(
-                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
-                    pod.name
-                )
-            })?;
-            if let Some(c) = claim {
+            if let Some(c) = self.get_claim(&set.namespace, &name) {
                 if !logic::claim_owner_up_to_date(&owner_refs(&c), set, pod) {
                     return Ok(false);
                 }
@@ -691,19 +689,15 @@ impl Controller {
     ) -> Result<(), String> {
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
-            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
-                format!(
-                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
-                    pod.name
-                )
-            })?;
-            let Some(c) = claim else { continue };
+            let Some(c) = self.get_claim(&set.namespace, &name) else {
+                continue;
+            };
             let refs = owner_refs(&c);
             if logic::claim_owner_up_to_date(&refs, set, pod) {
                 continue;
             }
             let patch = json!({"metadata": {
-                "resourceVersion": c["metadata"]["resourceVersion"],
+                "resourceVersion": c.metadata.resource_version,
                 "ownerReferences": logic::updated_claim_refs(&refs, set, pod),
             }});
             self.patch(&claim_path(&set.namespace, &name), &patch, MERGE_PATCH)
@@ -1052,11 +1046,14 @@ fn pod_ref(p: &Pod) -> PodRef<'_> {
     }
 }
 
-fn owner_refs(claim: &Value) -> Vec<Value> {
-    claim["metadata"]["ownerReferences"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+fn owner_refs(claim: &Pvc) -> Vec<Value> {
+    claim
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .map(|r: &OwnerRef| json!(r))
+        .collect()
 }
 
 /// Upstream `runForAll`: OrderedReady goes through `0..len` in order and stops at the first

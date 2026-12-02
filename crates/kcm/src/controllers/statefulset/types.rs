@@ -61,6 +61,14 @@ pub struct Rolling {
     pub max_unavailable: Option<IntOrStr>,
 }
 
+/// A `volumeClaimTemplates` entry. Kept as the JSON text it arrived as, parsed only to create a
+/// claim: a parsed `Value` costs several times more per cached set.
+#[derive(Clone, Debug)]
+pub struct ClaimTemplate {
+    pub name: Box<str>,
+    pub json: Box<str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StatefulSet {
     pub name: String,
@@ -75,7 +83,7 @@ pub struct StatefulSet {
     pub selector: Option<Selector>,
     pub match_labels: BTreeMap<String, String>,
     pub template: Box<str>,
-    pub volume_claim_templates: Vec<Value>,
+    pub volume_claim_templates: Vec<ClaimTemplate>,
     pub parallel: bool,
     pub strategy: StrategyType,
     /// `spec.updateStrategy.rollingUpdate`; `None` when the section is absent.
@@ -202,7 +210,15 @@ impl<'de> Deserialize<'de> for StatefulSet {
                 .map(|t| t.to_string())
                 .unwrap_or_else(|| "null".into())
                 .into(),
-            volume_claim_templates: spec.volume_claim_templates.unwrap_or_default(),
+            volume_claim_templates: spec
+                .volume_claim_templates
+                .unwrap_or_default()
+                .iter()
+                .map(|v| ClaimTemplate {
+                    name: v["metadata"]["name"].as_str().unwrap_or("").into(),
+                    json: v.to_string().into(),
+                })
+                .collect(),
             parallel: spec.pod_management_policy.as_deref() == Some("Parallel"),
             strategy: match strategy.type_.as_deref() {
                 None | Some("RollingUpdate") => StrategyType::RollingUpdate,

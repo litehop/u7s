@@ -85,11 +85,11 @@ rules:
     resources: ["daemonsets/status", "daemonsets/finalizers"]
     verbs: ["update"]
   # statefulset-controller (pods: create, delete, patch as above; ControllerRevisions as
-  # above; claims: read, create, patch owner references; the StatefulSet itself: live read
+  # above; claims: create, patch owner references (reads come from the informer); the StatefulSet itself: live read
   # before a status write, finalizers for blockOwnerDeletion)
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
-    verbs: ["get", "create", "patch"]
+    verbs: ["create", "patch"]
   - apiGroups: ["apps"]
     resources: ["statefulsets"]
     verbs: ["get"]
