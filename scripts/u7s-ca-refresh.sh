@@ -42,7 +42,9 @@ bundle_fingerprints() {
 # by a trusted root must not count as overlap: it would let anyone holding one
 # issued certificate choose this worker's trust.
 is_ca_cert() {
-  openssl x509 -in "$1" -noout -text 2>/dev/null | grep -q 'CA:TRUE'
+  local text
+  text="$(openssl x509 -in "$1" -noout -text 2>/dev/null)" || return 1
+  [[ "$text" == *"CA:TRUE"* ]]
 }
 
 server_url() {
