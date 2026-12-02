@@ -1,7 +1,8 @@
 # Consumers read the first non-comment line as an integer: bytes per pod (N).
 # N = ceil(1.25 * B_chosen) rounded up to a multiple of 64 bytes/pod.
-# B_chosen = 708: Pss_Anon delta / pods (smaps_rollup, in-process, glibc, aarch64 VM) after
+# B_chosen = 757: Pss_Anon delta / pods (smaps_rollup, in-process, glibc, aarch64 VM) after
 # decoding 1000 apiserver-shaped pods through the informer LIST path into the Store; 10000
-# pods gave 685. 1.25 * 708 = 885 -> 14 * 64 = 896.
-# Allocator count (lower bound of Pss_Anon, what the test asserts everywhere): 501-530/pod.
-896
+# pods gave 713 (Job-tracked pods 286 and 549: the fixture's freed garbage was reused).
+# Identical in two runs. 1.25 * 757 = 946 -> 15 * 64 = 960.
+# Allocator count (lower bound of Pss_Anon, what the test asserts everywhere): 565-598/pod.
+960

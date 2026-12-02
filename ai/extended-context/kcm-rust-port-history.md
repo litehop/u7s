@@ -90,6 +90,19 @@ with no owner index (a sync scans its namespace). Deviations:
   burst 500, adoption after a live owner re-read, release on label change, deletion ranking
   with pod-deletion-cost and sibling-ReplicaSet node spreading, `terminatingReplicas`.
 
+## Phase 3b: job-controller
+
+Pure state machine in `controllers/job/logic.rs` (end-state decision, manage plan, finalizer
+tracking plan), IO in `job/mod.rs`. Pod tracking is finalizer-driven: a terminal pod's UID is
+written to `uncountedTerminatedPods` and flushed, then its finalizer is removed, then the UID
+moves to the counters; `expectedRmFinalizers` covers a stale pod cache. The Pod projection
+gained completion-index and index-failure annotations, the tracking finalizer, restart sums and
+a finish time (708 to 757 B/pod Pss_Anon; budget 896 to 960). Deviations: no Events or metrics,
+no `WorkloadWithJob`, no consistency store or finished-job expectations, a live GET of the Job
+per sync, no sidecar restart tie-break in pod ranking, the apiserver does not default
+`completions` or skip the `backoffLimit` default of 6 when `backoffLimitPerIndex` is set
+(`Spec::backoff_limit` compensates).
+
 ## Phase 2 gate
 
 Met (7 controllers, shared Endpoints informer, `632f318a`,

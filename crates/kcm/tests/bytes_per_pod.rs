@@ -130,11 +130,15 @@ struct Measured {
 /// Decodes `pods` Pods through the informer's LIST path into a Store. The JSON pages are built
 /// before the baseline is read, so the deltas cover decode and the cache only.
 fn measure(pods: usize) -> Measured {
+    measure_with(pods, pod)
+}
+
+fn measure_with(pods: usize, make: fn(usize) -> serde_json::Value) -> Measured {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let bodies: Vec<String> = (0..pods.div_ceil(500))
         .map(|page| {
             let items: Vec<_> = (page * 500..((page + 1) * 500).min(pods))
-                .map(pod)
+                .map(make)
                 .collect();
             serde_json::json!({"metadata": {"resourceVersion": "9999"}, "items": items}).to_string()
         })
@@ -442,4 +446,52 @@ fn cached_controller_revision_keeps_only_the_canonical_template() {
         per < MAX_BYTES_PER_CONTROLLER_REVISION,
         "{per} allocator bytes per ControllerRevision: every DaemonSet keeps up to 11 of them"
     );
+}
+
+/// A pod the Job controller tracks: Job owner, the tracking finalizer and the index annotations
+/// its projection reads, on top of the ReplicaSet-shaped pod.
+fn job_pod(i: usize) -> serde_json::Value {
+    let mut p = pod(i);
+    let job = format!("batch-{}", i / 10);
+    p["metadata"]["ownerReferences"][0] = serde_json::json!({
+        "apiVersion": "batch/v1", "kind": "Job", "name": job,
+        "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{:012}", i / 10),
+        "controller": true, "blockOwnerDeletion": true});
+    p["metadata"]["finalizers"] = serde_json::json!(["batch.kubernetes.io/job-tracking"]);
+    p["metadata"]["annotations"] = serde_json::json!({
+        "batch.kubernetes.io/job-completion-index": (i % 10).to_string(),
+        "batch.kubernetes.io/job-index-failure-count": "2",
+        "batch.kubernetes.io/job-index-ignored-failure-count": "1"});
+    p["metadata"]["labels"]["batch.kubernetes.io/job-name"] = job.into();
+    p
+}
+
+#[test]
+fn cached_job_pod_fits_kcm_per_pod_budget() {
+    let r = measure_with(5000, job_pod);
+    assert!(
+        r.alloc_per_pod < budget(),
+        "{} allocator bytes/job-pod exceeds the {} B/pod budget: tracking metadata must stay packed",
+        r.alloc_per_pod,
+        budget()
+    );
+    if let Some(p) = r.pss_per_pod {
+        assert!(
+            p < budget(),
+            "{p} Pss_Anon bytes/job-pod exceeds the {} B/pod budget",
+            budget()
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn scale_1000_job_pods() {
+    measure_with(1000, job_pod);
+}
+
+#[test]
+#[ignore]
+fn scale_10000_job_pods() {
+    measure_with(10000, job_pod);
 }

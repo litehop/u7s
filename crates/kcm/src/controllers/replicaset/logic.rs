@@ -30,7 +30,7 @@ pub fn is_ready(p: &Pod) -> bool {
         .is_some_and(|s| s.conditions.is_true("Ready"))
 }
 
-fn ready_since(p: &Pod) -> Option<i64> {
+pub fn ready_since(p: &Pod) -> Option<i64> {
     if is_ready(p) {
         p.status.as_ref()?.ready_since
     } else {
@@ -46,7 +46,7 @@ pub fn is_available(p: &Pod, min_ready_seconds: i32, now_ns: i64) -> bool {
                 .is_some_and(|t| t * NANOS + i64::from(min_ready_seconds) * NANOS < now_ns))
 }
 
-fn node_name(p: &Pod) -> &str {
+pub fn node_name(p: &Pod) -> &str {
     p.spec
         .as_ref()
         .and_then(|s| s.node_name.as_deref())
@@ -154,7 +154,7 @@ pub fn pod_from_template(owner: &Owner, api_version: &str, kind: &str) -> Result
     }))
 }
 
-fn phase_ordinal(p: &Pod) -> u8 {
+pub fn phase_ordinal(p: &Pod) -> u8 {
     match p.status.as_ref().map(|s| s.phase) {
         Some(Phase::Unknown) => 1,
         Some(Phase::Running) => 2,
@@ -197,8 +197,12 @@ fn deleted_before(i: &Pod, ri: usize, j: &Pod, rj: usize, now_ns: i64) -> bool {
     if is_ready(i) != is_ready(j) {
         return !is_ready(i);
     }
-    if i.metadata.deletion_cost != j.metadata.deletion_cost {
-        return i.metadata.deletion_cost < j.metadata.deletion_cost;
+    let (ci, cj) = (
+        i.metadata.annotations.deletion_cost,
+        j.metadata.annotations.deletion_cost,
+    );
+    if ci != cj {
+        return ci < cj;
     }
     if ri != rj {
         return ri > rj;
