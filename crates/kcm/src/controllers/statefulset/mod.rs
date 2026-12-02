@@ -364,10 +364,13 @@ impl Controller {
         let view_of = |ordinal, pod: Option<&Pod>, revision: &str| {
             logic::view(ordinal, pod, revision, set.min_ready_seconds, now)
         };
-        let start = set.start_ordinal;
-        let mut replicas: Vec<Slot> = (0..set.replicas.max(0))
-            .map(|i| {
-                let ordinal = start + i;
+        let pod_ordinals: Vec<i32> = pods
+            .iter()
+            .map(|p| logic::ordinal(&p.metadata.name))
+            .collect();
+        let mut replicas: Vec<Slot> = logic::replica_ordinals(set, &pod_ordinals)
+            .into_iter()
+            .map(|ordinal| {
                 let at = if logic::created_at_current(set, ordinal) {
                     &revs.current
                 } else {
@@ -391,7 +394,9 @@ impl Controller {
                 view: view_of(ordinal, Some(p), ""),
             };
             if logic::in_range(set, ordinal) {
-                replicas[(ordinal - start) as usize] = slot;
+                if let Ok(i) = replicas.binary_search_by_key(&ordinal, |s| s.ordinal) {
+                    replicas[i] = slot;
+                }
             } else if ordinal >= 0 {
                 condemned.push(slot);
             }
@@ -469,14 +474,14 @@ impl Controller {
             Ok(m) => m,
             Err(e) => return Some(e),
         };
-        let partition = set
-            .rolling
-            .as_ref()
-            .map_or(0, |r| r.partition.max(0) as usize);
+        let partition_ordinal = set
+            .start_ordinal
+            .saturating_add(set.rolling.as_ref().map_or(0, |r| r.partition.max(0)));
+        let partition = replicas.partition_point(|s| s.ordinal < partition_ordinal);
         let views: Vec<PodView> = replicas.iter().map(|s| s.view.clone()).collect();
         let deletes = logic::rolling_deletes(
             &views,
-            partition.min(views.len()),
+            partition,
             max_unavailable,
             set.parallel,
             &run.revs.update,

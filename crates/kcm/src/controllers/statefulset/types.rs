@@ -102,7 +102,8 @@ impl StatefulSet {
 
     /// The highest ordinal this set controls, inclusive.
     pub fn end_ordinal(&self) -> i32 {
-        self.start_ordinal + self.replicas - 1
+        (i64::from(self.start_ordinal) + i64::from(self.replicas) - 1)
+            .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
     }
 }
 

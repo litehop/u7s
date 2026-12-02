@@ -464,6 +464,53 @@ fn set_ref() -> Value {
         "controller": true, "blockOwnerDeletion": true})
 }
 
+#[test]
+fn a_tenant_must_not_be_able_to_crash_the_controller_manager_for_every_controller_with_huge_replicas(
+) {
+    let s = set(json!({"replicas": i32::MAX}));
+    let got = replica_ordinals(&s, &[0, 1]);
+    assert!(got.len() <= 10_000, "{} slots for 2 pods", got.len());
+    assert_eq!(
+        got.len(),
+        2 + MAX_CREATES_PER_SYNC,
+        "slots must not scale with spec.replicas"
+    );
+    assert_eq!(
+        &got[..3],
+        &[0, 1, 2],
+        "existing pods and the lowest missing ordinals come first"
+    );
+
+    let s = set(
+        json!({"replicas": i32::MAX, "ordinals": {"start": i32::MAX - 10},
+        "updateStrategy": {"rollingUpdate": {"partition": i32::MAX}}}),
+    );
+    assert_eq!(
+        s.end_ordinal(),
+        i32::MAX,
+        "end ordinal saturates instead of wrapping"
+    );
+    assert_eq!(replica_ordinals(&s, &[]).len(), 11);
+    assert!(
+        created_at_current(&s, 0),
+        "partition math must not overflow"
+    );
+}
+
+#[test]
+fn a_far_away_adopted_pod_costs_one_slot_not_the_gap_below_it() {
+    let s = set(json!({"replicas": i32::MAX}));
+    let got = replica_ordinals(&s, &[2_000_000_000]);
+    assert_eq!(got.len(), 1 + MAX_CREATES_PER_SYNC);
+    assert!(got.contains(&2_000_000_000));
+}
+
+#[test]
+fn normal_replica_counts_keep_every_ordinal_in_order() {
+    let s = set(json!({"replicas": 5}));
+    assert_eq!(replica_ordinals(&s, &[1, 3, 9]), vec![0, 1, 2, 3, 4]);
+}
+
 fn pod_ref_json() -> Value {
     json!({"apiVersion": "v1", "kind": "Pod", "name": "web-1", "uid": "pod-uid",
         "controller": true, "blockOwnerDeletion": true})

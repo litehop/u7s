@@ -48,6 +48,32 @@ pub fn in_range(set: &StatefulSet, ordinal: i32) -> bool {
     ordinal >= set.start_ordinal && ordinal <= set.end_ordinal()
 }
 
+/// Most pods one sync may create; `spec.replicas` is tenant-controlled, so work and memory per
+/// sync must not scale with it. Pod events requeue the set for the rest.
+pub const MAX_CREATES_PER_SYNC: usize = 500;
+
+/// The in-range ordinals a sync works on, ascending: those with a pod, plus the lowest
+/// `MAX_CREATES_PER_SYNC` that have none.
+pub fn replica_ordinals(set: &StatefulSet, pod_ordinals: &[i32]) -> Vec<i32> {
+    let have: HashSet<i32> = pod_ordinals
+        .iter()
+        .copied()
+        .filter(|&o| in_range(set, o))
+        .collect();
+    let mut out: Vec<i32> = have.iter().copied().collect();
+    let end = i64::from(set.end_ordinal());
+    let (mut o, mut missing) = (i64::from(set.start_ordinal), 0);
+    while missing < MAX_CREATES_PER_SYNC && o <= end {
+        if !have.contains(&(o as i32)) {
+            out.push(o as i32);
+            missing += 1;
+        }
+        o += 1;
+    }
+    out.sort_unstable();
+    out
+}
+
 pub fn pod_name(set: &StatefulSet, ordinal: i32) -> String {
     format!("{}-{ordinal}", set.name)
 }
@@ -212,9 +238,12 @@ pub fn created_at_current(set: &StatefulSet, ordinal: i32) -> bool {
     match &set.rolling {
         None => {
             set.strategy == StrategyType::RollingUpdate
-                && ordinal < set.start_ordinal + set.status.current_replicas
+                && ordinal
+                    < set
+                        .start_ordinal
+                        .saturating_add(set.status.current_replicas)
         }
-        Some(r) => ordinal < set.start_ordinal + r.partition,
+        Some(r) => ordinal < set.start_ordinal.saturating_add(r.partition),
     }
 }
 
