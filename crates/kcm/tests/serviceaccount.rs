@@ -9,7 +9,7 @@ use hyper::Method;
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use u7s_kcm::controllers::serviceaccount::NAME;
 
@@ -67,16 +67,13 @@ async fn get_sa(admin: &Admin, ns: &str) -> Option<Value> {
 
 /// Waits until `default` exists in `ns` and `ok` accepts it.
 async fn eventually_sa(admin: &Admin, ns: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     loop {
         let sa = get_sa(admin, ns).await;
         if let Some(s) = sa.as_ref().filter(|s| ok(s)) {
             return s.clone();
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: last state in {ns}: {sa:?}"
-        );
+        stall.check(format!("{sa:?}"), &format!("{what} (in {ns})"), &sa);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

@@ -10,7 +10,7 @@ use hyper::Method;
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use u7s_kcm::controllers::root_ca_cert_publisher::{apply, Action, CONFIGMAP, NAME};
 
@@ -95,16 +95,13 @@ async fn delete_cm(admin: &Admin, ns: &str) {
 
 /// Waits until the ConfigMap in `ns` satisfies `ok`, returning it; panics with the last state.
 async fn eventually(admin: &Admin, ns: &str, what: &str, ok: impl Fn(&Value) -> bool) -> Value {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     loop {
         let cm = get_cm(admin, ns).await;
         if let Some(c) = cm.as_ref().filter(|c| ok(c)) {
             return c.clone();
         }
-        assert!(
-            Instant::now() < deadline,
-            "{what}: last state in {ns}: {cm:?}"
-        );
+        stall.check(format!("{cm:?}"), &format!("{what} (in {ns})"), &cm);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use u7s_kcm::controllers::{cronjob, ttl_after_finished};
 
@@ -66,13 +66,13 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     loop {
         let v = get().await;
         if ok(&v) {
             return v;
         }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
+        stall.check(format!("{v:?}"), what, &v);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }

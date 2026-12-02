@@ -8,7 +8,7 @@ use hyper::Method;
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use u7s_kcm::controllers::{deployment, replicaset, serviceaccount};
 
@@ -60,13 +60,13 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     loop {
         let v = get().await;
         if ok(&v) {
             return v;
         }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
+        stall.check(format!("{v:?}"), what, &v);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -189,7 +189,7 @@ async fn ready_all_pods(admin: &Admin) {
 /// Plays the kubelet until the Deployment reports `want` available replicas, returning the most
 /// pods any step of the rollout had at once.
 async fn run_to_available(admin: &Admin, name: &str, app: &str, want: i64) -> i64 {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     let mut peak = 0;
     loop {
         ready_all_pods(admin).await;
@@ -211,7 +211,15 @@ async fn run_to_available(admin: &Admin, name: &str, app: &str, want: i64) -> i6
         {
             return peak;
         }
-        assert!(Instant::now() < deadline, "rollout never finished: {d}");
+        let marker = format!(
+            "{}|{}",
+            d["metadata"]["resourceVersion"],
+            rss.iter()
+                .map(|r| r["metadata"]["resourceVersion"].to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        stall.check(marker, "rollout never finished", &d);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
