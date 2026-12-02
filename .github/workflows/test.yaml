@@ -30,6 +30,8 @@ jobs:
           # check-doc-budget.sh diffs against the merge-base with origin/main.
           fetch-depth: 0
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -66,6 +68,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
 
       - name: Format check
@@ -104,6 +108,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -111,6 +117,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
+        env:
+          CARGO_NET_RETRY: "10"
         run: cargo install cargo-llvm-cov --locked
 
       - name: Coverage
@@ -131,6 +139,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -159,6 +169,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
