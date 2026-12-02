@@ -35,6 +35,9 @@ case "$*" in
   *" logs "*) pick logs ;;
   *events*) pick events ;;
   *"get deployment"*) pick deploy ;;
+  *lastTransitionTime*) pick nodecond ;;
+  *"kube-system get pods"*) pick kspods ;;
+  *"get nodes"*) pick node ;;
   *"get pods"*) pick ready ;;
 esac
 EOF
@@ -43,10 +46,29 @@ chmod +x "$TMP/bin/kubectl"
 # Fake journalctl -k: prints $FAKE_DIR/klog ("<epoch> kernel: <msg>" lines, as -o short-unix).
 cat > "$TMP/bin/journalctl" <<'EOF'
 #!/usr/bin/env bash
+if [ "$1" = -u ]; then
+  [ ! -f "$FAKE_DIR/journal_fail" ] || { echo "Failed to open journal" >&2; exit 1; }
+  cat "$FAKE_DIR/j.$2" 2>/dev/null || true; exit 0
+fi
 if [ -f "$FAKE_DIR/klog_fail" ]; then echo "Failed to open journal" >&2; exit 1; fi
 cat "$FAKE_DIR/klog" 2>/dev/null || true
 EOF
 chmod +x "$TMP/bin/journalctl"
+
+# Fake systemctl show -p ...: prints $FAKE_DIR/unit.<name> (KEY=VALUE lines), healthy by default.
+cat > "$TMP/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+[ ! -f "$FAKE_DIR/systemctl_fail" ] || { echo "Failed to connect to bus" >&2; exit 1; }
+cat "$FAKE_DIR/unit.${@: -1}" 2>/dev/null || printf 'ActiveState=active\nSubState=running\nNRestarts=0\n'
+EOF
+chmod +x "$TMP/bin/systemctl"
+cat > "$TMP/bin/fuser" <<'EOF'
+#!/usr/bin/env bash
+[ -f "$FAKE_DIR/fuser_held" ] || exit 1
+FP="$(cat "$FAKE_DIR/fuser_pid" 2>/dev/null || echo 4242)"
+if [ "$1" = -v ]; then echo "${@: -1}: root 4242 F.... unattended-upgr"; else echo "$FP"; fi
+EOF
+chmod +x "$TMP/bin/fuser"
 PATH="$TMP/bin:$PATH"
 k() { kubectl "$@"; }
 
@@ -194,6 +216,182 @@ echo "$RUNNING" > "$FAKE_DIR/pods.0"; : > "$FAKE_DIR/klog_fail"
 wait_mariadb 60
 assert "an unreadable kernel log is a harness error (rc 4, INVALID), not a workload verdict" \
   "$([ "$RC" = 4 ] && [ "$(rg_wait_outcome_key "$RC")" = harness_error ] && [[ "$RG_WAIT_REASON" == *"kernel log unreadable"* ]] && echo 1 || echo 0)"
+
+# ---- install stage ----
+# install.sh runs in the background writing a log and, when done, an rc file. RG_INSTALL_STALL_SECS
+# (2 s here) stands in for the 120 s production window.
+RG_INSTALL_STALL_SECS=2
+RG_STUCK_RESTARTS=3
+RG_DPKG_LOG="$TMP/dpkg.log"
+RG_DPKG_LOCKS="$TMP/lock-frontend"
+ILOG="$TMP/install.log"; IRC="$TMP/install.rc"
+wait_install() { # backstop
+  RC=0; RG_INSTALL_BACKSTOP_SECS="$1"
+  rg_wait_install "$ILOG" "$IRC" "${2:-}" || RC=$?
+}
+install_reset() { reset; : > "$ILOG"; rm -rf "$IRC" "$IRC.units" "$RG_DPKG_LOG" "$RG_DPKG_LOCKS"; RG_INSTALL_PID=""; echo True > "$FAKE_DIR/node.0"; }
+later() { local s="$1"; shift; ( sleep "$s"; "$@" ) & LATER=$!; }
+# Background writer: one change of kind $1 every 0.5 s for 12 ticks (6 s, three stall windows),
+# then install.sh exits 0.
+install_writer() {
+  (
+    for i in $(seq 1 12); do
+      sleep 0.5
+      case "$1" in
+        log) echo "Unpacking pkg$i" >> "$ILOG" ;;
+        dpkg) echo "status $i" >> "$RG_DPKG_LOG" ;;
+        journal) echo "msg $i" >> "$FAKE_DIR/j.crio" ;;
+      esac
+    done
+    echo 0 > "$IRC"
+  ) &
+  WRITER=$!
+}
+for sig in log dpkg journal; do
+  install_reset
+  install_writer "$sig"
+  wait_install 60; wait "$WRITER"
+  assert "slow install progressing only by $sig outlives the 2 s stall window and passes (a false FAIL would reject a healthy 1 GiB install)" \
+    "$([ "$RC" = 0 ] && [ "$RG_WAIT_SECS" -ge 3 ] && echo 1 || echo 0)"
+done
+
+install_reset
+echo "Setting up cri-o" >> "$ILOG"
+s0="$(date +%s)"; wait_install 600; elapsed=$(( $(date +%s) - s0 ))
+assert "no install signal changes for the window -> stalled (rc 1) long before the backstop: a hung apt must not burn the full timeout" \
+  "$([ "$RC" = 1 ] && [ "$elapsed" -le 300 ] && [[ "$RG_WAIT_REASON" == "install stalled"*"last log line: Setting up cri-o"* ]] && echo 1 || echo 0)"
+
+# install.sh's apt waits up to 300 s, silently, for a foreign dpkg lock (unattended-upgrades on a
+# fresh VM): longer than the stall window, but healthy.
+install_reset
+touch "$RG_DPKG_LOCKS" "$FAKE_DIR/fuser_held"
+later 5 rm -f "$FAKE_DIR/fuser_held"
+later 5 sh -c "echo 0 > '$IRC'"
+wait_install 60; wait
+assert "a foreign apt/dpkg lock held with no other output for longer than the stall window is not a stall (rc 0): a fresh VM held by unattended-upgrades must not FAIL a healthy install" \
+  "$([ "$RC" = 0 ] && [ "$RG_WAIT_SECS" -ge 4 ] && echo 1 || echo 0)"
+
+install_reset
+touch "$RG_DPKG_LOCKS" "$FAKE_DIR/fuser_held"
+echo "Waiting for lock" >> "$ILOG"
+later 1 rm -f "$FAKE_DIR/fuser_held"
+wait_install 60; wait
+assert "once the lock is released, silence stalls normally (rc 1): the lock exemption must not mask a hang after the holder is gone" \
+  "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+
+install_reset
+touch "$RG_DPKG_LOCKS" "$FAKE_DIR/fuser_held"
+wait_install 3
+assert "a lock held to the backstop ends rc 3 naming the holder: the exemption is bounded and the operator sees who blocks" \
+  "$([ "$RC" = 3 ] && [[ "$RG_WAIT_REASON" == *"lock-frontend held by:"*"unattended-upgr"* ]] && echo 1 || echo 0)"
+
+install_reset
+touch "$RG_DPKG_LOCKS" "$FAKE_DIR/fuser_held"
+sleep 30 & own=$!
+echo "$own" > "$FAKE_DIR/fuser_pid"
+wait_install 60 "$own"; { kill "$own"; wait "$own"; } 2>/dev/null || true
+assert "a lock held by install.sh's own apt-get is not progress: a hung apt of our own tree must stall (rc 1), not wait for the backstop" \
+  "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+install_reset
+RG_INSTALL_STALL_SECS=600
+install_writer log; wait_install 1; { kill "$WRITER"; wait "$WRITER"; } 2>/dev/null || true
+RG_INSTALL_STALL_SECS=2
+assert "an install that keeps progressing but is not done at the backstop ends rc 3 (workload_fail), distinct from a stall" \
+  "$([ "$RC" = 3 ] && [[ "$RG_WAIT_REASON" == *"still progressing"* ]] && echo 1 || echo 0)"
+
+install_reset
+printf 'step 1\nE: Unable to locate package cri-o\n' > "$ILOG"; echo 100 > "$IRC"
+s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
+assert "install.sh exiting non-zero is stuck at once (rc 2, no stall wait) with its last lines: nothing will recover it" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 5 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
+
+install_reset
+# Atomic replace: a poll that reads a half-written file sees no NRestarts and would reset the bad streak.
+unit_state() { local t="$FAKE_DIR/tmp.$1.$RANDOM$RANDOM"; printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$t"; mv "$t" "$FAKE_DIR/unit.$1"; }
+# Runs the rest after the watchdog has polled the unit once in its healthy state, so a slow runner
+# cannot show the bad state on the first poll (a unit never seen started is ignored).
+after_polled() { local u="$1"; shift; ( until [ -f "$IRC.units/$u" ]; do sleep 0.02; done; "$@" ) & LATER=$!; }
+unit_state kubelet active running 0
+after_polled kubelet unit_state kubelet activating auto-restart 3
+# Three bad polls cost 3 x poll time, which a loaded CI runner stretches; rc 2 already rules out stall and backstop, so the bound only guards against a hang.
+s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
+wait
+assert "a unit that stays in auto-restart across consecutive polls is stuck (rc 2): waiting out the stall window cannot fix a crash loop" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 30 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting for 3 consecutive polls"* ]] && echo 1 || echo 0)"
+
+install_reset
+unit_state u7s-apiserver active running 0
+after_polled u7s-apiserver unit_state u7s-apiserver failed failed 0
+wait_install 60; wait
+assert "a started unit that stays failed is stuck (rc 2)" "$([ "$RC" = 2 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
+
+# Restart=always RestartSec=2: NRestarts is cumulative and a healthy bring-up can bounce a unit.
+install_reset
+unit_state kubelet active running 0
+after_polled kubelet unit_state kubelet active running 3
+install_writer log; wait_install 60; wait
+assert "three quick restarts that settle are not a crash loop: only persistence across polls is stuck, else a transient restart FAILs a healthy release" \
+  "$([ "$RC" = 0 ] && echo 1 || echo 0)"
+
+install_reset
+unit_state kubelet active running 0
+( until [ -f "$IRC.units/kubelet" ]; do sleep 0.02; done; for i in $(seq 1 600); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
+LOOPER=$!
+# No install.sh progress at all: the crash loop alone must end the wait (rc 2) however slowly the runner polls; a finishing install would race it.
+s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
+{ kill "$LOOPER"; wait; } 2>/dev/null || true
+assert "NRestarts that keeps rising across polls is a crash loop (rc 2) even when each sample catches the unit active" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 30 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting"* ]] && echo 1 || echo 0)"
+
+install_reset
+unit_state crio failed failed 0
+install_writer log; wait_install 60; wait "$WRITER"
+assert "a unit already failed before install.sh started it is ignored while install.sh is running (stale state from an earlier attempt)" \
+  "$([ "$RC" = 0 ] && echo 1 || echo 0)"
+
+install_reset
+echo "Unpacking" >> "$ILOG"
+sleep 0 & dead=$!; wait "$dead"
+s0="$(date +%s)"; wait_install 60 "$dead"; elapsed=$(( $(date +%s) - s0 ))
+assert "install.sh killed with no exit status written is stuck at once (rc 2), not a 2 s stall wait that hides the cause" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 1 ] && [[ "$RG_WAIT_REASON" == *"died without an exit status"* ]] && echo 1 || echo 0)"
+
+# After install.sh exits 0 the node registers and pods start: slow but moving must pass.
+install_reset
+echo 0 > "$IRC"; echo False > "$FAKE_DIR/node.0"; echo "n=0" > "$FAKE_DIR/nodecond.0"
+( for i in $(seq 1 12); do sleep 0.5; echo "n=$i" > "$FAKE_DIR/nodecond.0"; done; echo True > "$FAKE_DIR/node.0" ) &
+wait_install 60; wait
+assert "post-install node condition changes count as progress, so a slow kubelet registration past the stall window still passes" \
+  "$([ "$RC" = 0 ] && [ "$RG_WAIT_SECS" -ge 3 ] && echo 1 || echo 0)"
+
+install_reset
+echo 0 > "$IRC"; echo False > "$FAKE_DIR/node.0"; echo "n=0" > "$FAKE_DIR/nodecond.0"
+wait_install 60
+assert "node never Ready and nothing moving after install.sh exits 0 stalls (rc 1)" "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+
+install_reset
+: > "$FAKE_DIR/systemctl_fail"
+wait_install 60
+assert "a failing systemctl is a harness error (rc 4, INVALID), not a u7s FAIL" \
+  "$([ "$RC" = 4 ] && [ "$(rg_wait_outcome_key "$RC")" = harness_error ] && [[ "$RG_WAIT_REASON" == *"systemctl show"* ]] && echo 1 || echo 0)"
+
+install_reset
+: > "$FAKE_DIR/journal_fail"
+wait_install 60
+assert "a failing journalctl is a harness error (rc 4)" "$([ "$RC" = 4 ] && [[ "$RG_WAIT_REASON" == *"journalctl -u"* ]] && echo 1 || echo 0)"
+
+install_reset
+mkdir -p "$TMP/min"
+for t in date sleep cat tail wc tr cksum head; do ln -sf "$(command -v "$t")" "$TMP/min/$t"; done
+SAVE_PATH="$PATH"; PATH="$TMP/min"
+wait_install 60
+PATH="$SAVE_PATH"
+assert "a missing systemctl is a harness error (rc 4, INVALID): a host without systemd says nothing about u7s" \
+  "$([ "$RC" = 4 ] && [[ "$RG_WAIT_REASON" == *"systemctl not found"* ]] && echo 1 || echo 0)"
+reset
+
+assert "vm-gate.sh's EXIT trap kills the backgrounded install.sh tree: an aborted gate must not leave an install running on the VM" \
+  "$(sed -n '/^stop_bg() {/,/^}/p' "$HERE/vm-gate.sh" | grep -q 'rg_kill_tree "\$INSTALL_PID"' && echo 1 || echo 0)"
 
 # ---- short-circuit decision, status line, verdict ----
 assert "0 passed of 1 valid: 3/3 is unreachable, the gate stops" "$(no_if rg_pass_reachable 0 1)"
