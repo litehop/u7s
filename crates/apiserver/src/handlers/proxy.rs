@@ -12031,16 +12031,6 @@ mod tests {
     /// (<= 64 KiB, the h1 buffer cap).
     const WRAPPER_ALLOWANCE_BYTES: u64 = 5 * 64 * 1024;
 
-    // Heap per upload: wrappers + hyper's client write queue (~408 KiB) + rustls' write
-    // buffer (64 KiB) + the h2 stream window must fit the documented ceiling.
-    const _: () = assert!(
-        WRAPPER_ALLOWANCE_BYTES
-            + (8192 + 4096 * 100)
-            + 64 * 1024
-            + crate::serve::H2_STREAM_WINDOW_BYTES as u64
-            <= crate::body_budget::STREAMED_UPLOAD_PIPELINE_BYTES as u64
-    );
-
     fn assert_within_pipeline_bound(wire: Wire, uploads: usize, peak: u64, baseline: u64) {
         let bound = uploads as u64 * (baseline + WRAPPER_ALLOWANCE_BYTES);
         eprintln!(

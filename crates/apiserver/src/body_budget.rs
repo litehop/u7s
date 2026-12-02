@@ -49,17 +49,11 @@ use crate::status::Status;
 const BODY_BUDGET_BYTES: usize = 6 * 1024 * 1024;
 
 /// Streamed proxy uploads that may run at once. Streaming holds a bounded pipeline per
-/// upload (h2 window + one chunk + the upstream client's write queue, under
-/// `STREAMED_UPLOAD_PIPELINE_BYTES`) instead of a share of the byte budget, so without a
-/// count cap N uploads would cost N pipelines. 16 x 1 MiB keeps all uploads at 16 MiB, an
-/// eighth of the 128 MiB control-plane target.
+/// upload instead of a share of the byte budget, so without a count cap N uploads would
+/// cost N pipelines. The named buffers are the h2 stream window (64 KiB), one h2 frame
+/// (16 KiB), hyper's client write queue (~408 KiB, not configurable through reqwest) and
+/// rustls' write buffer (64 KiB): about 552 KiB, so 16 uploads hold about 8.6 MiB.
 pub(crate) const MAX_STREAMED_UPLOADS: usize = 16;
-
-/// Upper bound on the apiserver memory one streamed proxy upload holds at any moment,
-/// whatever the body size: the h2 stream window, one body chunk, hyper's client write
-/// queue (~400 KiB default, not configurable through reqwest) and rustls' write buffer.
-#[cfg(test)]
-pub(crate) const STREAMED_UPLOAD_PIPELINE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone)]
 pub struct BodyBudgetLayer {
@@ -576,6 +570,12 @@ mod tests {
             BODY_BUDGET_BYTES,
             "timed-out body kept its bytes reserved"
         );
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "a body cut by the deadline kept its upload slot, so stalled clients would lock \
+             streamed uploads out for everyone"
+        );
         drop(tx);
     }
 
@@ -669,6 +669,55 @@ mod tests {
         );
         *req.uri_mut() = PROXY_URI.parse().unwrap();
         req
+    }
+
+    /// The slot lives in the response future, so a client that disconnects mid-upload (the
+    /// server drops the future) or an upstream that fails the request must hand it back;
+    /// otherwise 16 aborted uploads would answer every later upload 429 until restart.
+    #[tokio::test]
+    async fn upload_slot_is_released_on_client_abort_and_on_upstream_error() {
+        let layer = BodyBudgetLayer::new();
+        let router = Router::new()
+            .fallback(|req: Request<Body>| async move {
+                if req.headers().contains_key("x-fail") {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                std::future::pending::<Response<Body>>().await
+            })
+            .layer(layer.clone());
+
+        let (req, tx) = trickle_req(PROXY_URI, 1024);
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        let task = tokio::spawn(router.clone().oneshot(req));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS - 1,
+            "mid-upload the request must hold a slot or the test measures nothing"
+        );
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "an upload aborted by its client leaked its slot"
+        );
+        drop(tx);
+
+        let (mut req, tx) = trickle_req(PROXY_URI, 1024);
+        req.headers_mut()
+            .insert("x-fail", HeaderValue::from_static("1"));
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "an upload the upstream failed leaked its slot"
+        );
+        drop(tx);
     }
 
     /// Streamed uploads cost a pipeline each rather than a share of the byte budget, so the

@@ -23,8 +23,8 @@ use crate::auth::PeerCertificate;
 pub(crate) struct ServeLimits {
     /// Accepted connections in flight, including those still handshaking. Above this
     /// the loop stops calling `accept()` so the kernel backlog absorbs the burst.
-    /// 1024 connections at an unmeasured 50-100 KiB each (rustls + hyper buffers) is
-    /// ~50-100 MiB on a 1 GiB host, and stays under the raised RLIMIT_NOFILE.
+    /// Sized with the h2 connection window (one connection can park up to
+    /// `H2_CONNECTION_WINDOW_BYTES` of unread request body): 128 x 512 KiB = 64 MiB.
     pub max_connections: usize,
     /// Connections one non-loopback source may hold (per IPv4 address, per IPv6 /64),
     /// so a single client or slowloris burst cannot take every slot. Loopback is
@@ -48,8 +48,8 @@ pub(crate) struct ServeLimits {
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            max_connections: 1024,
-            max_connections_per_ip: 256,
+            max_connections: 128,
+            max_connections_per_ip: 64,
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(10),
             h2_idle_timeout: Duration::from_secs(90),
@@ -62,11 +62,14 @@ impl Default for ServeLimits {
 /// its size (h2: one stream window per request in flight; h1: one read buffer per
 /// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
 /// pinned (not left to hyper's 1 MiB defaults, not adaptive) so those totals stay well
-/// under the memory target.
+/// under the memory target. h2 flow control is enforced per connection too, and the
+/// connection window is returned only when a handler reads, so it is stream window x
+/// streams: a stream whose handler never reads can then never starve its siblings.
 pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
 pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
-pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 = 64 * 1024;
-const H2_MAX_CONCURRENT_STREAMS: u32 = 200;
+pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 8;
+pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 =
+    H2_STREAM_WINDOW_BYTES * H2_MAX_CONCURRENT_STREAMS;
 
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
@@ -649,6 +652,59 @@ pub(crate) mod tests {
         }
     }
 
+    /// hyper's h1 `max_buf_size` also bounds the request head. Pinning it to 64 KiB for the
+    /// body-memory bound must not shrink the head below what real clients send (a 40 KiB
+    /// block of ten 4 KiB headers, e.g. large impersonation or cookie values) or they would
+    /// get 431 where they got 200 before.
+    #[tokio::test]
+    async fn h1_head_of_40_kib_is_accepted_under_the_pinned_buffer() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        start(listener, ok_app(), &tls, test_limits()).await;
+
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..10 {
+            req.push_str(&format!("X-Big-{i}: {}\r\n", "a".repeat(4096)));
+        }
+        req.push_str("\r\n");
+        let mut s = tls_connect(&tls, addr).await;
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        let status_line = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            status_line.starts_with("HTTP/1.1 200"),
+            "a 40 KiB h1 head must be served, got {status_line:?}"
+        );
+    }
+
+    /// The documented h2 header-list limit (hyper default, 16 KiB) still applies: a
+    /// header list under it passes, one over it never reaches the handler.
+    #[tokio::test]
+    async fn h2_header_list_limit_is_16_kib() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        start(listener, ok_app(), &tls, test_limits()).await;
+
+        let (mut sender, _closed) = h2_connect(&tls, addr).await;
+        let with_headers = |n: usize| {
+            let mut b = axum::http::Request::get("https://localhost/");
+            for i in 0..n {
+                b = b.header(format!("x-big-{i}"), "a".repeat(1000));
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let ok = sender.send_request(with_headers(8)).await.unwrap();
+        assert_eq!(ok.status(), 200, "an 8 KiB h2 header list must pass");
+        let over = sender.send_request(with_headers(24)).await;
+        assert!(
+            over.map_or(true, |r| r.status() == 431),
+            "a 24 KiB h2 header list must be rejected"
+        );
+    }
+
     #[tokio::test]
     async fn client_that_never_sends_a_request_is_dropped() {
         let tls = test_tls();
@@ -1092,16 +1148,16 @@ pub(crate) mod tests {
     /// client park more than one stream window per request: h2 flow control, not the kernel,
     /// is what stops the sender. Counts bytes the client's body streams were asked for,
     /// which hyper does only when the server has granted window. At hyper's 1 MiB default
-    /// windows each stream would take 1 MiB and this fails. (Measured: the connection window
-    /// does not bound the total across streams, so the stream window is the cap.)
+    /// windows each stream would take 1 MiB and this fails.
     #[tokio::test]
-    async fn h2_receive_windows_cap_what_an_unread_upload_can_park_per_connection() {
+    async fn h2_stream_window_caps_what_an_unread_upload_can_park() {
         let tls = test_tls();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/up",
-            axum::routing::post(|_body: axum::body::Body| async {
+            axum::routing::post(|body: axum::body::Body| async move {
+                let _held = body;
                 std::future::pending::<()>().await;
             }),
         );
@@ -1150,6 +1206,66 @@ pub(crate) mod tests {
              limits a client"
         );
         assert!(parked > 0, "no upload started; the test measured nothing");
+    }
+
+    /// h2 enforces the connection window too and returns it only when a handler reads, so
+    /// streams whose handlers never read (a stalled upstream, up to the 60 s body deadline)
+    /// hold their share of it. With a connection window equal to one stream window they
+    /// would leave the siblings on the connection no credit at all and every request on it
+    /// would hang; stream window x max streams leaves each sibling its own window.
+    #[tokio::test]
+    async fn stalled_uploads_do_not_starve_a_sibling_stream_on_the_same_h2_connection() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/stall",
+                axum::routing::post(|body: axum::body::Body| async move {
+                    let _held = body;
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .route(
+                "/echo",
+                axum::routing::post(|body: bytes::Bytes| async move { body.len().to_string() }),
+            );
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        for _ in 0..H2_MAX_CONCURRENT_STREAMS - 1 {
+            let body = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+                Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; 16 * 1024]))
+            }));
+            let req = axum::http::Request::post("https://localhost/stall")
+                .body(body)
+                .unwrap();
+            let mut sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send_request(req).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let req = axum::http::Request::post("https://localhost/echo")
+            .body(axum::body::Body::from(vec![1u8; 4096]))
+            .unwrap();
+        let mut sender = sender.clone();
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+            .await
+            .expect(
+                "a sibling stream hung behind stalled uploads: the h2 connection window is \
+                 smaller than stream window x max streams",
+            )
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"4096");
     }
 
     #[test]

@@ -8,6 +8,9 @@ upstream kube-apiserver.
 | Request body size | 3 MiB per request (same as upstream), except proxy subresources (pods, services, nodes), which are streamed with no cap | 413 `RequestEntityTooLarge` Status |
 | Shared in-flight body budget | 6 MiB across all concurrent requests | 429 with `Retry-After: 1` |
 | Body read deadline | 60 s for the body to finish arriving | 504 `Timeout` Status |
+| Concurrent streamed proxy uploads (divergence: upstream has no cap) | 16 across the apiserver; bodyless proxy requests take no slot | 429 with `Retry-After: 1` |
+| HTTP/2 stream receive window (divergence: upstream 256 KiB) | 64 KiB for every request | slower large writes over high-latency links: one window per round trip, so a 1 MiB body takes ~0.8 s at 50 ms RTT instead of ~0.2 s |
+| HTTP/2 connections / streams per connection (divergence: upstream 100 streams, unbounded connections) | 128 connections, 8 streams each | clients open further connections up to the cap; beyond it connections wait in the accept backlog |
 | Proxy response-header timeout | 60 s from the last body progress (a chunk received from the client) to upstream headers; also bounds dialing on direct paths; the tunnel path has two 60 s waits (CONNECT answer, then the pod request) | 504 `Timeout` Status |
 
 The body budget is taken as bytes arrive, not from `Content-Length`, so a slow
@@ -58,29 +61,40 @@ buffer on the path from client socket to upstream socket:
 | Buffer | Bound | Set by |
 |---|---|---|
 | h2 receive window, per request | 64 KiB | `H2_STREAM_WINDOW_BYTES` (adaptive window off) |
+| h2 receive window, per connection | 512 KiB (stream window x 8 streams) | `H2_CONNECTION_WINDOW_BYTES` |
 | h2 frame / one body chunk | 16 KiB (h1: up to 64 KiB) | hyper default / `H1_MAX_BUF_BYTES` |
 | h1 read buffer, per connection | 64 KiB | `H1_MAX_BUF_BYTES` (hyper default ~400 KiB) |
 | body-budget meter, deadline and forwarding wrappers | one chunk each | no queue; the upstream's read pulls the client's |
 | upstream client write queue (reqwest/hyper) | ~408 KiB | hyper client default, not configurable through reqwest |
 | TLS write buffer (tunnel, kubelet) | 64 KiB | rustls |
 
-One upload therefore holds at most 1 MiB in the apiserver
-(`STREAMED_UPLOAD_PIPELINE_BYTES`), and at most `MAX_STREAMED_UPLOADS` = 16
-run at once; a 17th gets 429 with `Retry-After: 1`. Bodyless proxy requests
-take no slot.
+One upload therefore holds about 552 KiB in the apiserver (64 KiB window +
+16 KiB frame + ~408 KiB client write queue + 64 KiB TLS), and at most
+`MAX_STREAMED_UPLOADS` = 16 run at once; a 17th gets 429 with `Retry-After:
+1`. Bodyless proxy requests take no slot.
+
+The h2 connection window is enforced by flow control and is returned only when
+a handler reads, so a stream whose handler never reads (up to the 60 s body
+deadline) holds its share of it. The connection window is therefore stream
+window x `max_concurrent_streams` (8): the streams of one connection can never
+use up more than their own windows, so a stalled stream cannot starve its
+siblings. The same product is the most one h2 connection can park.
 
 Worst case against the 128 MiB control-plane target, everything at once:
 
-- connection receive buffers: 1024 connections (`max_connections`) x 64 KiB =
-  64 MiB. h2 parks at most one stream window per request in flight (100
-  mutating seats + 512 queued + 16 uploads, about 40 MiB), so h1 at 64 KiB per
-  connection is the larger term;
-- streamed upload pipelines past hyper: 16 x 1 MiB = 16 MiB.
+| Term | Arithmetic | Size |
+|---|---|---|
+| idle apiserver RSS | measured | ~34 MiB |
+| h2 receive buffers | 128 connections (`max_connections`) x 512 KiB | 64 MiB |
+| h1 receive buffers | 128 connections x 64 KiB (the larger h2 term already covers all connections) | 0 MiB extra |
+| streamed upload pipelines | 16 x 552 KiB (its 64 KiB window is also counted above) | ~8.6 MiB |
+| total | | ~107 MiB |
 
-Total about 80 MiB, 48 MiB of headroom. Measured: the h2 connection window
-(also set to 64 KiB) does not bound the total across streams; each stream gets
-its own window, so parked data scales with requests in flight, which the
-inflight seats and the upload cap bound, not with `max_concurrent_streams`.
+About 21 MiB of headroom under 128 MiB. The bound holds by construction, from
+the window sizes and connection cap, not from the number of requests in
+flight. The cost is that `max_connections` is 128 (per source IP 64) and an
+h2 connection carries 8 concurrent streams: Go clients open further
+connections when a connection is at its stream limit.
 
 The same 3 MiB cap stays on aggregated-API request bodies (they are not a
 `/proxy` subresource and are buffered before being forwarded).

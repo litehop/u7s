@@ -14025,7 +14025,7 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
         use tokio::sync::Barrier;
 
-        const N: usize = 20;
+        const N: usize = serve::H2_MAX_CONCURRENT_STREAMS as usize;
 
         rustls_post_quantum::provider().install_default().ok();
 
