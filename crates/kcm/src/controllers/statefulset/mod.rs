@@ -7,7 +7,7 @@
 //! recorded as ControllerRevisions.
 //!
 //! Matches upstream's `statefulset` controller (release-1.37) with `MaxUnavailableStatefulSet`
-//! on and the Recreate strategy off. The StatefulSet, ControllerRevision and Pod caches are the
+//! on. The StatefulSet, ControllerRevision and Pod caches are the
 //! shared ones; claims are read live. Revision hashes are this port's own (see
 //! `deployment::logic::pod_template_hash`), not Go's.
 

@@ -74,6 +74,66 @@ where
     }
 }
 
+/// Upstream `CreateStatefulPod` returns an AlreadyExists pod create as an error before it sets
+/// the claim's owners, so a foreign pod squatting on an ordinal never gets its claim wired to a
+/// pod the set does not manage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pod_name_collision_fails_the_sync_before_the_claim_owners_are_set() {
+    let api = Apiserver::start("sts-collision").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api);
+    must(
+        &admin,
+        Method::POST,
+        &format!("/api/v1/namespaces/{NS}/pods"),
+        Some(
+            json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "blk-0"},
+            "spec": {"containers": [{"name": "c", "image": "pause:1"}]}}),
+        ),
+        JSON,
+    )
+    .await;
+    let retention = json!({"whenScaled": "Delete", "whenDeleted": "Delete"});
+    let spec = json!({"replicas": 1, "podManagementPolicy": "Parallel",
+        "volumeClaimTemplates": data_claim(),
+        "persistentVolumeClaimRetentionPolicy": retention});
+    create_set(&admin, "blk", spec.clone()).await;
+    eventually(
+        "the claim is created before the pod",
+        || async {
+            let (st, _) = admin
+                .0
+                .request(
+                    Method::GET,
+                    &format!("/api/v1/namespaces/{NS}/persistentvolumeclaims/data-blk-0"),
+                    None,
+                )
+                .await
+                .unwrap();
+            st.as_u16()
+        },
+        |st| *st == 200,
+    )
+    .await;
+    create_set(&admin, "ok", spec).await;
+    eventually(
+        "the controller must be live for the unblocked set",
+        || pod_names(&admin, "ok"),
+        |p| p.len() == 1,
+    )
+    .await;
+    eventually(
+        "the unblocked set's claim never got its owner",
+        || claim(&admin, "data-ok-0"),
+        |c| owner_kinds(c) == ["StatefulSet"],
+    )
+    .await;
+    assert!(
+        owner_kinds(&claim(&admin, "data-blk-0").await).is_empty(),
+        "the AlreadyExists error must stop the sync before the claim owners are set"
+    );
+}
+
 fn set_path(name: &str) -> String {
     format!("/apis/apps/v1/namespaces/{NS}/statefulsets/{name}")
 }
