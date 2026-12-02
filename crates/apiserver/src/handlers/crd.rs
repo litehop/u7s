@@ -61,6 +61,8 @@ pub struct CustomResourceDefinitionNames {
     pub short_names: Vec<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub list_kind: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
 }
 
 /// A single `x-kubernetes-selectable-fields` entry: a JSON path (e.g. ".spec.host") that
@@ -217,6 +219,89 @@ fn validate_crd_group(group: &str) -> Result<(), crate::status::StatusError> {
              choose a group name you control (e.g. 'myapp.example.com')",
             group
         )));
+    }
+    Ok(())
+}
+
+/// Mirrors apiextensions `ValidateCustomResourceDefinitionNames`. Plural is a segment of the CR
+/// storage key and of the request path, so a `/` in it must never get past create.
+fn validate_crd_names(
+    names: &CustomResourceDefinitionNames,
+) -> Result<(), crate::status::StatusError> {
+    use crate::cel_runtime::format::is_dns1035_label;
+    let mut errs = Vec::new();
+    let check = |path: String, value: &str, lower: bool, prefix: &str| -> Option<String> {
+        if value.is_empty() {
+            return None;
+        }
+        let probe = if lower {
+            value.to_lowercase()
+        } else {
+            value.to_string()
+        };
+        let msgs = is_dns1035_label(&probe);
+        (!msgs.is_empty()).then(|| {
+            format!(
+                "{path}: Invalid value: \"{value}\": {prefix}{}",
+                msgs.join(",")
+            )
+        })
+    };
+    if names.plural.is_empty() {
+        errs.push("spec.names.plural: Required value".to_string());
+    }
+    let mixed = "may have mixed case, but should otherwise match: ";
+    errs.extend(check("spec.names.plural".into(), &names.plural, false, ""));
+    errs.extend(check(
+        "spec.names.singular".into(),
+        &names.singular,
+        false,
+        "",
+    ));
+    errs.extend(check("spec.names.kind".into(), &names.kind, true, mixed));
+    errs.extend(check(
+        "spec.names.listKind".into(),
+        &names.list_kind,
+        true,
+        mixed,
+    ));
+    for (i, s) in names.short_names.iter().enumerate() {
+        errs.extend(check(format!("spec.names.shortNames[{i}]"), s, false, ""));
+    }
+    if !names.kind.is_empty() && names.kind == names.list_kind {
+        errs.push(format!(
+            "spec.names.listKind: Invalid value: \"{}\": kind and listKind may not be the same",
+            names.list_kind
+        ));
+    }
+    for (i, c) in names.categories.iter().enumerate() {
+        errs.extend(check(format!("spec.names.categories[{i}]"), c, false, ""));
+    }
+    match errs.as_slice() {
+        [] => Ok(()),
+        [only] => Err(Status::unprocessable_entity(only.clone())),
+        _ => Err(Status::unprocessable_entity(format!(
+            "[{}]",
+            errs.join(", ")
+        ))),
+    }
+}
+
+/// Version names reach request URLs and discovery, so each must be a DNS-1035 label
+/// (upstream validation.go `spec.versions[i].name`).
+fn validate_crd_version_names(
+    spec: &CustomResourceDefinitionSpec,
+) -> Result<(), crate::status::StatusError> {
+    use crate::cel_runtime::format::is_dns1035_label;
+    for (i, v) in spec.versions.iter().enumerate() {
+        let msgs = is_dns1035_label(&v.name);
+        if !msgs.is_empty() {
+            return Err(Status::unprocessable_entity(format!(
+                "spec.versions[{i}].name: Invalid value: \"{}\": {}",
+                v.name,
+                msgs.join(",")
+            )));
+        }
     }
     Ok(())
 }
@@ -394,7 +479,7 @@ pub(crate) fn check_properties_additional_properties_exclusive(
         .get("properties")
         .and_then(|p| p.as_object())
         .is_some_and(|p| !p.is_empty());
-    if let Some(ap) = map.get("additionalProperties") {
+    if let Some(ap) = map.get("additionalProperties").filter(|v| !v.is_null()) {
         if has_properties && *ap != serde_json::Value::Bool(true) {
             return Err(Status::unprocessable_entity(format!(
                 "{path}.additionalProperties: Forbidden: additionalProperties and properties are mutual exclusive"
@@ -564,7 +649,7 @@ pub(crate) fn validate_crd_schema(
         crate::handlers::cel_rules::collect_expressions(&stored["spec"], &mut preexisting);
     }
     let mut pattern_total = 0;
-    for version in &spec.versions {
+    for (vi, version) in spec.versions.iter().enumerate() {
         let Some(schema) = version
             .schema
             .as_ref()
@@ -572,7 +657,7 @@ pub(crate) fn validate_crd_schema(
         else {
             continue;
         };
-        let path = format!("spec.versions[{}].schema.openAPIV3Schema", version.name);
+        let path = format!("spec.versions[{vi}].schema.openAPIV3Schema");
         walk_schema_dos_bounds(schema, &path)?;
         check_pattern_compile_budget(schema, &path, &mut pattern_total)?;
         check_properties_additional_properties_exclusive(schema, &path)?;
@@ -584,12 +669,16 @@ pub(crate) fn validate_crd_schema(
     Ok(())
 }
 
-/// `validate_crd_schema` on the blocking pool: the pattern budget can burn seconds of
-/// regex compiles, which must not stall the async workers serving every other request.
+/// The single validation funnel for every CRD write (create, SSA-create, PUT, and all PATCH
+/// types, which share one post-patch site): names and version names are checked here, then
+/// `validate_crd_schema` runs on the blocking pool because the pattern budget can burn seconds
+/// of regex compiles, which must not stall the async workers serving every other request.
 pub(crate) async fn validate_crd_schema_blocking(
     spec: &CustomResourceDefinitionSpec,
     stored: Option<&serde_json::Value>,
 ) -> Result<(), crate::status::StatusError> {
+    validate_crd_names(&spec.names)?;
+    validate_crd_version_names(spec)?;
     let (spec, stored) = (spec.clone(), stored.cloned());
     tokio::task::spawn_blocking(move || validate_crd_schema(&spec, stored.as_ref()))
         .await
@@ -1097,8 +1186,8 @@ pub async fn replace_crd<S: Store>(
         Some(stored_status)
     };
 
-    reject_structural_field_change(&existing, &crd.spec, &name)?;
     validate_crd_schema_blocking(&crd.spec, Some(&existing)).await?;
+    reject_structural_field_change(&existing, &crd.spec, &name)?;
 
     // metadata.uid is immutable identity, exactly like the generic replace_resource path
     // (resource.rs): a blank incoming uid is restored from the stored object, but a
@@ -1908,8 +1997,8 @@ pub async fn patch_crd<S: Store>(
 
         // Reject rather than silently drop: a patch that changes a structural identity field
         // is a client error the caller must correct, not something to merge-and-ignore.
-        reject_structural_field_change(&existing, &crd.spec, &name)?;
         validate_crd_schema_blocking(&crd.spec, Some(&existing)).await?;
+        reject_structural_field_change(&existing, &crd.spec, &name)?;
 
         // Admission webhook pipeline (mutating then validating).
         {
@@ -2577,6 +2666,55 @@ mod tests {
             Err(_) => panic!("get must succeed after create"),
         };
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    /// Category-based clients (`kubectl get all`) rely on declared categories; a typed
+    /// struct without the field silently dropped them on persist.
+    #[tokio::test]
+    async fn crd_categories_survive_persist_so_clients_see_what_they_declared() {
+        let state = make_state();
+        let body = Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "widgets.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": {
+                        "plural": "widgets", "singular": "widget", "kind": "Widget",
+                        "categories": ["all", "widgets"]
+                    },
+                    "scope": "Namespaced",
+                    "versions": [{ "name": "v1", "served": true, "storage": true }]
+                }
+            })
+            .to_string(),
+        );
+        assert!(
+            create_crd(State(state.clone()), test_user(), HeaderMap::new(), body)
+                .await
+                .is_ok(),
+            "create must succeed"
+        );
+        let resp = match get_crd(
+            State(state),
+            Path("widgets.example.io".to_string()),
+            Default::default(),
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => panic!("get must succeed after create"),
+        };
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            v["spec"]["names"]["categories"],
+            serde_json::json!(["all", "widgets"]),
+            "declared categories must be returned by GET"
+        );
     }
 
     // create_crd twice with the same name must return 409 AlreadyExists.
@@ -3695,6 +3833,181 @@ mod tests {
             "merge-patch changing spec.names.plural must be rejected with 422 Invalid, not \
              silently merged — otherwise every CR already stored under the old plural is orphaned"
         );
+    }
+
+    /// Every CRD write path must reject an invalid spec.names / versions[].name with upstream's
+    /// field path: a write path that skips the check lets `/` or a duplicate-kind listKind
+    /// into request URLs, discovery and CR routing. Cells: 7 paths x 7 fields.
+    #[tokio::test]
+    async fn crd_names_validated_on_every_write_path() {
+        use axum::http::header::CONTENT_TYPE;
+        let base = serde_json::json!({
+            "apiVersion": "apiextensions.k8s.io/v1",
+            "kind": "CustomResourceDefinition",
+            "metadata": { "name": "widgets.example.com" },
+            "spec": {
+                "group": "example.com",
+                "names": {
+                    "plural": "widgets", "singular": "widget", "kind": "Widget",
+                    "listKind": "WidgetList", "shortNames": ["w"], "categories": ["all"]
+                },
+                "scope": "Namespaced",
+                "versions": [{ "name": "v1", "served": true, "storage": true }]
+            }
+        });
+        let name = "widgets.example.com";
+        let fields: [(&str, &str, &str); 7] = [
+            ("plural", "/spec/names/plural", "spec.names.plural"),
+            ("singular", "/spec/names/singular", "spec.names.singular"),
+            ("kind", "/spec/names/kind", "spec.names.kind"),
+            ("listKind", "/spec/names/listKind", "spec.names.listKind"),
+            (
+                "shortNames",
+                "/spec/names/shortNames/0",
+                "spec.names.shortNames[0]",
+            ),
+            (
+                "categories",
+                "/spec/names/categories/0",
+                "spec.names.categories[0]",
+            ),
+            ("versions", "/spec/versions/0/name", "spec.versions[0].name"),
+        ];
+        let bad_value = |field: &str| match field {
+            "listKind" => "Widget",
+            "kind" => "Wid/get",
+            _ => "Bad/Name",
+        };
+        let paths = [
+            "create",
+            "apply-create",
+            "put",
+            "merge-patch",
+            "json-patch",
+            "strategic-patch",
+            "apply-update",
+        ];
+        let ct = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_TYPE, v.parse().unwrap());
+            h
+        };
+
+        let mut cells = 0;
+        for path in paths {
+            for (field, ptr, want_path) in fields.iter().map(|f| (Some(f.0), f.1, f.2)).chain([(
+                None,
+                "/spec/names/shortNames/0",
+                "",
+            )]) {
+                let valid = field.is_none();
+                let value = match field {
+                    Some(f) => bad_value(f),
+                    None => "wd",
+                };
+                let mut obj = base.clone();
+                *obj.pointer_mut(ptr).unwrap() = serde_json::json!(value);
+                let state = make_state();
+                if path != "create" && path != "apply-create" {
+                    create_crd(
+                        State(state.clone()),
+                        test_user(),
+                        HeaderMap::new(),
+                        Bytes::from(base.to_string()),
+                    )
+                    .await
+                    .expect("base CRD must be valid");
+                    let stored = state.store.get(&store_key(name)).await.unwrap().unwrap();
+                    let stored: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+                    obj["metadata"]["resourceVersion"] =
+                        stored["metadata"]["resourceVersion"].clone();
+                }
+                let full = Bytes::from(obj.to_string());
+                let result: Result<(), crate::status::StatusError> = match path {
+                    "create" => create_crd(State(state), test_user(), HeaderMap::new(), full)
+                        .await
+                        .map(|_| ()),
+                    "apply-create" => patch_crd(
+                        State(state),
+                        Path(name.into()),
+                        test_user(),
+                        ct("application/apply-patch+yaml"),
+                        full,
+                    )
+                    .await
+                    .map(|_| ()),
+                    "put" => replace_crd(
+                        State(state),
+                        Path(name.into()),
+                        test_user(),
+                        HeaderMap::new(),
+                        full,
+                    )
+                    .await
+                    .map(|_| ()),
+                    "apply-update" => patch_crd(
+                        State(state),
+                        Path(name.into()),
+                        test_user(),
+                        ct("application/apply-patch+yaml"),
+                        full,
+                    )
+                    .await
+                    .map(|_| ()),
+                    "json-patch" => patch_crd(
+                        State(state),
+                        Path(name.into()),
+                        test_user(),
+                        ct("application/json-patch+json"),
+                        Bytes::from(
+                            serde_json::json!([{"op": "replace", "path": ptr, "value": value}])
+                                .to_string(),
+                        ),
+                    )
+                    .await
+                    .map(|_| ()),
+                    merge => patch_crd(
+                        State(state),
+                        Path(name.into()),
+                        test_user(),
+                        ct(if merge == "merge-patch" {
+                            "application/merge-patch+json"
+                        } else {
+                            "application/strategic-merge-patch+json"
+                        }),
+                        Bytes::from(serde_json::json!({ "spec": obj["spec"] }).to_string()),
+                    )
+                    .await
+                    .map(|_| ()),
+                };
+                cells += 1;
+                if valid {
+                    assert!(
+                        result.is_ok(),
+                        "{path}: a valid shortName must be accepted, got {:?}",
+                        result.err().map(|e| e.1.message)
+                    );
+                } else {
+                    let e =
+                        result.expect_err(&format!("{path}/{}: must be rejected", field.unwrap()));
+                    let json = serde_json::to_value(&e.1).unwrap();
+                    assert_eq!(
+                        json["code"],
+                        422,
+                        "{path}/{}: {}",
+                        field.unwrap(),
+                        e.1.message
+                    );
+                    assert!(
+                        e.1.message.contains(want_path),
+                        "{path}/{}: error must carry upstream path {want_path}, got: {}",
+                        field.unwrap(),
+                        e.1.message
+                    );
+                }
+            }
+        }
+        assert_eq!(cells, 56, "7 paths x (7 invalid fields + 1 positive)");
     }
 
     /// Round 5 of the non-object-status bug class: replace_crd is the MAIN `/customresourcedefinitions/{name}` PUT
@@ -5096,6 +5409,68 @@ mod tests {
         assert!(validate_crd_group("foo/bar").is_err());
     }
 
+    fn names(plural: &str, kind: &str, list_kind: &str) -> CustomResourceDefinitionNames {
+        CustomResourceDefinitionNames {
+            plural: plural.into(),
+            singular: "widget".into(),
+            kind: kind.into(),
+            short_names: vec![],
+            list_kind: list_kind.into(),
+            categories: vec![],
+        }
+    }
+
+    /// A '/' in plural would alias another CRD's CR store keys and RBAC resource/subresource
+    /// split, so create must refuse it with upstream's DNS-1035 text.
+    #[tokio::test]
+    async fn create_crd_rejects_plural_with_slash_using_upstream_message() {
+        let body = Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "foo/ns1.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": { "plural": "foo/ns1", "singular": "foo", "kind": "Foo" },
+                    "scope": "Cluster",
+                    "versions": [{ "name": "v1", "served": true, "storage": true,
+                        "schema": { "openAPIV3Schema": { "type": "object" } } }]
+                }
+            })
+            .to_string(),
+        );
+        let err =
+            err_status(create_crd(State(make_state()), test_user(), HeaderMap::new(), body).await);
+        assert_eq!(err.1.code, 422);
+        assert!(
+            err.1.message.starts_with(
+                "spec.names.plural: Invalid value: \"foo/ns1\": a DNS-1035 label must consist of"
+            ),
+            "{}",
+            err.1.message
+        );
+    }
+
+    #[test]
+    fn validate_crd_names_follows_upstream_rules() {
+        assert!(validate_crd_names(&names("widgets", "Widget", "WidgetList")).is_ok());
+        assert!(validate_crd_names(&names("", "Widget", "")).is_err());
+        assert!(validate_crd_names(&names("1widgets", "Widget", "")).is_err());
+        assert!(validate_crd_names(&names("Widgets", "Widget", "")).is_err());
+        let e = validate_crd_names(&names("widgets", "Widget", "Widget")).unwrap_err();
+        assert!(e
+            .1
+            .message
+            .contains("kind and listKind may not be the same"));
+        let e = validate_crd_names(&names("widgets", "Wid/get", "")).unwrap_err();
+        assert!(
+            e.1.message
+                .contains("may have mixed case, but should otherwise match"),
+            "{}",
+            e.1.message
+        );
+    }
+
     #[test]
     fn validate_crd_group_accepts_valid_user_groups() {
         assert!(validate_crd_group("example.com").is_ok());
@@ -5221,6 +5596,18 @@ mod tests {
         }
     }
 
+    /// Go decodes `additionalProperties: null` into a nil pointer, i.e. absent, so a client
+    /// that serialises an unset field as null must not be rejected next to `properties`.
+    #[test]
+    fn additional_properties_null_next_to_properties_is_treated_as_absent() {
+        let schema = serde_json::json!({
+            "properties": { "a": {} },
+            "additionalProperties": null
+        });
+        check_properties_additional_properties_exclusive(&schema, "S")
+            .expect("null additionalProperties is absent upstream");
+    }
+
     /// Upstream only forbids a schema or `false` next to properties; `true` is legal and
     /// widely used, and empty `properties` does not count.
     #[test]
@@ -5260,7 +5647,7 @@ mod tests {
         assert_eq!(err.1.code, 422);
         assert!(
             err.1.message.contains(&format!(
-                "spec.versions[v2].schema.openAPIV3Schema.properties[spec].additionalProperties: Forbidden: {AP_PROPS_MSG}"
+                "spec.versions[1].schema.openAPIV3Schema.properties[spec].additionalProperties: Forbidden: {AP_PROPS_MSG}"
             )),
             "{}",
             err.1.message
@@ -5504,7 +5891,7 @@ mod tests {
         assert_eq!(json["code"], 422);
         let message = json["message"].as_str().unwrap_or("");
         assert!(
-            message.contains("spec.versions[v2].schema.openAPIV3Schema.properties.")
+            message.contains("spec.versions[1].schema.openAPIV3Schema.properties.")
                 && message.contains("CRD pattern compile budget exceeded"),
             "two versions at ~4.9 MiB each must be rejected, naming the second version: {message}"
         );
