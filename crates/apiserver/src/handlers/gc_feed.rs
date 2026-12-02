@@ -225,7 +225,7 @@ fn feed_stream<S: Store>(
 
         loop {
             let groups = super::discovery::cached_core_and_crd_groups(&state).await;
-            if seen_groups.as_ref().map_or(true, |g| !Arc::ptr_eq(g, &groups)) {
+            if seen_groups.as_ref().is_none_or(|g| !Arc::ptr_eq(g, &groups)) {
                 let wanted = served_types(&groups);
                 active.retain(|prefix| wanted.contains_key(prefix));
                 for (prefix, ty) in wanted {

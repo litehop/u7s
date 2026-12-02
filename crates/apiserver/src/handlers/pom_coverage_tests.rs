@@ -23,7 +23,7 @@ const LIST_ACCEPT: &str = "application/json;as=PartialObjectMetadataList;g=meta.
 const BAD_GV_ACCEPT: &str = "application/json;as=PartialObjectMetadata;g=wrong.example.io;v=v1";
 
 /// Route handlers that do not return API objects, so metadata negotiation does not apply.
-const NON_OBJECT_MODULES: &[&str] = &["health", "metrics", "oidc", "discovery", "proxy"];
+const NON_OBJECT_MODULES: &[&str] = &["health", "metrics", "oidc", "discovery", "proxy", "gc_feed"];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Shape {
