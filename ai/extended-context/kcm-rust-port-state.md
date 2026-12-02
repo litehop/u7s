@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job and statefulset (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job and statefulset (all done; epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -61,13 +61,11 @@ only arrives when Go is removed.
 
 - The multi-thread tokio runtime costs about 18 MiB of glibc per-thread
   arenas; use `current_thread`.
-- Blocking-pool DNS threads each cost a 2 MiB arena;
-  `max_blocking_threads(1)` caps it.
+- Blocking-pool DNS threads cost a 2 MiB arena each; `max_blocking_threads(1)`.
 - Restarting into a populated cluster is the worst case: parsing each LIST page
   into a full `serde_json::Value` left a glibc high-water mark. Always measure
   the restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB). Restart is
-  `run-all.sh --stack-only --keep-store`; 100 pods = 10 Deployments x 10
-  replicas across 10 namespaces, quiet for 60 s.
+  `run-all.sh --stack-only --keep-store`; 100 pods = 10 Deployments x 10 replicas.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -94,10 +92,9 @@ only arrives when Go is removed.
 
 - Informer cost: each added informer with its controller (ReplicaSet, RC,
   Deployment, CronJob) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate;
-  the settled `u7s-kcm` with all eleven controllers sits at 5064 kB idle (before
-  daemonset); with job, 4556 kB idle and 4560 kB after 3 Jobs and 8 pods
-  (lima-node-3, one start).
-  Start-to-start noise is 1-2 MiB (bimodal LIST decode transients), so measure
+  the settled `u7s-kcm` with all eleven controllers sat at 5064 kB idle (before
+  daemonset); with job, 4556 kB idle.
+  Start-to-start noise is 1-2 MiB, so measure
   paired alternating starts. Cached: ReplicaSet about 1.5 kB (test limit 2048),
   CronJob 0.5 kB, Job 0.6 kB (limit 640), DaemonSet 1.3 kB (limit 2048),
   ControllerRevision 0.7 kB (canonical template only; limit 1536); Jobs and
@@ -107,9 +104,12 @@ only arrives when Go is removed.
   trusting the cache; the sidecar restart tie-break in pod ranking is skipped.
   Every pod-termination path removes the tracking finalizer once and counts once
   (`Sim` tests in `controllers/job/logic/tests.rs`).
-- StatefulSet deviations: no Events, no consistency store; claims are read live per pod
-  per sync (`mayor-iks3w`); pod `volumes` drift is not repaired; the current revision
-  is read live for pods below the partition. Cached: about 5 kB (limit 6144).
+- StatefulSet deviations: no Events, no consistency store; claims come from a narrowed
+  `narrow::Pvc` informer (0.65 kB, limit 768; name, version, deletion mark, ownerReferences),
+  so a create racing the cache fails AlreadyExists and retries; pod `volumes` drift is not
+  repaired; a revision's template is compared canonically; the current revision is read
+  live for pods below the partition; ControllerRevision bodies get Go's zero-value structs
+  (`add_value_structs`). Cached set: 1.6 kB (limit 2048), claim templates kept as JSON text.
 - DaemonSet deviations: no Events, no StaleControllerConsistency store;
   `last-applied` dropped from the cache; a status write is skipped when counts
   are unchanged; Node `spec.unschedulable` is honoured only via the unschedulable
@@ -120,8 +120,7 @@ only arrives when Go is removed.
   string and namespace, node, labels, controller ref and container names are
   interned (`Arc<str>`): 2300 to 757 B/pod Pss_Anon (708 before the Job fields:
   annotations, finalizer, restart and finish times). A new Pod field must be
-  derived or interned, never a `String` or `BTreeMap`; the next savings are the
-  pod uid (36 B), the Store's duplicated name key and podIPs.
+  derived or interned, never a `String` or `BTreeMap`.
 - Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's
   grammar and hands croner 5 an explicit pattern; the zone-less default is the
   KCM process's zone (`TimeZone::system()`, resolved once in `run`).

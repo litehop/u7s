@@ -4,21 +4,23 @@
 use crate::controllers::replicaset::types::{IntoSelector, LabelSelector, Selector};
 use crate::informer::Object;
 use crate::time::parse_time;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
     sync::Arc,
 };
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OwnerRef {
     pub api_version: String,
     pub kind: String,
     pub name: String,
     pub uid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub controller: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub block_owner_deletion: Option<bool>,
 }
 
@@ -812,6 +814,34 @@ impl Object for Node {
     }
 }
 
+/// Shared projection of `/api/v1/persistentvolumeclaims`: what the StatefulSet controller reads
+/// of a claim (is it going away, who owns it, which version to patch against).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PvcMeta {
+    pub name: Box<str>,
+    #[serde(default, deserialize_with = "interned")]
+    pub namespace: Option<Arc<str>>,
+    pub resource_version: Option<Box<str>>,
+    #[serde(default, deserialize_with = "deletion_time")]
+    pub deletion_timestamp: Option<i64>,
+    pub owner_references: Option<Vec<OwnerRef>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Pvc {
+    pub metadata: PvcMeta,
+}
+
+impl Object for Pvc {
+    fn namespace(&self) -> &str {
+        self.metadata.namespace.as_deref().unwrap_or("")
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finished {
     Complete,
@@ -980,6 +1010,26 @@ mod tests {
 
     fn pod(v: serde_json::Value) -> Pod {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn a_cached_claim_round_trips_its_owner_references_into_a_patch_unchanged() {
+        let refs = json!([
+            {"apiVersion": "x/v1", "kind": "Other", "name": "o", "uid": "u0"},
+            {"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "uid": "u1",
+             "controller": true, "blockOwnerDeletion": true}]);
+        let c: Pvc = serde_json::from_value(json!({"metadata": {
+            "name": "data-db-0", "namespace": "ns", "resourceVersion": "7",
+            "deletionTimestamp": "2026-11-26T00:00:00Z", "ownerReferences": refs,
+            "labels": {"a": "b"}}, "spec": {"volumeName": "pv"}}))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(c.metadata.owner_references).unwrap(),
+            refs,
+            "a merge patch replaces ownerReferences wholesale, so a foreign reference must survive the cache"
+        );
+        assert!(c.metadata.deletion_timestamp.is_some());
+        assert_eq!(c.metadata.resource_version.as_deref(), Some("7"));
     }
 
     #[test]

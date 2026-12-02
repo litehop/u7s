@@ -351,10 +351,9 @@ fn stateful_set(i: usize) -> serde_json::Value {
     })
 }
 
-/// Each StatefulSet keeps its template string (about 1.5 kB with the rest of the projection) and
-/// its claim templates parsed (about 3.5 kB for one), which is why the limit sits above a
-/// DaemonSet's.
-const MAX_BYTES_PER_STATEFUL_SET: usize = 6144;
+/// Each StatefulSet keeps its template and claim templates as JSON text, not parsed values (a parsed
+/// claim template alone cost about 3.5 kB), so it sits at a DaemonSet's size.
+const MAX_BYTES_PER_STATEFUL_SET: usize = 2048;
 
 #[test]
 fn cached_stateful_set_stays_small_enough_that_a_hundred_of_them_are_noise() {
@@ -364,6 +363,47 @@ fn cached_stateful_set_stays_small_enough_that_a_hundred_of_them_are_noise() {
     assert!(
         per < MAX_BYTES_PER_STATEFUL_SET,
         "{per} allocator bytes per StatefulSet: the cached template grew past what 100 StatefulSets can afford in the 8 MiB target"
+    );
+}
+
+/// A claim as the apiserver serves it: most of the object (spec, status, managedFields, the
+/// selector labels) is dropped at decode, leaving name, namespace, version, deletion mark and
+/// owner references.
+fn pvc(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("data-db-{i}"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("7a1e3f5a-7d1c-4c55-9b0e-{i:012}"),
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "labels": {"app": "agent"},
+            "finalizers": ["kubernetes.io/pvc-protection"],
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "StatefulSet",
+                "name": format!("db-{}", i / 3),
+                "uid": format!("4f9e3f5a-7d1c-4c55-9b0e-{:012}", i / 3),
+                "controller": true, "blockOwnerDeletion": true}],
+            "managedFields": [{"manager": "kube-controller-manager", "operation": "Update",
+                "apiVersion": "v1", "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:metadata": {"f:labels": {}, "f:ownerReferences": {}}}}]
+        },
+        "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "1Gi"}},
+            "storageClassName": "standard", "volumeMode": "Filesystem",
+            "volumeName": format!("pvc-{i:08}")},
+        "status": {"phase": "Bound", "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": "1Gi"}}
+    })
+}
+
+const MAX_BYTES_PER_PVC: usize = 768;
+
+#[test]
+fn cached_pvc_keeps_only_what_statefulset_ownership_decisions_read() {
+    use u7s_kcm::narrow::Pvc;
+    let per = bytes_per_object::<Pvc>(1000, pvc);
+    eprintln!("BYTES_PER_PVC allocator={per} limit={MAX_BYTES_PER_PVC}");
+    assert!(
+        per < MAX_BYTES_PER_PVC,
+        "{per} allocator bytes per PersistentVolumeClaim: a cluster has one per StatefulSet pod per claim template, so the cache grows with every replica"
     );
 }
 

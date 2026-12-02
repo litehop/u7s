@@ -3,8 +3,8 @@
 //! the retention policy, which ControllerRevision is current and what the status reports.
 
 use super::types::{
-    Retention, RetentionPolicy, StatefulSet, StrategyType, POD_INDEX_LABEL, POD_NAME_LABEL,
-    REVISION_HASH_LABEL, REVISION_LABEL,
+    ClaimTemplate, Retention, RetentionPolicy, StatefulSet, StrategyType, POD_INDEX_LABEL,
+    POD_NAME_LABEL, REVISION_HASH_LABEL, REVISION_LABEL,
 };
 use crate::{
     controllers::{
@@ -56,8 +56,8 @@ pub fn claim_name(set: &StatefulSet, template: &str, ordinal: i32) -> String {
     format!("{template}-{}-{ordinal}", set.name)
 }
 
-pub fn template_name(vct: &Value) -> &str {
-    vct["metadata"]["name"].as_str().unwrap_or("")
+pub fn template_name(vct: &ClaimTemplate) -> &str {
+    &vct.name
 }
 
 /// The pod carries this set's identity labels and name.
@@ -490,8 +490,8 @@ pub fn pod_body(
 }
 
 /// The PVC for claim template `vct` of the pod at `ordinal`.
-pub fn claim_body(set: &StatefulSet, vct: &Value, ordinal: i32) -> Value {
-    let mut c = vct.clone();
+pub fn claim_body(set: &StatefulSet, vct: &ClaimTemplate, ordinal: i32) -> Value {
+    let mut c: Value = serde_json::from_str(&vct.json).unwrap_or_default();
     c["apiVersion"] = json!("v1");
     c["kind"] = json!("PersistentVolumeClaim");
     if !c["metadata"].is_object() {
