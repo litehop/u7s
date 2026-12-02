@@ -1000,6 +1000,17 @@ fn the_revision_carries_a_restoring_patch_the_hash_label_and_an_owner() {
         "the template's labels make the revision selectable by the DaemonSet's selector"
     );
     assert_eq!(body["data"]["spec"]["template"]["$patch"], "replace");
+    let data = &body["data"]["spec"]["template"];
+    assert_eq!(
+        data["spec"]["containers"][0]["resources"],
+        json!({}),
+        "Go's daemon.Match compares bytes with its own marshalling, which emits an empty resources \
+         per container; without it the e2e suite finds no current revision"
+    );
+    assert!(
+        data["metadata"].get("creationTimestamp").is_none(),
+        "Go (1.37 types) omits the zero creationTimestamp"
+    );
     assert_eq!(body["revision"], 4);
     assert_eq!(body["metadata"]["ownerReferences"][0]["uid"], "ds-uid");
     assert_eq!(body["metadata"]["ownerReferences"][0]["controller"], true);
