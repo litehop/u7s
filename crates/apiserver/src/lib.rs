@@ -11961,7 +11961,7 @@ mod tests {
                 "namespace": "sonobuoy",
                 "labels": { "sonobuoy-run": "abc123" }
             },
-            "spec": { "containers": [] }
+            "spec": { "nodeName": "n1", "containers": [] }
         });
         store
             .put(&pod_key, bytes::Bytes::from(pod_body.to_string()), Some(0))
@@ -12022,6 +12022,203 @@ mod tests {
             "pod 'sonobuoy/sonobuoy-worker' must have deletionTimestamp set after collection \
              DELETE with matching labelSelector"
         );
+    }
+
+    async fn pod_after_delete_request(
+        spec: serde_json::Value,
+        phase: Option<&str>,
+        finalizers: bool,
+        method: axum::http::Method,
+        uri_suffix: &str,
+        body: serde_json::Value,
+    ) -> Option<serde_json::Value> {
+        use axum::http::Request;
+        use tower_service::Service as _;
+        use u7s_store::Store;
+
+        let store = std::sync::Arc::new(make_store());
+        let state = state::AppState::new(
+            std::sync::Arc::clone(&store),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let ns_body = serde_json::json!({
+            "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "ns1" }
+        });
+        store
+            .put(
+                &keys::cluster_object_key("namespaces", "ns1"),
+                bytes::Bytes::from(ns_body.to_string()),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let mut pod = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": { "name": "p", "namespace": "ns1", "labels": { "a": "b" } },
+            "spec": spec,
+        });
+        if let Some(phase) = phase {
+            pod["status"] = serde_json::json!({ "phase": phase });
+        }
+        if finalizers {
+            pod["metadata"]["finalizers"] = serde_json::json!(["example.com/f"]);
+        }
+        let pod_key = keys::group_object_key("", "pods", Some("ns1"), "p");
+        store
+            .put(&pod_key, bytes::Bytes::from(pod.to_string()), Some(0))
+            .await
+            .unwrap();
+
+        let mut router = build_router(state);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(format!("/api/v1/namespaces/ns1/pods{uri_suffix}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(auth::UserInfo {
+            username: "admin".into(),
+            uid: String::new(),
+            groups: vec![],
+            extra: Default::default(),
+        });
+        let resp = router.call(req).await.unwrap();
+        assert!(resp.status().is_success(), "delete failed: {resp:?}");
+        store
+            .get(&pod_key)
+            .await
+            .unwrap()
+            .map(|o| serde_json::from_slice(&o.value).unwrap())
+    }
+
+    /// The three pod-deleting paths crossed with grace omitted / explicit 30 / explicit 0.
+    fn pod_delete_shapes() -> Vec<(String, axum::http::Method, &'static str, serde_json::Value)> {
+        use axum::http::Method;
+        let mut shapes = Vec::new();
+        for (label, grace) in [("omitted", None), ("30", Some(30)), ("0", Some(0))] {
+            let opts = match grace {
+                None => serde_json::json!({}),
+                Some(g) => serde_json::json!({ "gracePeriodSeconds": g }),
+            };
+            shapes.push((
+                format!("DELETE grace {label}"),
+                Method::DELETE,
+                "/p",
+                opts.clone(),
+            ));
+            shapes.push((
+                format!("DeleteCollection grace {label}"),
+                Method::DELETE,
+                "?labelSelector=a%3Db",
+                opts.clone(),
+            ));
+            shapes.push((
+                format!("eviction grace {label}"),
+                Method::POST,
+                "/p/eviction",
+                serde_json::json!({
+                    "apiVersion": "policy/v1", "kind": "Eviction",
+                    "metadata": { "name": "p", "namespace": "ns1" },
+                    "deleteOptions": opts,
+                }),
+            ));
+        }
+        shapes
+    }
+
+    /// A DaemonSet/Job replacement pod must not wait 30s behind an unscheduled pod: with no
+    /// kubelet to confirm termination, a Terminating unscheduled pod would linger for the
+    /// whole grace period, whichever API path (and requested grace) deleted it.
+    #[tokio::test]
+    async fn unscheduled_pod_is_removed_immediately_on_every_delete_path() {
+        for (label, method, suffix, body) in pod_delete_shapes() {
+            let left = pod_after_delete_request(
+                serde_json::json!({ "containers": [] }),
+                Some("Pending"),
+                false,
+                method,
+                suffix,
+                body,
+            )
+            .await;
+            assert!(
+                left.is_none(),
+                "{label}: unscheduled pod must be gone, not Terminating: {left:?}"
+            );
+        }
+    }
+
+    /// A pod that already Failed/Succeeded has nothing left to stop, so waiting out the grace
+    /// period only delays whoever replaces it.
+    #[tokio::test]
+    async fn finished_pod_is_removed_immediately_on_every_delete_path() {
+        for phase in ["Failed", "Succeeded"] {
+            for (label, method, suffix, body) in pod_delete_shapes() {
+                let left = pod_after_delete_request(
+                    serde_json::json!({ "nodeName": "n1", "containers": [] }),
+                    Some(phase),
+                    false,
+                    method,
+                    suffix,
+                    body,
+                )
+                .await;
+                assert!(
+                    left.is_none(),
+                    "{phase} {label}: pod must be gone: {left:?}"
+                );
+            }
+        }
+    }
+
+    /// A scheduled running pod keeps its kubelet-confirmed graceful termination: removing it
+    /// outright would strand its containers (explicit grace 0 on DELETE is the force path).
+    #[tokio::test]
+    async fn scheduled_running_pod_is_still_soft_deleted() {
+        for (label, method, suffix, body) in pod_delete_shapes() {
+            if label.ends_with("grace 0") && !label.starts_with("eviction") {
+                continue;
+            }
+            let left = pod_after_delete_request(
+                serde_json::json!({ "nodeName": "n1", "containers": [] }),
+                Some("Running"),
+                false,
+                method,
+                suffix,
+                body,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{label}: running pod must stay Terminating"));
+            assert!(
+                left["metadata"]["deletionTimestamp"].is_string(),
+                "{label}: deletionTimestamp must be stamped"
+            );
+        }
+    }
+
+    /// A finalizer still blocks removal of an unscheduled pod; it is left Terminating with
+    /// grace 0 so the finalizer owner can finish it, not hard-deleted under it.
+    #[tokio::test]
+    async fn unscheduled_pod_with_finalizer_is_terminating_with_zero_grace() {
+        for (label, method, suffix, body) in pod_delete_shapes() {
+            let left = pod_after_delete_request(
+                serde_json::json!({ "containers": [] }),
+                None,
+                true,
+                method,
+                suffix,
+                body,
+            )
+            .await
+            .unwrap_or_else(|| panic!("{label}: finalizer must keep the pod"));
+            assert_eq!(
+                left["metadata"]["deletionGracePeriodSeconds"], 0,
+                "{label}: grace must be 0: {left}"
+            );
+            assert!(left["metadata"]["deletionTimestamp"].is_string(), "{label}");
+        }
     }
 
     /// DELETE /api/v1/persistentvolumes (collection) must return 200, not 405.

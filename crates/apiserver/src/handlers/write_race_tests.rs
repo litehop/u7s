@@ -88,7 +88,7 @@ pub(super) fn pod(name: &str) -> Value {
     json!({
         "apiVersion": "v1", "kind": "Pod",
         "metadata": {"name": name, "namespace": "default", "uid": "pod-uid"},
-        "spec": {"containers": [{"name": "c", "image": "i"}]}
+        "spec": {"nodeName": "n1", "containers": [{"name": "c", "image": "i"}]}
     })
 }
 
