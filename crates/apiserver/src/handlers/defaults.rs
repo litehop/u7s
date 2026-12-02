@@ -1183,7 +1183,8 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
     Ok(())
 }
 
-fn job_invalid(
+fn batch_invalid(
+    kind: &str,
     obj: &serde_json::Value,
     errs: &[crate::status::FieldError],
 ) -> Result<(), crate::status::StatusError> {
@@ -1192,8 +1193,15 @@ fn job_invalid(
     }
     let name = obj["metadata"]["name"].as_str().unwrap_or_default();
     Err(crate::status::Status::invalid_fields(
-        "batch", "Job", name, errs,
+        "batch", kind, name, errs,
     ))
+}
+
+fn job_invalid(
+    obj: &serde_json::Value,
+    errs: &[crate::status::FieldError],
+) -> Result<(), crate::status::StatusError> {
+    batch_invalid("Job", obj, errs)
 }
 
 /// `validate_resource` mapped to a 422. Jobs return one Status aggregating every field
@@ -1206,7 +1214,15 @@ pub fn validate_resource_or_invalid(
     if (group, plural) == ("batch", "jobs") {
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
-    validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)
+    validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)?;
+    if (group, plural) == ("batch", "cronjobs") {
+        return batch_invalid(
+            "CronJob",
+            obj,
+            &super::job_validation::validate_cronjob_job_template(obj),
+        );
+    }
+    Ok(())
 }
 
 /// `validate_resource_or_invalid` for a main-resource update, where the stored object is

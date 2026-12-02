@@ -215,6 +215,44 @@ pub(crate) fn validate_job(obj: &Value) -> Vec<FieldError> {
     errs
 }
 
+/// Upstream `ValidateJobTemplateSpec`: the Job spec rules under `spec.jobTemplate.spec`, minus
+/// the selector rules (the selector is generated per Job), plus the template must not set
+/// `selector` or `manualSelector`. The Job-name rule is skipped: the child name is not known.
+pub(crate) fn validate_cronjob_job_template(obj: &Value) -> Vec<FieldError> {
+    const FROM: &str = "spec.";
+    const TO: &str = "spec.jobTemplate.spec.";
+    let tmpl = &obj["spec"]["jobTemplate"]["spec"];
+    let mut spec = tmpl.clone();
+    if let Some(m) = spec.as_object_mut() {
+        m.remove("selector");
+        m.remove("manualSelector");
+    }
+    let mut errs: Vec<FieldError> = validate_job(&serde_json::json!({ "spec": spec }))
+        .into_iter()
+        .map(|mut e| {
+            if let Some(rest) = e.field.strip_prefix(FROM) {
+                e.field = format!("{TO}{rest}");
+            }
+            e
+        })
+        .collect();
+    if !tmpl["selector"].is_null() {
+        errs.push(FieldError::invalid(
+            &format!("{TO}selector"),
+            &tmpl["selector"],
+            "`selector` will be auto-generated",
+        ));
+    }
+    if tmpl["manualSelector"].as_bool() == Some(true) {
+        errs.push(FieldError::not_supported(
+            &format!("{TO}manualSelector"),
+            "true",
+            "\"nil\", \"false\"",
+        ));
+    }
+    errs
+}
+
 fn quoted(s: &str) -> String {
     format!("\"{s}\"")
 }
@@ -719,6 +757,10 @@ fn is_pointer_field(parent: &str, key: &str) -> bool {
         | "dnsConfig"
         | "seLinuxOptions"
         | "windowsOptions"
+        | "hostProcess"
+        | "gmsaCredentialSpec"
+        | "gmsaCredentialSpecName"
+        | "runAsUserName"
         | "runAsUser"
         | "runAsGroup"
         | "runAsNonRoot"

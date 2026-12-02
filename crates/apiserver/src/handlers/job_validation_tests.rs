@@ -1113,3 +1113,105 @@ fn frozen_template_treats_non_pointer_zero_values_as_absent() {
         .remove("hostNetwork");
     assert!(validate_job_update(&old, &new).is_empty());
 }
+
+/// `hostProcess: false` -> `{}` flips a Windows pod from explicitly non-HostProcess to
+/// unset; typed `*bool` comparison sees that change, so the frozen template must refuse it.
+#[test]
+fn frozen_template_distinguishes_windows_pointer_zero_values_from_absent() {
+    for zero in [
+        json!({"hostProcess": false}),
+        json!({"runAsUserName": ""}),
+        json!({"gmsaCredentialSpec": ""}),
+        json!({"gmsaCredentialSpecName": ""}),
+    ] {
+        let mut old = indexed();
+        old["spec"]["template"]["spec"]["securityContext"] = json!({"windowsOptions": zero});
+        let mut new = old.clone();
+        new["spec"]["template"]["spec"]["securityContext"] = json!({"windowsOptions": {}});
+        assert_eq!(
+            fields(&validate_job_update(&old, &new)),
+            ["spec.template"],
+            "{zero}: set zero -> unset Windows option must be refused"
+        );
+    }
+}
+
+fn cronjob(job_spec: Value) -> Value {
+    let mut obj = json!({
+        "apiVersion": "batch/v1", "kind": "CronJob",
+        "metadata": {"name": "cj", "namespace": "default"},
+        "spec": {"schedule": "*/1 * * * *", "jobTemplate": {"spec": job_spec}}
+    });
+    crate::handlers::defaults::apply_defaults("batch", "cronjobs", &mut obj);
+    obj
+}
+
+fn cronjob_template(restart: Option<&str>) -> Value {
+    let mut pod = json!({"containers": [{"name": "c", "image": "busybox"}]});
+    if let Some(r) = restart {
+        pod["restartPolicy"] = json!(r);
+    }
+    json!({"template": {"spec": pod}})
+}
+
+fn cronjob_causes(res: Result<(), StatusError>) -> Vec<(String, String)> {
+    res.map_or_else(|e| causes(&e), |()| Vec::new())
+}
+
+/// The CronJob controller copies `jobTemplate.spec` into every child Job unchanged, so a
+/// template that the Job rules reject (restartPolicy omitted/Always) would be accepted and
+/// then fail every child Job forever. It must be refused at the CronJob itself.
+#[test]
+fn cronjob_template_is_validated_with_job_rules_at_the_job_template_path() {
+    use crate::handlers::defaults::validate_resource_or_invalid as create;
+    for restart in [None, Some("Always")] {
+        let got = cronjob_causes(create(
+            "batch",
+            "cronjobs",
+            &cronjob(cronjob_template(restart)),
+        ));
+        assert_eq!(
+            got.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["spec.jobTemplate.spec.template.spec.restartPolicy"],
+            "restartPolicy {restart:?}"
+        );
+    }
+    assert!(create(
+        "batch",
+        "cronjobs",
+        &cronjob(cronjob_template(Some("OnFailure")))
+    )
+    .is_ok());
+
+    let mut spec = cronjob_template(Some("Never"));
+    spec["backoffLimit"] = json!(-1);
+    spec["selector"] = json!({"matchLabels": {"a": "b"}});
+    spec["manualSelector"] = json!(true);
+    let got = cronjob_causes(create("batch", "cronjobs", &cronjob(spec)));
+    let mut paths: Vec<_> = got.iter().map(|c| c.0.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "spec.jobTemplate.spec.backoffLimit",
+            "spec.jobTemplate.spec.manualSelector",
+            "spec.jobTemplate.spec.selector"
+        ],
+        "selector/manualSelector are rejected, not turned into the Job's selector rules"
+    );
+}
+
+/// An update that breaks the template goes through the same validation as create.
+#[test]
+fn cronjob_update_that_breaks_the_template_is_rejected() {
+    use crate::handlers::defaults::validate_resource_update_or_invalid as update;
+    let old = cronjob(cronjob_template(Some("Never")));
+    let new = cronjob(cronjob_template(Some("Always")));
+    let got = cronjob_causes(update("batch", "cronjobs", Some(&old), &new));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].0,
+        "spec.jobTemplate.spec.template.spec.restartPolicy"
+    );
+    assert!(update("batch", "cronjobs", Some(&old), &old).is_ok());
+}

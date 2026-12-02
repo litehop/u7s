@@ -13430,7 +13430,10 @@ mod tests {
         obj_meta.extend_from_slice(&encode_ld(8, &[])); // creationTimestamp
 
         // JobSpec { backoffLimit: 6 (field 7, wire type 0 = varint) }
-        let job_spec = encode_varint_field(7, 6); // backoffLimit = 6
+        let mut job_spec = encode_varint_field(7, 6); // backoffLimit = 6
+                                                      // template (field 6) -> PodTemplateSpec.spec (2) -> PodSpec.restartPolicy (3)
+        let pod_template = encode_ld(2, &encode_ld(3, b"Never"));
+        job_spec.extend_from_slice(&encode_ld(6, &pod_template));
 
         // JobTemplateSpec sub-message bytes: field 2 = spec (JobSpec)
         // jt_bytes IS the complete sub-message content for JobTemplateSpec
