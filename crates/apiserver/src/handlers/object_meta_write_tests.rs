@@ -434,6 +434,15 @@ async fn overlong_pod_template_label_is_rejected_on_every_workload_kind_and_writ
                 k.label
             );
             let msg = resp["message"].as_str().unwrap_or_default();
+            // A Job's template is frozen on update, so its immutability error is reported
+            // first; the label can never reach storage either way.
+            if k.kind == "Job" && path_name != "POST" {
+                assert!(
+                    msg.contains("spec.template") && msg.contains("field is immutable"),
+                    "{msg}"
+                );
+                return;
+            }
             assert!(
                 msg.contains(&want) && msg.contains("must be no more than 63 characters"),
                 "{} via {path_name}: wrong message: {msg}",

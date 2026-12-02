@@ -1168,9 +1168,6 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
     if group == "batch" && plural == "cronjobs" {
         validate_cronjob_timezone(obj)?;
     }
-    if group == "batch" && plural == "jobs" {
-        validate_job(obj)?;
-    }
     if group == "certificates.k8s.io" && plural == "clustertrustbundles" {
         super::certificates::validate_cluster_trust_bundle_spec(obj).map_err(|e| e.1.message)?;
     }
@@ -1184,6 +1181,48 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
         super::device_taint_rule::validate_device_taint_rule(obj)?;
     }
     Ok(())
+}
+
+fn job_invalid(
+    obj: &serde_json::Value,
+    errs: &[crate::status::FieldError],
+) -> Result<(), crate::status::StatusError> {
+    if errs.is_empty() {
+        return Ok(());
+    }
+    let name = obj["metadata"]["name"].as_str().unwrap_or_default();
+    Err(crate::status::Status::invalid_fields(
+        "batch", "Job", name, errs,
+    ))
+}
+
+/// `validate_resource` mapped to a 422. Jobs return one Status aggregating every field
+/// error, with a `details.causes` entry each, like upstream's `field.ErrorList`.
+pub fn validate_resource_or_invalid(
+    group: &str,
+    plural: &str,
+    obj: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
+    if (group, plural) == ("batch", "jobs") {
+        return job_invalid(obj, &super::job_validation::validate_job(obj));
+    }
+    validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)
+}
+
+/// `validate_resource_or_invalid` for a main-resource update, where the stored object is
+/// known: a Job additionally enforces `ValidateJobUpdate`'s immutability rules.
+pub fn validate_resource_update_or_invalid(
+    group: &str,
+    plural: &str,
+    old: Option<&serde_json::Value>,
+    new: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
+    match ((group, plural), old) {
+        (("batch", "jobs"), Some(old)) => {
+            job_invalid(new, &super::job_validation::validate_job_update(old, new))
+        }
+        _ => validate_resource_or_invalid(group, plural, new),
+    }
 }
 
 const HIGHEST_USER_DEFINABLE_PRIORITY: i64 = 1_000_000_000;
@@ -1256,133 +1295,6 @@ pub(crate) fn validate_priority_class_update(
         return Err(format!(
             "preemptionPolicy: Invalid value: \"{new_policy}\": field is immutable"
         ));
-    }
-    Ok(())
-}
-
-const MAX_PARALLELISM_FOR_INDEXED_JOB: i64 = 100_000;
-const MAX_FAILED_INDEXES_FOR_INDEXED_JOB: i64 = 100_000;
-const COMPLETIONS_SOFT_LIMIT: i64 = 100_000;
-const PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS: i64 = 10_000;
-const MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS: i64 = 10_000;
-
-/// Job `spec` rules from upstream `validateJobSpec` that govern the fields
-/// `SetDefaults_Job` fills in: non-negative counters, `completionMode` and its
-/// Indexed-only companions, `podReplacementPolicy`, and the manual-selector requirement.
-/// Runs after `default_job`, so `completionMode` is never absent here.
-fn validate_job(obj: &serde_json::Value) -> Result<(), String> {
-    let spec = &obj["spec"];
-    let int = |k: &str| spec[k].as_i64();
-
-    for field in [
-        "parallelism",
-        "completions",
-        "activeDeadlineSeconds",
-        "backoffLimit",
-        "ttlSecondsAfterFinished",
-        "backoffLimitPerIndex",
-        "maxFailedIndexes",
-    ] {
-        if let Some(v) = int(field).filter(|v| *v < 0) {
-            return Err(format!(
-                "spec.{field}: Invalid value: {v}: must be greater than or equal to 0"
-            ));
-        }
-    }
-    let (completions, parallelism) = (int("completions"), int("parallelism"));
-    let (per_index, max_failed) = (int("backoffLimitPerIndex"), int("maxFailedIndexes"));
-    if max_failed.is_some() && per_index.is_none() {
-        return Err(
-            "spec.backoffLimitPerIndex: Required value: when maxFailedIndexes is specified"
-                .to_owned(),
-        );
-    }
-
-    match spec["completionMode"].as_str().unwrap_or("NonIndexed") {
-        "Indexed" => {
-            let Some(completions) = completions else {
-                return Err(
-                    "spec.completions: Required value: when completion mode is Indexed".to_owned(),
-                );
-            };
-            if let Some(p) = parallelism.filter(|p| *p > MAX_PARALLELISM_FOR_INDEXED_JOB) {
-                return Err(format!(
-                    "spec.parallelism: Invalid value: {p}: must be less than or equal to \
-                     {MAX_PARALLELISM_FOR_INDEXED_JOB} when completion mode is Indexed"
-                ));
-            }
-            if let Some(m) = max_failed {
-                if m > completions {
-                    return Err(format!(
-                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to completions"
-                    ));
-                }
-                if m > MAX_FAILED_INDEXES_FOR_INDEXED_JOB {
-                    return Err(format!(
-                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to {MAX_FAILED_INDEXES_FOR_INDEXED_JOB}"
-                    ));
-                }
-            }
-            if completions > COMPLETIONS_SOFT_LIMIT && per_index.is_some() {
-                let Some(m) = max_failed else {
-                    return Err(format!(
-                        "spec.maxFailedIndexes: Required value: must be specified when completions is above {COMPLETIONS_SOFT_LIMIT}"
-                    ));
-                };
-                if let Some(p) = parallelism.filter(|p| *p > PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS)
-                {
-                    return Err(format!(
-                        "spec.parallelism: Invalid value: {p}: must be less than or equal to \
-                         {PARALLELISM_LIMIT_FOR_HIGH_COMPLETIONS} when completions are above \
-                         {COMPLETIONS_SOFT_LIMIT} and used with backoff limit per index"
-                    ));
-                }
-                if m > MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS {
-                    return Err(format!(
-                        "spec.maxFailedIndexes: Invalid value: {m}: must be less than or equal to \
-                         {MAX_FAILED_INDEXES_LIMIT_FOR_HIGH_COMPLETIONS} when completions are above \
-                         {COMPLETIONS_SOFT_LIMIT} and used with backoff limit per index"
-                    ));
-                }
-            }
-        }
-        "NonIndexed" => {
-            if let Some(v) = per_index {
-                return Err(format!(
-                    "spec.backoffLimitPerIndex: Invalid value: {v}: requires indexed completion mode"
-                ));
-            }
-            if let Some(v) = max_failed {
-                return Err(format!(
-                    "spec.maxFailedIndexes: Invalid value: {v}: requires indexed completion mode"
-                ));
-            }
-        }
-        other => {
-            return Err(format!(
-                "spec.completionMode: Unsupported value: \"{other}\": supported values: \"NonIndexed\", \"Indexed\""
-            ));
-        }
-    }
-
-    if let Some(policy) = spec["podReplacementPolicy"].as_str() {
-        let (valid, supported): (bool, &str) = if spec["podFailurePolicy"].is_null() {
-            (
-                matches!(policy, "Failed" | "TerminatingOrFailed"),
-                "\"Failed\", \"TerminatingOrFailed\"",
-            )
-        } else {
-            (policy == "Failed", "\"Failed\"")
-        };
-        if !valid {
-            return Err(format!(
-                "spec.podReplacementPolicy: Unsupported value: \"{policy}\": supported values: {supported}"
-            ));
-        }
-    }
-
-    if spec["manualSelector"].as_bool() == Some(true) && spec["selector"].is_null() {
-        return Err("spec.selector: Required value".to_owned());
     }
     Ok(())
 }
@@ -5953,7 +5865,16 @@ mod tests {
 
     fn job_validation(spec: serde_json::Value) -> Result<(), String> {
         let obj = defaulted_job(spec);
-        validate_resource("batch", "jobs", &obj)
+        let errs = super::super::job_validation::validate_job(&obj);
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "))
+        }
     }
 
     /// backoffLimitPerIndex without Indexed mode would be silently ignored by the controller.

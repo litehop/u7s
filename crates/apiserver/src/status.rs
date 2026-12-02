@@ -87,6 +87,72 @@ impl IntoResponse for StatusError {
     }
 }
 
+/// One `field.Error`: `reason` is the `StatusCause` type (`FieldValueInvalid`, ...) and
+/// `message` is `ErrorBody()`, e.g. `Invalid value: 3: field is immutable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: String,
+    pub reason: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for FieldError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl FieldError {
+    pub fn invalid(
+        field: &str,
+        value: impl std::fmt::Display,
+        detail: impl std::fmt::Display,
+    ) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueInvalid",
+            message: format!("Invalid value: {value}: {detail}"),
+        }
+    }
+
+    /// `field.Invalid(path, field.OmitValueType{}, detail)`: the value is not echoed.
+    pub fn invalid_omit_value(field: &str, detail: impl std::fmt::Display) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueInvalid",
+            message: format!("Invalid value: {detail}"),
+        }
+    }
+
+    pub fn required(field: &str, detail: &str) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueRequired",
+            message: if detail.is_empty() {
+                "Required value".to_owned()
+            } else {
+                format!("Required value: {detail}")
+            },
+        }
+    }
+
+    pub fn not_supported(field: &str, value: impl std::fmt::Display, supported: &str) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueNotSupported",
+            message: format!("Unsupported value: {value}: supported values: {supported}"),
+        }
+    }
+
+    pub fn duplicate(field: &str, value: impl std::fmt::Display) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueDuplicate",
+            message: format!("Duplicate value: {value}"),
+        }
+    }
+}
+
 impl Status {
     /// Mirrors upstream `NewNotFound(GroupResource{group, resource}, name)`: message is
     /// `<resource>[.<group>] "<name>" not found`; `details.kind` is the lowercase plural
@@ -240,6 +306,37 @@ impl Status {
                 details: None,
             },
         )
+    }
+
+    /// Upstream's `NewInvalid`: one 422 aggregating every field error as
+    /// `<Kind>.<group> "<name>" is invalid: [a, b]`, with a `details.causes` entry per error.
+    pub fn invalid_fields(group: &str, kind: &str, name: &str, errs: &[FieldError]) -> StatusError {
+        let lines: Vec<String> = errs.iter().map(ToString::to_string).collect();
+        let agg = if lines.len() == 1 {
+            lines[0].clone()
+        } else {
+            format!("[{}]", lines.join(", "))
+        };
+        let qualified = if group.is_empty() {
+            kind.to_owned()
+        } else {
+            format!("{kind}.{group}")
+        };
+        let mut e =
+            Status::unprocessable_entity(format!("{qualified} \"{name}\" is invalid: {agg}"));
+        let causes: Vec<_> = errs
+            .iter()
+            .map(
+                |f| serde_json::json!({"reason": f.reason, "message": f.message, "field": f.field}),
+            )
+            .collect();
+        e.1.details = Some(Box::new(serde_json::json!({
+            "name": name,
+            "group": group,
+            "kind": kind,
+            "causes": causes
+        })));
+        e
     }
 
     /// Upstream's 422 for failed `Validate{Create,Update,Patch}Options` (`kind` is e.g.

@@ -98,9 +98,19 @@ async fn create_job(admin: &Admin, name: &str, ttl: Option<i64>) {
 }
 
 async fn finish_job(admin: &Admin, name: &str, kind: &str, at: u64) {
-    let status = json!({"status": {"conditions": [
-        {"type": kind, "status": "True", "lastTransitionTime": rfc3339(at)},
-    ]}});
+    let precondition = if kind == "Complete" {
+        "SuccessCriteriaMet"
+    } else {
+        "FailureTarget"
+    };
+    let cond = |t: &str| json!({"type": t, "status": "True", "lastTransitionTime": rfc3339(at)});
+    let mut status = json!({"status": {
+        "startTime": rfc3339(at),
+        "conditions": [cond(precondition), cond(kind)],
+    }});
+    if kind == "Complete" {
+        status["status"]["completionTime"] = json!(rfc3339(at));
+    }
     call(
         admin,
         Method::PATCH,
