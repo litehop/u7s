@@ -580,7 +580,11 @@ fn pod_from_template(owner: &Owner, kind: &Kind) -> Result<String, String> {
 /// Runs `f` `count` times in batches of 1, 2, 4, ... and stops after the first batch with a
 /// failure, so a systematic error (quota, admission) costs one request instead of hundreds.
 /// Returns how many calls succeeded and the first error.
-async fn slow_start_batch<F, Fut>(count: usize, initial: usize, f: F) -> (usize, Option<String>)
+pub(crate) async fn slow_start_batch<F, Fut>(
+    count: usize,
+    initial: usize,
+    f: F,
+) -> (usize, Option<String>)
 where
     F: Fn() -> Fut,
     Fut: Future<Output = Result<(), String>> + Send + 'static,
@@ -652,7 +656,7 @@ pub(crate) fn patch_outcome(
 }
 
 /// Creates never attempted will not show up on the watch, so nothing is waiting for them.
-fn settle_creates(expect: &Expectations, key: &str, wanted: usize, created: usize) {
+pub(crate) fn settle_creates(expect: &Expectations, key: &str, wanted: usize, created: usize) {
     for _ in created..wanted {
         expect.creation_observed(key);
     }
@@ -660,7 +664,7 @@ fn settle_creates(expect: &Expectations, key: &str, wanted: usize, created: usiz
 
 /// A delete that was already a 404 or failed will never be reported by the watch; returns the
 /// failure, if any.
-fn settle_delete(
+pub(crate) fn settle_delete(
     expect: &Expectations,
     key: &str,
     pod: &str,
@@ -679,7 +683,11 @@ fn settle_delete(
     }
 }
 
-async fn create_pod(client: &HyperApiClient, path: &str, body: String) -> Result<(), String> {
+pub(crate) async fn create_pod(
+    client: &HyperApiClient,
+    path: &str,
+    body: String,
+) -> Result<(), String> {
     let (st, resp) = client
         .request(Method::POST, path, Some(body))
         .await
@@ -692,7 +700,11 @@ async fn create_pod(client: &HyperApiClient, path: &str, body: String) -> Result
 }
 
 /// Whether the pod was deleted; `false` if it was already gone.
-async fn delete_pod(client: &HyperApiClient, ns: &str, name: &str) -> Result<bool, String> {
+pub(crate) async fn delete_pod(
+    client: &HyperApiClient,
+    ns: &str,
+    name: &str,
+) -> Result<bool, String> {
     let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
     let (st, body) = client
         .request(Method::DELETE, &path, None)

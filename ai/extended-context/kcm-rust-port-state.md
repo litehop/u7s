@@ -47,7 +47,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 0 | none: harness, trim validation, client spike | funds later phases |
 | 1 | root-ca-cert-publisher, default serviceaccount, ttl-after-finished, pod-gc | small, loud failures, measures Rust fixed cost |
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
-| 3 | replicaset, replicationcontroller, deployment and cronjob (done), then statefulset, daemonset, job (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
+| 3 | replicaset, replicationcontroller, deployment, cronjob and daemonset (done), then statefulset, job (epic `mayor-x3pt9`) | core workload; owns the Pod cache decision |
 | 4 | resourcequota, disruption, node-ipam, then namespace, garbage-collector, node-lifecycle | race-sensitive, mostly integration-only coverage; the last three are required for Phase 6 |
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
@@ -94,11 +94,19 @@ only arrives when Go is removed.
 
 - Informer cost: each added informer with its controller (ReplicaSet, RC,
   Deployment, CronJob) costs at most 0.12 MiB Pss_Anon, below the 0.25 MiB gate;
-  the settled `u7s-kcm` with all eleven controllers sits at 5064 kB idle.
+  the settled `u7s-kcm` with all eleven controllers sits at 5064 kB idle (before
+  daemonset).
   Start-to-start noise is 1-2 MiB (bimodal LIST decode transients), so measure
   paired alternating starts. Cached: ReplicaSet about 1.5 kB (test limit 2048),
-  CronJob 0.5 kB, Job 0.4 kB; Jobs and CronJobs share one `narrow::Job` with
-  ttl-after-finished.
+  CronJob 0.5 kB, Job 0.4 kB, DaemonSet 1.3 kB (limit 2048), ControllerRevision
+  0.7 kB (canonical template only; limit 1536); Jobs and CronJobs share one
+  `narrow::Job` with ttl-after-finished.
+- DaemonSet deviations: no Events, no StaleControllerConsistency store;
+  `last-applied` dropped from the cache; a status write is skipped when counts
+  are unchanged; Node `spec.unschedulable` is honoured only via the unschedulable
+  taint's default toleration; affinity requirement syntax is not re-validated.
+  Pods are pinned by `metadata.name In [node]` affinity; the cache keeps that
+  node (`affinity_node`, +16 B/pod).
 - Pod projection (`narrow::Pod`) is cached per pod, so labels are packed into one
   string and namespace, node, labels, controller ref and container names are
   interned (`Arc<str>`): 2300 to 708 B/pod Pss_Anon. A new Pod field must be

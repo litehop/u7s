@@ -66,6 +66,19 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs/status", "cronjobs/finalizers"]
     verbs: ["update"]
+  # daemonset-controller (pods: create pinned to a node, delete, patch to adopt and relabel as
+  # above; ControllerRevisions: one per template, labelled, renumbered, adopted and trimmed; the
+  # DaemonSet itself: live read before status and collisionCount writes, finalizers for
+  # blockOwnerDeletion)
+  - apiGroups: ["apps"]
+    resources: ["controllerrevisions"]
+    verbs: ["get", "create", "patch", "delete"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets"]
+    verbs: ["get"]
+  - apiGroups: ["apps"]
+    resources: ["daemonsets/status", "daemonsets/finalizers"]
+    verbs: ["update"]
   # root-ca-certificate-publisher-controller
   - apiGroups: [""]
     resources: ["configmaps"]

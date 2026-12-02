@@ -9,3 +9,4 @@ replicaset-controller
 replicationcontroller-controller
 deployment-controller
 cronjob-controller
+daemonset-controller
