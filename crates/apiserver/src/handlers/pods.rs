@@ -9556,9 +9556,9 @@ mod pure_logic_tests {
     // apply_json_patch — error paths not covered by patch_type_tests
     // -----------------------------------------------------------------------
 
-    /// patch body must be a JSON array; a non-array returns 422.
+    /// patch body must be a JSON array; a non-array fails to decode: 400.
     #[test]
-    fn apply_json_patch_non_array_body_returns_422() {
+    fn apply_json_patch_non_array_body_returns_400() {
         let mut obj = serde_json::json!({"a": 1});
         let patch = serde_json::json!({"op": "replace", "path": "/a", "value": 2});
         let result = apply_json_patch(&mut obj, &patch);
@@ -9567,7 +9567,7 @@ mod pure_logic_tests {
             Err(e) => e.into_response(),
             Ok(_) => panic!("expected error"),
         };
-        assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
     }
 
     /// An operation missing the "op" field returns 422.

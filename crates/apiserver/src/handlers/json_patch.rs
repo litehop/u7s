@@ -979,7 +979,8 @@ pub(crate) fn enforce_patch_identity(
 
 /// Apply a JSON Patch (RFC 6902) to `obj`.
 /// Supports `add`, `remove`, `replace`, and `test` operations.
-/// Returns Err(422) for unsupported operations, invalid paths, or a failing `test`.
+/// Returns Err(400) when the patch does not decode (non-array body, non-object element) and
+/// Err(422) for unsupported operations, invalid paths, or a failing `test`.
 ///
 /// Applies atomically via an undo log: each operation mutates `obj` directly, recording
 /// the inverse of what it just did. If a later operation fails, the log is replayed in
@@ -994,14 +995,52 @@ pub(crate) fn apply_json_patch(
     apply_json_patch_typed(obj, patch).map_err(Into::into)
 }
 
+/// Decode step of a JSON patch. Mirrors evanphx/json-patch `DecodePatch`, which unmarshals
+/// into `[]map[string]*RawMessage`: only a non-array body or a non-object element fails
+/// here (400, as upstream's patch handler reports it). A JSON `null` body decodes to an
+/// empty patch. Everything op-level (unknown op, missing path/value) is an apply error.
+fn decode_json_patch(
+    patch: &serde_json::Value,
+) -> Result<&[serde_json::Value], crate::status::StatusError> {
+    let ops = match patch {
+        serde_json::Value::Null => &[][..],
+        serde_json::Value::Array(ops) => ops.as_slice(),
+        other => {
+            return Err(Status::bad_request(format!(
+                "json: cannot unmarshal {} into Go value of type jsonpatch.Patch",
+                json_type_name(other)
+            )));
+        }
+    };
+    if let Some(bad) = ops
+        .iter()
+        .find(|op| !matches!(op, serde_json::Value::Object(_) | serde_json::Value::Null))
+    {
+        return Err(Status::bad_request(format!(
+            "json: cannot unmarshal {} into Go value of type jsonpatch.Operation",
+            json_type_name(bad)
+        )));
+    }
+    Ok(ops)
+}
+
+fn json_type_name(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "bool",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
 /// Same as `apply_json_patch`, but keeps a failed `test` distinguishable from other errors.
 pub(crate) fn apply_json_patch_typed(
     obj: &mut serde_json::Value,
     patch: &serde_json::Value,
 ) -> Result<(), JsonPatchError> {
-    let ops = patch.as_array().ok_or_else(|| {
-        Status::unprocessable_entity("JSON patch must be an array of operations".into())
-    })?;
+    let ops = decode_json_patch(patch)?;
 
     let mut undo_log: Vec<UndoOp> = Vec::new();
     let result = ops
@@ -1748,6 +1787,56 @@ mod tests {
         ]);
         apply_json_patch(&mut obj, &absent_key_null)
             .expect("an absent key equals null, as in evanphx/json-patch");
+    }
+
+    /// Upstream answers 400 only when the patch fails to decode (evanphx `DecodePatch` into
+    /// `[]map[string]*RawMessage`) and 422 for anything that fails while applying; clients
+    /// such as kubectl branch on that code.
+    #[test]
+    fn apply_json_patch_decode_failures_are_400_and_apply_failures_are_422() {
+        use axum::http::StatusCode;
+        let cases = [
+            (serde_json::json!({"op": "add"}), StatusCode::BAD_REQUEST),
+            (serde_json::json!("add"), StatusCode::BAD_REQUEST),
+            (serde_json::json!(["add"]), StatusCode::BAD_REQUEST),
+            (serde_json::json!([[1]]), StatusCode::BAD_REQUEST),
+            (
+                serde_json::json!([{"op": "bogus", "path": "/a"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "add", "value": 1}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"path": "/a", "value": 1}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "add", "path": "/b"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "test", "path": "/a", "value": 2}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "remove", "path": "/missing"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "remove", "path": "/l/9"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+        ];
+        for (patch, want) in cases {
+            let mut obj = serde_json::json!({"a": 1, "l": [1]});
+            let err = apply_json_patch(&mut obj, &patch).unwrap_err();
+            assert_eq!(err.0, want, "{patch}");
+        }
+        let mut obj = serde_json::json!({"a": 1});
+        apply_json_patch(&mut obj, &serde_json::Value::Null)
+            .expect("a null body decodes to an empty patch upstream");
     }
 
     /// A successful 'replace' followed by a failing op must roll the replace back, not
