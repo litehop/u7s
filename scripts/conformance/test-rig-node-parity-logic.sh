@@ -49,7 +49,7 @@ run_in_fake_vm() {
 # Same fake root for both renders so the redirected paths compare equal.
 RIG="$TMP/rig"
 RIG_CFG="$RIG/etc/u7s-rig/kubelet-config.yaml"
-PLAIN_SCRIPT="$(printf 'set -euo pipefail\nSTATE_DIR=/etc/u7s-rig\nCLUSTER_DNS=10.96.0.10\nmkdir -p /etc/u7s-rig\n%s\nwrite_kubelet_config_yaml 0\n' "$(install_sh_function write_kubelet_config_yaml "$INSTALL_SH")")"
+PLAIN_SCRIPT="$(printf 'set -euo pipefail\nSTATE_DIR=/etc/u7s-rig\nCLUSTER_DNS=10.96.0.10\nmkdir -p /etc/u7s-rig\n%s\n%s\nwrite_kubelet_config_yaml 0\n' "$(install_sh_function write_private "$INSTALL_SH")" "$(install_sh_function write_kubelet_config_yaml "$INSTALL_SH")")"
 run_in_fake_vm "$PLAIN_SCRIPT" "$RIG" >/dev/null
 PLAIN_CFG="$TMP/plain-kubelet-config.yaml"
 cp "$RIG_CFG" "$PLAIN_CFG"

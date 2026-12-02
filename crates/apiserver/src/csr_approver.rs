@@ -104,7 +104,9 @@ pub(crate) fn evaluate(
     let (node_dns, node_ips) = node_addresses(node, node_name);
     for san in &sans {
         match san {
-            GeneralName::DnsName(d) if node_dns.contains(d.as_str()) => {}
+            GeneralName::DnsName(d) if node_dns.contains(d.as_str()) => {
+                ctx.check_dns(d.as_str(), node_name)?
+            }
             GeneralName::DnsName(d) => {
                 return Err(format!(
                     "DNS SAN {:?} is not node {node_name:?}'s name or hostname",
@@ -139,9 +141,42 @@ pub(crate) struct IpContext {
     /// Every Node's `spec.podCIDRs`/`spec.podCIDR` as (node name, base, prefix length). The
     /// apiserver has no cluster CIDR, so the union of per-node ranges is the pod range.
     pub pod_cidrs: Vec<(String, IpAddr, u8)>,
+    /// Lowercased name and every Hostname/InternalDNS/ExternalDNS address of every OTHER Node.
+    pub other_node_dns: BTreeSet<String>,
+}
+
+/// Names the apiserver (or in-cluster Services, or the local host) answers to; a kubelet
+/// serving cert must never carry them.
+fn is_reserved_dns_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    matches!(
+        n.as_str(),
+        "localhost" | "kubernetes" | "kubernetes.default"
+    ) || n.starts_with("kubernetes.default.svc")
+        || n.ends_with(".svc")
+        || n.contains(".svc.")
+        || n.ends_with(".localhost")
 }
 
 impl IpContext {
+    fn check_dns(&self, name: &str, node_name: &str) -> Result<(), String> {
+        let n = name.to_ascii_lowercase();
+        if n.contains('*') {
+            return Err(format!("DNS SAN {name:?} is a wildcard"));
+        }
+        if is_reserved_dns_name(&n) {
+            return Err(format!(
+                "DNS SAN {name:?} is a reserved apiserver, Service or loopback name"
+            ));
+        }
+        if self.other_node_dns.contains(&n) {
+            return Err(format!(
+                "DNS SAN {name:?} is also reported by another Node, not only {node_name:?}"
+            ));
+        }
+        Ok(())
+    }
+
     fn add_pod_cidrs(&mut self, node: &serde_json::Value) {
         let name = node["metadata"]["name"].as_str().unwrap_or("");
         let spec = &node["spec"];
@@ -355,7 +390,18 @@ pub(crate) async fn approve_kubelet_serving_csrs<S: Store>(
                 node = Some(n);
                 continue;
             }
+            if let Some(other) = n["metadata"]["name"].as_str() {
+                ctx.other_node_dns.insert(other.to_ascii_lowercase());
+            }
             for a in n["status"]["addresses"].as_array().into_iter().flatten() {
+                if matches!(
+                    a["type"].as_str(),
+                    Some("Hostname" | "InternalDNS" | "ExternalDNS")
+                ) {
+                    if let Some(d) = a["address"].as_str() {
+                        ctx.other_node_dns.insert(d.to_ascii_lowercase());
+                    }
+                }
                 if let Some(ip) = a["address"].as_str().and_then(|s| s.parse::<IpAddr>().ok()) {
                     ctx.other_node_ips.insert(ip.to_canonical());
                 }
@@ -690,6 +736,86 @@ mod tests {
             conditions(&state, "csr-n2").await.is_null(),
             "an IP reported by two Nodes must not be approved for either"
         );
+    }
+
+    async fn dns_sweep_approved(own_extra: &[(&str, &str)], san: &str) -> bool {
+        let state = make_state();
+        seed(
+            &state,
+            &cluster_object_key("nodes", "n1"),
+            &serde_json::json!({"metadata": {"name": "n1"}, "status": {"addresses": [
+                {"type": "Hostname", "address": "n1.example"}]}}),
+        )
+        .await;
+        let mut addrs = vec![serde_json::json!({"type": "InternalIP", "address": "192.168.5.16"})];
+        addrs.extend(
+            own_extra
+                .iter()
+                .map(|(t, a)| serde_json::json!({"type": t, "address": a})),
+        );
+        seed(
+            &state,
+            &cluster_object_key("nodes", "n2"),
+            &serde_json::json!({"metadata": {"name": "n2"}, "status": {"addresses": addrs}}),
+        )
+        .await;
+        let mut csr = serving_csr_for("n2", &[]);
+        csr["spec"]["request"] = request(
+            "system:node:n2",
+            &["system:nodes"],
+            vec![dns("n2"), dns(san)],
+        )
+        .into();
+        seed(
+            &state,
+            &crate::keys::group_object_key(GROUP, PLURAL, None, "csr-n2"),
+            &csr,
+        )
+        .await;
+        approve_kubelet_serving_csrs(&state, &[], None).await;
+        !conditions(&state, "csr-n2").await.is_null()
+    }
+
+    #[tokio::test]
+    async fn node_that_writes_another_nodes_hostname_or_an_apiserver_name_into_its_status_cannot_get_a_serving_cert_for_it(
+    ) {
+        // A compromised n2 can write any Hostname/InternalDNS into its own status. Without
+        // the DNS exclusions it would hold a cluster-CA cert valid for n1 or the apiserver.
+        for san in [
+            "n1",
+            "N1.example",
+            "kubernetes.default.svc",
+            "kubernetes.default.svc.cluster.local",
+            "localhost",
+            "kubernetes",
+        ] {
+            assert!(
+                !dns_sweep_approved(&[("InternalDNS", san)], san).await,
+                "{san} must stay Pending"
+            );
+        }
+        assert!(
+            dns_sweep_approved(&[("InternalDNS", "n2.example")], "n2.example").await,
+            "the node's own unique DNS name must still be approved"
+        );
+    }
+
+    /// A wildcard SAN written into the node's own status would make the cluster-CA cert valid
+    /// for every other node and every host under the domain, defeating the per-name
+    /// exclusions above.
+    #[tokio::test]
+    async fn wildcard_dns_san_is_never_auto_approved_because_it_covers_other_nodes_names() {
+        for san in [
+            "*.example.com",
+            "*",
+            "n*.example.com",
+            "*.svc.cluster.local",
+        ] {
+            assert!(
+                !dns_sweep_approved(&[("InternalDNS", san)], san).await,
+                "{san} must stay Pending"
+            );
+        }
     }
 
     #[tokio::test]

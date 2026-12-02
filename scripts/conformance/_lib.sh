@@ -621,9 +621,11 @@ RIG_ONLY_KUBELET_CONFIG="serializeImagePulls=false,maxParallelImagePulls=10,regi
 # RIG_KUBELET_CONFIG and appends RIG_KUBELET_OVERLAY. Args: <first clusterDNS VIP>
 # <install.sh path>. The gate is merged separately (set-kubelet-featuregate.sh).
 rig_kubelet_config_script() {
-  local fn
+  local fn wp
   fn="$(install_sh_function write_kubelet_config_yaml "$2")"
-  [ -n "$fn" ] || { echo "error: write_kubelet_config_yaml not found in $2" >&2; return 1; }
+  wp="$(install_sh_function write_private "$2")"
+  [ -n "$fn" ] && [ -n "$wp" ] || { echo "error: write_kubelet_config_yaml or write_private not found in $2" >&2; return 1; }
+  fn="$wp"$'\n'"$fn"
   printf 'set -euo pipefail\nSTATE_DIR=%s\nCLUSTER_DNS=%s\ninstall -d -m 0755 /etc/u7s/static-pods\ninstall -d -m 0700 "$STATE_DIR"\n%s\nwrite_kubelet_config_yaml 0\ncat >> "$STATE_DIR/kubelet-config.yaml" <<'"'"'RIG_KUBELET_EOF'"'"'\n%s\nRIG_KUBELET_EOF\n' \
     "$RIG_KUBELET_STATE_DIR" "$1" "$fn" "$RIG_KUBELET_OVERLAY"
 }
@@ -679,14 +681,16 @@ rig_kubelet_issue_script() {
 # never land in /var/lib/kubelet/pki. Args: <install.sh path> <node name> <comma-separated
 # node IPs>.
 rig_kubelet_unit_script() {
-  local flags unit
+  local flags unit wp
   flags="$(install_sh_function kubelet_round2_flags "$1")"
-  unit="$(awk '/^[[:space:]]*cat > \/etc\/systemd\/system\/kubelet\.service <<EOF$/ {n++} n == 2 {print} n == 2 && /^EOF$/ {exit}' "$1" \
+  wp="$(install_sh_function write_private "$1")"
+  unit="$(awk '/^[[:space:]]*write_private \/etc\/systemd\/system\/kubelet\.service <<EOF$/ {n++} n == 2 {print} n == 2 && /^EOF$/ {exit}' "$1" \
     | sed -e 's/ u7s-apiserver\.service//' -e '/^ExecStartPre=/d')"
-  if [ -z "$flags" ] || [ -z "$unit" ]; then
-    echo "error: kubelet_round2_flags or the control-plane kubelet.service block not found in $1" >&2
+  if [ -z "$flags" ] || [ -z "$unit" ] || [ -z "$wp" ]; then
+    echo "error: kubelet_round2_flags, write_private or the control-plane kubelet.service block not found in $1" >&2
     return 1
   fi
+  flags="$wp"$'\n'"$flags"
   printf 'set -euo pipefail\nSTATE_DIR=%s\nBIN_DIR=/usr/bin\nNODE_NAME=%q\nNODE_IPS=%q\ninstall -d -m 0700 "$STATE_DIR"\n%s\nKUBE_MINOR="$(/usr/bin/kubelet --version | grep -oE "[0-9]+\\.[0-9]+" | sed -n 1p)"\nKUBELET_ROUND2_FLAGS="$(kubelet_round2_flags "$KUBE_MINOR")"\n%s\nmkdir -p /etc/systemd/system/kubelet.service.d\ncat > /etc/systemd/system/kubelet.service.d/u7s.conf <<'"'"'RIG_DROPIN_EOF'"'"'\n%s\nRIG_DROPIN_EOF\nsystemctl daemon-reload\n' \
     "$RIG_KUBELET_STATE_DIR" "$2" "$3" "$flags" "$unit" "$RIG_KUBELET_DROPIN"
 }

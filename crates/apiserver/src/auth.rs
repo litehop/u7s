@@ -391,7 +391,8 @@ pub fn extract_client_cert_identity(der: &[u8]) -> Option<UserInfo> {
         }
     }
 
-    let username = username?;
+    // Upstream's CommonNameUserConversion declines an empty CN.
+    let username = username.filter(|u| !u.is_empty())?;
     // Real Kubernetes always adds system:authenticated to every successfully
     // identified user so that ClusterRoleBindings on that group apply universally.
     groups.push("system:authenticated".to_owned());
@@ -4217,6 +4218,14 @@ mod tests {
             vec!["system:authenticated"],
             "cert auth with no O fields must still add system:authenticated"
         );
+    }
+
+    #[test]
+    fn test_x509_cert_empty_cn_is_not_authenticated_so_o_groups_cannot_be_smuggled() {
+        // An empty-CN cert carrying O=system:masters must not authenticate as
+        // username "" with those groups.
+        let der = make_cert_der("", &["system:masters"]);
+        assert!(extract_client_cert_identity(&der).is_none());
     }
 
     #[test]
