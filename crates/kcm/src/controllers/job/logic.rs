@@ -1051,19 +1051,17 @@ impl Eval {
                         .succeeded
                         .push(uid.to_owned());
                 }
-            } else if considered_failed
+            } else if (considered_failed
                 || self
                     .finished
                     .as_ref()
-                    .is_some_and(|c| !c.is_true(SUCCESS_CRITERIA_MET))
+                    .is_some_and(|c| !c.is_true(SUCCESS_CRITERIA_MET)))
+                && !self.uncounted_failed.contains(uid)
+                && (!indexed || valid_index)
+                && match_pod_failure_policy(policy.as_ref(), pod).count
             {
-                if !self.uncounted_failed.contains(uid) && (!indexed || valid_index) {
-                    let count = match_pod_failure_policy(policy.as_ref(), pod).count;
-                    if count {
-                        needs_flush = true;
-                        status.uncounted_terminated_pods.failed.push(uid.to_owned());
-                    }
-                }
+                needs_flush = true;
+                status.uncounted_terminated_pods.failed.push(uid.to_owned());
             }
             let u = &status.uncounted_terminated_pods;
             if new_succeeded_indexes.len() + u.succeeded.len() + u.failed.len()

@@ -989,7 +989,7 @@ impl Sim {
             // The controller deletes the active pods first, keeping their finalizers; they are
             // still terminating when the Job's status is written.
             for p in e.active_pods.clone() {
-                self.pod_mut(&p.metadata.name.to_string()).deleting = true;
+                self.pod_mut(p.metadata.name.as_ref()).deleting = true;
             }
             e.terminating += e.active_pods.len() as i32;
         }
@@ -1334,7 +1334,7 @@ fn indexed_success_is_recorded_by_index_not_by_uid() {
     assert_eq!(s.counted().0, 2);
     assert!(s.job.status.uncounted_terminated_pods.succeeded.is_empty());
     assert!(s.job.status.has_true(COMPLETE));
-    assert_eq!(s.job.status.completion_time.is_some(), true);
+    assert!(s.job.status.completion_time.is_some());
 }
 
 #[test]

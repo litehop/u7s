@@ -249,7 +249,11 @@ pub struct PodMeta {
     #[serde(default)]
     pub annotations: PodAnnotations,
     /// `deletionGracePeriodSeconds`, 0 when absent.
-    #[serde(default, deserialize_with = "grace_period")]
+    #[serde(
+        default,
+        rename = "deletionGracePeriodSeconds",
+        deserialize_with = "grace_period"
+    )]
     pub deletion_grace: i32,
     /// Whether `finalizers` holds `batch.kubernetes.io/job-tracking`.
     #[serde(default, rename = "finalizers", deserialize_with = "job_tracking")]
@@ -329,6 +333,7 @@ struct RawPort {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawContainer {
+    #[serde(default)]
     name: String,
     ports: Option<Vec<RawPort>>,
     restart_policy: Option<String>,
