@@ -46,7 +46,7 @@ run_concurrent() { # script repo n -> sets CONC_FAILS
   local script="$1" repo="$2" n="$3" pids=() i
   : > "$TMP/overlap.log"
   for i in $(seq 1 "$n"); do
-    input_for "$repo" "agent-$i" | OVERLAP_LOG="$TMP/overlap.log" \
+    input_for "$repo" "agent-$i" | OVERLAP_LOG="$TMP/overlap.log" U7S_CREATE_WORKTREE_LOCK_WAIT_SECS=300 \
       U7S_TEST_CRITICAL_SECTION_HOOK="bash $TMP/hook.sh" bash "$script" > "$TMP/out-$i" 2>&1 &
     pids+=("$!")
   done
@@ -55,6 +55,9 @@ run_concurrent() { # script repo n -> sets CONC_FAILS
 }
 
 N=8
+# The default 15 s lock wait is shorter than 8 serialized holders take on a loaded
+# machine, so waiters time out and the run reports a false failure; the wait is
+# raised in run_concurrent.
 repo=$(new_repo concurrent)
 run_concurrent "$REAL_SCRIPT" "$repo" "$N"
 assert_true "all $N concurrent creations succeed" [ "$CONC_FAILS" -eq 0 ]
