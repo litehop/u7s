@@ -9,32 +9,41 @@
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
-    sync::atomic::{AtomicUsize, Ordering::Relaxed},
+    cell::Cell,
 };
 use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
 
 struct Counting;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// The live-byte counter is process-wide, so measurements, fixture building included, must not overlap.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+thread_local! {
+    /// Net bytes allocated by the current thread. Per-thread so concurrent tests cannot leak into a
+    /// window; every measured path (`decode_page`, `Store`) is synchronous on the calling thread.
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+}
+
+fn live() -> isize {
+    LIVE.with(Cell::get)
+}
+
+fn add_live(d: isize) {
+    LIVE.with(|c| c.set(c.get() + d));
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = System.alloc(l);
         if !p.is_null() {
-            LIVE.fetch_add(l.size(), Relaxed);
+            add_live(l.size() as isize);
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         System.dealloc(p, l);
-        LIVE.fetch_sub(l.size(), Relaxed);
+        add_live(-(l.size() as isize));
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
         let q = System.realloc(p, l, n);
         if !q.is_null() {
-            LIVE.fetch_sub(l.size(), Relaxed);
-            LIVE.fetch_add(n, Relaxed);
+            add_live(n as isize - l.size() as isize);
         }
         q
     }
@@ -130,7 +139,6 @@ struct Measured {
 /// Decodes `pods` Pods through the informer's LIST path into a Store. The JSON pages are built
 /// before the baseline is read, so the deltas cover decode and the cache only.
 fn measure(pods: usize) -> Measured {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let bodies: Vec<String> = (0..pods.div_ceil(500))
         .map(|page| {
             let items: Vec<_> = (page * 500..((page + 1) * 500).min(pods))
@@ -147,13 +155,13 @@ fn measure(pods: usize) -> Measured {
         }
         unsafe { malloc_trim(0) };
     }
-    let (alloc0, pss0) = (LIVE.load(Relaxed), pss_anon_kb());
+    let (alloc0, pss0) = (live(), pss_anon_kb());
     let mut m: Store<Pod> = Store::new();
     for body in &bodies {
         decode_page(body, &mut m).unwrap();
     }
     assert_eq!(m.len(), pods);
-    let alloc = LIVE.load(Relaxed).saturating_sub(alloc0);
+    let alloc = (live() - alloc0).max(0) as usize;
     let pss_per_pod = pss0
         .zip(pss_anon_kb())
         .map(|(a, b)| b.saturating_sub(a) * 1024 / pods);
@@ -244,17 +252,16 @@ const MAX_BYTES_PER_REPLICA_SET: usize = 2048;
 fn cached_replicaset_stays_small_enough_that_a_hundred_of_them_are_noise() {
     use u7s_kcm::controllers::replicaset::types::ReplicaSet;
     let n = 200;
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(replica_set).collect::<Vec<_>>(),
     })
     .to_string();
-    let before = LIVE.load(Relaxed);
+    let before = live();
     let mut m: Store<ReplicaSet> = Store::new();
     decode_page(&body, &mut m).unwrap();
     assert_eq!(m.len(), n);
-    let per = LIVE.load(Relaxed).saturating_sub(before) / n;
+    let per = (live() - before).max(0) as usize / n;
     eprintln!("BYTES_PER_REPLICASET allocator={per} limit={MAX_BYTES_PER_REPLICA_SET}");
     assert!(
         per < MAX_BYTES_PER_REPLICA_SET,
@@ -319,17 +326,16 @@ fn bytes_per_object<T: u7s_kcm::informer::Object>(
     n: usize,
     make: fn(usize) -> serde_json::Value,
 ) -> usize {
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(make).collect::<Vec<_>>(),
     })
     .to_string();
-    let before = LIVE.load(Relaxed);
+    let before = live();
     let mut m: Store<T> = Store::new();
     decode_page(&body, &mut m).unwrap();
     assert_eq!(m.len(), n);
-    LIVE.load(Relaxed).saturating_sub(before) / n
+    (live() - before).max(0) as usize / n
 }
 
 /// Every Job in the cluster is cached (as upstream does), so the controller keeps only ownership,
@@ -442,4 +448,30 @@ fn cached_controller_revision_keeps_only_the_canonical_template() {
         per < MAX_BYTES_PER_CONTROLLER_REVISION,
         "{per} allocator bytes per ControllerRevision: every DaemonSet keeps up to 11 of them"
     );
+}
+
+/// Tests run in parallel; a sibling's allocations inside a measurement window would inflate
+/// bytes-per-object and fail the budget at random.
+#[test]
+fn allocations_on_other_threads_do_not_leak_into_a_measurement_window() {
+    let (started, resume) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            started.wait();
+            let big = vec![1u8; 8 << 20];
+            resume.wait();
+            std::hint::black_box(&big);
+            resume.wait();
+        });
+        let before = live();
+        let mine = std::hint::black_box(vec![1u8; 1000]);
+        started.wait();
+        resume.wait();
+        let delta = live() - before;
+        resume.wait();
+        assert!(
+            (mine.capacity() as isize..1 << 20).contains(&delta),
+            "{delta} bytes counted: another thread's 8 MiB allocation leaked into this thread's window"
+        );
+    });
 }
