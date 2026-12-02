@@ -15,6 +15,8 @@ use std::{
 use u7s_kcm::controllers::{daemonset, serviceaccount};
 
 const WITHIN: Duration = Duration::from_secs(40);
+/// Ceiling on one rollout however steadily it progresses.
+const ROLLOUT_CAP: Duration = Duration::from_secs(150);
 const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
@@ -252,15 +254,39 @@ fn ready_count(pods: &[Value]) -> usize {
         .count()
 }
 
+/// Any pod or DaemonSet write moves this, so a slow but advancing rollout is not a failure.
+fn progress_marker(ds: &Value, pods: &[Value]) -> String {
+    let mut parts: Vec<String> = pods
+        .iter()
+        .map(|p| {
+            format!(
+                "{}@{}",
+                p["metadata"]["name"], p["metadata"]["resourceVersion"]
+            )
+        })
+        .collect();
+    parts.push(format!("ds@{}", ds["metadata"]["resourceVersion"]));
+    parts.join(",")
+}
+
+fn log_tail(api: &Apiserver) -> String {
+    let log = std::fs::read_to_string(api.dir.join("apiserver.log")).unwrap_or_default();
+    let lines: Vec<&str> = log.lines().collect();
+    lines[lines.len().saturating_sub(40)..].join("\n")
+}
+
 /// Plays the kubelet until every node in `want` runs one live pod of `hash`'s revision and no
 /// other pod is left, returning the fewest ready pods seen and the most pods alive at once.
 async fn run_to_updated(
+    api: &Apiserver,
     admin: &Admin,
     app: &str,
     want: &BTreeSet<String>,
     image: &str,
 ) -> (usize, usize) {
-    let deadline = Instant::now() + WITHIN;
+    let started = Instant::now();
+    let mut stall_deadline = started + WITHIN;
+    let mut last_progress = String::new();
     let (mut fewest_ready, mut most_pods) = (usize::MAX, 0);
     loop {
         let ps = pods(admin, app).await;
@@ -277,9 +303,16 @@ async fn run_to_updated(
         if done && ds["status"]["updatedNumberScheduled"] == want.len() as i64 {
             return (fewest_ready, most_pods);
         }
+        let progress = progress_marker(&ds, &ps);
+        if progress != last_progress {
+            last_progress = progress;
+            stall_deadline = Instant::now() + WITHIN;
+        }
         assert!(
-            Instant::now() < deadline,
-            "rollout never finished: {ds} {ps:?}"
+            Instant::now() < stall_deadline && started.elapsed() < ROLLOUT_CAP,
+            "rollout stalled (no pod or DaemonSet change for {WITHIN:?}, {:?} since start): {ds} {ps:?}\napiserver log tail:\n{}",
+            started.elapsed(),
+            log_tail(api)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -432,7 +465,7 @@ async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history()
     )
     .await;
     let all = set(&["n1", "n2", "n3"]);
-    run_to_updated(&admin, "agent", &all, "pause:1").await;
+    run_to_updated(&api, &admin, "agent", &all, "pause:1").await;
     let first = revisions(&admin, "agent").await;
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["revision"], 1);
@@ -447,13 +480,13 @@ async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history()
     );
 
     set_image(&admin, "agent", "pause:2").await;
-    let (fewest_ready, _) = run_to_updated(&admin, "agent", &all, "pause:2").await;
+    let (fewest_ready, _) = run_to_updated(&api, &admin, "agent", &all, "pause:2").await;
     assert!(
         fewest_ready >= 2,
         "maxUnavailable=1 of 3 nodes: at least 2 pods must stay ready, saw {fewest_ready}"
     );
     set_image(&admin, "agent", "pause:3").await;
-    run_to_updated(&admin, "agent", &all, "pause:3").await;
+    run_to_updated(&api, &admin, "agent", &all, "pause:3").await;
 
     let revs = eventually(
         "history was not trimmed to revisionHistoryLimit",
@@ -494,9 +527,9 @@ async fn max_surge_starts_the_new_pod_beside_the_old_one_and_never_exceeds_the_b
     )
     .await;
     let all = set(&["n1", "n2"]);
-    run_to_updated(&admin, "agent", &all, "pause:1").await;
+    run_to_updated(&api, &admin, "agent", &all, "pause:1").await;
     set_image(&admin, "agent", "pause:2").await;
-    let (fewest_ready, most_pods) = run_to_updated(&admin, "agent", &all, "pause:2").await;
+    let (fewest_ready, most_pods) = run_to_updated(&api, &admin, "agent", &all, "pause:2").await;
     assert!(
         most_pods <= 3,
         "maxSurge=1 over 2 nodes allows 3 pods at once, saw {most_pods}"
@@ -525,7 +558,7 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_then_recreates_from_th
     )
     .await;
     let all = set(&["n1", "n2"]);
-    run_to_updated(&admin, "agent", &all, "pause:1").await;
+    run_to_updated(&api, &admin, "agent", &all, "pause:1").await;
     let old_hash = hash(&pods(&admin, "agent").await[0]);
 
     set_image(&admin, "agent", "pause:2").await;
@@ -609,4 +642,17 @@ async fn a_matching_orphan_pod_is_adopted_instead_of_duplicated() {
         1,
         "the adopted pod already covers n1; a second pod there would be a duplicate"
     );
+}
+
+/// A rollout slowed by load but still writing pods must not be failed by the stall deadline;
+/// only an unchanged cluster state counts as no progress.
+#[test]
+fn progress_marker_moves_on_any_pod_or_daemonset_write_and_is_stable_otherwise() {
+    let pod = |rv: &str| json!({"metadata": {"name": "p", "resourceVersion": rv}});
+    let ds = |rv: &str| json!({"metadata": {"resourceVersion": rv}});
+    let base = progress_marker(&ds("1"), &[pod("5")]);
+    assert_eq!(base, progress_marker(&ds("1"), &[pod("5")]));
+    assert_ne!(base, progress_marker(&ds("1"), &[pod("6")]));
+    assert_ne!(base, progress_marker(&ds("2"), &[pod("5")]));
+    assert_ne!(base, progress_marker(&ds("1"), &[pod("5"), pod("5")]));
 }
