@@ -6,7 +6,10 @@ use super::{
     schedule::{self, Schedule},
     types::{ActiveRef, ConcurrencyPolicy, CronJob},
 };
-use crate::narrow::{Finished, Job};
+use crate::{
+    events::Kind,
+    narrow::{Finished, Job},
+};
 use jiff::{tz::TimeZone, Timestamp};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -144,11 +147,44 @@ pub enum Decision {
     Start { scheduled_ms: i64, replace: bool },
 }
 
+/// An Event the sync wants recorded on the CronJob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub kind: Kind,
+    pub reason: &'static str,
+    pub message: String,
+}
+
+pub fn warning(reason: &'static str, message: String) -> Note {
+    Note {
+        kind: Kind::Warning,
+        reason,
+        message,
+    }
+}
+
+pub fn normal(reason: &'static str, message: String) -> Note {
+    Note {
+        kind: Kind::Normal,
+        reason,
+        message,
+    }
+}
+
+/// Go's `time.RFC1123Z` in UTC.
+fn rfc1123z(ms: i64) -> String {
+    Timestamp::from_millisecond(ms)
+        .map(|t| t.strftime("%a, %d %b %Y %H:%M:%S %z").to_string())
+        .unwrap_or_default()
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plan {
     pub decision: Decision,
     /// More than 100 start times were missed; upstream warns and starts only the latest.
     pub too_many_missed: bool,
+    /// Events upstream records on the way to `decision`.
+    pub notes: Vec<Note>,
 }
 
 pub fn job_name(cj_name: &str, scheduled_ms: i64) -> String {
@@ -158,51 +194,95 @@ pub fn job_name(cj_name: &str, scheduled_ms: i64) -> String {
 /// The tail of upstream `syncCronJob`, from the time zone check to the concurrency policy, for a
 /// CronJob that is not being deleted.
 pub fn decide(cj: &CronJob, now_ms: i64, local: &TimeZone) -> Plan {
-    let idle = |why, requeue_after_ms| Plan {
+    let mut notes = Vec::new();
+    let idle = |why, requeue_after_ms, notes| Plan {
         decision: Decision::Idle {
             why,
             requeue_after_ms,
         },
         too_many_missed: false,
+        notes,
     };
-    if cj
+    if let Some(tz) = cj
         .time_zone
         .as_deref()
-        .is_some_and(|tz| !schedule::zone_valid(tz))
+        .filter(|tz| !schedule::zone_valid(tz))
     {
-        return idle(Idle::InvalidTimeZone, None);
+        notes.push(warning(
+            "UnknownTimeZone",
+            format!("invalid timeZone: {tz:?}: unknown time zone {tz}"),
+        ));
+        return idle(Idle::InvalidTimeZone, None, notes);
     }
     if cj.suspend {
-        return idle(Idle::Suspended, None);
+        return idle(Idle::Suspended, None, notes);
+    }
+    if cj.schedule.contains("TZ") {
+        notes.push(warning(
+            "UnsupportedSchedule",
+            format!("CRON_TZ or TZ used in schedule {:?} is not officially supported, see https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/ for more details", cj.schedule),
+        ));
     }
     let sched = match schedule::parse(&format_schedule(cj), local) {
         Ok(s) => s,
-        Err(e) => return idle(Idle::UnparseableSchedule(e), None),
+        Err(e) => {
+            notes.push(warning(
+                "UnparseableSchedule",
+                format!("unparseable schedule: {:?} : {e}", cj.schedule),
+            ));
+            return idle(Idle::UnparseableSchedule(e), None, notes);
+        }
     };
     let wait = || Some(next_schedule_delay_ms(cj, now_ms, &sched));
     let (scheduled, missed) = match next_schedule_time(cj, now_ms, &sched) {
         Ok(r) => r,
-        Err(e) => return idle(Idle::InvalidSchedule(e), None),
+        Err(e) => {
+            notes.push(warning(
+                "InvalidSchedule",
+                format!("invalid schedule: {} : {e}", cj.schedule),
+            ));
+            return idle(Idle::InvalidSchedule(e), None, notes);
+        }
     };
     let too_many_missed = missed == Missed::Many;
-    let plan = |decision| Plan {
+    let plan = |decision, notes| Plan {
         decision,
         too_many_missed,
+        notes,
     };
     let Some(scheduled_ms) = scheduled else {
-        return plan(Decision::Idle {
-            why: Idle::NoUnmetStartTime,
-            requeue_after_ms: wait(),
-        });
+        return plan(
+            Decision::Idle {
+                why: Idle::NoUnmetStartTime,
+                requeue_after_ms: wait(),
+            },
+            notes,
+        );
     };
+    if too_many_missed {
+        notes.push(warning(
+            "TooManyMissedTimes",
+            "too many missed start times. Set or decrease .spec.startingDeadlineSeconds or check clock skew".into(),
+        ));
+    }
     let too_late = cj
         .starting_deadline_seconds
         .is_some_and(|d| scheduled_ms.saturating_add(d.saturating_mul(1000)) < now_ms);
     if too_late {
-        return plan(Decision::Idle {
-            why: Idle::MissedStartingDeadline,
-            requeue_after_ms: wait(),
-        });
+        notes.push(warning(
+            "MissSchedule",
+            format!(
+                "Missed scheduled time to start a job: {}",
+                rfc1123z(scheduled_ms)
+            ),
+        ));
+        return plan(
+            Decision::Idle {
+                why: Idle::MissedStartingDeadline,
+                requeue_after_ms: wait(),
+            },
+            notes,
+        );
     }
     let name = job_name(&cj.name, scheduled_ms);
     let by_name = cj
@@ -211,21 +291,35 @@ pub fn decide(cj: &CronJob, now_ms: i64, local: &TimeZone) -> Plan {
         .iter()
         .any(|a| a.name == name && a.namespace == cj.namespace);
     if by_name || cj.status.last_schedule_time == Some(scheduled_ms / 1000) {
-        return plan(Decision::Idle {
-            why: Idle::AlreadyProcessed,
-            requeue_after_ms: wait(),
-        });
+        return plan(
+            Decision::Idle {
+                why: Idle::AlreadyProcessed,
+                requeue_after_ms: wait(),
+            },
+            notes,
+        );
     }
     if cj.concurrency_policy == ConcurrencyPolicy::Forbid && !cj.status.active.is_empty() {
-        return plan(Decision::Idle {
-            why: Idle::ForbiddenWhileActive,
-            requeue_after_ms: wait(),
-        });
+        notes.push(normal(
+            "JobAlreadyActive",
+            "Not starting job because prior execution is running and concurrency policy is Forbid"
+                .into(),
+        ));
+        return plan(
+            Decision::Idle {
+                why: Idle::ForbiddenWhileActive,
+                requeue_after_ms: wait(),
+            },
+            notes,
+        );
     }
-    plan(Decision::Start {
-        scheduled_ms,
-        replace: cj.concurrency_policy == ConcurrencyPolicy::Replace,
-    })
+    plan(
+        Decision::Start {
+            scheduled_ms,
+            replace: cj.concurrency_policy == ConcurrencyPolicy::Replace,
+        },
+        notes,
+    )
 }
 
 /// Upstream `removeOldestJobs` for both history limits: the finished Jobs beyond the limits,
@@ -281,6 +375,7 @@ impl Delta {
 pub struct Work {
     pub cj: CronJob,
     pub delta: Delta,
+    pub notes: Vec<Note>,
 }
 
 impl Work {
@@ -288,6 +383,7 @@ impl Work {
         Work {
             cj: cj.clone(),
             delta: Delta::default(),
+            notes: Vec::new(),
         }
     }
 
@@ -333,6 +429,14 @@ pub fn scan_jobs(work: &mut Work, jobs: &[Arc<Job>]) -> Vec<Arc<Job>> {
         }
         if found {
             work.remove_active(&j.uid);
+            let condition = match j.finished {
+                Some(Finished::Failed) => "Failed",
+                _ => "Complete",
+            };
+            work.notes.push(normal(
+                "SawCompletedJob",
+                format!("Saw completed job: {}, condition: {condition}", j.name),
+            ));
         }
         if j.succeeded {
             let last = work.cj.status.last_successful_time;

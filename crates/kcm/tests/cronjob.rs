@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde_json::{json, Value};
 use std::{
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use u7s_kcm::controllers::{cronjob, ttl_after_finished};
 
@@ -66,13 +66,13 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     loop {
         let v = get().await;
         if ok(&v) {
             return v;
         }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
+        stall.check(format!("{v:?}"), what, &v);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -433,4 +433,82 @@ async fn spec_time_zone_decides_the_schedule_and_is_recorded_on_the_job() {
         stamp.ends_with("-04:00") || stamp.ends_with("-05:00"),
         "the scheduled-timestamp annotation must be in the CronJob's zone, got {stamp}"
     );
+}
+
+async fn events_for(admin: &Admin, cj_uid: &str) -> Vec<(String, String, String)> {
+    let v = must(
+        admin,
+        Method::GET,
+        &format!("/api/v1/namespaces/{NS}/events"),
+        None,
+        JSON,
+    )
+    .await;
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["involvedObject"]["uid"] == cj_uid)
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap().to_owned(),
+                e["reason"].as_str().unwrap().to_owned(),
+                e["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_job_deleted_behind_the_controller_is_reported_as_a_missing_job_event() {
+    let api = Apiserver::start("cj-missing").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api);
+    let cj = create_cron_job(&admin, "ghosty", json!({"suspend": true})).await;
+    let uid = cj["metadata"]["uid"].as_str().unwrap().to_owned();
+    patch_status(
+        &admin,
+        "ghosty",
+        json!({"active": [{"kind": "Job", "namespace": NS, "name": "ghosty-gone",
+            "uid": "00000000-0000-0000-0000-000000000001"}]}),
+    )
+    .await;
+    let evs = eventually(
+        "no MissingJob Event: kubectl describe would not say why the active list shrank",
+        || events_for(&admin, &uid),
+        |e| !e.is_empty(),
+    )
+    .await;
+    assert_eq!(
+        evs,
+        [(
+            "Normal".to_owned(),
+            "MissingJob".to_owned(),
+            "Active job went missing: ghosty-gone".to_owned()
+        )]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_a_job_leaves_a_successful_create_event_naming_it() {
+    let api = Apiserver::start("cj-create-event").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api);
+    let cj = create_cron_job(&admin, "evt", json!({})).await;
+    let uid = cj["metadata"]["uid"].as_str().unwrap().to_owned();
+    patch_status(&admin, "evt", json!({"lastScheduleTime": minutes_ago(3)})).await;
+    let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
+    let name = js[0]["metadata"]["name"].as_str().unwrap();
+    eventually(
+        "no SuccessfulCreate Event for the started Job",
+        || events_for(&admin, &uid),
+        |e| {
+            e.contains(&(
+                "Normal".into(),
+                "SuccessfulCreate".into(),
+                format!("Created job {name}"),
+            ))
+        },
+    )
+    .await;
 }

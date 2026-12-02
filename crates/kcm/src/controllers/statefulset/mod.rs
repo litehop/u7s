@@ -173,6 +173,24 @@ impl Controller {
             } => c.update_pod(old, new),
             Event::Deleted(p) => c.delete_pod(p),
         });
+        let c = self.clone();
+        self.claims.subscribe(move |ev| {
+            if let Event::Applied { new, .. } = ev {
+                c.wake_claim_owner(new);
+            }
+        });
+    }
+
+    /// A claim seen after the sync that created it was cached too late to get its owner
+    /// references, and a set deleted before they are set would leak it.
+    fn wake_claim_owner(&self, claim: &Pvc) {
+        self.sets.with(|s| {
+            for d in s.in_namespace(claim.metadata.namespace.as_deref().unwrap_or("")) {
+                if logic::is_claim_of(&claim.metadata.name, &d.name) {
+                    self.queue.add(d.key());
+                }
+            }
+        });
     }
 
     fn resolve_pod(&self, pod: &Pod) -> Option<Arc<StatefulSet>> {

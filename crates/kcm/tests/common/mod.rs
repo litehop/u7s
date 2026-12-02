@@ -448,3 +448,48 @@ impl Proxy {
         self.epoch.send_modify(|e| *e += 1);
     }
 }
+
+/// Progress-based wait deadline: a loop fails only when its observed state stops changing for
+/// `within`, or after `cap` however steadily it changes, so a slow-but-advancing run under
+/// parallel load is not mistaken for a hang.
+pub struct Stall {
+    started: Instant,
+    stall_deadline: Instant,
+    last: String,
+    within: Duration,
+    cap: Duration,
+}
+
+impl Stall {
+    pub fn new(within: Duration) -> Self {
+        let now = Instant::now();
+        Stall {
+            started: now,
+            stall_deadline: now + within,
+            last: String::new(),
+            within,
+            cap: within * 4,
+        }
+    }
+
+    /// Records `marker` (anything that changes when the system advances, e.g. resourceVersions);
+    /// false once the wait has stalled or hit the cap.
+    pub fn alive(&mut self, marker: String) -> bool {
+        if marker != self.last {
+            self.last = marker;
+            self.stall_deadline = Instant::now() + self.within;
+        }
+        Instant::now() < self.stall_deadline && self.started.elapsed() < self.cap
+    }
+
+    /// Panics with `state` when the wait has stalled or hit the cap.
+    pub fn check(&mut self, marker: String, what: &str, state: &dyn std::fmt::Debug) {
+        assert!(
+            self.alive(marker),
+            "{what}: no state change for {:?} ({:?} since start, cap {:?}): {state:?}",
+            self.within,
+            self.started.elapsed(),
+            self.cap
+        );
+    }
+}

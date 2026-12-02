@@ -133,15 +133,33 @@ async fn exists(admin: &Admin, name: &str) -> bool {
         && serde_json::from_str::<Value>(&b).unwrap()["metadata"]["deletionTimestamp"].is_null()
 }
 
+async fn job_version(admin: &Admin, name: &str) -> Option<String> {
+    let (st, b) = admin
+        .0
+        .request(Method::GET, &format!("{NS_PATH}/{name}"), None)
+        .await
+        .unwrap();
+    if !st.is_success() {
+        return None;
+    }
+    let job: Value = serde_json::from_str(&b).unwrap();
+    job["metadata"]["deletionTimestamp"]
+        .is_null()
+        .then(|| job["metadata"]["resourceVersion"].to_string())
+}
+
+/// Waits for the TTL controller to delete `name`; fails when the Job stops changing for `limit`.
 async fn gone_within(admin: &Admin, name: &str, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if !exists(admin, name).await {
+    let mut stall = Stall::new(limit);
+    loop {
+        let Some(rv) = job_version(admin, name).await else {
             return true;
+        };
+        if !stall.alive(rv) {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    false
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

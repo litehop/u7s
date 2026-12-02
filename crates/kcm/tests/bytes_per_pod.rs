@@ -14,7 +14,7 @@ use std::{
 use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
 
 mod pod_fixture;
-use pod_fixture::{budget, pod};
+use pod_fixture::{budget, job_pod, pod};
 
 struct Counting;
 thread_local! {
@@ -405,24 +405,6 @@ fn cached_pvc_keeps_only_what_statefulset_ownership_decisions_read() {
         per < MAX_BYTES_PER_PVC,
         "{per} allocator bytes per PersistentVolumeClaim: a cluster has one per StatefulSet pod per claim template, so the cache grows with every replica"
     );
-}
-
-/// A pod the Job controller tracks: Job owner, the tracking finalizer and the index annotations
-/// its projection reads, on top of the ReplicaSet-shaped pod.
-fn job_pod(i: usize) -> serde_json::Value {
-    let mut p = pod(i);
-    let job = format!("batch-{}", i / 10);
-    p["metadata"]["ownerReferences"][0] = serde_json::json!({
-        "apiVersion": "batch/v1", "kind": "Job", "name": job,
-        "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{:012}", i / 10),
-        "controller": true, "blockOwnerDeletion": true});
-    p["metadata"]["finalizers"] = serde_json::json!(["batch.kubernetes.io/job-tracking"]);
-    p["metadata"]["annotations"] = serde_json::json!({
-        "batch.kubernetes.io/job-completion-index": (i % 10).to_string(),
-        "batch.kubernetes.io/job-index-failure-count": "2",
-        "batch.kubernetes.io/job-index-ignored-failure-count": "1"});
-    p["metadata"]["labels"]["batch.kubernetes.io/job-name"] = job.into();
-    p
 }
 
 #[test]
