@@ -2,7 +2,6 @@
 
 pub mod controllers;
 pub mod expectations;
-pub mod flags;
 pub mod informer;
 pub mod narrow;
 pub mod registry;

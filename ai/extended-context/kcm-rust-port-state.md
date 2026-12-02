@@ -64,8 +64,7 @@ tolerations (`mayor-x65t2.9`). D6 this doc. D7 namespace and quota specs lean
 on Go until their PRs land.
 
 PR0 plumbing: Node (podCIDR(s), unschedulable, conditions with times, deletion
-mark) and Namespace (finalizers, conditions, deletion mark) projections;
-`flags.rs` parses the node-ipam and `--node-monitor-*` flags into `Ctx.node`.
+mark) and Namespace (finalizers, conditions, deletion mark) projections.
 
 node-ipam: an unwired controller is loud (no `spec.podCIDRs`, `_lib.sh` times
 out); a wrong allocation after restart (overlap, service-CIDR overlap,
@@ -112,10 +111,10 @@ token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after 
 
 ## Measured cells (2026-12-02, VM lima-node-2, Pss_Anon)
 
-- Idle watch (`tests/idle_watch_cost.rs`, 7 starts, 15 s settle, empty
+- Idle watch (temporary hook in u7s-kcm, reverted, 7 starts, 15 s settle, empty
   selectors): 0 informers 0.36 MiB; the first adds 2.3 MiB once; marginal
   0.05-0.07 MiB per watch; 12 informers 3.2 MiB (one start 4.9); 70 informers
-  5.8-7.6 MiB. 65 more watches add 3.0-4.6 MiB, so per-kind GC informers
+  5.8-7.6 MiB. 65 more watches add 3.25-4.55 MiB, so per-kind GC informers
   (option A, needs at most 0.03) do not fit.
 - u7s `kubectl api-resources --verbs=list,watch,delete`: 67 (65 without the two
   `events`), plus one per CRD.
