@@ -187,7 +187,7 @@ async fn cluster_scoped_put_keeps_creation_timestamp() {
 /// leave the namespace Terminating, so the later finalizer-removal PUT still completes the
 /// delete; otherwise the namespace is stuck Terminating until deleted again.
 #[tokio::test]
-async fn namespace_put_keeps_deletion_timestamp_so_finalizer_removal_still_deletes() {
+async fn namespace_put_keeps_deletion_timestamp_so_finalize_still_deletes() {
     let state = make_state();
     let key = crate::keys::cluster_object_key("namespaces", "term-ns");
     let rv = seed(
@@ -230,9 +230,24 @@ async fn namespace_put_keeps_deletion_timestamp_so_finalizer_removal_still_delet
 
     let rv = state.store.get(&key).await.unwrap().unwrap().revision;
     put(rv, json!([])).await;
+    assert_eq!(
+        stored(&state, &key).await.expect("still present")["spec"]["finalizers"],
+        json!(["kubernetes"]),
+        "a PUT cannot remove the finalizer; only /finalize completes the deletion"
+    );
+
+    crate::handlers::namespaces::finalize_namespace(
+        State(state.clone()),
+        Path("term-ns".to_string()),
+        None,
+        HeaderMap::new(),
+        Bytes::from(r#"{"spec":{"finalizers":[]}}"#),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("finalize: {e:?}"));
     assert!(
         stored(&state, &key).await.is_none(),
-        "finalizer removal on a Terminating namespace must complete the deletion"
+        "finalizer removal via /finalize on a Terminating namespace must complete the deletion"
     );
 }
 

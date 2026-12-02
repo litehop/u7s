@@ -483,20 +483,6 @@ pub(crate) async fn replace_namespace<S: Store>(
 
     obj.set_resource_version(new_rv);
 
-    let replace_meta: ObjectMeta =
-        ObjectMeta::deserialize(&obj.body["metadata"]).unwrap_or_default();
-    let deletion_ts_set = replace_meta.deletion_timestamp.is_some();
-    let replace_spec: NamespaceSpec =
-        NamespaceSpec::deserialize(&obj.body["spec"]).unwrap_or_default();
-    let finalizers_empty = replace_spec
-        .finalizers
-        .as_deref()
-        .map(|f| f.is_empty())
-        .unwrap_or(true);
-    if deletion_ts_set && finalizers_empty {
-        delete_finalized_namespace(&state, &name, &obj, new_rv).await;
-    }
-
     Ok(Json(obj.body).into_response())
 }
 
@@ -642,18 +628,6 @@ pub(crate) async fn patch_namespace<S: Store>(
         None,
     );
 
-    // Post-patch: if deletionTimestamp is set and spec.finalizers are empty, hard-delete.
-    let current_meta: ObjectMeta =
-        ObjectMeta::deserialize(&current.body["metadata"]).unwrap_or_default();
-    let deletion_ts_set = current_meta.deletion_timestamp.is_some();
-    let patch_spec: NamespaceSpec =
-        NamespaceSpec::deserialize(&current.body["spec"]).unwrap_or_default();
-    let finalizers_empty = patch_spec
-        .finalizers
-        .as_deref()
-        .map(|f| f.is_empty())
-        .unwrap_or(true);
-
     // Dry-run: return the would-be patched object without persisting — mirrors do_patch's
     // dry-run early-return, which the SSA branch above already gets for free but this
     // merge/strategic-merge branch has its own store.put and needed its own guard.
@@ -669,10 +643,6 @@ pub(crate) async fn patch_namespace<S: Store>(
         .map_err(|e| store_err_to_status(e, &name))?;
 
     current.set_resource_version(new_rv);
-
-    if deletion_ts_set && finalizers_empty {
-        delete_finalized_namespace(&state, &name, &current, new_rv).await;
-    }
 
     Ok(Json(current.body).into_response())
 }
@@ -3917,12 +3887,9 @@ mod tests {
         }
     }
 
-    // patch_namespace must trigger hard-delete when deletionTimestamp is set and
-    // finalizers become empty after the patch. This covers the case where a namespace
-    // was written directly to the store in Terminating state (e.g. migrated from an
-    // older version) and a client clears the finalizer via PATCH.
+    // A PATCH on the main endpoint cannot clear a Terminating namespace's finalizers.
     #[tokio::test]
-    async fn patch_namespace_hard_deletes_when_finalizers_cleared_with_deletion_ts() {
+    async fn patch_namespace_cannot_clear_finalizers_of_terminating_namespace() {
         use u7s_store::Store;
         let state = make_state();
 
@@ -3948,7 +3915,7 @@ mod tests {
             .await
             .expect("direct store write must succeed");
 
-        // Remove the finalizer via merge-patch — this must trigger a hard-delete.
+        // Try to remove the finalizer via merge-patch.
         let patch_body =
             Bytes::from(serde_json::json!({ "spec": { "finalizers": [] } }).to_string());
         let mut headers = axum::http::HeaderMap::new();
@@ -3971,16 +3938,18 @@ mod tests {
             "patch to clear finalizers must succeed"
         );
 
-        // The namespace must be gone — clearing the last finalizer triggers hard-delete.
         let stored = state
             .store
             .get(&crate::keys::cluster_object_key("namespaces", "drain-ns"))
             .await
-            .expect("store get must not error");
-        assert!(
-            stored.is_none(),
-            "namespace must be hard-deleted when all finalizers are removed while \
-             deletionTimestamp is set — without this the namespace stays Terminating forever"
+            .expect("store get must not error")
+            .expect("namespace must survive a main-endpoint finalizer clear");
+        let stored: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            stored["spec"]["finalizers"],
+            serde_json::json!(["other-controller"]),
+            "only /finalize may remove a namespace finalizer; a PATCH that could would let a \
+             caller skip the content drain"
         );
     }
 
@@ -4524,11 +4493,9 @@ mod tests {
         );
     }
 
-    // replace_namespace must trigger hard-delete when deletionTimestamp is set and
-    // finalizers become empty after the PUT. This covers namespaces written directly
-    // to the store in Terminating state (e.g. migrated from an older version).
+    // A PUT on the main endpoint cannot clear a Terminating namespace's finalizers.
     #[tokio::test]
-    async fn replace_namespace_hard_deletes_when_finalizers_cleared_with_deletion_ts() {
+    async fn replace_namespace_cannot_clear_finalizers_of_terminating_namespace() {
         use u7s_store::Store;
         let state = make_state();
 
@@ -4553,7 +4520,7 @@ mod tests {
             .await
             .expect("direct store write must succeed");
 
-        // Remove the finalizer from the body and PUT — this must trigger hard-delete.
+        // Try to remove the finalizer from the body and PUT.
         let replace_body = Bytes::from(
             serde_json::json!({
                 "apiVersion": "v1",
@@ -4583,7 +4550,6 @@ mod tests {
             "PUT with empty finalizers must succeed"
         );
 
-        // The namespace must be gone.
         let after = state
             .store
             .get(&crate::keys::cluster_object_key(
@@ -4591,12 +4557,14 @@ mod tests {
                 "put-drain-ns",
             ))
             .await
-            .expect("store get must not error");
-        assert!(
-            after.is_none(),
-            "namespace must be hard-deleted when all finalizers are removed via PUT while \
-             deletionTimestamp is set — without this, Terminating namespaces migrated from \
-             older versions never complete deletion"
+            .expect("store get must not error")
+            .expect("namespace must survive a main-endpoint finalizer clear");
+        let after: serde_json::Value = serde_json::from_slice(&after.value).unwrap();
+        assert_eq!(
+            after["spec"]["finalizers"],
+            serde_json::json!(["other-controller"]),
+            "only /finalize may remove a namespace finalizer; a PUT that could would let a \
+             caller skip the content drain"
         );
     }
 
@@ -7474,5 +7442,289 @@ mod ownership_tests {
         let after = stored(&state, "ns-sub").await;
         assert!(manager(&after, "ns-controller", Some("status")).is_some());
         assert!(manager(&after, "ns-finalizer", Some("finalize")).is_some());
+    }
+}
+
+#[cfg(test)]
+mod spec_finalizers_pin_tests {
+    use super::*;
+    use crate::handlers::test_support::make_state;
+    use axum::http::{header, HeaderValue};
+
+    type TestState = crate::state::AppState;
+
+    fn user() -> Extension<UserInfo> {
+        Extension(UserInfo {
+            username: "admin".into(),
+            ..Default::default()
+        })
+    }
+
+    fn headers(content_type: &'static str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        h
+    }
+
+    async fn stored(state: &TestState, name: &str) -> Option<serde_json::Value> {
+        let s = state
+            .store
+            .get(&cluster_object_key("namespaces", name))
+            .await
+            .unwrap()?;
+        Some(serde_json::from_slice(&s.value).unwrap())
+    }
+
+    async fn create(state: &TestState, name: &str) {
+        create_namespace(
+            State(state.clone()),
+            user(),
+            headers("application/json"),
+            Bytes::from(
+                serde_json::json!({"apiVersion": "v1", "kind": "Namespace",
+                                   "metadata": {"name": name}})
+                .to_string(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("create: {e:?}"));
+        state
+            .store
+            .put(
+                &crate::keys::object_key("configmaps", name, "cm1"),
+                Bytes::from(
+                    serde_json::json!({"apiVersion": "v1", "kind": "ConfigMap",
+                        "metadata": {"name": "cm1", "namespace": name}})
+                    .to_string(),
+                ),
+                Some(0),
+            )
+            .await
+            .expect("seed configmap");
+    }
+
+    const WRITES: [&str; 5] = ["put", "merge", "strategic", "apply", "json"];
+
+    async fn write(
+        state: &TestState,
+        how: &str,
+        name: &str,
+        spec: serde_json::Value,
+    ) -> Result<(), crate::status::StatusError> {
+        let patch = |ct: &'static str, body: serde_json::Value| {
+            patch_namespace(
+                State(state.clone()),
+                Path(name.into()),
+                Query(PatchQuery {
+                    field_manager: Some("tester".into()),
+                    force: Some(true),
+                    ..Default::default()
+                }),
+                user(),
+                headers(ct),
+                Bytes::from(body.to_string()),
+            )
+        };
+        match how {
+            "put" => {
+                let mut ns = stored(state, name).await.unwrap();
+                match spec {
+                    serde_json::Value::Null => {
+                        ns.as_object_mut().unwrap().remove("spec");
+                    }
+                    s => ns["spec"] = s,
+                }
+                replace_namespace(
+                    State(state.clone()),
+                    Path(name.into()),
+                    user(),
+                    headers("application/json"),
+                    Bytes::from(ns.to_string()),
+                )
+                .await
+                .map(|_| ())
+            }
+            "merge" => patch(
+                "application/merge-patch+json",
+                serde_json::json!({"spec": spec}),
+            )
+            .await
+            .map(|_| ()),
+            "strategic" => patch(
+                "application/strategic-merge-patch+json",
+                serde_json::json!({"spec": spec}),
+            )
+            .await
+            .map(|_| ()),
+            "apply" => {
+                let mut ns = serde_json::json!({"apiVersion": "v1", "kind": "Namespace",
+                                                "metadata": {"name": name}});
+                if !spec.is_null() {
+                    ns["spec"] = spec;
+                }
+                patch("application/apply-patch+yaml", ns).await.map(|_| ())
+            }
+            "json" => {
+                let ops = if spec.is_null() {
+                    serde_json::json!([{"op": "remove", "path": "/spec"}])
+                } else {
+                    serde_json::json!([{"op": "replace", "path": "/spec", "value": spec}])
+                };
+                patch("application/json-patch+json", ops).await.map(|_| ())
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    async fn assert_delete_terminates_and_keeps_content(state: &TestState, name: &str, why: &str) {
+        delete_namespace(
+            State(state.clone()),
+            Path(name.into()),
+            user(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("delete: {e:?}"));
+        let ns = stored(state, name)
+            .await
+            .unwrap_or_else(|| panic!("{why}: namespace hard-deleted, content orphaned"));
+        assert!(
+            ns["metadata"]["deletionTimestamp"].is_string(),
+            "{why}: DELETE must leave the namespace Terminating"
+        );
+        assert!(
+            state
+                .store
+                .get(&crate::keys::object_key("configmaps", name, "cm1"))
+                .await
+                .unwrap()
+                .is_some(),
+            "{why}: content still present until the namespace controller drains it"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_main_writes_cannot_clear_finalizers_so_delete_cannot_orphan_content() {
+        let mut bad = vec![];
+        for how in WRITES {
+            let state = make_state();
+            let name = format!("clear-{how}");
+            create(&state, &name).await;
+            let _ = write(&state, how, &name, serde_json::json!({"finalizers": []})).await;
+            let ns = stored(&state, &name).await.unwrap();
+            if ns["spec"]["finalizers"] != serde_json::json!(["kubernetes"]) {
+                bad.push(how);
+                continue;
+            }
+            assert_delete_terminates_and_keeps_content(&state, &name, how).await;
+        }
+        assert!(
+            bad.is_empty(),
+            "a caller with only update/patch cleared spec.finalizers via {bad:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_main_writes_cannot_add_finalizers_that_only_finalize_may_set() {
+        let mut bad = vec![];
+        for how in WRITES {
+            let state = make_state();
+            let name = format!("add-{how}");
+            create(&state, &name).await;
+            let _ = write(
+                &state,
+                how,
+                &name,
+                serde_json::json!({"finalizers": ["kubernetes", "bogus.example.com/x"]}),
+            )
+            .await;
+            let ns = stored(&state, &name).await.unwrap();
+            if ns["spec"]["finalizers"] != serde_json::json!(["kubernetes"]) {
+                bad.push(how);
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "a bogus finalizer would wedge the namespace in Terminating forever; accepted via {bad:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_main_writes_dropping_spec_still_keep_finalizers() {
+        for how in ["put", "json"] {
+            let state = make_state();
+            let name = format!("nospec-{how}");
+            create(&state, &name).await;
+            let _ = write(&state, how, &name, serde_json::Value::Null).await;
+            let ns = stored(&state, &name).await.unwrap();
+            assert_eq!(
+                ns["spec"]["finalizers"],
+                serde_json::json!(["kubernetes"]),
+                "{how}: omitting spec must not drop finalizers"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_put_cannot_set_deletion_timestamp_to_skip_the_terminating_drain() {
+        let state = make_state();
+        create(&state, "ts-put").await;
+        let mut ns = stored(&state, "ts-put").await.unwrap();
+        ns["metadata"]["deletionTimestamp"] = serde_json::json!("2020-01-01T00:00:00Z");
+        ns["spec"]["finalizers"] = serde_json::json!([]);
+        let _ = replace_namespace(
+            State(state.clone()),
+            Path("ts-put".into()),
+            user(),
+            headers("application/json"),
+            Bytes::from(ns.to_string()),
+        )
+        .await;
+        let after = stored(&state, "ts-put")
+            .await
+            .expect("single PUT must not hard-delete the namespace");
+        assert!(after["metadata"]["deletionTimestamp"].is_null());
+    }
+
+    #[tokio::test]
+    async fn finalize_still_changes_spec_finalizers_so_namespace_drain_completes() {
+        let state = make_state();
+        create(&state, "fin-ok").await;
+        finalize_namespace(
+            State(state.clone()),
+            Path("fin-ok".into()),
+            None,
+            headers("application/json"),
+            Bytes::from(r#"{"spec":{"finalizers":["kubernetes","example.com/x"]}}"#),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("finalize: {e:?}"));
+        assert_eq!(
+            stored(&state, "fin-ok").await.unwrap()["spec"]["finalizers"],
+            serde_json::json!(["kubernetes", "example.com/x"])
+        );
+        delete_namespace(
+            State(state.clone()),
+            Path("fin-ok".into()),
+            user(),
+            HeaderMap::new(),
+            Bytes::new(),
+        )
+        .await
+        .unwrap();
+        finalize_namespace(
+            State(state.clone()),
+            Path("fin-ok".into()),
+            None,
+            headers("application/json"),
+            Bytes::from(r#"{"spec":{"finalizers":[]}}"#),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("finalize drain: {e:?}"));
+        assert!(
+            stored(&state, "fin-ok").await.is_none(),
+            "finalize emptying spec.finalizers on a Terminating namespace must remove it"
+        );
     }
 }
