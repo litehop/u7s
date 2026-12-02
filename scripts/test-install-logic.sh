@@ -109,13 +109,13 @@ assert_true "u7s-kcm.service delegates authentication to the apiserver via the f
   grep -qF -- '--authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig' <<<"$kcm_exec_line"
 assert_true "u7s-kcm.service delegates authorization to the apiserver (SubjectAccessReview), so /metrics honours system:monitoring RBAC" \
   grep -qF -- '--authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig' <<<"$kcm_exec_line"
-kcm_unit="$(awk '/^cat > \/etc\/systemd\/system\/u7s-kcm.service/,/^EOF$/' "$INSTALL")"
+kcm_unit="$(awk '/^write_private \/etc\/systemd\/system\/u7s-kcm.service/,/^EOF$/' "$INSTALL")"
 kcm_unit_section="$(awk '/^\[Unit\]$/{u=1;next} /^\[/{u=0} u' <<<"$kcm_unit")"
 assert_true "u7s-kcm.service sets StartLimitIntervalSec=0 in [Unit] (systemd ignores it in [Service]) -- KCM exits until the apiserver publishes extension-apiserver-authentication, and systemd's default 5 starts/10s would leave it failed for good" \
   grep -qx 'StartLimitIntervalSec=0' <<<"$kcm_unit_section"
 assert_true "u7s-kcm.service runs at OOMScoreAdjust=-997 so the control plane outlives pods under node OOM (kubeadm static pods are node-critical)" \
   grep -qx 'OOMScoreAdjust=-997' <<<"$kcm_unit"
-apiserver_unit="$(awk '/^cat > \/etc\/systemd\/system\/u7s-apiserver.service/,/^EOF$/' "$INSTALL")"
+apiserver_unit="$(awk '/^write_private \/etc\/systemd\/system\/u7s-apiserver.service/,/^EOF$/' "$INSTALL")"
 assert_true "u7s-apiserver.service (apiserver+scheduler) runs at OOMScoreAdjust=-997 so the control plane outlives pods under node OOM" \
   grep -qx 'OOMScoreAdjust=-997' <<<"$apiserver_unit"
 assert_true "install waits for kube-system/extension-apiserver-authentication before restarting u7s-kcm.service, so KCM does not start into its fatal lookup failure" \
@@ -360,13 +360,13 @@ assert_true "kubelet-config.yaml sets authentication.x509.clientCAFile to the CA
 # guard.
 # ---------------------------------------------------------------------------
 kubelet_service_block() {
-  # Extracts the Nth (1-indexed, $2) `cat > .../kubelet.service <<EOF` ...
+  # Extracts the Nth (1-indexed, $2) `write_private .../kubelet.service <<EOF` ...
   # `EOF` heredoc body from install.sh ($1). Both blocks share the identical
   # header line, so awk's range operator alone can't tell them apart -- a
   # counter picks out the one at index $2.
   local install_script="$1" index="$2"
   awk -v want="$index" '
-    /^[[:space:]]*cat > \/etc\/systemd\/system\/kubelet\.service <<EOF$/ { n++ }
+    /^[[:space:]]*write_private \/etc\/systemd\/system\/kubelet\.service <<EOF$/ { n++ }
     n == want { print; if (/^EOF$/) exit }
   ' "$install_script"
 }
@@ -653,7 +653,7 @@ assert_true "install.sh refuses an empty NODE_NAME after defaulting -- the apise
   grep -qF -- 'refusing to continue: empty node name' "$INSTALL"
 
 assert_false "(regression guard) install.sh no longer writes a u7s-scheduler.service unit file -- running the embedded scheduler AND a standalone u7s-scheduler against the same cluster risks double-preemption, so a fresh install must not provision the standalone unit at all" \
-  grep -qF 'cat > /etc/systemd/system/u7s-scheduler.service' "$INSTALL"
+  grep -qF 'write_private /etc/systemd/system/u7s-scheduler.service' "$INSTALL"
 
 assert_false "(regression guard) install.sh no longer enables the standalone u7s-scheduler.service" \
   grep -qF 'systemctl enable u7s-scheduler.service' "$INSTALL"
@@ -1476,6 +1476,7 @@ printf '#!/bin/sh\nexit 3\n' > "$RESOLV_WORK/bin-inactive/systemctl"
 chmod +x "$RESOLV_WORK/bin-active/systemctl" "$RESOLV_WORK/bin-inactive/systemctl"
 {
   echo 'STATE_DIR="$1"'
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
   awk '/^write_kubelet_config_yaml\(\) \{$/,/^}$/' "$INSTALL"
   echo 'write_kubelet_config_yaml'
 } > "$RESOLV_WORK/runner.sh"
@@ -1621,6 +1622,7 @@ WORKER_CFG_RUNNER="$JOIN_WORK/cfg.sh"
 {
   echo 'STATE_DIR="$1"'
   echo 'systemctl() { return 3; }'
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
   awk '/^write_kubelet_config_yaml\(\) \{$/,/^}$/' "$INSTALL"
   echo 'write_kubelet_config_yaml'
 } > "$WORKER_CFG_RUNNER"
@@ -1992,6 +1994,7 @@ write_worker_branch_runner() {
     echo '#!/usr/bin/env bash'
     echo 'set -euo pipefail'
     echo 'STATE_DIR="$1"; JOIN_MODE="$2"; BIN_DIR=/opt/u7s/bin; NODE_NAME=n1; IFACE_IP=10.0.0.2; NODE_IPS=10.0.0.2; KUBELET_ROUND2_FLAGS=""'
+    awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
     echo 'join_cluster() { echo join_cluster >> "$STATE_DIR/calls"; }'
     echo 'read_join_token() { echo read_join_token >> "$STATE_DIR/calls"; return 1; }'
     echo 'ensure_jq() { :; }'
@@ -2270,12 +2273,12 @@ NET_WORK="$(mktemp -d)"
 trap 'rm -rf "$DETECT_WORK" "$MANIFEST_WORK" "$NET_WORK"' EXIT
 {
   for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns validate_network_config iface_global_addrs parse_node_ip_list reconcile_node_ips_with_families cluster_families_from_cidrs fetch_cluster_config \
-    reconcile_network_flag check_node_ip_outside_ranges iface_mtu derive_pod_mtu render_flannel resolve_pod_mtu render_vendored_manifests write_kubelet_config_yaml; do
+    reconcile_network_flag check_node_ip_outside_ranges iface_mtu derive_pod_mtu render_flannel resolve_pod_mtu render_vendored_manifests write_kubelet_config_yaml write_private; do
     awk -v f="$fn" '$0 == f "() {" {p=1} p {print} p && /^}$/ {exit}' "$INSTALL"
   done
 } > "$NET_WORK/fns.sh"
 assert "all network-range functions were extracted from install.sh (if this fails the behavioral tests below test nothing)" \
-  "$([ "$(grep -c '^[a-z0-9_]*() {$' "$NET_WORK/fns.sh")" -eq 26 ] && echo 1 || echo 0)"
+  "$([ "$(grep -c '^[a-z0-9_]*() {$' "$NET_WORK/fns.sh")" -eq 27 ] && echo 1 || echo 0)"
 
 # net_run <scenario>: runs <scenario> after the extracted functions with the
 # production defaults loaded; sets NET_STATUS/NET_OUT.
@@ -2638,7 +2641,7 @@ for allow in 0 1; do
 "
   for unit in apiserver kcm; do
     golden_scenario+="eval \"cat <<EOF
-$(awk -v u="$unit" '$0 == "cat > /etc/systemd/system/u7s-" u ".service <<EOF" {p=1; next} p && /^EOF$/ {exit} p && /^ExecStart=/ {print}' "$INSTALL")
+$(awk -v u="$unit" '$0 == "write_private /etc/systemd/system/u7s-" u ".service <<EOF" {p=1; next} p && /^EOF$/ {exit} p && /^ExecStart=/ {print}' "$INSTALL")
 EOF\" > \"$GOLDEN_OUT/u7s-$unit.allow$allow.ExecStart\"
 "
   done
@@ -3399,7 +3402,9 @@ assert "every attempt keeps --proto =https,file, --proto-redir =https, --tlsv1.2
 assert "every attempt carries a stall guard (--speed-limit/--speed-time) -- a hung stream must be abandoned and retried, not waited out" \
   "$([ "$(tar_args | grep -c -- '--speed-limit .* --speed-time ')" -eq 6 ] && echo 1 || echo 0)"
 
-rc=0; out="$(run_fetch always56 "file:///nonexistent/u7s-test.tar.gz")" || rc=$?
+FL0="$(mktemp -d)"; : > "$FL0/u7s-test.tar.gz.sig"; : > "$FL0/u7s-test.tar.gz.sha256.sig"
+rc=0; out="$(run_fetch always56 "file://$FL0/u7s-test.tar.gz")" || rc=$?
+rm -rf "$FL0"
 assert "a file:// URL gets exactly one curl call and no retries -- a local path has no network hiccup to wait out" \
   "$([ "$rc" -ne 0 ] && [ "$(tar_calls)" -eq 1 ] && echo 1 || echo 0)"
 
@@ -3408,7 +3413,7 @@ assert "a file:// URL gets exactly one curl call and no retries -- a local path 
 # stale bytes; the stub logs whether $dest existed at the start of each call.
 run_dm() { # $1 = STUB_CODES; prints output, returns download_mirror's status
   rm -f "$DL_DIR/bin/urls" "$DL_DIR/bin/args" "$DL_DIR/bin/present"
-  local d; d="$(mktemp -d)"; echo stale > "$d/dest"
+  local d; d="$(mktemp -d)"; [ -n "${DM_NODEST:-}" ] || echo stale > "$d/dest"
   PATH="$DL_DIR/bin:$PATH" STUB_DIR="$DL_DIR/bin" STUB_CODES="$1" bash -c "$DL_FUNCS"'
     DOWNLOAD_RETRY_DELAY="${DM_DELAY:-0}"; DOWNLOAD_DIR="$1"; DOWNLOAD_DEADLINE=$((SECONDS + ${DM_WINDOW:-100}))
     download_mirror https://mirror.example/x.tar.gz "$1/dest" resume; rc=$?
@@ -3435,6 +3440,33 @@ assert "curl exit 33 (server cannot resume) deletes the partial file before retr
 rc=0; out="$(run_dm "500")" || rc=$?
 assert "the stderr scratch file is gone after a failed download -- no leak on the error path" \
   "$(printf '%s\n' "$out" | drain_grep -q 'ERR_LEFT=0' && echo 1 || echo 0)"
+
+rc=0; out="$(DM_NODEST=1 run_dm "500 200")" || rc=$?
+assert "a first-attempt failure with no partial file prints no 'No such file or directory' -- the size probes must not leak shell redirect errors into every install's output" \
+  "$([ "$rc" -eq 0 ] && ! printf '%s\n' "$out" | drain_grep -q 'No such file' && echo 1 || echo 0)"
+
+# file:// tarballs stay signature-verified: missing signatures are refused with a
+# clear error, present ones are verified.
+FL_DIR="$(mktemp -d)"
+cp "$DL_DIR/bin/good.tar.gz" "$FL_DIR/u7s-test.tar.gz"
+cp "$DL_DIR/bin/good.sha256" "$FL_DIR/u7s-test.tar.gz.sha256"
+run_file_fetch() { # prints output; VERIFY_CALLS=<n> counts verify_release_signature calls
+  bash -c "$DL_FUNCS"'
+    mktemp_disk_dir() { mktemp -d; }
+    verify_release_signature() { echo VERIFY_CALL; }
+    DOWNLOAD_RETRY_DELAY=0
+    fetch_tarball "file://$1/u7s-test.tar.gz" || exit $?
+    echo "TARBALL_SHA=$(sha256sum "$TARBALL" | cut -d" " -f1)"
+    rm -rf "$DOWNLOAD_DIR"' _ "$FL_DIR" 2>&1
+}
+rc=0; out="$(run_file_fetch)" || rc=$?
+assert "a file:// tarball with no .sig is refused up front with a message naming the .sig path and --tarball -- not a bare curl 'file not found' on a signature the operator never knew was required" \
+  "$([ "$rc" -ne 0 ] && printf '%s\n' "$out" | drain_grep -q 'u7s-test.tar.gz.sig and .*must exist' && printf '%s\n' "$out" | drain_grep -q -- '--tarball <path>' && ! printf '%s\n' "$out" | drain_grep -q 'Downloading release tarball' && echo 1 || echo 0)"
+echo sig > "$FL_DIR/u7s-test.tar.gz.sig"; echo sig > "$FL_DIR/u7s-test.tar.gz.sha256.sig"
+rc=0; out="$(run_file_fetch)" || rc=$?
+assert "a file:// tarball that has signatures still gets them verified -- present signatures must never be silently ignored" \
+  "$([ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | grep -c VERIFY_CALL)" -eq 2 ] && echo 1 || echo 0)"
+rm -rf "$FL_DIR"
 
 # Progress vs stuck: a slow link that times out every attempt but keeps growing
 # the partial file must keep resuming past DOWNLOAD_ATTEMPTS.
@@ -3592,6 +3624,24 @@ assert_true "the keyring shape the preflight matches is still the apiserver's Ke
 assert_true "the preflight runs before the apiserver is restarted" \
   test "$(grep -n '^check_sa_key_format "\$STATE_DIR/sa.key" || exit 1$' "$INSTALL" | cut -d: -f1)" -lt \
     "$(grep -n '^if ! systemctl restart u7s-apiserver.service; then$' "$INSTALL" | cut -d: -f1)"
+
+# --- 0600 config and unit files ---------------------------------------------
+PRIV_WORK="$(mktemp -d)"
+mode_of() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
+{
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
+  echo 'umask 022'
+  echo 'echo fresh | write_private "$1/new"'
+  echo 'echo old > "$1/old"; chmod 644 "$1/old"; echo replaced | write_private "$1/old"'
+} > "$PRIV_WORK/runner.sh"
+bash "$PRIV_WORK/runner.sh" "$PRIV_WORK"
+assert "write_private creates 0600 even under umask 022 -- kubelet-config and unit files must not be world-readable (CIS 4.1.1/4.1.9)" \
+  "$([ "$(mode_of "$PRIV_WORK/new")" = 600 ] && [ "$(cat "$PRIV_WORK/new")" = fresh ] && echo 1 || echo 0)"
+assert "write_private tightens a 0644 file left by an older install on upgrade -- otherwise existing hosts stay exposed" \
+  "$([ "$(mode_of "$PRIV_WORK/old")" = 600 ] && [ "$(cat "$PRIV_WORK/old")" = replaced ] && [ "$(ls "$PRIV_WORK" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
+  grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
+rm -rf "$PRIV_WORK"
 
 echo ""
 echo "Results:${PASS} passed, ${FAIL} failed"

@@ -283,7 +283,7 @@ case "$out" in *"no leftover native u7s units") ok "a clean slot reports nothing
 # retires; a unit missing here (u7s-scheduler.service once was) survives on the slot and collides
 # with the rig's own processes.
 install_units=$({
-  grep -oE 'cat > /etc/systemd/system/u7s-[a-z-]+\.[a-z]+' "$REPO/scripts/install.sh" | sed 's|.*/||' || true
+  grep -oE 'write_private /etc/systemd/system/u7s-[a-z-]+\.[a-z]+' "$REPO/scripts/install.sh" | sed 's|.*/||' || true
   grep -oE 'systemctl (enable|disable) u7s-[a-z-]+\.[a-z]+' "$REPO/scripts/install.sh" | awk '{print $3}' || true
 } | sort -u)
 cleared_units=$(sed -n 's/^units="\(.*\)"$/\1/p' "$REPO/scripts/conformance/clear-native-units.sh" | tr ' ' '\n' | sort -u)
