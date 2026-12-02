@@ -28,7 +28,7 @@ jobs:
         run: |
           set -euo pipefail
           url=https://github.com/errata-ai/vale/releases/download/v3.27.0/vale_3.27.0_Linux_64-bit.tar.gz
-          curl -fsSL -o "$RUNNER_TEMP/vale.tar.gz" "$url"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused -o "$RUNNER_TEMP/vale.tar.gz" "$url"
           echo "c80d62f6bce87b81843ac5b512a26e63213927b957adba0a64fc594570da2000  $RUNNER_TEMP/vale.tar.gz" | sha256sum -c -
           mkdir "$RUNNER_TEMP/vale"
           tar -xzf "$RUNNER_TEMP/vale.tar.gz" -C "$RUNNER_TEMP/vale" vale

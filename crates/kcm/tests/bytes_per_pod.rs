@@ -15,7 +15,7 @@ use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// The live-byte counter is process-wide, so measurements must not overlap.
+/// The live-byte counter is process-wide, so measurements, fixture building included, must not overlap.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for Counting {
@@ -244,12 +244,12 @@ const MAX_BYTES_PER_REPLICA_SET: usize = 2048;
 fn cached_replicaset_stays_small_enough_that_a_hundred_of_them_are_noise() {
     use u7s_kcm::controllers::replicaset::types::ReplicaSet;
     let n = 200;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(replica_set).collect::<Vec<_>>(),
     })
     .to_string();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let before = LIVE.load(Relaxed);
     let mut m: Store<ReplicaSet> = Store::new();
     decode_page(&body, &mut m).unwrap();
@@ -319,12 +319,12 @@ fn bytes_per_object<T: u7s_kcm::informer::Object>(
     n: usize,
     make: fn(usize) -> serde_json::Value,
 ) -> usize {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(make).collect::<Vec<_>>(),
     })
     .to_string();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let before = LIVE.load(Relaxed);
     let mut m: Store<T> = Store::new();
     decode_page(&body, &mut m).unwrap();
@@ -356,5 +356,90 @@ fn cached_cron_job_stays_small_enough_that_a_hundred_of_them_are_noise() {
     assert!(
         per < MAX_BYTES_PER_CRON_JOB,
         "{per} allocator bytes per CronJob: the cached template grew past what 100 CronJobs can afford in the 8 MiB target"
+    );
+}
+
+/// A DaemonSet (flannel-sized template) and the ControllerRevision recording it.
+fn daemon_set_template() -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {"labels": {"app": "agent"}},
+        "spec": {"hostNetwork": true,
+            "tolerations": [{"operator": "Exists", "effect": "NoSchedule"}],
+            "containers": [{"name": "agent", "image": "registry.k8s.io/pause:3.10",
+                "args": ["--ip-masq", "--kube-subnet-mgr"],
+                "env": [{"name": "A", "value": "1"}],
+                "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}}]}
+    })
+}
+
+fn daemon_set(i: usize) -> serde_json::Value {
+    serde_json::json!({
+        "metadata": {
+            "name": format!("agent-{i}"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{i:012}"), "generation": 2,
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "annotations": {"deprecated.daemonset.template.generation": "2"},
+            "managedFields": [{"manager": "kubectl", "operation": "Update",
+                "apiVersion": "apps/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:spec": {}}}]
+        },
+        "spec": {"minReadySeconds": 5, "revisionHistoryLimit": 10,
+            "selector": {"matchLabels": {"app": "agent"}},
+            "updateStrategy": {"type": "RollingUpdate",
+                "rollingUpdate": {"maxUnavailable": 1, "maxSurge": 0}},
+            "template": daemon_set_template()},
+        "status": {"currentNumberScheduled": 3, "numberMisscheduled": 0, "desiredNumberScheduled": 3,
+            "numberReady": 3, "observedGeneration": 2, "updatedNumberScheduled": 3,
+            "numberAvailable": 3}
+    })
+}
+
+fn controller_revision(i: usize) -> serde_json::Value {
+    let mut template = daemon_set_template();
+    template["$patch"] = serde_json::json!("replace");
+    serde_json::json!({
+        "metadata": {
+            "name": format!("agent-{i}-6f7d8c9b5"), "namespace": format!("bench-{}", i % 10),
+            "uid": format!("3e9e3f5a-7d1c-4c55-9b0e-{i:012}"),
+            "resourceVersion": (1000 + i).to_string(),
+            "creationTimestamp": "2026-11-26T00:00:00Z",
+            "labels": {"app": "agent", "controller-revision-hash": "6f7d8c9b5"},
+            "ownerReferences": [{"apiVersion": "apps/v1", "kind": "DaemonSet",
+                "name": format!("agent-{i}"), "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{i:012}"),
+                "controller": true, "blockOwnerDeletion": true}],
+            "managedFields": [{"manager": "kube-controller-manager", "operation": "Update",
+                "apiVersion": "apps/v1", "fieldsType": "FieldsV1", "fieldsV1": {"f:metadata": {}}}]
+        },
+        "data": {"spec": {"template": template}},
+        "revision": 1
+    })
+}
+
+/// Each DaemonSet keeps its template, and so does each of its (up to 11) revisions, canonicalised
+/// and without the wrapper around it.
+const MAX_BYTES_PER_DAEMON_SET: usize = 2048;
+const MAX_BYTES_PER_CONTROLLER_REVISION: usize = 1536;
+
+#[test]
+fn cached_daemon_set_stays_small_enough_that_a_hundred_of_them_are_noise() {
+    use u7s_kcm::controllers::daemonset::types::DaemonSet;
+    let per = bytes_per_object::<DaemonSet>(200, daemon_set);
+    eprintln!("BYTES_PER_DAEMONSET allocator={per} limit={MAX_BYTES_PER_DAEMON_SET}");
+    assert!(
+        per < MAX_BYTES_PER_DAEMON_SET,
+        "{per} allocator bytes per DaemonSet: the cached template grew past what 100 DaemonSets can afford in the 8 MiB target"
+    );
+}
+
+#[test]
+fn cached_controller_revision_keeps_only_the_canonical_template() {
+    use u7s_kcm::controllers::daemonset::types::ControllerRevision;
+    let per = bytes_per_object::<ControllerRevision>(1000, controller_revision);
+    eprintln!(
+        "BYTES_PER_CONTROLLERREVISION allocator={per} limit={MAX_BYTES_PER_CONTROLLER_REVISION}"
+    );
+    assert!(
+        per < MAX_BYTES_PER_CONTROLLER_REVISION,
+        "{per} allocator bytes per ControllerRevision: every DaemonSet keeps up to 11 of them"
     );
 }
