@@ -836,6 +836,7 @@ rg_known_signature() {
   text="$(cat)"
   case "$text" in
     *"Signal handler thread did not exit in a timely manner"*) echo mariadb-apparmor-signal-hang ;;
+    *'operation="signal"'*'//&unconfined"'*) echo mariadb-apparmor-signal-hang ;;
   esac
 }
 
@@ -880,10 +881,33 @@ rg_wl_probe() {
 }
 
 rg_wl_stuck() {
+  local why
   case "$1" in
-    "kubectl error|"*) echo "HARNESS ${1#kubectl error|}" ;;
-    *) printf '%s\n' "$1" | rg_stuck_reason ;;
+    "kubectl error|"*) echo "HARNESS ${1#kubectl error|}"; return 0 ;;
   esac
+  why="$(printf '%s\n' "$1" | rg_stuck_reason)"
+  if [ -n "$why" ]; then echo "$why"; else rg_kernel_stuck; fi
+}
+
+# Kernel-log lines on stdin that are unrecoverable for a workload: AppArmor denials of the
+# container profiles (crio-default, u7s-default) or any signal to a stacked "//&unconfined" peer,
+# seccomp kills (audit type 1326, action KILL_THREAD/KILL_PROCESS), and OOM kills.
+rg_kernel_stuck_lines() {
+  grep -E -e 'apparmor="DENIED".*profile="(crio|u7s)-default' \
+    -e 'apparmor="DENIED".*operation="signal".*peer="[^"]*//&unconfined"' \
+    -e 'type=1326 .*code=0x(0|80000000)( |$)' \
+    -e 'oom-kill:|Out of memory: Killed process' || true
+}
+
+# Stuck matcher over the kernel log since RG_KLOG_T0 (epoch): prints "kernel: <evidence>" when
+# a signature matches, "HARNESS ..." when the log cannot be read, nothing otherwise. Lines are
+# filtered by their own timestamp, so older ring-buffer content never counts.
+rg_kernel_stuck() {
+  local out hits
+  out="$(journalctl -k --no-pager -o short-unix --since "@${RG_KLOG_T0:-0}" 2>&1)" \
+    || { echo "HARNESS kernel log unreadable: $(printf '%s\n' "$out" | head -n 1)"; return 0; }
+  hits="$(printf '%s\n' "$out" | awk -v t0="${RG_KLOG_T0:-0}" '$1 + 0 >= t0' | rg_kernel_stuck_lines | sed -n 1,3p)"
+  [ -z "$hits" ] || echo "kernel: ${hits//$'\n'/ | }"
 }
 
 # rg_wait_workload NAME NAMESPACE SELECTOR DEPLOYMENT|- BACKSTOP_SECS. Return codes and
@@ -893,10 +917,11 @@ rg_wait_workload() {
   local name="$1" rc=0 last sig
   RG_WL_NS="$2"; RG_WL_SEL="$3"; RG_WL_DEPLOY=""
   [ "$4" = - ] || RG_WL_DEPLOY="$4"
+  RG_KLOG_T0="$(date +%s)"
   rg_wait_progress rg_wl_ready rg_wl_probe rg_wl_stuck "$RG_STALL_SECS" "$5" || rc=$?
   if [ "$rc" != 0 ]; then
     last="$(k -n "$RG_WL_NS" logs -l "$RG_WL_SEL" --all-containers --tail=20 2>/dev/null)"
-    sig="$(printf '%s\n' "$last" | rg_known_signature)"
+    sig="$(printf '%s\n%s\n' "$last" "$RG_WAIT_REASON" | rg_known_signature)"
     RG_WAIT_REASON="$name $RG_WAIT_REASON; last log line: $(printf '%s\n' "$last" | tail -n 1)${sig:+; known incident: $sig}"
   fi
   return "$rc"
