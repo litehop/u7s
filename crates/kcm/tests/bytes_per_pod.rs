@@ -57,11 +57,11 @@ static ALLOC: Counting = Counting;
 
 /// Decodes `pods` Pods through the informer's LIST path into a Store. The JSON pages are built
 /// before the baseline is read, so the delta covers decode and the cache only.
-fn bytes_per_pod(pods: usize) -> usize {
+fn bytes_per_pod(pods: usize, make: fn(usize) -> serde_json::Value) -> usize {
     let bodies: Vec<String> = (0..pods.div_ceil(500))
         .map(|page| {
             let items: Vec<_> = (page * 500..((page + 1) * 500).min(pods))
-                .map(pod)
+                .map(make)
                 .collect();
             serde_json::json!({"metadata": {"resourceVersion": "9999"}, "items": items}).to_string()
         })
@@ -78,7 +78,7 @@ fn bytes_per_pod(pods: usize) -> usize {
 /// Allocator count: the lower bound of Pss_Anon, which `pod_pss_budget` holds to the same budget.
 #[test]
 fn cached_pod_fits_kcm_per_pod_budget() {
-    let per_pod = bytes_per_pod(5000);
+    let per_pod = bytes_per_pod(5000, pod);
     eprintln!("BYTES_PER_POD allocator={per_pod} budget={}", budget());
     assert!(
         per_pod < budget(),
@@ -322,6 +322,34 @@ fn cached_controller_revision_keeps_only_the_canonical_template() {
     assert!(
         per < MAX_BYTES_PER_CONTROLLER_REVISION,
         "{per} allocator bytes per ControllerRevision: every DaemonSet keeps up to 11 of them"
+    );
+}
+
+/// A pod the Job controller tracks: Job owner, the tracking finalizer and the index annotations
+/// its projection reads, on top of the ReplicaSet-shaped pod.
+fn job_pod(i: usize) -> serde_json::Value {
+    let mut p = pod(i);
+    let job = format!("batch-{}", i / 10);
+    p["metadata"]["ownerReferences"][0] = serde_json::json!({
+        "apiVersion": "batch/v1", "kind": "Job", "name": job,
+        "uid": format!("2d9e3f5a-7d1c-4c55-9b0e-{:012}", i / 10),
+        "controller": true, "blockOwnerDeletion": true});
+    p["metadata"]["finalizers"] = serde_json::json!(["batch.kubernetes.io/job-tracking"]);
+    p["metadata"]["annotations"] = serde_json::json!({
+        "batch.kubernetes.io/job-completion-index": (i % 10).to_string(),
+        "batch.kubernetes.io/job-index-failure-count": "2",
+        "batch.kubernetes.io/job-index-ignored-failure-count": "1"});
+    p["metadata"]["labels"]["batch.kubernetes.io/job-name"] = job.into();
+    p
+}
+
+#[test]
+fn cached_job_pod_fits_kcm_per_pod_budget() {
+    let per_pod = bytes_per_pod(5000, job_pod);
+    assert!(
+        per_pod < budget(),
+        "{per_pod} allocator bytes/job-pod exceeds the {} B/pod budget: tracking metadata must stay packed",
+        budget()
     );
 }
 
