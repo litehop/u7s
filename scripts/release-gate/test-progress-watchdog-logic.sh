@@ -231,11 +231,11 @@ wait_install() { # backstop
 }
 install_reset() { reset; : > "$ILOG"; rm -rf "$IRC" "$IRC.units" "$RG_DPKG_LOG" "$RG_DPKG_LOCKS"; RG_INSTALL_PID=""; echo True > "$FAKE_DIR/node.0"; }
 later() { local s="$1"; shift; ( sleep "$s"; "$@" ) & LATER=$!; }
-# Background writer: one change of kind $1 every 0.5 s for 12 ticks (6 s, three stall windows),
-# then install.sh exits 0.
+# Background writer: one change of kind $1 every 0.5 s for ${2:-12} ticks (6 s by default, three
+# stall windows), then install.sh exits 0.
 install_writer() {
   (
-    for i in $(seq 1 12); do
+    for i in $(seq 1 "${2:-12}"); do
       sleep 0.5
       case "$1" in
         log) echo "Unpacking pkg$i" >> "$ILOG" ;;
@@ -310,7 +310,9 @@ install_reset
 unit_state() { local t="$FAKE_DIR/tmp.$1.$RANDOM$RANDOM"; printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$t"; mv "$t" "$FAKE_DIR/unit.$1"; }
 # Runs the rest after the watchdog has polled the unit once in its healthy state, so a slow runner
 # cannot show the bad state on the first poll (a unit never seen started is ignored).
-after_polled() { local u="$1"; shift; ( until [ -f "$IRC.units/$u" ]; do sleep 0.02; done; "$@" ) & LATER=$!; }
+units_seen() { local end=$((SECONDS + 30)); until [ -f "$IRC.units/$1" ]; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.02; done; }
+# Bounded by wall clock (30 s): a probe that never records the unit fails the case (install stalls, rc 1) instead of hanging CI.
+after_polled() { local u="$1"; shift; ( units_seen "$u" && "$@" ) & LATER=$!; }
 unit_state kubelet active running 0
 after_polled kubelet unit_state kubelet activating auto-restart 3
 # Three bad polls cost 3 x poll time, which a loaded CI runner stretches; rc 2 already rules out stall and backstop, so the bound only guards against a hang.
@@ -329,13 +331,26 @@ assert "a started unit that stays failed is stuck (rc 2)" "$([ "$RC" = 2 ] && [[
 install_reset
 unit_state kubelet active running 0
 after_polled kubelet unit_state kubelet active running 3
+# A 6 s stall window against the 0.5 s writer tolerates a 2 s scheduling gap on a loaded runner.
+RG_INSTALL_STALL_SECS=6
 install_writer log; wait_install 60; wait
+RG_INSTALL_STALL_SECS=2
 assert "three quick restarts that settle are not a crash loop: only persistence across polls is stuck, else a transient restart FAILs a healthy release" \
   "$([ "$RC" = 0 ] && echo 1 || echo 0)"
 
 install_reset
+unit_state u7s-apiserver active running 0
+after_polled u7s-apiserver unit_state u7s-apiserver failed failed 0
+install_writer log 200
+s0="$(date +%s)"; wait_install 40; elapsed=$(( $(date +%s) - s0 ))
+{ kill "$WRITER"; wait; } 2>/dev/null || true
+echo "  stuck-while-progressing: rc=$RC elapsed=${elapsed}s reason=$RG_WAIT_REASON"
+assert "a unit that stays failed is stuck (rc 2) even while install.sh keeps logging: progress must not mask a dead service, the writer outlives the 40 s backstop" \
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 39 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
+
+install_reset
 unit_state kubelet active running 0
-( until [ -f "$IRC.units/kubelet" ]; do sleep 0.02; done; for i in $(seq 1 600); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
+( units_seen kubelet && for i in $(seq 1 600); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
 LOOPER=$!
 # No install.sh progress at all: the crash loop alone must end the wait (rc 2) however slowly the runner polls; a finishing install would race it.
 s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
