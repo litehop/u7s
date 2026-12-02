@@ -120,7 +120,7 @@ pub async fn api_v1_resources() -> Json<serde_json::Value> {
 // /apis — group list
 // ---------------------------------------------------------------------------
 
-const STATIC_GROUPS: &[(&str, &str)] = &[
+pub(crate) const STATIC_GROUPS: &[(&str, &str)] = &[
     ("admissionregistration.k8s.io", "v1"),
     ("apiextensions.k8s.io", "v1"),
     ("apiregistration.k8s.io", "v1"),

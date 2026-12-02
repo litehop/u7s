@@ -178,13 +178,21 @@ fn served_types(groups: &[CachedDiscoveryGroup]) -> BTreeMap<String, Arc<ResType
         if resource == "events" || resource.contains('/') || !deletable {
             return;
         }
-        out.entry(crate::keys::group_list_prefix(group, resource, None))
-            .or_insert_with(|| {
-                Arc::new(ResType {
-                    group: group.to_string(),
-                    resource: resource.to_string(),
-                })
-            });
+        let prefix = if super::discovery::STATIC_GROUPS
+            .iter()
+            .any(|(name, _)| *name == group)
+            || group.is_empty()
+        {
+            crate::keys::group_list_prefix(group, resource, None)
+        } else {
+            super::cr::cr_list_prefix(group, resource, None)
+        };
+        out.entry(prefix).or_insert_with(|| {
+            Arc::new(ResType {
+                group: group.to_string(),
+                resource: resource.to_string(),
+            })
+        });
     };
     for r in ApiResourceList::v1().resources {
         add("", r.name, r.verbs);
@@ -559,7 +567,14 @@ mod tests {
         .await;
         put(
             &state,
-            &keys::group_object_key("early.example.com", "widgets", Some("default"), "w1"),
+            &format!(
+                "{}w1",
+                crate::handlers::cr::cr_list_prefix(
+                    "early.example.com",
+                    "widgets",
+                    Some("default")
+                )
+            ),
             json!({"apiVersion": "early.example.com/v1", "kind": "Widget",
                    "metadata": {"name": "w1", "namespace": "default", "uid": "uid-w1",
                                 "ownerReferences": owner("uid-o")}}),
@@ -583,7 +598,10 @@ mod tests {
             &[],
         )
         .await;
-        let key = keys::group_object_key("late.example.com", "gadgets", Some("default"), "g1");
+        let key = format!(
+            "{}g1",
+            crate::handlers::cr::cr_list_prefix("late.example.com", "gadgets", Some("default"))
+        );
         put(
             &state,
             &key,
