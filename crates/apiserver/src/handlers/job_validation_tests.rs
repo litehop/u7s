@@ -803,3 +803,63 @@ fn success_policy_job_cannot_complete_without_success_criteria() {
         .iter()
         .any(|e| e.message.contains("already has Complete=true")));
 }
+
+/// A frozen template compares like upstream's `Semantic.DeepEqual` on typed structs: pointer
+/// fields distinguish a set zero from absent. `allowPrivilegeEscalation: false` -> unset would
+/// silently re-enable privilege escalation (the default for unset is true) and `runAsUser: 0`
+/// -> unset changes the identity the pods run as, so both must stay immutable.
+#[test]
+fn frozen_template_distinguishes_pointer_zero_values_from_absent() {
+    for zero in [
+        json!({"allowPrivilegeEscalation": false}),
+        json!({"runAsUser": 0}),
+    ] {
+        let mut old = indexed();
+        old["spec"]["template"]["spec"]["containers"][0]["securityContext"] = zero.clone();
+        let mut unset = old.clone();
+        unset["spec"]["template"]["spec"]["containers"][0]["securityContext"] = json!({});
+        assert_eq!(
+            fields(&validate_job_update(&old, &unset)),
+            ["spec.template"],
+            "{zero}: set zero -> unset field must be refused"
+        );
+        let mut dropped = old.clone();
+        dropped["spec"]["template"]["spec"]["containers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("securityContext");
+        assert_eq!(
+            fields(&validate_job_update(&old, &dropped)),
+            ["spec.template"],
+            "{zero}: removing the securityContext must be refused"
+        );
+        assert!(
+            validate_job_update(&old, &old).is_empty(),
+            "an unchanged set zero must still pass"
+        );
+    }
+}
+
+/// Non-pointer zero values and empty collections are absent for upstream's typed comparison,
+/// so a writer that omits `readOnly: false` or sends `[]` must not hit a spurious immutable
+/// error (a controller hot-loop otherwise).
+#[test]
+fn frozen_template_treats_non_pointer_zero_values_as_absent() {
+    let mut old = indexed();
+    old["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
+        json!([{"name": "v", "mountPath": "/v", "readOnly": false}]);
+    old["spec"]["template"]["spec"]["containers"][0]["args"] = json!([]);
+    old["spec"]["template"]["spec"]["hostNetwork"] = json!(false);
+    let mut new = old.clone();
+    new["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
+        json!([{"name": "v", "mountPath": "/v"}]);
+    new["spec"]["template"]["spec"]["containers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("args");
+    new["spec"]["template"]["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hostNetwork");
+    assert!(validate_job_update(&old, &new).is_empty());
+}

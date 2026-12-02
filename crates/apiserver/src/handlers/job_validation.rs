@@ -227,6 +227,135 @@ fn allows_mutable_pod_template(job: &Value) -> bool {
         && job["status"]["active"].as_i64().unwrap_or(0) == 0
 }
 
+/// Pod-template fields upstream types as Go pointers (or struct pointers): a set zero value
+/// (`false`, `0`, `""`, `{}`) differs from absent under `apiequality.Semantic.DeepEqual`.
+/// Every other field is a plain value where zero equals absent.
+fn is_pointer_field(parent: &str, key: &str) -> bool {
+    match key {
+        "activeDeadlineSeconds"
+        | "terminationGracePeriodSeconds"
+        | "automountServiceAccountToken"
+        | "shareProcessNamespace"
+        | "setHostnameAsFQDN"
+        | "enableServiceLinks"
+        | "preemptionPolicy"
+        | "runtimeClassName"
+        | "hostUsers"
+        | "hostnameOverride"
+        | "priority"
+        | "os"
+        | "securityContext"
+        | "affinity"
+        | "dnsConfig"
+        | "seLinuxOptions"
+        | "windowsOptions"
+        | "runAsUser"
+        | "runAsGroup"
+        | "runAsNonRoot"
+        | "fsGroup"
+        | "fsGroupChangePolicy"
+        | "seccompProfile"
+        | "appArmorProfile"
+        | "supplementalGroupsPolicy"
+        | "seLinuxChangePolicy"
+        | "privileged"
+        | "readOnlyRootFilesystem"
+        | "allowPrivilegeEscalation"
+        | "procMount"
+        | "capabilities"
+        | "lifecycle"
+        | "livenessProbe"
+        | "readinessProbe"
+        | "startupProbe"
+        | "postStart"
+        | "preStop"
+        | "stopSignal"
+        | "exec"
+        | "httpGet"
+        | "tcpSocket"
+        | "grpc"
+        | "sleep"
+        | "service"
+        | "localhostProfile"
+        | "valueFrom"
+        | "fieldRef"
+        | "resourceFieldRef"
+        | "configMapKeyRef"
+        | "secretKeyRef"
+        | "configMapRef"
+        | "secretRef"
+        | "optional"
+        | "defaultMode"
+        | "mode"
+        | "sizeLimit"
+        | "tolerationSeconds"
+        | "minDomains"
+        | "nodeAffinityPolicy"
+        | "nodeTaintsPolicy"
+        | "labelSelector"
+        | "namespaceSelector"
+        | "nodeAffinity"
+        | "podAffinity"
+        | "podAntiAffinity"
+        | "emptyDir"
+        | "hostPath"
+        | "secret"
+        | "configMap"
+        | "projected"
+        | "downwardAPI"
+        | "persistentVolumeClaim"
+        | "csi"
+        | "ephemeral" => true,
+        "resources" => parent == "spec",
+        "image" => parent == "volumes",
+        "value" => parent == "options",
+        "readOnly" => parent == "csi",
+        "type" => parent == "hostPath",
+        "restartPolicy" => matches!(
+            parent,
+            "containers" | "initContainers" | "ephemeralContainers"
+        ),
+        "name" => parent == "clusterTrustBundle",
+        _ => false,
+    }
+}
+
+/// `strip_zero_value_fields` for a pod template: plain zero values and empty collections
+/// compare as absent, pointer-typed fields keep their set zero values so
+/// `allowPrivilegeEscalation: false` -> unset (which defaults to true for new pods) is a change.
+fn strip_template_zero_values(v: &Value) -> Value {
+    fn walk(v: &Value, parent: &str) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter_map(|(k, val)| {
+                        let val = walk(val, k);
+                        let keep = if is_pointer_field(parent, k) {
+                            !val.is_null()
+                        } else {
+                            !is_zero(&val)
+                        };
+                        keep.then(|| (k.clone(), val))
+                    })
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(|e| walk(e, parent)).collect()),
+            other => other.clone(),
+        }
+    }
+    fn is_zero(v: &Value) -> bool {
+        match v {
+            Value::Null => true,
+            Value::Bool(b) => !b,
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+        }
+    }
+    walk(v, "")
+}
+
 fn copy_field(dst: &mut Value, src: &Value, key: &str) {
     if let Some(m) = dst.as_object_mut() {
         if src[key].is_null() {
@@ -247,7 +376,7 @@ fn adopt_scheduling_directives(old_t: &mut Value, new_t: &Value) {
             if let Some(m) = old_t["spec"]["affinity"].as_object_mut() {
                 m.remove("nodeAffinity");
             }
-            if strip_zero_value_fields(&old_t["spec"]["affinity"])
+            if strip_template_zero_values(&old_t["spec"]["affinity"])
                 .as_object()
                 .is_some_and(|m| m.is_empty())
             {
@@ -300,7 +429,7 @@ fn validate_pod_template_update(errs: &mut Vec<FieldError>, old: &Value, new: &V
     }
     let suspended = old["spec"]["suspend"].as_bool() == Some(true);
     if !suspended || !allow {
-        if strip_zero_value_fields(new_t) != strip_zero_value_fields(&old_t) {
+        if strip_template_zero_values(new_t) != strip_template_zero_values(&old_t) {
             errs.push(FieldError::invalid(
                 "spec.template",
                 new_t,
@@ -309,7 +438,8 @@ fn validate_pod_template_update(errs: &mut Vec<FieldError>, old: &Value, new: &V
         }
     } else {
         adopt_container_resources(&mut old_t["spec"], &new_t["spec"]);
-        if strip_zero_value_fields(&new_t["spec"]) != strip_zero_value_fields(&old_t["spec"]) {
+        if strip_template_zero_values(&new_t["spec"]) != strip_template_zero_values(&old_t["spec"])
+        {
             errs.push(FieldError::invalid(
                 "spec.template.spec",
                 &new_t["spec"],
