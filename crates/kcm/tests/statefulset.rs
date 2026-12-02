@@ -388,6 +388,50 @@ fn owner_kinds(c: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A claim cached after the sync that created its pod gets its owner only if a claim event
+/// requeues the set: no pod event follows a settled set, and a set deleted before the owner is
+/// set leaks a WhenDeleted=Delete claim.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
+    let api = Apiserver::start("sts-claim-event").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api);
+    create_set(
+        &admin,
+        "solo",
+        json!({"replicas": 1, "podManagementPolicy": "Parallel",
+            "volumeClaimTemplates": data_claim(),
+            "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Retain", "whenDeleted": "Delete"}}),
+    )
+    .await;
+    eventually(
+        "pod never appeared",
+        || pod_names(&admin, "solo"),
+        |p| p.len() == 1,
+    )
+    .await;
+    eventually(
+        "the claim never got its owner",
+        || claim(&admin, "data-solo-0"),
+        |c| owner_kinds(c) == ["StatefulSet"],
+    )
+    .await;
+    must(
+        &admin,
+        Method::PATCH,
+        &format!("/api/v1/namespaces/{NS}/persistentvolumeclaims/data-solo-0"),
+        Some(json!({"metadata": {"ownerReferences": null}})),
+        MERGE,
+    )
+    .await;
+    eventually(
+        "a claim event must requeue the set so the owner is restored; otherwise deleting the set leaks the claim",
+        || claim(&admin, "data-solo-0"),
+        |c| owner_kinds(c) == ["StatefulSet"],
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
     let api = Apiserver::start("sts-pvc").await;

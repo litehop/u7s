@@ -56,6 +56,19 @@ pub fn claim_name(set: &StatefulSet, template: &str, ordinal: i32) -> String {
     format!("{template}-{}-{ordinal}", set.name)
 }
 
+/// Whether `claim` is named like one of `set_name`'s claims (`<template>-<set>-<ordinal>`). A new
+/// claim carries no owner reference yet, so its name is the only link to the set.
+pub fn is_claim_of(claim: &str, set_name: &str) -> bool {
+    let Some((head, ordinal)) = claim.rsplit_once('-') else {
+        return false;
+    };
+    !ordinal.is_empty()
+        && ordinal.bytes().all(|b| b.is_ascii_digit())
+        && head
+            .strip_suffix(set_name)
+            .is_some_and(|t| t.len() > 1 && t.ends_with('-'))
+}
+
 pub fn template_name(vct: &ClaimTemplate) -> &str {
     &vct.name
 }

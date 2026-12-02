@@ -607,3 +607,20 @@ fn identity_is_the_name_and_the_pod_name_label() {
         json!({"metadata": {"labels": {POD_NAME_LABEL: "web-3", POD_INDEX_LABEL: "3"}}})
     );
 }
+
+#[test]
+fn a_claim_is_matched_to_its_set_by_name_so_a_new_unowned_claim_wakes_the_right_set() {
+    assert!(is_claim_of("data-web-0", "web"));
+    assert!(is_claim_of("my-data-web-12", "web"));
+    assert!(
+        !is_claim_of("data-webby-0", "web"),
+        "a set named like a prefix must not be woken for its neighbour's claims"
+    );
+    assert!(
+        !is_claim_of("web-0", "web"),
+        "a claim needs a template name"
+    );
+    assert!(!is_claim_of("data-web-x", "web"), "the ordinal is numeric");
+    assert!(!is_claim_of("data-web-", "web"));
+    assert!(!is_claim_of("web", "web"));
+}
