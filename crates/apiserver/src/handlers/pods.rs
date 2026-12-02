@@ -789,10 +789,32 @@ pub(crate) async fn replace_pod<S: Store>(
 /// fallback chain, a plain `kubectl delete pod` (no explicit --grace-period) would stamp
 /// deletionGracePeriodSeconds=0 even though the pod's own spec says the kubelet needs up to
 /// 30s to shut its containers down gracefully.
+///
+/// A pod no kubelet owns (no spec.nodeName) or that already finished (phase Failed/Succeeded)
+/// gets 0 whatever was requested, as upstream's `CheckGracefulDelete`: there is nothing to
+/// shut down, and a 30s Terminating pod would stall the controller waiting to replace it.
 fn effective_grace_period_seconds(requested: Option<i64>, pod: &serde_json::Value) -> i64 {
+    if is_unbound_or_terminal(pod) {
+        return 0;
+    }
     requested
         .or_else(|| pod["spec"]["terminationGracePeriodSeconds"].as_i64())
         .unwrap_or(30)
+}
+
+fn is_unbound_or_terminal(pod: &serde_json::Value) -> bool {
+    pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty)
+        || matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Failed" | "Succeeded")
+        )
+}
+
+/// Whether a not-yet-Terminating pod is removed (finalizers permitting) by this delete rather
+/// than left for a kubelet to confirm: an explicit `gracePeriodSeconds=0`, or a pod whose grace
+/// period [`effective_grace_period_seconds`] forces to 0.
+fn deletes_immediately(requested: Option<i64>, pod: &serde_json::Value) -> bool {
+    requested == Some(0) || is_unbound_or_terminal(pod)
 }
 
 fn unix_now_secs() -> i64 {
@@ -984,7 +1006,9 @@ fn soft_delete_update(
                 unix_now_secs(),
                 ts,
                 meta.deletion_grace_period_seconds,
-                requested_grace,
+                is_unbound_or_terminal(&pod)
+                    .then_some(0)
+                    .or(requested_grace),
             )
         })?;
         pod["metadata"]["deletionTimestamp"] =
@@ -1111,7 +1135,7 @@ pub(crate) async fn delete_collection_pods<S: Store>(
             let meta: ObjectMeta = ObjectMeta::deserialize(&parsed["metadata"]).unwrap_or_default();
             let has_finalizers = meta.finalizers.as_ref().is_some_and(|f| !f.is_empty());
             let already_terminating = meta.deletion_timestamp.is_some();
-            let force_requested = requested_grace == Some(0);
+            let force_requested = deletes_immediately(requested_grace, &parsed);
             let hard_delete_now = !has_finalizers && (already_terminating || force_requested);
 
             // Dry-run: validation passed; skip the actual write entirely (both the
@@ -1286,7 +1310,7 @@ pub(crate) async fn delete_pod<S: Store>(
         // soft-deleted forever: nothing ever sends the confirming second DELETE, since
         // node-lifecycle-controller (the only thing that would evict its pods) is disabled in
         // this deployment.
-        let force_requested = requested_grace == Some(0);
+        let force_requested = deletes_immediately(requested_grace, &obj.body);
 
         // Real Kubernetes apiserver always soft-deletes pods first (sets deletionTimestamp)
         // so the kubelet receives a MODIFIED event and gracefully terminates the container via SIGTERM.
@@ -1353,7 +1377,9 @@ pub(crate) async fn delete_pod<S: Store>(
                     unix_now_secs(),
                     ts,
                     meta.deletion_grace_period_seconds,
-                    requested_grace,
+                    is_unbound_or_terminal(&obj.body)
+                        .then_some(0)
+                        .or(requested_grace),
                 )
             }) {
                 Some((new_ts_secs, new_grace)) => {
@@ -1784,6 +1810,30 @@ pub(crate) async fn evict_pod<S: Store>(
         // Dry-run: validation passed and this is what a real eviction would soft-delete to
         // (deletionTimestamp stamped); return without persisting.
         if !dry_run {
+            // An unscheduled or finished pod has grace 0, so evicting it removes it outright
+            // (upstream's eviction deletes through the same pod strategy); a finalizer only
+            // leaves it Terminating with grace 0, stamped below.
+            if is_unbound_or_terminal(&obj.body) && !has_finalizers {
+                match delete_read(
+                    &*state.store,
+                    &key,
+                    &stored,
+                    |b| crate::guaranteed_update::has_finalizers(b) || !is_unbound_or_terminal(b),
+                    delete_opts.preconditions.as_ref(),
+                )
+                .await
+                .map_err(|e| e.into_status("", "pods", &name, "Pod"))?
+                {
+                    Deleted::Kept => {}
+                    Deleted::Gone => return Err(Status::not_found("", "pods", &name)),
+                    Deleted::Removed => {
+                        state.node_graph.remove_pod(ns.as_str(), &name);
+                        let _quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
+                        crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
+                        return Ok((StatusCode::CREATED, Json(eviction)));
+                    }
+                }
+            }
             // The budget is already spent, so a concurrent write (a kubelet status update) is
             // retried on the fresh pod rather than re-running the check; a pinned
             // resourceVersion fails its precondition on the first change, as upstream.
@@ -1808,6 +1858,9 @@ pub(crate) async fn evict_pod<S: Store>(
                     if body["metadata"]["deletionTimestamp"].is_null() {
                         body["metadata"]["deletionTimestamp"] =
                             serde_json::Value::String(utc_now_rfc3339());
+                    }
+                    if is_unbound_or_terminal(&body) {
+                        body["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(0);
                     }
                     set_disruption_target_condition(
                         &mut body,
@@ -12752,7 +12805,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "to-delete", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13127,7 +13180,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 30
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         let seeded_rv = store
@@ -13175,6 +13228,62 @@ mod handler_tests {
             "deletionTimestamp must not be re-stamped on a no-op re-delete"
         );
     }
+
+    /// A repeat DELETE of an already-Terminating pod that no kubelet owns, held only by a
+    /// finalizer, must shorten its remaining grace to 0 whatever the request says: nothing
+    /// will ever confirm the shutdown, so a leftover 120s grace would keep the pod (and the
+    /// controller waiting to replace it) around for the full period once the finalizer clears.
+    ///
+    /// Fails on revert: passing the request's (absent) grace to the shortening rule makes a
+    /// bare re-DELETE a no-op and the stored 120s grace survives.
+    #[tokio::test]
+    async fn delete_pod_redundant_delete_of_terminating_unscheduled_pod_shortens_grace_to_zero() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let key = "/registry/pods/default/unscheduled";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "unscheduled",
+                "namespace": "default",
+                "resourceVersion": "1",
+                "generation": 2,
+                "finalizers": ["batch.kubernetes.io/job-tracking"],
+                "deletionTimestamp": "2099-01-01T00:00:00Z",
+                "deletionGracePeriodSeconds": 120
+            },
+            "spec": {},
+            "status": {"phase": "Pending"}
+        });
+        store
+            .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route("/api/v1/namespaces/{ns}/pods/{name}", delete(delete_pod))
+            .layer(auth_layer())
+            .with_state(state.clone());
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/namespaces/default/pods/unscheduled")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = store.get(key).await.unwrap().expect("finalizer still held");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            v["metadata"]["deletionGracePeriodSeconds"], 0,
+            "an unscheduled pod's grace is 0, so the repeat DELETE must shorten 120s to 0"
+        );
+        assert_eq!(
+            v["metadata"]["deletionTimestamp"], "2098-12-31T23:58:00Z",
+            "deletionTimestamp must move back by the stored 120s grace"
+        );
+    }
     /// Upstream decodes `?gracePeriodSeconds` only when the DELETE body is empty; a body that
     /// omits the period keeps the pod's own `terminationGracePeriodSeconds`. If pods read the
     /// query themselves, `kubectl delete --raw` with a `propagationPolicy` body plus a stray
@@ -13199,7 +13308,7 @@ mod handler_tests {
                 "apiVersion": "v1", "kind": "Pod",
                 "metadata": {"name": "q", "namespace": "default", "resourceVersion": "1",
                              "finalizers": ["example.com/hold"]},
-                "spec": {"terminationGracePeriodSeconds": 30},
+                "spec": {"nodeName": "n1", "terminationGracePeriodSeconds": 30},
                 "status": {}
             });
             store
@@ -13261,7 +13370,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 120
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         store
@@ -13339,7 +13448,7 @@ mod handler_tests {
                 "resourceVersion": "1",
                 "finalizers": ["my.io/cleanup"]
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13358,7 +13467,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "plain-pod", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13382,7 +13491,7 @@ mod handler_tests {
                 "resourceVersion": "1",
                 "deletionTimestamp": "2026-01-01T00:00:00Z"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13474,7 +13583,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 30
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         let seeded_rv = store
@@ -13547,7 +13656,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 120
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         store
@@ -13597,6 +13706,65 @@ mod handler_tests {
             v["metadata"]["generation"], 2,
             "generation must not bump when only shortening an already-in-flight graceful \
              delete"
+        );
+    }
+
+    /// A namespace-wide DeleteCollection over an already-Terminating pod that no kubelet owns,
+    /// held only by a finalizer, must shorten its remaining grace to 0 even with no
+    /// gracePeriodSeconds in the request: nothing will confirm the shutdown, so a leftover 120s
+    /// grace would keep the pod (and the controller waiting to replace it) around that long.
+    ///
+    /// Fails on revert: passing only the request's (absent) grace to the shortening rule in
+    /// soft_delete_update makes the sweep a no-op and the stored 120s grace survives.
+    #[tokio::test]
+    async fn delete_collection_pods_terminating_unscheduled_pod_shortens_grace_to_zero() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let key = "/registry/pods/default/unscheduled";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "unscheduled",
+                "namespace": "default",
+                "resourceVersion": "1",
+                "generation": 2,
+                "finalizers": ["batch.kubernetes.io/job-tracking"],
+                "deletionTimestamp": "2099-01-01T00:00:00Z",
+                "deletionGracePeriodSeconds": 120
+            },
+            "spec": {},
+            "status": {"phase": "Pending"}
+        });
+        store
+            .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods",
+                delete(delete_collection_pods),
+            )
+            .layer(auth_layer())
+            .with_state(state.clone());
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/namespaces/default/pods")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = store.get(key).await.unwrap().expect("finalizer still held");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            v["metadata"]["deletionGracePeriodSeconds"], 0,
+            "an unscheduled pod's grace is 0, so DeleteCollection must shorten 120s to 0"
+        );
+        assert_eq!(
+            v["metadata"]["deletionTimestamp"], "2098-12-31T23:58:00Z",
+            "deletionTimestamp must move back by the stored 120s grace"
         );
     }
 
@@ -13713,7 +13881,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "graceful-pod", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13792,7 +13960,7 @@ mod handler_tests {
                 "apiVersion": "v1",
                 "kind": "Pod",
                 "metadata": { "name": name, "namespace": "default", "resourceVersion": "1" },
-                "spec": {},
+                "spec": {"nodeName": "n1"},
                 "status": {}
             });
             store
@@ -13951,7 +14119,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "preempted-victim", "namespace": "default", "resourceVersion": "1" },
-            "spec": { "terminationGracePeriodSeconds": grace },
+            "spec": { "nodeName": "n1", "terminationGracePeriodSeconds": grace },
             "status": { "phase": "Running" }
         });
         store
@@ -14050,7 +14218,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "ss-0", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -14269,6 +14437,209 @@ mod handler_tests {
             updated["status"]["disruptedPods"]["web-0"], "2026-01-01T00:00:00Z",
             "disruptedPods must be coerced to a fresh map and stamped with this pod, not left \
              as the forged scalar"
+        );
+    }
+
+    /// Store wrapper that, just before the first `delete` of `key`, writes `replacement` over
+    /// it — a kubelet binding and starting the pod between the handler's read and its delete.
+    struct WriteBeforeDeleteStore {
+        inner: Arc<SqliteStore>,
+        pending: std::sync::Mutex<Option<(String, Bytes)>>,
+    }
+
+    impl u7s_store::Store for WriteBeforeDeleteStore {
+        fn get(
+            &self,
+            key: impl Into<String> + Send,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Option<u7s_store::StoreObject>>> + Send
+        {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            async move { inner.get(&key).await }
+        }
+
+        fn list(
+            &self,
+            prefix: impl Into<String> + Send,
+            opts: u7s_store::ListOptions,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u7s_store::ListResponse>> + Send
+        {
+            let inner = self.inner.clone();
+            let prefix: String = prefix.into();
+            async move { inner.list(&prefix, opts).await }
+        }
+
+        fn put(
+            &self,
+            key: impl Into<String> + Send,
+            value: Bytes,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u64>> + Send {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            async move { inner.put(&key, value, expected_revision).await }
+        }
+
+        fn delete(
+            &self,
+            key: impl Into<String> + Send,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<(u64, Bytes)>> + Send {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            let injected = {
+                let mut pending = self.pending.lock().unwrap();
+                match pending.as_ref() {
+                    Some((k, _)) if *k == key => pending.take(),
+                    _ => None,
+                }
+            };
+            async move {
+                if let Some((_, value)) = injected {
+                    inner.put(&key, value, None).await?;
+                }
+                inner.delete(&key, expected_revision).await
+            }
+        }
+
+        fn list_namespace_objects(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<u7s_store::StoreObject>>> + Send
+        {
+            let inner = self.inner.clone();
+            let ns = namespace.to_string();
+            async move { inner.list_namespace_objects(&ns).await }
+        }
+
+        fn delete_namespace_resources(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<String>>> + Send {
+            let inner = self.inner.clone();
+            let ns = namespace.to_string();
+            async move { inner.delete_namespace_resources(&ns).await }
+        }
+
+        fn watch(
+            &self,
+            _prefix: &str,
+            _from_revision: u64,
+        ) -> impl std::future::Future<
+            Output = u7s_store::Result<
+                impl futures_core::Stream<Item = u7s_store::WatchEvent> + Send + 'static,
+            >,
+        > + Send {
+            std::future::ready(Ok(futures_util::stream::empty()))
+        }
+
+        fn compaction_horizon(&self) -> u64 {
+            self.inner.compaction_horizon()
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.inner.current_revision()
+        }
+
+        fn watch_receiver_count(&self) -> usize {
+            self.inner.watch_receiver_count()
+        }
+    }
+
+    /// A pod that was unscheduled when evict_pod read it but became bound, Running and Ready
+    /// before the delete landed must not be hard-deleted: the hard-delete shortcut is only
+    /// valid for a pod with no kubelet, and the disruption budget was judged on the pod as it
+    /// was, so removing the now-serving pod outright bypasses the PDB. It must fall through to
+    /// the soft-delete path, where the pinned revision turns the stale verdict into a 429.
+    ///
+    /// Fails on revert: with the keep predicate reduced to has_finalizers, delete_read retries
+    /// over the kubelet's write and hard-deletes the Ready pod (201, pod gone).
+    #[tokio::test]
+    async fn evict_pod_that_became_bound_and_ready_mid_eviction_is_not_hard_deleted() {
+        let inner = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        seed_namespace(&inner, "default").await;
+        seed_pod(
+            &inner,
+            "default",
+            "web-0",
+            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+        )
+        .await;
+        let pdb = serde_json::json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": "web-pdb", "namespace": "default" },
+            "spec": {
+                "selector": { "matchLabels": { "app": "web" } },
+                "unhealthyPodEvictionPolicy": "AlwaysAllow"
+            },
+            "status": { "disruptionsAllowed": 0 }
+        });
+        inner
+            .put(
+                "/registry/policy/poddisruptionbudgets/default/web-pdb",
+                Bytes::from(serde_json::to_vec(&pdb).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let key = "/registry/pods/default/web-0".to_string();
+        let running = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}},
+            "spec": {"nodeName": "node-1", "containers": [{"name": "app", "image": "nginx"}]},
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        let store = Arc::new(WriteBeforeDeleteStore {
+            inner: Arc::clone(&inner),
+            pending: std::sync::Mutex::new(Some((
+                key.clone(),
+                Bytes::from(serde_json::to_vec(&running).unwrap()),
+            ))),
+        });
+        let state = AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/eviction",
+                post(evict_pod),
+            )
+            .layer(auth_layer())
+            .with_state(state);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/namespaces/default/pods/web-0/eviction")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json_body(&serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": { "name": "web-0", "namespace": "default" }
+            })))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the budget verdict was reached on the unscheduled pod; the pod that is now Ready \
+             must be re-judged by the client's retry, not removed"
+        );
+        let stored = inner
+            .get(&key)
+            .await
+            .unwrap()
+            .expect("a bound, Ready pod must survive the eviction that judged it unscheduled");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["deletionTimestamp"].is_null(),
+            "the stale-verdict eviction must not have terminated the pod"
         );
     }
 
@@ -15052,7 +15423,7 @@ mod handler_tests {
     async fn evict_pod_sets_disruption_target_condition() {
         let (state, store) = make_state();
         seed_namespace(&store, "default").await;
-        seed_pod(&store, "default", "ss-0", serde_json::json!({})).await;
+        seed_pod(&store, "default", "ss-0", serde_json::json!({"spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "nginx"}]}})).await;
 
         let app = Router::new()
             .route(
@@ -21492,7 +21863,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {"phase": "Pending"}
         });
         inner
@@ -21514,7 +21885,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {"phase": "Running"}
         });
         let racing_store = Arc::new(ConcurrentWriterStore::new(
