@@ -789,10 +789,32 @@ pub(crate) async fn replace_pod<S: Store>(
 /// fallback chain, a plain `kubectl delete pod` (no explicit --grace-period) would stamp
 /// deletionGracePeriodSeconds=0 even though the pod's own spec says the kubelet needs up to
 /// 30s to shut its containers down gracefully.
+///
+/// A pod no kubelet owns (no spec.nodeName) or that already finished (phase Failed/Succeeded)
+/// gets 0 whatever was requested, as upstream's `CheckGracefulDelete`: there is nothing to
+/// shut down, and a 30s Terminating pod would stall the controller waiting to replace it.
 fn effective_grace_period_seconds(requested: Option<i64>, pod: &serde_json::Value) -> i64 {
+    if is_unbound_or_terminal(pod) {
+        return 0;
+    }
     requested
         .or_else(|| pod["spec"]["terminationGracePeriodSeconds"].as_i64())
         .unwrap_or(30)
+}
+
+fn is_unbound_or_terminal(pod: &serde_json::Value) -> bool {
+    pod["spec"]["nodeName"].as_str().is_none_or(str::is_empty)
+        || matches!(
+            pod["status"]["phase"].as_str(),
+            Some("Failed" | "Succeeded")
+        )
+}
+
+/// Whether a not-yet-Terminating pod is removed (finalizers permitting) by this delete rather
+/// than left for a kubelet to confirm: an explicit `gracePeriodSeconds=0`, or a pod whose grace
+/// period [`effective_grace_period_seconds`] forces to 0.
+fn deletes_immediately(requested: Option<i64>, pod: &serde_json::Value) -> bool {
+    requested == Some(0) || is_unbound_or_terminal(pod)
 }
 
 fn unix_now_secs() -> i64 {
@@ -1111,7 +1133,7 @@ pub(crate) async fn delete_collection_pods<S: Store>(
             let meta: ObjectMeta = ObjectMeta::deserialize(&parsed["metadata"]).unwrap_or_default();
             let has_finalizers = meta.finalizers.as_ref().is_some_and(|f| !f.is_empty());
             let already_terminating = meta.deletion_timestamp.is_some();
-            let force_requested = requested_grace == Some(0);
+            let force_requested = deletes_immediately(requested_grace, &parsed);
             let hard_delete_now = !has_finalizers && (already_terminating || force_requested);
 
             // Dry-run: validation passed; skip the actual write entirely (both the
@@ -1286,7 +1308,7 @@ pub(crate) async fn delete_pod<S: Store>(
         // soft-deleted forever: nothing ever sends the confirming second DELETE, since
         // node-lifecycle-controller (the only thing that would evict its pods) is disabled in
         // this deployment.
-        let force_requested = requested_grace == Some(0);
+        let force_requested = deletes_immediately(requested_grace, &obj.body);
 
         // Real Kubernetes apiserver always soft-deletes pods first (sets deletionTimestamp)
         // so the kubelet receives a MODIFIED event and gracefully terminates the container via SIGTERM.
@@ -1784,6 +1806,30 @@ pub(crate) async fn evict_pod<S: Store>(
         // Dry-run: validation passed and this is what a real eviction would soft-delete to
         // (deletionTimestamp stamped); return without persisting.
         if !dry_run {
+            // An unscheduled or finished pod has grace 0, so evicting it removes it outright
+            // (upstream's eviction deletes through the same pod strategy); a finalizer only
+            // leaves it Terminating with grace 0, stamped below.
+            if is_unbound_or_terminal(&obj.body) && !has_finalizers {
+                match delete_read(
+                    &*state.store,
+                    &key,
+                    &stored,
+                    crate::guaranteed_update::has_finalizers,
+                    delete_opts.preconditions.as_ref(),
+                )
+                .await
+                .map_err(|e| e.into_status("", "pods", &name, "Pod"))?
+                {
+                    Deleted::Kept => {}
+                    Deleted::Gone => return Err(Status::not_found("", "pods", &name)),
+                    Deleted::Removed => {
+                        state.node_graph.remove_pod(ns.as_str(), &name);
+                        let _quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
+                        crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
+                        return Ok((StatusCode::CREATED, Json(eviction)));
+                    }
+                }
+            }
             // The budget is already spent, so a concurrent write (a kubelet status update) is
             // retried on the fresh pod rather than re-running the check; a pinned
             // resourceVersion fails its precondition on the first change, as upstream.
@@ -1808,6 +1854,9 @@ pub(crate) async fn evict_pod<S: Store>(
                     if body["metadata"]["deletionTimestamp"].is_null() {
                         body["metadata"]["deletionTimestamp"] =
                             serde_json::Value::String(utc_now_rfc3339());
+                    }
+                    if is_unbound_or_terminal(&body) {
+                        body["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(0);
                     }
                     set_disruption_target_condition(
                         &mut body,
@@ -12752,7 +12801,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "to-delete", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13199,7 +13248,7 @@ mod handler_tests {
                 "apiVersion": "v1", "kind": "Pod",
                 "metadata": {"name": "q", "namespace": "default", "resourceVersion": "1",
                              "finalizers": ["example.com/hold"]},
-                "spec": {"terminationGracePeriodSeconds": 30},
+                "spec": {"nodeName": "n1", "terminationGracePeriodSeconds": 30},
                 "status": {}
             });
             store
@@ -13339,7 +13388,7 @@ mod handler_tests {
                 "resourceVersion": "1",
                 "finalizers": ["my.io/cleanup"]
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13358,7 +13407,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "plain-pod", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13382,7 +13431,7 @@ mod handler_tests {
                 "resourceVersion": "1",
                 "deletionTimestamp": "2026-01-01T00:00:00Z"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13713,7 +13762,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "graceful-pod", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -13792,7 +13841,7 @@ mod handler_tests {
                 "apiVersion": "v1",
                 "kind": "Pod",
                 "metadata": { "name": name, "namespace": "default", "resourceVersion": "1" },
-                "spec": {},
+                "spec": {"nodeName": "n1"},
                 "status": {}
             });
             store
@@ -13951,7 +14000,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "preempted-victim", "namespace": "default", "resourceVersion": "1" },
-            "spec": { "terminationGracePeriodSeconds": grace },
+            "spec": { "nodeName": "n1", "terminationGracePeriodSeconds": grace },
             "status": { "phase": "Running" }
         });
         store
@@ -14050,7 +14099,7 @@ mod handler_tests {
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": { "name": "ss-0", "namespace": "default", "resourceVersion": "1" },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {}
         });
         store
@@ -15052,7 +15101,7 @@ mod handler_tests {
     async fn evict_pod_sets_disruption_target_condition() {
         let (state, store) = make_state();
         seed_namespace(&store, "default").await;
-        seed_pod(&store, "default", "ss-0", serde_json::json!({})).await;
+        seed_pod(&store, "default", "ss-0", serde_json::json!({"spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "nginx"}]}})).await;
 
         let app = Router::new()
             .route(
@@ -21492,7 +21541,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {"phase": "Pending"}
         });
         inner
@@ -21514,7 +21563,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"nodeName": "n1"},
             "status": {"phase": "Running"}
         });
         let racing_store = Arc::new(ConcurrentWriterStore::new(
