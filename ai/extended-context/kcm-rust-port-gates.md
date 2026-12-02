@@ -20,7 +20,7 @@ verification regime, not a shipping plan.
 | D1 | Trim shipped Go KCM `--controllers` | Moot until ship time; shipped Go KCM unchanged |
 | D2 | Client-stack rule (lowest idle anon at 10k pods, fewer crates within 10%) | Adopted |
 | D3 | Phase 6 total KCM anon target (25 MiB) | Ship-time check; number set then |
-| D4 | Order | Controllers with strong e2e coverage first; namespace, GC, node-lifecycle are ported last in Phase 4 and required for Phase 6 (operator, 2026-12-01) |
+| D4 | Order | Controllers with strong e2e coverage first; namespace, GC, node-lifecycle are ported last in Phase 4 and required for Phase 6, which also needs taint-eviction and 16 unplanned controllers (state doc; operator, 2026-12-01) |
 | D5 | Metadata-only WATCH | Resolved: JSON PartialObjectMetadata works; gaps in `mayor-ju5k1`, `mayor-ynnoq` |
 | D6 | Drop specs the trim breaks | Moot until ship time |
 | D7 | Multi-node specs | Lima, locally; no CI investment yet |
