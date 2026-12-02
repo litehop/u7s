@@ -12,6 +12,7 @@ pub mod endpoint;
 pub mod endpointslice;
 pub mod endpointslice_mirroring;
 pub mod job;
+pub mod node_ipam;
 pub mod pod_gc;
 pub mod replicaset;
 pub mod replicationcontroller;
@@ -27,6 +28,7 @@ pub struct Ctx {
     pub informers: Arc<Registry>,
     pub root_ca_file: String,
     pub terminated_pod_gc_threshold: i32,
+    pub node_ipam: Arc<node_ipam::Flags>,
 }
 
 /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
@@ -38,6 +40,7 @@ pub const NAMES: &[&str] = &[
     endpointslice::NAME,
     endpointslice_mirroring::NAME,
     job::NAME,
+    node_ipam::NAME,
     pod_gc::NAME,
     replicaset::NAME,
     replicationcontroller::NAME,
@@ -57,6 +60,7 @@ pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
         endpointslice::NAME => endpointslice::run(ctx).await,
         endpointslice_mirroring::NAME => endpointslice_mirroring::run(ctx).await,
         job::NAME => job::run(ctx).await,
+        node_ipam::NAME => node_ipam::run(ctx).await,
         pod_gc::NAME => pod_gc::run(ctx).await,
         replicaset::NAME => replicaset::run(ctx).await,
         replicationcontroller::NAME => replicationcontroller::run(ctx).await,
