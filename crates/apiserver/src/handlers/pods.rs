@@ -1006,7 +1006,9 @@ fn soft_delete_update(
                 unix_now_secs(),
                 ts,
                 meta.deletion_grace_period_seconds,
-                requested_grace,
+                is_unbound_or_terminal(&pod)
+                    .then_some(0)
+                    .or(requested_grace),
             )
         })?;
         pod["metadata"]["deletionTimestamp"] =
@@ -1375,7 +1377,9 @@ pub(crate) async fn delete_pod<S: Store>(
                     unix_now_secs(),
                     ts,
                     meta.deletion_grace_period_seconds,
-                    requested_grace,
+                    is_unbound_or_terminal(&obj.body)
+                        .then_some(0)
+                        .or(requested_grace),
                 )
             }) {
                 Some((new_ts_secs, new_grace)) => {
@@ -1814,7 +1818,7 @@ pub(crate) async fn evict_pod<S: Store>(
                     &*state.store,
                     &key,
                     &stored,
-                    crate::guaranteed_update::has_finalizers,
+                    |b| crate::guaranteed_update::has_finalizers(b) || !is_unbound_or_terminal(b),
                     delete_opts.preconditions.as_ref(),
                 )
                 .await
@@ -13176,7 +13180,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 30
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         let seeded_rv = store
@@ -13222,6 +13226,62 @@ mod handler_tests {
         assert_eq!(
             v["metadata"]["deletionTimestamp"], "2099-01-01T00:00:00Z",
             "deletionTimestamp must not be re-stamped on a no-op re-delete"
+        );
+    }
+
+    /// A repeat DELETE of an already-Terminating pod that no kubelet owns, held only by a
+    /// finalizer, must shorten its remaining grace to 0 whatever the request says: nothing
+    /// will ever confirm the shutdown, so a leftover 120s grace would keep the pod (and the
+    /// controller waiting to replace it) around for the full period once the finalizer clears.
+    ///
+    /// Fails on revert: passing the request's (absent) grace to the shortening rule makes a
+    /// bare re-DELETE a no-op and the stored 120s grace survives.
+    #[tokio::test]
+    async fn delete_pod_redundant_delete_of_terminating_unscheduled_pod_shortens_grace_to_zero() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let key = "/registry/pods/default/unscheduled";
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "unscheduled",
+                "namespace": "default",
+                "resourceVersion": "1",
+                "generation": 2,
+                "finalizers": ["batch.kubernetes.io/job-tracking"],
+                "deletionTimestamp": "2099-01-01T00:00:00Z",
+                "deletionGracePeriodSeconds": 120
+            },
+            "spec": {},
+            "status": {"phase": "Pending"}
+        });
+        store
+            .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
+            .await
+            .unwrap();
+
+        let app = Router::new()
+            .route("/api/v1/namespaces/{ns}/pods/{name}", delete(delete_pod))
+            .layer(auth_layer())
+            .with_state(state.clone());
+        let req = Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/namespaces/default/pods/unscheduled")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let stored = store.get(key).await.unwrap().expect("finalizer still held");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            v["metadata"]["deletionGracePeriodSeconds"], 0,
+            "an unscheduled pod's grace is 0, so the repeat DELETE must shorten 120s to 0"
+        );
+        assert_eq!(
+            v["metadata"]["deletionTimestamp"], "2098-12-31T23:58:00Z",
+            "deletionTimestamp must move back by the stored 120s grace"
         );
     }
     /// Upstream decodes `?gracePeriodSeconds` only when the DELETE body is empty; a body that
@@ -13310,7 +13370,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 120
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         store
@@ -13523,7 +13583,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 30
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         let seeded_rv = store
@@ -13596,7 +13656,7 @@ mod handler_tests {
                 "deletionTimestamp": "2099-01-01T00:00:00Z",
                 "deletionGracePeriodSeconds": 120
             },
-            "spec": {},
+            "spec": {"nodeName": "node-1"},
             "status": {}
         });
         store
@@ -14318,6 +14378,209 @@ mod handler_tests {
             updated["status"]["disruptedPods"]["web-0"], "2026-01-01T00:00:00Z",
             "disruptedPods must be coerced to a fresh map and stamped with this pod, not left \
              as the forged scalar"
+        );
+    }
+
+    /// Store wrapper that, just before the first `delete` of `key`, writes `replacement` over
+    /// it — a kubelet binding and starting the pod between the handler's read and its delete.
+    struct WriteBeforeDeleteStore {
+        inner: Arc<SqliteStore>,
+        pending: std::sync::Mutex<Option<(String, Bytes)>>,
+    }
+
+    impl u7s_store::Store for WriteBeforeDeleteStore {
+        fn get(
+            &self,
+            key: impl Into<String> + Send,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Option<u7s_store::StoreObject>>> + Send
+        {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            async move { inner.get(&key).await }
+        }
+
+        fn list(
+            &self,
+            prefix: impl Into<String> + Send,
+            opts: u7s_store::ListOptions,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u7s_store::ListResponse>> + Send
+        {
+            let inner = self.inner.clone();
+            let prefix: String = prefix.into();
+            async move { inner.list(&prefix, opts).await }
+        }
+
+        fn put(
+            &self,
+            key: impl Into<String> + Send,
+            value: Bytes,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u64>> + Send {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            async move { inner.put(&key, value, expected_revision).await }
+        }
+
+        fn delete(
+            &self,
+            key: impl Into<String> + Send,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<(u64, Bytes)>> + Send {
+            let inner = self.inner.clone();
+            let key: String = key.into();
+            let injected = {
+                let mut pending = self.pending.lock().unwrap();
+                match pending.as_ref() {
+                    Some((k, _)) if *k == key => pending.take(),
+                    _ => None,
+                }
+            };
+            async move {
+                if let Some((_, value)) = injected {
+                    inner.put(&key, value, None).await?;
+                }
+                inner.delete(&key, expected_revision).await
+            }
+        }
+
+        fn list_namespace_objects(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<u7s_store::StoreObject>>> + Send
+        {
+            let inner = self.inner.clone();
+            let ns = namespace.to_string();
+            async move { inner.list_namespace_objects(&ns).await }
+        }
+
+        fn delete_namespace_resources(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<String>>> + Send {
+            let inner = self.inner.clone();
+            let ns = namespace.to_string();
+            async move { inner.delete_namespace_resources(&ns).await }
+        }
+
+        fn watch(
+            &self,
+            _prefix: &str,
+            _from_revision: u64,
+        ) -> impl std::future::Future<
+            Output = u7s_store::Result<
+                impl futures_core::Stream<Item = u7s_store::WatchEvent> + Send + 'static,
+            >,
+        > + Send {
+            std::future::ready(Ok(futures_util::stream::empty()))
+        }
+
+        fn compaction_horizon(&self) -> u64 {
+            self.inner.compaction_horizon()
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.inner.current_revision()
+        }
+
+        fn watch_receiver_count(&self) -> usize {
+            self.inner.watch_receiver_count()
+        }
+    }
+
+    /// A pod that was unscheduled when evict_pod read it but became bound, Running and Ready
+    /// before the delete landed must not be hard-deleted: the hard-delete shortcut is only
+    /// valid for a pod with no kubelet, and the disruption budget was judged on the pod as it
+    /// was, so removing the now-serving pod outright bypasses the PDB. It must fall through to
+    /// the soft-delete path, where the pinned revision turns the stale verdict into a 429.
+    ///
+    /// Fails on revert: with the keep predicate reduced to has_finalizers, delete_read retries
+    /// over the kubelet's write and hard-deletes the Ready pod (201, pod gone).
+    #[tokio::test]
+    async fn evict_pod_that_became_bound_and_ready_mid_eviction_is_not_hard_deleted() {
+        let inner = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        seed_namespace(&inner, "default").await;
+        seed_pod(
+            &inner,
+            "default",
+            "web-0",
+            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+        )
+        .await;
+        let pdb = serde_json::json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": "web-pdb", "namespace": "default" },
+            "spec": {
+                "selector": { "matchLabels": { "app": "web" } },
+                "unhealthyPodEvictionPolicy": "AlwaysAllow"
+            },
+            "status": { "disruptionsAllowed": 0 }
+        });
+        inner
+            .put(
+                "/registry/policy/poddisruptionbudgets/default/web-pdb",
+                Bytes::from(serde_json::to_vec(&pdb).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let key = "/registry/pods/default/web-0".to_string();
+        let running = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}},
+            "spec": {"nodeName": "node-1", "containers": [{"name": "app", "image": "nginx"}]},
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        let store = Arc::new(WriteBeforeDeleteStore {
+            inner: Arc::clone(&inner),
+            pending: std::sync::Mutex::new(Some((
+                key.clone(),
+                Bytes::from(serde_json::to_vec(&running).unwrap()),
+            ))),
+        });
+        let state = AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/eviction",
+                post(evict_pod),
+            )
+            .layer(auth_layer())
+            .with_state(state);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/namespaces/default/pods/web-0/eviction")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json_body(&serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": { "name": "web-0", "namespace": "default" }
+            })))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "the budget verdict was reached on the unscheduled pod; the pod that is now Ready \
+             must be re-judged by the client's retry, not removed"
+        );
+        let stored = inner
+            .get(&key)
+            .await
+            .unwrap()
+            .expect("a bound, Ready pod must survive the eviction that judged it unscheduled");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["deletionTimestamp"].is_null(),
+            "the stale-verdict eviction must not have terminated the pod"
         );
     }
 
