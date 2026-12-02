@@ -26,6 +26,9 @@ pub mod field_selector;
 #[cfg(test)]
 mod field_selector_tests;
 pub mod generic;
+pub mod job_validation;
+#[cfg(test)]
+mod job_validation_tests;
 pub mod json_patch;
 pub(crate) mod jsonpath;
 pub(crate) mod list_items;

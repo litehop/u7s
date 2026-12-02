@@ -415,8 +415,7 @@ pub(crate) async fn create_resource<S: Store>(
         &mut obj.body,
     )?;
     super::defaults::apply_defaults(&group, &plural, &mut obj.body);
-    super::defaults::validate_resource(&group, &plural, &obj.body)
-        .map_err(Status::unprocessable_entity)?;
+    super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
     let is_csr = super::csr::is_csr(&group, &plural);
     if is_csr {
         super::csr::validate_csr_spec(&obj.body)?;
@@ -978,8 +977,7 @@ pub(crate) async fn replace_resource<S: Store>(
             stamp_metadata(&mut obj);
         }
         super::defaults::apply_defaults(&group, &plural, &mut obj.body);
-        super::defaults::validate_resource(&group, &plural, &obj.body)
-            .map_err(Status::unprocessable_entity)?;
+        super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
         if let (true, Some(old)) = (super::csr::is_csr(&group, &plural), old_object.as_ref()) {
             super::csr::preserve_csr_spec(old, &mut obj.body);
         }
@@ -1637,8 +1635,7 @@ pub(crate) async fn do_patch<S: Store>(
             )
             .await?;
         }
-        super::defaults::validate_resource(group, plural, &obj.body)
-            .map_err(Status::unprocessable_entity)?;
+        super::defaults::validate_resource_or_invalid(group, plural, &obj.body)?;
         let is_csr = super::csr::is_csr(group, plural);
         if is_csr {
             super::csr::validate_csr_spec(&obj.body)?;
@@ -1842,8 +1839,7 @@ pub(crate) async fn do_patch<S: Store>(
                     &stored_status,
                 );
                 super::defaults::apply_defaults(group, plural, &mut current.body);
-                super::defaults::validate_resource(group, plural, &current.body)
-                    .map_err(Status::unprocessable_entity)?;
+                super::defaults::validate_resource_or_invalid(group, plural, &current.body)?;
                 if let Some(before) = &pcr_before {
                     super::certificates::validate_pod_certificate_request_spec_immutable(
                         before,
@@ -2363,6 +2359,7 @@ pub(crate) async fn do_patch<S: Store>(
             ) | ("storagemigration.k8s.io", "storageversionmigrations")
                 | ("resource.k8s.io", "devicetaintrules")
                 | ("scheduling.k8s.io", "priorityclasses")
+                | ("batch", "jobs")
         ) || super::csr::is_csr(group, plural)
             || super::defaults::generation_tracked_field(group, plural).is_some();
         let old_object = if kind_reads_old_object {
@@ -2378,8 +2375,12 @@ pub(crate) async fn do_patch<S: Store>(
         let old_or_null = old_object.as_ref().unwrap_or(&serde_json::Value::Null);
 
         super::defaults::apply_defaults(group, plural, &mut current.body);
-        super::defaults::validate_resource(group, plural, &current.body)
-            .map_err(Status::unprocessable_entity)?;
+        super::defaults::validate_resource_update_or_invalid(
+            group,
+            plural,
+            old_object.as_ref(),
+            &current.body,
+        )?;
         if group == "certificates.k8s.io" && plural == "clustertrustbundles" {
             super::certificates::validate_cluster_trust_bundle_signer_immutable(
                 old_or_null,
@@ -2871,7 +2872,7 @@ const STATEFULSET_MUTABLE_SPEC_FIELDS: [&str; 7] = [
 /// `spec.persistentvolumesource is immutable` 422 on every single retry for the object's
 /// entire lifetime, hotlooping the controller and, via its cascading queue growth, blocking
 /// namespace deletion cluster-wide.
-fn strip_zero_value_fields(v: &serde_json::Value) -> serde_json::Value {
+pub(super) fn strip_zero_value_fields(v: &serde_json::Value) -> serde_json::Value {
     fn is_zero_value(v: &serde_json::Value) -> bool {
         match v {
             serde_json::Value::Null => true,
@@ -3456,8 +3457,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
         )
         .await?;
     }
-    super::defaults::validate_resource(&group, &plural, &obj.body)
-        .map_err(Status::unprocessable_entity)?;
+    super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
 
     // Admission webhook pipeline (mutating then validating).
     let admission_ctx = AdmissionContext {
@@ -4178,8 +4178,12 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             stamp_metadata(&mut obj);
         }
         super::defaults::apply_defaults(&group, &plural, &mut obj.body);
-        super::defaults::validate_resource(&group, &plural, &obj.body)
-            .map_err(Status::unprocessable_entity)?;
+        super::defaults::validate_resource_update_or_invalid(
+            &group,
+            &plural,
+            old_object.as_ref(),
+            &obj.body,
+        )?;
         if let (true, Some(old)) = (
             group == "certificates.k8s.io" && plural == "podcertificaterequests",
             old_object.as_ref(),
