@@ -560,7 +560,7 @@ download_mirror() {
 # failure (including a 404, e.g. a pre-checksum release) fails the same as any
 # other curl error here: unverified bytes reaching `tar -xzf` become binaries
 # run as root, so a URL-based fetch always requires a passing checksum.
-# --proto allows file:// only for local tarballs (release-gate bakes one); redirects must stay https.
+# --proto allows file:// only for signed local tarballs (unsigned ones install via --tarball <path>); redirects must stay https.
 fetch_tarball() {
   local url="$1"
   DOWNLOAD_DIR="$(mktemp_disk_dir)"

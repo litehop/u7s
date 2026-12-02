@@ -533,11 +533,13 @@ pub(crate) async fn patch_namespace<S: Store>(
         .await;
     }
 
-    if !ct.contains("application/merge-patch+json")
+    let is_json_patch = ct.contains("application/json-patch+json");
+    if !is_json_patch
+        && !ct.contains("application/merge-patch+json")
         && !ct.contains("application/strategic-merge-patch+json")
     {
         return Err(Status::unsupported_media_type(format!(
-            "unsupported media type '{ct}'; use application/merge-patch+json"
+            "unsupported media type '{ct}'; use application/merge-patch+json, application/strategic-merge-patch+json, or application/json-patch+json"
         )));
     }
 
@@ -570,7 +572,11 @@ pub(crate) async fn patch_namespace<S: Store>(
     // any in-place status stamper (e.g. stamp_terminating) that indexes it with a str key.
     let stored_status = current.body["status"].clone();
 
-    crate::patch::merge_patch(&mut current.body, &patch);
+    if is_json_patch {
+        apply_json_patch(&mut current.body, &patch)?;
+    } else {
+        crate::patch::merge_patch(&mut current.body, &patch);
+    }
 
     super::json_patch::enforce_patch_identity(&mut current.body, &name, None)?;
 
@@ -7726,5 +7732,99 @@ mod spec_finalizers_pin_tests {
             stored(&state, "fin-ok").await.is_none(),
             "finalize emptying spec.finalizers on a Terminating namespace must remove it"
         );
+    }
+
+    async fn json_patch(
+        state: &TestState,
+        name: &str,
+        ops: serde_json::Value,
+    ) -> Result<(), crate::status::StatusError> {
+        patch_namespace(
+            State(state.clone()),
+            Path(name.into()),
+            Query(PatchQuery::default()),
+            user(),
+            headers("application/json-patch+json"),
+            Bytes::from(ops.to_string()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn namespace_json_patch_applies_label_changes_as_kubectl_patch_type_json_expects() {
+        let state = make_state();
+        create(&state, "jp-labels").await;
+        json_patch(
+            &state,
+            "jp-labels",
+            serde_json::json!([{"op": "add", "path": "/metadata/labels/x", "value": "y"}]),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("json-patch must be accepted, not 415: {e:?}"));
+        assert_eq!(
+            stored(&state, "jp-labels").await.unwrap()["metadata"]["labels"]["x"],
+            "y"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_json_patch_removing_or_emptying_finalizers_is_accepted_but_ignored() {
+        for ops in [
+            serde_json::json!([{"op": "remove", "path": "/spec/finalizers"}]),
+            serde_json::json!([{"op": "replace", "path": "/spec/finalizers", "value": []}]),
+        ] {
+            let state = make_state();
+            create(&state, "jp-fin").await;
+            json_patch(&state, "jp-fin", ops.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{ops}: {e:?}"));
+            assert_eq!(
+                stored(&state, "jp-fin").await.unwrap()["spec"]["finalizers"],
+                serde_json::json!(["kubernetes"]),
+                "{ops}: clearing finalizers would let DELETE orphan the namespace content"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn namespace_json_patch_cannot_write_status_on_the_main_endpoint() {
+        let state = make_state();
+        create(&state, "jp-status").await;
+        let before = stored(&state, "jp-status").await.unwrap()["status"].clone();
+        json_patch(
+            &state,
+            "jp-status",
+            serde_json::json!([{"op": "replace", "path": "/status/phase", "value": "Terminating"}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            stored(&state, "jp-status").await.unwrap()["status"],
+            before,
+            "status is owned by the /status subresource"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespace_json_patch_malformed_ops_are_rejected_without_writing() {
+        let state = make_state();
+        create(&state, "jp-bad").await;
+        let before = stored(&state, "jp-bad").await.unwrap();
+        for ops in [
+            serde_json::json!({"op": "add"}),
+            serde_json::json!([{"op": "bogus", "path": "/metadata/labels/x"}]),
+            serde_json::json!([{"op": "remove", "path": "/metadata/labels/nope/deeper"}]),
+        ] {
+            let err = json_patch(&state, "jp-bad", ops.clone())
+                .await
+                .expect_err("malformed json-patch must fail");
+            assert!(
+                err.0 == StatusCode::UNPROCESSABLE_ENTITY || err.0 == StatusCode::BAD_REQUEST,
+                "{ops}: got {}",
+                err.0
+            );
+        }
+        assert_eq!(stored(&state, "jp-bad").await.unwrap(), before);
     }
 }
