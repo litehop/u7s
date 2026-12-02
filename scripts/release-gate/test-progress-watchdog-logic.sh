@@ -337,9 +337,9 @@ install_reset
 unit_state kubelet active running 0
 ( until [ -f "$IRC.units/kubelet" ]; do sleep 0.02; done; for i in $(seq 1 600); do sleep 0.1; unit_state kubelet active running "$i"; done ) &
 LOOPER=$!
-install_writer log
+# No install.sh progress at all: the crash loop alone must end the wait (rc 2) however slowly the runner polls; a finishing install would race it.
 s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
-{ kill "$LOOPER" "$WRITER"; wait; } 2>/dev/null || true
+{ kill "$LOOPER"; wait; } 2>/dev/null || true
 assert "NRestarts that keeps rising across polls is a crash loop (rc 2) even when each sample catches the unit active" \
   "$([ "$RC" = 2 ] && [ "$elapsed" -le 30 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting"* ]] && echo 1 || echo 0)"
 
