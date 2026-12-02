@@ -28,6 +28,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
