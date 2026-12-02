@@ -1547,7 +1547,7 @@ write_join_runner() {
     echo 'ensure_jq() { :; }'
     echo 'CONFIG_FILE="$STATE_DIR/config"; DEFAULT_SERVICE_CIDR=10.96.0.0/12'
     grep '^JOIN_TOKEN_TTL_SECONDS=' "$INSTALL"
-    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 discover_cluster_ca read_join_token mint_join_token; do
+    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 cluster_info_ca_pem discover_cluster_ca read_join_token mint_join_token; do
       awk "/^${fn}\\(\\) \\{/,/^\\}/" "$INSTALL"
     done
     echo "$body"
@@ -1997,6 +1997,7 @@ write_worker_branch_runner() {
     awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
     echo 'join_cluster() { echo join_cluster >> "$STATE_DIR/calls"; }'
     echo 'read_join_token() { echo read_join_token >> "$STATE_DIR/calls"; return 1; }'
+    echo 'install_ca_refresh_timer() { echo install_ca_refresh_timer >> "$STATE_DIR/calls"; }'
     echo 'ensure_jq() { :; }'
     echo 'CONFIG_FILE="$STATE_DIR/config"; DEFAULT_SERVICE_CIDR=10.96.0.0/12'
     echo 'worker_ready_heartbeat() { echo "${HB_BEFORE-1000}"; }'
@@ -2020,6 +2021,8 @@ up_dir="$UPG_WORK/upgrade-branch"; mkdir -p "$up_dir"
 up_status=0; bash "$BRANCH_RUNNER" "$up_dir" 0 >/dev/null 2>&1 || up_status=$?
 assert "re-running install.sh on a joined worker with no token skips the join and restarts kubelet (an upgrade must not force minting a token for every node)" \
   "$([ "$up_status" -eq 0 ] && ! grep -qE '^(join_cluster|read_join_token)$' "$up_dir/calls" && grep -qx 'systemctl restart kubelet.service' "$up_dir/calls" && echo 1 || echo 0)"
+assert "a worker join or upgrade installs the CA refresh timer before anything irreversible (a spent join token cannot be retried if it fails afterwards)" \
+  "$([ "$(head -n1 "$up_dir/calls")" = install_ca_refresh_timer ] && echo 1 || echo 0)"
 assert "the upgrade waits for the Node to report Ready after the restart, passing the pre-restart Ready heartbeat and cert fingerprint (otherwise a stale Ready or a lost identity is reported as a successful upgrade)" \
   "$(grep -qx 'wait_for_upgraded_worker 1000 FP1' "$up_dir/calls" && echo 1 || echo 0)"
 
@@ -3460,8 +3463,8 @@ run_file_fetch() { # prints output; VERIFY_CALLS=<n> counts verify_release_signa
     rm -rf "$DOWNLOAD_DIR"' _ "$FL_DIR" 2>&1
 }
 rc=0; out="$(run_file_fetch)" || rc=$?
-assert "a file:// tarball with no .sig is refused up front with a message naming the .sig path and --tarball -- not a bare curl 'file not found' on a signature the operator never knew was required" \
-  "$([ "$rc" -ne 0 ] && printf '%s\n' "$out" | drain_grep -q 'u7s-test.tar.gz.sig and .*must exist' && printf '%s\n' "$out" | drain_grep -q -- '--tarball <path>' && ! printf '%s\n' "$out" | drain_grep -q 'Downloading release tarball' && echo 1 || echo 0)"
+assert "a file:// tarball with no .sig is refused up front with a message naming the .sig path and telling the operator to pass an unsigned local tarball via --tarball <path> -- not a bare curl 'file not found' on a signature the operator never knew was required" \
+  "$([ "$rc" -ne 0 ] && printf '%s\n' "$out" | drain_grep -q 'u7s-test.tar.gz.sig and .*must exist' && printf '%s\n' "$out" | drain_grep -q -- 'unsigned local tarball, pass it as --tarball <path>' && ! printf '%s\n' "$out" | drain_grep -q 'Downloading release tarball' && echo 1 || echo 0)"
 echo sig > "$FL_DIR/u7s-test.tar.gz.sig"; echo sig > "$FL_DIR/u7s-test.tar.gz.sha256.sig"
 rc=0; out="$(run_file_fetch)" || rc=$?
 assert "a file:// tarball that has signatures still gets them verified -- present signatures must never be silently ignored" \
@@ -3638,7 +3641,27 @@ bash "$PRIV_WORK/runner.sh" "$PRIV_WORK"
 assert "write_private creates 0600 even under umask 022 -- kubelet-config and unit files must not be world-readable (CIS 4.1.1/4.1.9)" \
   "$([ "$(mode_of "$PRIV_WORK/new")" = 600 ] && [ "$(cat "$PRIV_WORK/new")" = fresh ] && echo 1 || echo 0)"
 assert "write_private tightens a 0644 file left by an older install on upgrade -- otherwise existing hosts stay exposed" \
-  "$([ "$(mode_of "$PRIV_WORK/old")" = 600 ] && [ "$(cat "$PRIV_WORK/old")" = replaced ] && [ "$(ls "$PRIV_WORK" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+  "$([ "$(mode_of "$PRIV_WORK/old")" = 600 ] && [ "$(cat "$PRIV_WORK/old")" = replaced ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+FAIL_RUNNER="$PRIV_WORK/fail.sh"
+{
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
+  cat <<'RUN'
+d="$1"
+echo keep > "$d/dest"
+mv() { echo "tmpname=$(basename "$2")"; return 1; }
+rc=0; echo new | write_private "$d/dest" || rc=$?
+echo "mv_rc=$rc"
+unset -f mv
+mktemp() { return 1; }
+rc=0; echo new | write_private "$d/dest" || rc=$?
+echo "mktemp_rc=$rc"
+RUN
+} > "$FAIL_RUNNER"
+FAIL_OUT="$(bash "$FAIL_RUNNER" "$PRIV_WORK" 2>&1)"
+assert "write_private fails nonzero when mv or mktemp fails, removes its temp file and leaves the old destination intact -- a half-written unit or kubelet-config must never replace a working one" \
+  "$(printf '%s\n' "$FAIL_OUT" | drain_grep -qx 'mv_rc=1' && printf '%s\n' "$FAIL_OUT" | drain_grep -qx 'mktemp_rc=1' && [ "$(cat "$PRIV_WORK/dest")" = keep ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 5 ] && echo 1 || echo 0)"
+assert "write_private stages through a dotfile beside the destination, so no half-written <unit>.XXXXXX appears in /etc/systemd/system" \
+  "$(printf '%s\n' "$FAIL_OUT" | drain_grep -qE '^tmpname=\.dest\.[A-Za-z0-9]+$' && echo 1 || echo 0)"
 assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"

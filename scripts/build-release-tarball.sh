@@ -72,6 +72,7 @@ for bin in kubelet kube-controller-manager kubectl; do
   fetch_k8s_binary "$STAGE_DIR" "$K8S_ARCH" "$bin"
 done
 
+install -m 0755 "$ROOT_DIR/scripts/u7s-ca-refresh.sh" "$STAGE_DIR/u7s-ca-refresh"
 chmod +x "$STAGE_DIR/u7s-apiserver" "$STAGE_DIR/u7s-scheduler"
 
 echo "==> Fetching CNI plugins v$CNI_PLUGINS_VERSION ($CNI_PLUGINS) for linux/$K8S_ARCH" >&2

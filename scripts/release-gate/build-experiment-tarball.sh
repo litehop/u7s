@@ -63,6 +63,7 @@ for bin in kubelet kube-controller-manager; do
   cp "$CACHE/$bin" "$STAGE/"
 done
 
+install -m 0755 "$SRC/scripts/u7s-ca-refresh.sh" "$STAGE/u7s-ca-refresh"
 cp "$SRC/THIRD_PARTY_LICENSES.md" "$STAGE/"
 shopt -s nullglob
 manifest_files=("$SRC"/manifests/*.yaml)
