@@ -1,6 +1,7 @@
 //! Narrow object shapes: only the fields controllers read, so each cached
 //! object stays small. Unknown fields are dropped at decode time.
 
+use crate::controllers::replicaset::types::{IntoSelector, LabelSelector, Selector};
 use crate::informer::Object;
 use crate::time::parse_time;
 use serde::{Deserialize, Deserializer};
@@ -245,19 +246,72 @@ pub struct PodMeta {
     )]
     pub controller: Option<ControllerRef>,
     /// `controller.kubernetes.io/pod-deletion-cost`, 0 when absent or not an int32.
-    #[serde(default, rename = "annotations", deserialize_with = "deletion_cost")]
-    pub deletion_cost: i32,
+    #[serde(default)]
+    pub annotations: PodAnnotations,
+    /// `deletionGracePeriodSeconds`, 0 when absent.
+    #[serde(
+        default,
+        rename = "deletionGracePeriodSeconds",
+        deserialize_with = "grace_period"
+    )]
+    pub deletion_grace: i32,
+    /// Whether `finalizers` holds `batch.kubernetes.io/job-tracking`.
+    #[serde(default, rename = "finalizers", deserialize_with = "job_tracking")]
+    pub job_finalizer: bool,
 }
 
-fn deletion_cost<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
-    let annotations: Option<BTreeMap<String, String>> = Deserialize::deserialize(d)?;
-    Ok(annotations
-        .and_then(|a| {
-            a.get("controller.kubernetes.io/pod-deletion-cost")?
-                .parse()
-                .ok()
+const JOB_TRACKING_FINALIZER: &str = "batch.kubernetes.io/job-tracking";
+const COMPLETION_INDEX: &str = "batch.kubernetes.io/job-completion-index";
+const INDEX_FAILURE_COUNT: &str = "batch.kubernetes.io/job-index-failure-count";
+const INDEX_IGNORED_FAILURE_COUNT: &str = "batch.kubernetes.io/job-index-ignored-failure-count";
+
+fn grace_period<'de, D: Deserializer<'de>>(d: D) -> Result<i32, D::Error> {
+    let s: Option<i64> = Deserialize::deserialize(d)?;
+    Ok(s.unwrap_or(0).clamp(0, i32::MAX.into()) as i32)
+}
+
+fn job_tracking<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let f: Option<Vec<String>> = Deserialize::deserialize(d)?;
+    Ok(f.into_iter().flatten().any(|f| f == JOB_TRACKING_FINALIZER))
+}
+
+/// The annotations controllers read, parsed at decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PodAnnotations {
+    /// `controller.kubernetes.io/pod-deletion-cost`, 0 when absent or not an int32.
+    pub deletion_cost: i32,
+    /// A Job pod's completion index; -1 when absent, not a number or negative.
+    pub completion_index: i32,
+    /// The Job index failure counts; 0 when absent, not a number or outside 0..=int32 max.
+    pub index_failures: i32,
+    pub index_ignored_failures: i32,
+}
+
+impl Default for PodAnnotations {
+    fn default() -> Self {
+        PodAnnotations {
+            deletion_cost: 0,
+            completion_index: -1,
+            index_failures: 0,
+            index_ignored_failures: 0,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PodAnnotations {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let a: Option<BTreeMap<String, String>> = Deserialize::deserialize(d)?;
+        let a = a.unwrap_or_default();
+        let int = |k: &str| a.get(k).and_then(|v| v.parse::<i32>().ok());
+        Ok(PodAnnotations {
+            deletion_cost: int("controller.kubernetes.io/pod-deletion-cost").unwrap_or(0),
+            completion_index: int(COMPLETION_INDEX).filter(|i| *i >= 0).unwrap_or(-1),
+            index_failures: int(INDEX_FAILURE_COUNT).filter(|i| *i >= 0).unwrap_or(0),
+            index_ignored_failures: int(INDEX_IGNORED_FAILURE_COUNT)
+                .filter(|i| *i >= 0)
+                .unwrap_or(0),
         })
-        .unwrap_or(0))
+    }
 }
 
 /// A container port that has a name: the only ones a Service `targetPort` can refer to.
@@ -279,6 +333,8 @@ struct RawPort {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawContainer {
+    #[serde(default)]
+    name: String,
     ports: Option<Vec<RawPort>>,
     restart_policy: Option<String>,
 }
@@ -495,6 +551,7 @@ struct RawCond {
 #[serde(rename_all = "camelCase")]
 struct RawTerminated {
     exit_code: i32,
+    finished_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -523,8 +580,7 @@ struct RawPodStatus {
     init_container_statuses: Option<Vec<RawContainerStatus>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(from = "RawPodStatus")]
+#[derive(Clone, Debug, Default)]
 pub struct PodStatus {
     pub phase: Phase,
     pub reason: Option<Box<str>>,
@@ -536,13 +592,44 @@ pub struct PodStatus {
     pub terminated: Box<[ContainerExit]>,
     /// The highest restart count among the regular containers.
     pub max_restarts: i32,
+    /// The sum of restart counts over regular and init containers.
+    pub total_restarts: i32,
+    /// When the last container finished, 0 unless every regular container and every sidecar has.
+    containers_finished: i64,
+    /// Seconds since the epoch of the Ready condition's last transition, while it is `False`; 0
+    /// if there is none.
+    ready_false_at: i64,
 }
 
-impl From<RawPodStatus> for PodStatus {
-    fn from(r: RawPodStatus) -> Self {
+/// The latest `finishedAt` of `statuses`, `None` as soon as one has not finished. `prev` is kept
+/// only if `statuses` is empty or all finished.
+fn latest_finish<'a>(
+    prev: Option<i64>,
+    statuses: impl Iterator<Item = &'a RawContainerStatus>,
+) -> Option<i64> {
+    let mut latest = prev;
+    for c in statuses {
+        let t = c
+            .state
+            .as_ref()?
+            .terminated
+            .as_ref()?
+            .finished_at
+            .as_deref()
+            .and_then(parse_time)?;
+        latest = Some(latest.map_or(t, |p| p.max(t)));
+    }
+    latest
+}
+
+impl PodStatus {
+    /// `sidecars` names the init containers with `restartPolicy: Always`, which outlive the
+    /// regular containers and so also decide when the pod finished.
+    fn from_raw(r: RawPodStatus, sidecars: &HashSet<String>) -> Self {
         let mut conditions = PodConditions::default();
         let mut other = Vec::new();
         let mut ready_since = None;
+        let mut ready_false_at = 0;
         for c in r.conditions.into_iter().flatten() {
             let is_true = c.status == "True";
             match KNOWN_CONDITIONS.iter().position(|k| *k == c.type_) {
@@ -554,8 +641,13 @@ impl From<RawPodStatus> for PodStatus {
                         _ => 0,
                     };
                     conditions.known |= code << (2 * i);
-                    if is_true && c.type_ == "Ready" {
-                        ready_since = c.last_transition_time.as_deref().and_then(parse_time);
+                    if c.type_ == "Ready" {
+                        let at = c.last_transition_time.as_deref().and_then(parse_time);
+                        if is_true {
+                            ready_since = at;
+                        } else if c.status == "False" {
+                            ready_false_at = at.unwrap_or(0);
+                        }
                     }
                 }
                 None => other.push(Cond {
@@ -565,12 +657,30 @@ impl From<RawPodStatus> for PodStatus {
             }
         }
         conditions.other = other.into();
-        let max_restarts = r
-            .container_statuses
-            .iter()
-            .flatten()
-            .filter_map(|c| c.restart_count)
+        let restarts = |cs: &Option<Vec<RawContainerStatus>>| {
+            cs.iter()
+                .flatten()
+                .filter_map(|c| c.restart_count)
+                .collect::<Vec<_>>()
+        };
+        let max_restarts = restarts(&r.container_statuses)
+            .into_iter()
             .max()
+            .unwrap_or(0);
+        let total_restarts = restarts(&r.container_statuses)
+            .into_iter()
+            .chain(restarts(&r.init_container_statuses))
+            .fold(0i32, |a, n| a.saturating_add(n));
+        let containers_finished = latest_finish(None, r.container_statuses.iter().flatten())
+            .and_then(|t| {
+                latest_finish(
+                    Some(t),
+                    r.init_container_statuses
+                        .iter()
+                        .flatten()
+                        .filter(|c| sidecars.contains(&c.name)),
+                )
+            })
             .unwrap_or(0);
         let terminated = r
             .container_statuses
@@ -593,15 +703,62 @@ impl From<RawPodStatus> for PodStatus {
             pod_ips: r.pod_ips.into_iter().flatten().map(|p| p.ip).collect(),
             terminated,
             max_restarts,
+            total_restarts,
+            containers_finished,
+            ready_false_at,
         }
     }
 }
 
+#[derive(Deserialize)]
+struct RawPod {
+    metadata: PodMeta,
+    spec: Option<RawPodSpec>,
+    status: Option<RawPodStatus>,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(from = "RawPod")]
 pub struct Pod {
     pub metadata: PodMeta,
     pub spec: Option<PodSpec>,
     pub status: Option<PodStatus>,
+}
+
+impl From<RawPod> for Pod {
+    fn from(r: RawPod) -> Self {
+        let sidecars: HashSet<String> = r
+            .spec
+            .iter()
+            .flat_map(|s| s.init_containers.iter().flatten())
+            .filter(|c| c.restart_policy.as_deref() == Some("Always"))
+            .map(|c| c.name.clone())
+            .collect();
+        Pod {
+            metadata: r.metadata,
+            spec: r.spec.map(PodSpec::from),
+            status: r.status.map(|s| PodStatus::from_raw(s, &sidecars)),
+        }
+    }
+}
+
+impl Pod {
+    /// Seconds since the epoch at which the pod finished, as the Job controller orders failures:
+    /// the last container finishing, else the Ready=False transition, else the deletion time less
+    /// its grace period, else the creation time.
+    pub fn finished_at(&self) -> i64 {
+        let s = self.status.as_ref();
+        if let Some(t) = s.map(|s| s.containers_finished).filter(|t| *t != 0) {
+            return t;
+        }
+        if let Some(t) = s.map(|s| s.ready_false_at).filter(|t| *t != 0) {
+            return t;
+        }
+        match self.metadata.deletion_timestamp {
+            Some(t) => t - i64::from(self.metadata.deletion_grace),
+            None => self.metadata.creation_timestamp.unwrap_or(0),
+        }
+    }
 }
 
 impl Object for Pod {
@@ -670,7 +827,8 @@ pub struct JobOwner {
 }
 
 /// Shared projection of `/apis/batch/v1/jobs`: the union of what ttl-after-finished and cronjob
-/// read. The pod template, by far the largest part of a Job, is dropped.
+/// read, and what routes a pod to its Job. The pod template, by far the largest part of a Job, is
+/// dropped: the Job controller reads the live object when it syncs.
 #[derive(Clone, Debug)]
 pub struct Job {
     pub name: String,
@@ -689,6 +847,12 @@ pub struct Job {
     pub succeeded: bool,
     pub start_time: Option<i64>,
     pub completion_time: Option<i64>,
+    pub generation: i64,
+    /// `None` if absent or not a valid selector.
+    pub selector: Option<Selector>,
+    pub active_deadline_seconds: Option<i64>,
+    /// `spec.managedBy` names a controller other than the built-in one.
+    pub externally_managed: bool,
 }
 
 #[derive(Deserialize)]
@@ -709,13 +873,20 @@ struct JobMeta {
     resource_version: Option<String>,
     deletion_timestamp: Option<String>,
     owner_references: Option<Vec<JobOwnerRef>>,
+    generation: Option<i64>,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct JobSpec {
     ttl_seconds_after_finished: Option<i64>,
+    active_deadline_seconds: Option<i64>,
+    selector: Option<LabelSelector>,
+    managed_by: Option<String>,
 }
+
+/// The `spec.managedBy` value that names this controller.
+pub const JOB_CONTROLLER_NAME: &str = "kubernetes.io/job-controller";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -744,6 +915,7 @@ struct RawJob {
 impl<'de> Deserialize<'de> for Job {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let r = RawJob::deserialize(d)?;
+        let spec = r.spec.unwrap_or_default();
         let status = r.status.unwrap_or_default();
         let conditions = status.conditions.unwrap_or_default();
         let first = conditions
@@ -771,7 +943,14 @@ impl<'de> Deserialize<'de> for Job {
                     name: o.name.unwrap_or_default(),
                     uid: o.uid.unwrap_or_default(),
                 }),
-            ttl_seconds_after_finished: r.spec.and_then(|s| s.ttl_seconds_after_finished),
+            generation: r.metadata.generation.unwrap_or(0),
+            ttl_seconds_after_finished: spec.ttl_seconds_after_finished,
+            active_deadline_seconds: spec.active_deadline_seconds,
+            externally_managed: spec
+                .managed_by
+                .as_deref()
+                .is_some_and(|m| m != JOB_CONTROLLER_NAME),
+            selector: spec.selector.and_then(IntoSelector::into_selector),
             finished: first.map(|(f, _)| f),
             finished_at: first
                 .and_then(|(_, c)| c.last_transition_time.as_deref())
@@ -948,6 +1127,7 @@ mod tests {
         let cost = |a: serde_json::Value| {
             pod(json!({"metadata": {"name": "p", "annotations": a}}))
                 .metadata
+                .annotations
                 .deletion_cost
         };
         let key = "controller.kubernetes.io/pod-deletion-cost";
@@ -958,8 +1138,110 @@ mod tests {
         assert_eq!(
             pod(json!({"metadata": {"name": "p"}}))
                 .metadata
+                .annotations
                 .deletion_cost,
             0
         );
+    }
+
+    #[test]
+    fn job_annotations_and_finalizer_are_read_and_junk_counts_as_absent() {
+        let ann = |a: serde_json::Value| {
+            pod(json!({"metadata": {"name": "p", "annotations": a}}))
+                .metadata
+                .annotations
+        };
+        let idx = "batch.kubernetes.io/job-completion-index";
+        assert_eq!(ann(json!({ idx: "7" })).completion_index, 7);
+        assert_eq!(
+            ann(json!({ idx: "-1" })).completion_index,
+            -1,
+            "a negative index would otherwise be a valid slot below zero"
+        );
+        assert_eq!(ann(json!({ idx: "x" })).completion_index, -1);
+        assert_eq!(ann(json!({})).completion_index, -1);
+        let a = ann(json!({
+            "batch.kubernetes.io/job-index-failure-count": "3",
+            "batch.kubernetes.io/job-index-ignored-failure-count": "-2"}));
+        assert_eq!((a.index_failures, a.index_ignored_failures), (3, 0));
+        let with = |f: serde_json::Value| {
+            pod(json!({"metadata": {"name": "p", "finalizers": f}}))
+                .metadata
+                .job_finalizer
+        };
+        assert!(with(json!(["x", "batch.kubernetes.io/job-tracking"])));
+        assert!(!with(json!(["batch.kubernetes.io/job-tracking-not"])));
+        assert!(!with(json!(null)));
+    }
+
+    #[test]
+    fn finish_time_prefers_containers_then_ready_false_then_deletion_then_creation() {
+        let at = |s: &str| parse_time(s).unwrap();
+        let p = |meta: serde_json::Value, status: serde_json::Value, spec: serde_json::Value| {
+            let mut m = json!({"name": "p", "creationTimestamp": "2026-01-01T00:00:00Z"});
+            m.as_object_mut()
+                .unwrap()
+                .extend(meta.as_object().unwrap().clone());
+            pod(json!({"metadata": m, "spec": spec, "status": status}))
+        };
+        let t = |s: &str| json!({"terminated": {"exitCode": 1, "finishedAt": s}});
+        let ready_false = json!({"type": "Ready", "status": "False",
+            "lastTransitionTime": "2026-01-01T00:00:20Z"});
+        let none = json!({});
+        let done = p(
+            none.clone(),
+            json!({"containerStatuses": [
+                {"name": "a", "state": t("2026-01-01T00:00:10Z")},
+                {"name": "b", "state": t("2026-01-01T00:00:12Z")}],
+                "conditions": [ready_false.clone()]}),
+            none.clone(),
+        );
+        assert_eq!(done.finished_at(), at("2026-01-01T00:00:12Z"));
+        let running = json!({"containerStatuses": [
+            {"name": "a", "state": t("2026-01-01T00:00:10Z")},
+            {"name": "b", "state": {"running": {}}}], "conditions": [ready_false.clone()]});
+        assert_eq!(
+            p(none.clone(), running, none.clone()).finished_at(),
+            at("2026-01-01T00:00:20Z"),
+            "a container still running means the containers have not finished"
+        );
+        let sidecar_spec = json!({"initContainers": [{"name": "s", "restartPolicy": "Always"}]});
+        let sidecar_running = json!({
+            "containerStatuses": [{"name": "a", "state": t("2026-01-01T00:00:10Z")}],
+            "initContainerStatuses": [{"name": "s", "state": {"running": {}}}],
+            "conditions": [ready_false]});
+        assert_eq!(
+            p(none.clone(), sidecar_running, sidecar_spec.clone()).finished_at(),
+            at("2026-01-01T00:00:20Z"),
+            "a sidecar that is still up outlives the regular containers"
+        );
+        let sidecar_done = json!({
+            "containerStatuses": [{"name": "a", "state": t("2026-01-01T00:00:10Z")}],
+            "initContainerStatuses": [
+                {"name": "s", "state": t("2026-01-01T00:00:15Z")},
+                {"name": "plain-init", "state": {"running": {}}}]});
+        assert_eq!(
+            p(none.clone(), sidecar_done, sidecar_spec).finished_at(),
+            at("2026-01-01T00:00:15Z")
+        );
+        let deleted = json!({"deletionTimestamp": "2026-01-01T00:01:00Z",
+            "deletionGracePeriodSeconds": 30});
+        assert_eq!(
+            p(deleted, none.clone(), none.clone()).finished_at(),
+            at("2026-01-01T00:00:30Z")
+        );
+        assert_eq!(
+            p(none.clone(), none.clone(), none).finished_at(),
+            at("2026-01-01T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn restarts_sum_over_regular_and_init_containers() {
+        let p = pod(json!({"metadata": {"name": "p"}, "status": {
+            "containerStatuses": [{"name": "a", "restartCount": 2}, {"name": "b", "restartCount": 3}],
+            "initContainerStatuses": [{"name": "i", "restartCount": 4}]}}));
+        let s = p.status.unwrap();
+        assert_eq!((s.total_restarts, s.max_restarts), (9, 3));
     }
 }

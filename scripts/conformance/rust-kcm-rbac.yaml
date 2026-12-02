@@ -66,6 +66,11 @@ rules:
   - apiGroups: ["batch"]
     resources: ["cronjobs/status", "cronjobs/finalizers"]
     verbs: ["update"]
+  # job-controller (pods: create, delete, patch to adopt, release and drop the tracking finalizer
+  # are granted above; the Job: live read above, status write, finalizers for blockOwnerDeletion)
+  - apiGroups: ["batch"]
+    resources: ["jobs/status", "jobs/finalizers"]
+    verbs: ["update"]
   # daemonset-controller (pods: create pinned to a node, delete, patch to adopt and relabel as
   # above; ControllerRevisions: one per template, labelled, renumbered, adopted and trimmed; the
   # DaemonSet itself: live read before status and collisionCount writes, finalizers for
