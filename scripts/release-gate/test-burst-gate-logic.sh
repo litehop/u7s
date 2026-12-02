@@ -489,16 +489,6 @@ marker_case waitcmderr error cmderr cmderr INVALID "probe command errored" \
   "wait COMMAND ERROR (broken kubeconfig) with erroring probes -> INVALID: a harness fault must not fail a release"
 marker_case waitcmderrdown error down True FAIL "API unreachable" \
   "wait command error but the API is positively unreachable at failure time -> FAIL, consistent with mid-run unreachable"
-wait_state() { rg_wait_ready_state "$1" "$2"; }
-assert "wait ok -> 1" "$([ "$(wait_state 0 '')" = 1 ] && echo 1 || echo 0)"
-assert "wait timeout (API answered, pod not Ready) -> 0: u7s evidence, must not become a harness error" \
-  "$([ "$(wait_state 1 'error: timed out waiting for the condition on pods/mariadb-0')" = 0 ] && echo 1 || echo 0)"
-assert "wait NotFound from the server -> 0: the API answered, the pod never appeared" \
-  "$([ "$(wait_state 1 'Error from server (NotFound): pods "mariadb-0" not found')" = 0 ] && echo 1 || echo 0)"
-assert "wait API refused -> 0: unreachable is u7s, same as rg_probe_kind" \
-  "$([ "$(wait_state 1 'The connection to the server 127.0.0.1:6443 was refused')" = 0 ] && echo 1 || echo 0)"
-assert "wait bad kubeconfig -> error: the harness broke, not u7s" \
-  "$([ "$(wait_state 1 'error: stat /nonexistent: no such file or directory')" = error ] && echo 1 || echo 0)"
 assert "a failed marker READ after the bursts (marker_ok=0, no harness error) stays FAIL" \
   "$([ "$(rg_run_status 1 "$TMP/quiet.log" "$(mutate marker_ok 0)")" = FAIL ] && echo 1 || echo 0)"
 

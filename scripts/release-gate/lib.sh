@@ -443,18 +443,6 @@ rg_probe_kind() {
   fi
 }
 
-# Classifies the `kubectl wait --for=condition=Ready` on mariadb-0: $1 exit code, $2 combined
-# output. Echoes 1 (Ready), 0 (the cluster answered and the pod was not Ready: wait timeout, API
-# error, or API unreachable, all u7s per rg_probe_kind) or error (kubectl/kubeconfig broke: harness).
-rg_wait_ready_state() {
-  local rc="$1" out="$2"
-  if [ "$rc" = 0 ]; then echo 1
-  elif [[ "$out" == *"timed out waiting"* ]]; then echo 0
-  elif [ "$(rg_probe_kind "$rc" "$out")" = error ]; then echo error
-  else echo 0
-  fi
-}
-
 # Records a failed pre-burst marker write into results file $1. $2 = mariadb-0 state at the
 # earlier wait (1 Ready, 0 not Ready, error wait command itself failed). Probes taken now, at failure time: $3/$4 = exit code/output of
 # `kubectl get --raw /readyz`, $5/$6 = exit code/output of the mariadb-0 Ready-condition status.
@@ -795,10 +783,11 @@ RG_STUCK_RESTARTS="${RG_STUCK_RESTARTS:-3}"
 # rg_wait_progress READY PROBE STUCK STALL_SECS BACKSTOP_SECS. READY: command, exit 0 when the
 # wait is over. PROBE: prints a fingerprint of everything that counts as progress; any change
 # resets the stall clock. STUCK: gets the probe output as $1, prints a reason when the state is
-# unrecoverable. Returns 0 ready, 1 stalled, 2 stuck, 3 backstop hit while still progressing;
-# sets RG_WAIT_SECS and RG_WAIT_REASON. Polls every RG_POLL_SECS (default 5).
+# unrecoverable; a reason starting "HARNESS " means the harness broke, not the workload. Returns 0
+# ready, 1 stalled, 2 stuck, 3 backstop hit while still progressing, 4 harness error;
+# sets RG_WAIT_SECS and RG_WAIT_REASON. Polls every RG_POLL_SECS (default 10).
 rg_wait_progress() {
-  local ready="$1" probe="$2" stuck="$3" stall="$4" cap="$5" poll="${RG_POLL_SECS:-5}"
+  local ready="$1" probe="$2" stuck="$3" stall="$4" cap="$5" poll="${RG_POLL_SECS:-10}"
   local t0 now changed fp last="" why
   t0="$(date +%s)"; changed="$t0"; RG_WAIT_REASON=""
   while :; do
@@ -806,6 +795,7 @@ rg_wait_progress() {
     if "$ready"; then return 0; fi
     fp="$("$probe")"
     why="$("$stuck" "$fp")"
+    if [[ "$why" == "HARNESS "* ]]; then RG_WAIT_REASON="harness error: ${why#HARNESS }"; return 4; fi
     if [ -n "$why" ]; then RG_WAIT_REASON="stuck: $why"; return 2; fi
     if [ "$fp" != "$last" ]; then last="$fp"; changed="$now"; fi
     if [ $((now - changed)) -ge "$stall" ]; then
@@ -817,6 +807,10 @@ rg_wait_progress() {
     sleep "$poll"
   done
 }
+
+# Results-file key for a non-zero rg_wait_progress code: a broken harness is harness_error
+# (INVALID); stall, stuck and backstop (not Ready when a healthy install would be) are workload_fail.
+rg_wait_outcome_key() { if [ "$1" = 4 ]; then echo harness_error; else echo workload_fail; fi; }
 
 # Probe-text lines "pod|<name>|<phase>|<Ready>|<wait reason>/<restarts>/<last terminated
 # reason>;..." on stdin -> reason when a pod is stuck: CrashLoopBackOff, ImagePullBackOff,
@@ -865,10 +859,18 @@ rg_wl_ready() {
 }
 
 # Fingerprint: pod phase/condition/container states and restart counts, each pod's events, and a
-# checksum of the log tail (log growth).
+# checksum of the log tail (log growth). A failed pod listing is classified by rg_probe_kind:
+# error (broken kubectl/kubeconfig) prints "kubectl error|..." for rg_wl_stuck; answered or
+# unreachable print a constant line, so an API outage stalls out as a u7s failure.
 rg_wl_probe() {
-  local pods p
-  pods="$(k -n "$RG_WL_NS" get pods -l "$RG_WL_SEL" -o jsonpath='{range .items[*]}pod|{.metadata.name}|{.status.phase}|{.status.conditions[?(@.type=="Ready")].status}|{range .status.containerStatuses[*]}{.state.waiting.reason}/{.restartCount}/{.lastState.terminated.reason};{end}{"\n"}{end}' 2>/dev/null)"
+  local pods p prc=0 kind
+  pods="$(k -n "$RG_WL_NS" get pods -l "$RG_WL_SEL" -o jsonpath='{range .items[*]}pod|{.metadata.name}|{.status.phase}|{.status.conditions[?(@.type=="Ready")].status}|{range .status.containerStatuses[*]}{.state.waiting.reason}/{.restartCount}/{.lastState.terminated.reason};{end}{"\n"}{end}' 2>&1)" || prc=$?
+  kind="$(rg_probe_kind "$prc" "$pods")"
+  case "$kind" in
+    error) echo "kubectl error|rc=$prc: $(printf '%s\n' "$pods" | head -n 1)"; return 0 ;;
+    answered | unreachable) echo "kubectl $kind"; return 0 ;;
+  esac
+  pods="$(printf '%s\n' "$pods" | grep '^pod|' || true)"
   printf '%s\n' "$pods"
   for p in $(printf '%s\n' "$pods" | cut -d'|' -f2); do
     echo "events $p $(k -n "$RG_WL_NS" get events --field-selector "involvedObject.name=$p" \
@@ -877,7 +879,12 @@ rg_wl_probe() {
   echo "log $(k -n "$RG_WL_NS" logs -l "$RG_WL_SEL" --all-containers --tail=20 2>/dev/null | cksum)"
 }
 
-rg_wl_stuck() { printf '%s\n' "$1" | rg_stuck_reason; }
+rg_wl_stuck() {
+  case "$1" in
+    "kubectl error|"*) echo "HARNESS ${1#kubectl error|}" ;;
+    *) printf '%s\n' "$1" | rg_stuck_reason ;;
+  esac
+}
 
 # rg_wait_workload NAME NAMESPACE SELECTOR DEPLOYMENT|- BACKSTOP_SECS. Return codes and
 # RG_WAIT_* as rg_wait_progress; a non-zero reason carries the last log line and any known

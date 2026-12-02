@@ -27,6 +27,7 @@ mkdir -p "$TMP/bin" "$FAKE_DIR"
 cat > "$TMP/bin/kubectl" <<'EOF'
 #!/usr/bin/env bash
 F="$FAKE_DIR"
+if [ -f "$F/fail_rc" ]; then cat "$F/fail_msg" >&2; exit "$(cat "$F/fail_rc")"; fi
 tick="$(cat "$F/tick" 2>/dev/null || echo 0)"
 pick() { local i=$tick; while [ "$i" -ge 0 ]; do [ -f "$F/$1.$i" ] && { cat "$F/$1.$i"; return 0; }; i=$((i - 1)); done; }
 case "$*" in
@@ -66,7 +67,7 @@ for sig in logs events pod-state; do
     esac
   done
   echo True > "$FAKE_DIR/ready.25"
-  wait_mariadb 30
+  wait_mariadb 120
   assert "slow wait progressing only by $sig outlives the stall window and passes (a false FAIL would reject a healthy slow node)" \
     "$([ "$RC" = 0 ] && [ "$RG_WAIT_SECS" -ge 3 ] && echo 1 || echo 0)"
 done
@@ -119,6 +120,30 @@ wait_mariadb 2
 assert "a wait that keeps progressing but never gets Ready ends at the backstop (rc 3), distinct from a stall" \
   "$([ "$RC" = 3 ] && [[ "$RG_WAIT_REASON" == *"still progressing"* ]] && echo 1 || echo 0)"
 
+assert "backstop (rc 3) records workload_fail: a workload not Ready by the cap is not a healthy install, measuring bursts on it can PASS misleadingly" \
+  "$([ "$(rg_wait_outcome_key 3)" = workload_fail ] && echo 1 || echo 0)"
+assert "stall (1) and stuck (2) record workload_fail" \
+  "$([ "$(rg_wait_outcome_key 1)$(rg_wait_outcome_key 2)" = workload_failworkload_fail ] && echo 1 || echo 0)"
+
+# ---- kubectl failures: harness vs u7s ----
+kubectl_fails() { # rc message
+  reset
+  echo "$1" > "$FAKE_DIR/fail_rc"; echo "$2" > "$FAKE_DIR/fail_msg"
+  wait_mariadb 60
+}
+kubectl_fails 1 'error: stat /nonexistent/kubeconfig: no such file or directory'
+assert "a broken kubeconfig ends at once as harness error (rc 4), not a 90 s stall FAIL: a dead kubectl must not fail a release" \
+  "$([ "$RC" = 4 ] && [[ "$RG_WAIT_REASON" == "mariadb harness error: rc=1: error: stat"* ]] && echo 1 || echo 0)"
+assert "a harness error maps to the harness_error results key (INVALID)" \
+  "$([ "$(rg_wait_outcome_key "$RC")" = harness_error ] && echo 1 || echo 0)"
+kubectl_fails 1 'The connection to the server 127.0.0.1:6443 was refused'
+assert "an unreachable API is a no-progress stall (rc 1), u7s's fault: API outage must still FAIL" \
+  "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+kubectl_fails 1 'Error from server (Forbidden): pods is forbidden'
+assert "an API error answer is a no-progress stall (rc 1), u7s's fault" \
+  "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+reset
+
 # ---- deployment readiness ----
 RG_WL_NS=kube-system; RG_WL_SEL=k8s-app=kube-dns; RG_WL_DEPLOY=deployment/coredns
 reset
@@ -133,6 +158,7 @@ assert "empty deployment status (not created yet) is not ready" "$(no_if rg_wl_r
 # ---- short-circuit decision, status line, verdict ----
 assert "0 passed of 1 valid: 3/3 is unreachable, the gate stops" "$(no_if rg_pass_reachable 0 1)"
 assert "2 passed of 2 valid: still reachable, the gate continues" "$(yes_if rg_pass_reachable 2 2)"
+assert "0 passed of 0 valid (only INVALID attempts so far): still reachable, so an INVALID run never short-circuits the next attempt" "$(yes_if rg_pass_reachable 0 0)"
 ALL_RUNS=0 RUNS=3 BURST_CAP_SECS=300 WEDGE_SECS=60 WEDGE_STALL_SECS=120 OUT=/o BACKEND=lima TARBALL_DIR=/t MEMORY="" ZRAM_MIB=0 PROBE_KILL_SECS=180 CAPTURE=0 KEEP=0 COREDNS_REQ=0
 rg_confirm_sub_args 20
 assert "--all-runs is not forwarded unless asked" "$([[ " ${SUB_ARGS[*]} " != *" --all-runs "* ]] && echo 1 || echo 0)"
