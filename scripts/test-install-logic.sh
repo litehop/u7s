@@ -1547,7 +1547,7 @@ write_join_runner() {
     echo 'ensure_jq() { :; }'
     echo 'CONFIG_FILE="$STATE_DIR/config"; DEFAULT_SERVICE_CIDR=10.96.0.0/12'
     grep '^JOIN_TOKEN_TTL_SECONDS=' "$INSTALL"
-    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 discover_cluster_ca read_join_token mint_join_token; do
+    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 cluster_info_ca_pem discover_cluster_ca read_join_token mint_join_token; do
       awk "/^${fn}\\(\\) \\{/,/^\\}/" "$INSTALL"
     done
     echo "$body"
@@ -1997,6 +1997,7 @@ write_worker_branch_runner() {
     awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
     echo 'join_cluster() { echo join_cluster >> "$STATE_DIR/calls"; }'
     echo 'read_join_token() { echo read_join_token >> "$STATE_DIR/calls"; return 1; }'
+    echo 'install_ca_refresh_timer() { echo install_ca_refresh_timer >> "$STATE_DIR/calls"; }'
     echo 'ensure_jq() { :; }'
     echo 'CONFIG_FILE="$STATE_DIR/config"; DEFAULT_SERVICE_CIDR=10.96.0.0/12'
     echo 'worker_ready_heartbeat() { echo "${HB_BEFORE-1000}"; }'
@@ -2020,6 +2021,8 @@ up_dir="$UPG_WORK/upgrade-branch"; mkdir -p "$up_dir"
 up_status=0; bash "$BRANCH_RUNNER" "$up_dir" 0 >/dev/null 2>&1 || up_status=$?
 assert "re-running install.sh on a joined worker with no token skips the join and restarts kubelet (an upgrade must not force minting a token for every node)" \
   "$([ "$up_status" -eq 0 ] && ! grep -qE '^(join_cluster|read_join_token)$' "$up_dir/calls" && grep -qx 'systemctl restart kubelet.service' "$up_dir/calls" && echo 1 || echo 0)"
+assert "a worker join or upgrade installs the CA refresh timer before anything irreversible (a spent join token cannot be retried if it fails afterwards)" \
+  "$([ "$(head -n1 "$up_dir/calls")" = install_ca_refresh_timer ] && echo 1 || echo 0)"
 assert "the upgrade waits for the Node to report Ready after the restart, passing the pre-restart Ready heartbeat and cert fingerprint (otherwise a stale Ready or a lost identity is reported as a successful upgrade)" \
   "$(grep -qx 'wait_for_upgraded_worker 1000 FP1' "$up_dir/calls" && echo 1 || echo 0)"
 
@@ -3656,9 +3659,9 @@ RUN
 } > "$FAIL_RUNNER"
 FAIL_OUT="$(bash "$FAIL_RUNNER" "$PRIV_WORK" 2>&1)"
 assert "write_private fails nonzero when mv or mktemp fails, removes its temp file and leaves the old destination intact -- a half-written unit or kubelet-config must never replace a working one" \
-  "$(printf '%s\n' "$FAIL_OUT" | grep -qx 'mv_rc=1' && printf '%s\n' "$FAIL_OUT" | grep -qx 'mktemp_rc=1' && [ "$(cat "$PRIV_WORK/dest")" = keep ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 5 ] && echo 1 || echo 0)"
+  "$(printf '%s\n' "$FAIL_OUT" | drain_grep -qx 'mv_rc=1' && printf '%s\n' "$FAIL_OUT" | drain_grep -qx 'mktemp_rc=1' && [ "$(cat "$PRIV_WORK/dest")" = keep ] && [ "$(ls -A "$PRIV_WORK" | wc -l)" -eq 5 ] && echo 1 || echo 0)"
 assert "write_private stages through a dotfile beside the destination, so no half-written <unit>.XXXXXX appears in /etc/systemd/system" \
-  "$(printf '%s\n' "$FAIL_OUT" | grep -qE '^tmpname=\.dest\.[A-Za-z0-9]+$' && echo 1 || echo 0)"
+  "$(printf '%s\n' "$FAIL_OUT" | drain_grep -qE '^tmpname=\.dest\.[A-Za-z0-9]+$' && echo 1 || echo 0)"
 assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"

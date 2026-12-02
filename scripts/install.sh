@@ -47,10 +47,17 @@ fi
 #                       with instructions to re-join with a fresh token.
 #                       Re-running on the control plane upgrades in place and
 #                       fails if the CA / service-account keys changed.
+#   --refresh-ca        On a joined worker: fetch kube-public/cluster-info over
+#                       TLS verified against the CURRENT ca.pem, accept the published bundle only if it
+#                       overlaps the trusted one (shares or is signed by a
+#                       currently trusted root), replace ca.pem atomically and
+#                       restart kubelet. Fails loudly otherwise. Run hourly by
+#                       u7s-ca-refresh.timer, installed on join/upgrade.
 #
 # Usage:
 #   sudo scripts/install.sh [--tarball <path> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--manifest-output-dir <path>]
 #   sudo scripts/install.sh --mint-join-token
+#   sudo scripts/install.sh --refresh-ca
 #   sudo scripts/install.sh --join <url> --ca-cert-hash sha256:<hash> [--tarball <path> | --tarball-url <url>] [--node-name <name>] [--iface <iface>]
 #
 # Knobs on the zero-argument path are env-settable
@@ -117,6 +124,7 @@ usage() {
 Usage:
   install.sh [--tarball <path> | --tarball-dir <dir> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]] [--service-cidr <cidr>] [--cluster-cidr <cidr>] [--cluster-dns <ip>] [--pod-mtu <mtu>] [--manifest-output-dir <path>] [--allow-service-external-ips]
   install.sh --mint-join-token
+  install.sh --refresh-ca
   install.sh --join <url> [--token <token> | --token -] --ca-cert-hash sha256:<hash> [--tarball <path> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]]
 
   --tarball-dir <dir>   An already-unpacked release tree (same layout as the tarball),
@@ -160,6 +168,10 @@ Usage:
                          by default rejects new/changed Service externalIPs.
   --mint-join-token     Run on an existing control-plane node: create a 24h
                          single-use join token and print the join command.
+  --refresh-ca          Run on a joined worker: re-fetch the cluster CA bundle from
+                         kube-public/cluster-info, trusting it only while the
+                         current ca.pem verifies the apiserver and the new bundle
+                         overlaps it; replaces ca.pem and restarts kubelet.
   --join <url>          Join an existing cluster at <url> (e.g. https://1.2.3.4:6443).
                          Topology limit: an apiserver that reaches this node's
                          kubelet through a 127.0.0.1 port forward (a Mac host
@@ -217,6 +229,7 @@ DOWNLOAD_DIR=""
 # Absolute $SECONDS value by which every fetch_tarball download must be done.
 DOWNLOAD_DEADLINE=0
 MINT_JOIN_TOKEN=0
+REFRESH_CA=0
 ALLOW_SERVICE_EXTERNAL_IPS=0
 JOIN_SERVER=""
 JOIN_TOKEN=""
@@ -246,6 +259,7 @@ while [ $# -gt 0 ]; do
     --tarball-url) TARBALL_URL="$2"; TARBALL_URL_EXPLICIT=1; shift 2 ;;
     --allow-service-external-ips) ALLOW_SERVICE_EXTERNAL_IPS=1; shift ;;
     --mint-join-token) MINT_JOIN_TOKEN=1; shift ;;
+    --refresh-ca) REFRESH_CA=1; shift ;;
     --join) JOIN_SERVER="$2"; shift 2 ;;
     --token) JOIN_TOKEN="$2"; shift 2 ;;
     --ca-cert-hash) CA_CERT_HASH="$2"; shift 2 ;;
@@ -269,6 +283,10 @@ fi
 
 if [ "$MINT_JOIN_TOKEN" -eq 1 ] && [ -n "$JOIN_SERVER" ]; then
   echo "error: --mint-join-token and --join are mutually exclusive modes" >&2
+  exit 1
+fi
+if [ "$REFRESH_CA" -eq 1 ] && { [ "$MINT_JOIN_TOKEN" -eq 1 ] || [ -n "$JOIN_SERVER" ]; }; then
+  echo "error: --refresh-ca is exclusive with --mint-join-token and --join" >&2
   exit 1
 fi
 
@@ -1350,6 +1368,11 @@ hmac_sha256() {
   } | openssl dgst -sha256 -binary
 }
 
+# The CA bundle (PEM) embedded in a cluster-info kubeconfig file, empty when absent.
+cluster_info_ca_pem() {
+  { sed -n 's/^ *certificate-authority-data: *//p' "$1" | head -n1 | base64 -d; } 2>/dev/null || true
+}
+
 # kubeadm-style discovery: fetch the anonymous kube-public/cluster-info over an
 # unverified connection, require the bootstrapsigner's detached HS256 JWS for
 # this token's id to verify under the token secret, then pin the CA it carries
@@ -1387,7 +1410,7 @@ discover_cluster_ca() {
   # The CA data is a bundle (several CERTIFICATE blocks while a CA is being succeeded):
   # the pin must match one of its certs, and the whole bundle is then trusted.
   local ca_pem pinned=0 hashes=""
-  ca_pem="$(sed -n 's/^ *certificate-authority-data: *//p' "$work/kubeconfig.yaml" | head -n1 | base64 -d)"
+  ca_pem="$(cluster_info_ca_pem "$work/kubeconfig.yaml")"
   rm -rf "$work"
   if ! grep -q '^-----BEGIN CERTIFICATE-----$' <<<"$ca_pem"; then
     echo "error: cluster-info carries no CA certificate -- refusing to join" >&2
@@ -1865,6 +1888,10 @@ verify_worker_identity() {
   fi
 }
 
+worker_server_url() {
+  sed -n 's/^ *server: *//p' "$STATE_DIR/kubeconfig" | head -n1
+}
+
 # GET $1 on the API server named in the worker's kubeconfig, as the node.
 worker_api_get() {
   local path="$1" cert key server
@@ -1872,8 +1899,8 @@ worker_api_get() {
   cert="$(current_client_cert)" || return 1
   key="$STATE_DIR/kubelet-client.key"
   [ "$cert" = "$STATE_DIR/kubelet/pki/kubelet-client-current.pem" ] && key="$cert"
-  server="$(sed -n 's/^ *server: *//p' "$STATE_DIR/kubeconfig" | head -n1)"
-  curl --proto '=https' --tlsv1.2 -fsSL --cacert "$STATE_DIR/ca.pem" --cert "$cert" --key "$key" "$@" "$server$path"
+  server="$(worker_server_url)"
+  curl --proto '=https' --tlsv1.2 -fsSL --cacert "${WORKER_API_CA:-$STATE_DIR/ca.pem}" --cert "$cert" --key "$key" "$@" "$server$path"
 }
 
 # Upgrade-path IPv6 forwarding check. Failing to read the Node must not abort
@@ -1936,6 +1963,142 @@ wait_for_upgraded_worker() {
   fi
 }
 
+# --refresh-ca: pick up the cluster's current CA bundle on an already-joined
+# worker, so a root succession reaches ca.pem (kubelet's clientCAFile and the
+# kubeconfig's certificate-authority). Trust is never re-bootstrapped: the fetch
+# is TLS-verified against the CURRENT ca.pem (cluster-info is readable only by
+# system:anonymous, so no client cert is sent), and the published bundle is accepted only if it overlaps what is trusted now
+# (it contains a currently trusted cert or one signed by it). A worker offline
+# for the whole overlap fails here and must re-join.
+
+# Splits the PEM bundle $1 into $2.<n> (one certificate each); prints n.
+split_pem_bundle() {
+  awk -v dir="$2." '/-----BEGIN CERTIFICATE-----/{n++} n{print > (dir n)} END{print n+0}' "$1"
+}
+
+# SHA-256 fingerprints of the PEM bundle $1, sorted, one per line. Splits into
+# $2.<n> scratch files; fails if any block is not a certificate.
+bundle_fingerprints() {
+  local n i
+  n="$(split_pem_bundle "$1" "$2")"
+  [ "$n" -gt 0 ] || return 1
+  for i in $(seq 1 "$n"); do
+    openssl x509 -in "$2.$i" -noout -fingerprint -sha256 | cut -d= -f2 || return 1
+  done | sort
+}
+
+refresh_worker_ca() {
+  local ca="$STATE_DIR/ca.pem" work err n i fp hb_before fp_before
+  if [ -f "$STATE_DIR/ca.key" ] || [ ! -f "$STATE_DIR/kubeconfig" ]; then
+    echo "error: --refresh-ca runs on a joined worker (a kubeconfig and no local ca.key under $STATE_DIR); a control plane's CA is managed by u7s-apiserver" >&2
+    return 1
+  fi
+  NODE_NAME=""
+  [ -f "$CONFIG_FILE" ] && NODE_NAME="$(. "$CONFIG_FILE"; printf '%s' "${NODE_NAME:-}")"
+  if [ -z "$NODE_NAME" ]; then
+    echo "error: $CONFIG_FILE records no NODE_NAME for this worker -- re-run install.sh once to persist it" >&2
+    return 1
+  fi
+  ensure_jq
+  verify_worker_identity || return 1
+
+  work="$(mktemp_disk_dir)"
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --cacert "$ca" "$(worker_server_url)/api/v1/namespaces/kube-public/configmaps/cluster-info" > "$work/info.json" 2> "$work/err"; then
+    err="$(tr '\n' ' ' < "$work/err")"
+    rm -rf "$work"
+    echo "error: could not fetch kube-public/cluster-info ($err) with the server verified against the current $ca -- $ca left unchanged" >&2
+    return 1
+  fi
+  jq -j '.data.kubeconfig // empty' "$work/info.json" > "$work/kubeconfig.yaml" 2>/dev/null || true
+  cluster_info_ca_pem "$work/kubeconfig.yaml" > "$work/new-raw.pem"
+  if ! bundle_fingerprints "$work/new-raw.pem" "$work/new" > "$work/new.fp"; then
+    rm -rf "$work"
+    echo "error: kube-public/cluster-info carries no valid CA certificate bundle -- $ca left unchanged" >&2
+    return 1
+  fi
+  if ! bundle_fingerprints "$ca" "$work/old" > "$work/old.fp"; then
+    rm -rf "$work"
+    echo "error: $ca holds no valid certificate -- cannot verify a refreshed bundle against it; re-join this worker" >&2
+    return 1
+  fi
+  if cmp -s "$work/old.fp" "$work/new.fp"; then
+    n="$(wc -l < "$work/new.fp" | tr -d ' ')"
+    rm -rf "$work"
+    echo "CA bundle unchanged ($n certificate(s)); nothing to do."
+    return 0
+  fi
+
+  n="$(split_pem_bundle "$work/new-raw.pem" "$work/new")"
+  local overlap=0
+  for i in $(seq 1 "$n"); do
+    fp="$(openssl x509 -in "$work/new.$i" -noout -fingerprint -sha256 | cut -d= -f2)"
+    if grep -qxF "$fp" "$work/old.fp" \
+      || openssl verify -CAfile "$ca" "$work/new.$i" >/dev/null 2>&1; then
+      overlap=1
+    fi
+    openssl x509 -in "$work/new.$i"
+  done > "$work/new.pem"
+  if [ "$overlap" -ne 1 ]; then
+    echo "error: the CA bundle published in cluster-info ($(tr '\n' ' ' < "$work/new.fp")) shares no certificate with, and is not signed by, the currently trusted bundle ($(tr '\n' ' ' < "$work/old.fp")) -- refusing to trust it ($ca left unchanged). If the cluster CA was replaced without an overlap this worker must re-join with a fresh token." >&2
+    rm -rf "$work"
+    return 1
+  fi
+  if ! WORKER_API_CA="$work/new.pem" worker_api_get /version -o /dev/null 2> "$work/err"; then
+    err="$(tr '\n' ' ' < "$work/err")"
+    rm -rf "$work"
+    echo "error: the apiserver's certificate does not verify under the new CA bundle ($err); installing it would lock this worker out -- $ca left unchanged" >&2
+    return 1
+  fi
+
+  hb_before="$(worker_ready_heartbeat any)"
+  if [ -z "$hb_before" ]; then
+    rm -rf "$work"
+    echo "error: cannot read node $NODE_NAME's Ready heartbeat from the API server -- refusing to restart kubelet; $ca left unchanged" >&2
+    return 1
+  fi
+  fp_before="$(client_cert_fingerprint)"
+  write_private "$ca" < "$work/new.pem" || { rm -rf "$work"; echo "error: could not write $ca" >&2; return 1; }
+  echo "Replaced $ca (kubelet clientCAFile and kubeconfig CA): $(tr '\n' ' ' < "$work/old.fp")-> $(tr '\n' ' ' < "$work/new.fp"); restarting kubelet to reload the kubeconfig CA."
+  rm -rf "$work"
+  systemctl restart kubelet.service
+  wait_for_upgraded_worker "$hb_before" "$fp_before"
+}
+
+# Installs the hourly u7s-ca-refresh timer on a worker. The units run a copy of
+# this script kept under $BIN_DIR, since a worker's install.sh is otherwise a
+# throwaway download; a piped (non-file) copy cannot be saved.
+install_ca_refresh_timer() {
+  local self="${BASH_SOURCE[0]:-}"
+  if [ ! -f "$self" ]; then
+    echo "error: cannot install u7s-ca-refresh.timer: this install.sh was piped rather than saved to a file, so there is no copy to run it from. Save install.sh and re-run it (a worker that never refreshes its CA bundle breaks at the next root succession)." >&2
+    return 1
+  fi
+  mkdir -p "$BIN_DIR"
+  install -m 0755 "$self" "$BIN_DIR/u7s-install.sh"
+  write_private /etc/systemd/system/u7s-ca-refresh.service <<EOF
+[Unit]
+Description=Refresh the cluster CA bundle on this worker
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $BIN_DIR/u7s-install.sh --refresh-ca
+EOF
+  write_private /etc/systemd/system/u7s-ca-refresh.timer <<EOF
+[Unit]
+Description=Hourly cluster CA bundle refresh
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
 # Control-plane upgrades keep the cluster identity: the apiserver only generates
 # ca.* when absent. The restart below must leave both files byte-identical, or
 # every node's identity is invalid. sa.key is excluded: the apiserver rotates it
@@ -1962,6 +2125,11 @@ verify_cp_identity_preserved() {
 
 if [ "$MINT_JOIN_TOKEN" -eq 1 ]; then
   mint_join_token
+  exit 0
+fi
+
+if [ "$REFRESH_CA" -eq 1 ]; then
+  refresh_worker_ca || exit 1
   exit 0
 fi
 
@@ -2568,6 +2736,7 @@ if [ "$WORKER_MODE" -eq 1 ]; then
   # --- Join an existing cluster via the CSR API, or upgrade an
   # already-joined worker in place (kubelet binary + kubelet.service only,
   # kubeconfig/kubelet-client.* untouched) -------------------------------
+  install_ca_refresh_timer || exit 1
   if [ "$JOIN_MODE" -eq 1 ]; then
     join_cluster
   else
@@ -2618,6 +2787,8 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
+  systemctl enable u7s-ca-refresh.timer
+  systemctl restart u7s-ca-refresh.timer
   systemctl enable kubelet.service
   systemctl restart kubelet.service
 

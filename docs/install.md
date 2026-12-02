@@ -192,6 +192,15 @@ The worker learns the Service and pod ranges from the cluster, so it takes no
 CIDR flags. A token whose join failed after the certificate was issued is
 consumed; mint a new one.
 
+A join also installs `u7s-ca-refresh.timer`, which hourly runs the saved copy
+of `install.sh --refresh-ca` (`/opt/u7s/bin/u7s-install.sh`; keep the script
+saved, not piped). It fetches the cluster CA bundle from `kube-public/cluster-info`
+over TLS verified against the worker's current `ca.pem`, and replaces `ca.pem`
+and restarts kubelet only if the new bundle contains or is signed by a currently
+trusted CA. Anything else fails the unit (`systemctl --failed`, `journalctl -u
+u7s-ca-refresh`) and changes nothing; a worker offline for a whole CA overlap
+must re-join with a fresh token.
+
 ## Files, logs and reinstalling
 
 | What | Where |

@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# Regression test for install.sh --refresh-ca: a joined worker picks up a successor CA bundle
+# from kube-public/cluster-info only when it overlaps the bundle it already trusts, never
+# trusts a foreign bundle, and leaves ca.pem untouched on every failure.
+#
+# The functions are extracted from install.sh's live source; the API fetch and systemctl are
+# stubbed, openssl/jq/write_private are real.
+#
+# Exits 0 on success, 1 on any assertion failure.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/drain-grep.sh"
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+INSTALL="$DIR/install.sh"
+PASS=0
+FAIL=0
+assert() {
+  if [ "$2" = "1" ]; then echo "PASS: $1"; PASS=$((PASS + 1)); else echo "FAIL: $1"; FAIL=$((FAIL + 1)); fi
+}
+
+command -v jq >/dev/null || { echo "FAIL: jq is required to run this test" >&2; exit 1; }
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+mkroot() { # name -> $WORK/name.key, name.pem (self-signed CA)
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 30 \
+    -subj "/CN=$1" -addext basicConstraints=critical,CA:TRUE -keyout "$WORK/$1.key" -out "$WORK/$1.pem" 2>/dev/null
+}
+mkroot rootA
+mkroot rootB
+mkroot rootX
+# rootB's key cross-signed by rootA: chains to A without containing it
+openssl req -new -key "$WORK/rootB.key" -subj "/CN=rootB" -out "$WORK/rootB.csr" 2>/dev/null
+printf 'basicConstraints=critical,CA:TRUE\n' > "$WORK/ext"
+openssl x509 -req -in "$WORK/rootB.csr" -CA "$WORK/rootA.pem" -CAkey "$WORK/rootA.key" -CAcreateserial \
+  -days 30 -extfile "$WORK/ext" -out "$WORK/crossB.pem" 2>/dev/null
+
+SD="$WORK/state"
+mkdir -p "$SD"
+printf 'NODE_NAME="worker-1"\n' > "$SD/config"
+printf 'server: https://cp.invalid:6443\n' > "$SD/kubeconfig"
+
+info_json() { # bundle files... -> cluster-info ConfigMap JSON on stdout
+  local b64
+  b64="$(cat "$@" | base64 | tr -d '\n')"
+  jq -n --arg kc "$(printf 'clusters:\n- cluster:\n    certificate-authority-data: %s\n    server: https://x\n' "$b64")" '{data:{kubeconfig:$kc}}'
+}
+
+RUNNER="$WORK/runner.sh"
+{
+  echo 'set -euo pipefail'
+  for f in write_private mktemp_disk_dir cluster_info_ca_pem split_pem_bundle bundle_fingerprints refresh_worker_ca; do
+    awk -v f="$f" '$0 ~ "^"f"\\(\\) \\{$", /^}$/' "$INSTALL"
+  done
+  cat <<'STUBS'
+STATE_DIR="$1"; CONFIG_FILE="$STATE_DIR/config"
+ensure_jq() { :; }
+verify_worker_identity() { :; }
+worker_ready_heartbeat() { echo 100; }
+client_cert_fingerprint() { echo FP; }
+wait_for_upgraded_worker() { echo "WAIT_CALLED"; }
+systemctl() { echo "SYSTEMCTL $*"; }
+worker_server_url() { echo https://cp.invalid:6443; }
+curl() {
+  case "$*" in
+    *cluster-info*)
+      [ -z "${FETCH_FAIL:-}" ] || { echo "connection refused" >&2; return 1; }
+      cat "$INFO" ;;
+  esac
+}
+worker_api_get() {
+  case "$1" in
+    /version) [ -z "${PROBE_FAIL:-}" ] || { echo "unable to get local issuer certificate" >&2; return 1; } ;;
+  esac
+}
+refresh_worker_ca
+STUBS
+} > "$RUNNER"
+
+run() { # sets OUT, RC
+  RC=0
+  OUT="$(bash "$RUNNER" "$SD" 2>&1)" || RC=$?
+}
+reset_ca() { cp "$WORK/rootA.pem" "$SD/ca.pem"; }
+
+has() { printf '%s\n' "$OUT" | drain_grep -qF -- "$1"; }
+
+# --- unchanged bundle ---------------------------------------------------------
+reset_ca
+export INFO="$WORK/info.json"
+info_json "$WORK/rootA.pem" > "$INFO"
+before="$(cksum < "$SD/ca.pem")"
+run
+assert "an unchanged CA bundle is a no-op that exits 0 without restarting kubelet -- the hourly timer must not bounce kubelet every run" \
+  "$([ "$RC" -eq 0 ] && has 'unchanged' && ! has SYSTEMCTL && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+
+# --- overlapping bundle: old root + fresh root --------------------------------
+reset_ca
+info_json "$WORK/rootA.pem" "$WORK/rootB.pem" > "$INFO"
+run
+assert "a bundle that still contains the trusted root plus a successor is accepted, ca.pem now holds both and kubelet restarts once so its kubeconfig CA reloads" \
+  "$([ "$RC" -eq 0 ] && [ "$(grep -c 'BEGIN CERTIFICATE' "$SD/ca.pem")" = 2 ] && has 'SYSTEMCTL restart kubelet.service' && has WAIT_CALLED && [ "$(stat -c %a "$SD/ca.pem" 2>/dev/null || stat -f %Lp "$SD/ca.pem")" = 600 ] && echo 1 || echo 0)"
+
+# --- cross-signed successor without the old root ------------------------------
+reset_ca
+info_json "$WORK/crossB.pem" > "$INFO"
+run
+assert "a bundle whose only cert is signed by the trusted root (cross-signed successor) chains to it and is accepted" \
+  "$([ "$RC" -eq 0 ] && [ "$(grep -c 'BEGIN CERTIFICATE' "$SD/ca.pem")" = 1 ] && openssl x509 -in "$SD/ca.pem" -noout -issuer | drain_grep -q rootA && echo 1 || echo 0)"
+
+# --- non-overlapping bundle ---------------------------------------------------
+reset_ca
+info_json "$WORK/rootX.pem" > "$INFO"
+before="$(cksum < "$SD/ca.pem")"
+run
+assert "a bundle sharing nothing with the trusted one is rejected loudly and ca.pem stays byte-identical -- otherwise whoever answers cluster-info chooses this worker's trust (TOFU again)" \
+  "$([ "$RC" -ne 0 ] && has 'refusing to trust' && ! has SYSTEMCTL && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+
+reset_ca
+info_json "$WORK/rootX.pem" "$WORK/rootB.pem" > "$INFO"
+run
+assert "a bundle of two foreign roots is rejected too" \
+  "$([ "$RC" -ne 0 ] && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+
+# --- fetch failure ------------------------------------------------------------
+reset_ca
+before="$(cksum < "$SD/ca.pem")"
+FETCH_FAIL=1 run
+assert "a failed cluster-info fetch exits nonzero, names the failure and writes nothing" \
+  "$([ "$RC" -ne 0 ] && has 'could not fetch' && ! has SYSTEMCTL && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && [ "$(ls -A "$SD" | wc -l)" -eq 3 ] && echo 1 || echo 0)"
+unset FETCH_FAIL
+
+# --- garbage CA data ----------------------------------------------------------
+reset_ca
+jq -n '{data:{kubeconfig:"clusters: []\n"}}' > "$INFO"
+run
+assert "a cluster-info with no CA data is rejected without touching ca.pem" \
+  "$([ "$RC" -ne 0 ] && has 'no valid CA' && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+
+# --- lock-out guard -----------------------------------------------------------
+reset_ca
+info_json "$WORK/rootA.pem" "$WORK/rootB.pem" > "$INFO"
+PROBE_FAIL=1 run
+assert "an overlapping bundle under which the apiserver's cert does not verify is refused: installing it would lock the worker out" \
+  "$([ "$RC" -ne 0 ] && has 'lock this worker out' && ! has SYSTEMCTL && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+unset PROBE_FAIL
+
+# --- control plane refused ----------------------------------------------------
+reset_ca
+: > "$SD/ca.key"
+run
+assert "--refresh-ca refuses on a control plane (local ca.key): its CA is owned by u7s-apiserver" \
+  "$([ "$RC" -ne 0 ] && has 'joined worker' && echo 1 || echo 0)"
+rm -f "$SD/ca.key"
+
+# --- timer units --------------------------------------------------------------
+UD="$WORK/units"; BD="$WORK/bin"
+mkdir -p "$UD"
+TIMER_RUNNER="$WORK/timer.sh"
+{
+  echo 'set -euo pipefail'
+  awk '/^write_private\(\) \{$/,/^}$/' "$INSTALL"
+  awk '/^install_ca_refresh_timer\(\) \{$/,/^}$/' "$INSTALL" | sed "s#/etc/systemd/system/#$UD/#"
+  echo "BIN_DIR='$BD'"
+  echo 'install_ca_refresh_timer'
+} > "$TIMER_RUNNER"
+bash "$TIMER_RUNNER"
+SVC="$UD/u7s-ca-refresh.service"; TMR="$UD/u7s-ca-refresh.timer"
+assert "the refresh service is a oneshot that runs the saved install.sh --refresh-ca, so a failure shows as a failed unit instead of vanishing" \
+  "$(grep -qx 'Type=oneshot' "$SVC" && grep -qx "ExecStart=/bin/bash $BD/u7s-install.sh --refresh-ca" "$SVC" && [ -x "$BD/u7s-install.sh" ] && echo 1 || echo 0)"
+assert "the timer fires hourly with jitter, survives reboots (Persistent) and is wanted by timers.target" \
+  "$(grep -qx 'OnCalendar=hourly' "$TMR" && grep -qx 'Persistent=true' "$TMR" && grep -q '^RandomizedDelaySec=' "$TMR" && grep -qx 'WantedBy=timers.target' "$TMR" && echo 1 || echo 0)"
+if command -v systemd-analyze >/dev/null 2>&1; then
+  assert "systemd-analyze accepts the rendered timer and service" \
+    "$(systemd-analyze verify "$SVC" "$TMR" >/dev/null 2>&1 && echo 1 || echo 0)"
+fi
+RC=0
+OUT="$(bash -s < "$TIMER_RUNNER" 2>&1)" || RC=$?
+assert "a piped install.sh (no file to copy) fails loud instead of installing a timer that runs nothing" \
+  "$([ "$RC" -ne 0 ] && has 'piped rather than saved' && echo 1 || echo 0)"
+
+# --- wiring -------------------------------------------------------------------
+assert "install.sh dispatches --refresh-ca and installs the timer on the worker path" \
+  "$(grep -q '^    --refresh-ca) REFRESH_CA=1; shift ;;$' "$INSTALL" && grep -q '^  refresh_worker_ca || exit 1$' "$INSTALL" && grep -q '^  install_ca_refresh_timer || exit 1$' "$INSTALL" && grep -q 'restart u7s-ca-refresh.timer' "$INSTALL" && echo 1 || echo 0)"
+
+echo ""
+echo "Results: ${PASS} passed, ${FAIL} failed"
+[ "$FAIL" -eq 0 ]
