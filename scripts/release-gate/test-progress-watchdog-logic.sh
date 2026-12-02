@@ -306,7 +306,8 @@ assert "install.sh exiting non-zero is stuck at once (rc 2, no stall wait) with 
   "$([ "$RC" = 2 ] && [ "$elapsed" -le 5 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
 
 install_reset
-unit_state() { printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$FAKE_DIR/unit.$1"; }
+# Atomic replace: a poll that reads a half-written file sees no NRestarts and would reset the bad streak.
+unit_state() { local t="$FAKE_DIR/tmp.$1.$RANDOM$RANDOM"; printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$t"; mv "$t" "$FAKE_DIR/unit.$1"; }
 # Runs the rest after the watchdog has polled the unit once in its healthy state, so a slow runner
 # cannot show the bad state on the first poll (a unit never seen started is ignored).
 after_polled() { local u="$1"; shift; ( until [ -f "$IRC.units/$u" ]; do sleep 0.02; done; "$@" ) & LATER=$!; }
