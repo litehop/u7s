@@ -3,8 +3,17 @@
 //! `ValidateJobStatusUpdate`, each returning every field error like a `field.ErrorList`.
 
 use super::resource::strip_zero_value_fields;
+use crate::admission::{label_selector_matches, LabelSelector};
+use crate::cel_runtime::format::Format;
 use crate::status::FieldError;
 use serde_json::Value;
+
+const MAX_POD_FAILURE_POLICY_RULES: usize = 20;
+const MAX_POD_FAILURE_POLICY_ON_EXIT_CODES_VALUES: usize = 255;
+const MAX_POD_FAILURE_POLICY_ON_POD_CONDITIONS_PATTERNS: usize = 20;
+const MAX_MANAGED_BY_LENGTH: usize = 63;
+const MAX_SUCCESS_POLICY_RULES: usize = 20;
+const MAX_SUCCESS_POLICY_SUCCEEDED_INDEXES_LIMIT: usize = 64 * 1024;
 
 const MAX_PARALLELISM_FOR_INDEXED_JOB: i64 = 100_000;
 const MAX_FAILED_INDEXES_FOR_INDEXED_JOB: i64 = 100_000;
@@ -182,7 +191,506 @@ pub(crate) fn validate_job(obj: &Value) -> Vec<FieldError> {
             }
         }
     }
+
+    if let Some(m) = spec["managedBy"].as_str() {
+        validate_managed_by(&mut errs, m);
+    }
+    if !spec["podFailurePolicy"].is_null() {
+        validate_pod_failure_policy(&mut errs, spec);
+    }
+    if !spec["successPolicy"].is_null() {
+        if mode == "Indexed" {
+            validate_success_policy(&mut errs, spec);
+        } else {
+            errs.push(FieldError::invalid(
+                "spec.successPolicy",
+                &spec["successPolicy"],
+                "requires indexed completion mode",
+            ));
+        }
+    }
+    validate_gang_min_count(&mut errs, spec);
+    validate_selector(&mut errs, spec);
+    validate_restart_policy(&mut errs, spec);
     errs
+}
+
+/// Upstream `ValidateJobTemplateSpec`: the Job spec rules under `spec.jobTemplate.spec`, minus
+/// the selector rules (the selector is generated per Job), plus the template must not set
+/// `selector` or `manualSelector`. The Job-name rule is skipped: the child name is not known.
+pub(crate) fn validate_cronjob_job_template(obj: &Value) -> Vec<FieldError> {
+    const FROM: &str = "spec.";
+    const TO: &str = "spec.jobTemplate.spec.";
+    let tmpl = &obj["spec"]["jobTemplate"]["spec"];
+    let mut spec = tmpl.clone();
+    if let Some(m) = spec.as_object_mut() {
+        m.remove("selector");
+        m.remove("manualSelector");
+    }
+    let mut errs: Vec<FieldError> = validate_job(&serde_json::json!({ "spec": spec }))
+        .into_iter()
+        .map(|mut e| {
+            if let Some(rest) = e.field.strip_prefix(FROM) {
+                e.field = format!("{TO}{rest}");
+            }
+            e
+        })
+        .collect();
+    if !tmpl["selector"].is_null() {
+        errs.push(FieldError::invalid(
+            &format!("{TO}selector"),
+            &tmpl["selector"],
+            "`selector` will be auto-generated",
+        ));
+    }
+    if tmpl["manualSelector"].as_bool() == Some(true) {
+        errs.push(FieldError::not_supported(
+            &format!("{TO}manualSelector"),
+            "true",
+            "\"nil\", \"false\"",
+        ));
+    }
+    errs
+}
+
+fn quoted(s: &str) -> String {
+    format!("\"{s}\"")
+}
+
+fn quoted_list(values: &[&str]) -> String {
+    values
+        .iter()
+        .map(|v| quoted(v))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `IsDomainPrefixedPath` plus the 63-byte cap.
+fn validate_managed_by(errs: &mut Vec<FieldError>, managed_by: &str) {
+    const FIELD: &str = "spec.managedBy";
+    const HTTP_PATH_FMT: &str = r"[A-Za-z0-9/\-._~%!$&'()*+,;=:]+";
+    match managed_by.split_once('/') {
+        _ if managed_by.is_empty() => errs.push(FieldError::required(FIELD, "")),
+        Some((host, path)) if !host.is_empty() && !path.is_empty() => {
+            for msg in Format::Dns1123Subdomain.validate(host) {
+                errs.push(FieldError::invalid(FIELD, quoted(host), msg));
+            }
+            if !path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/-._~%!$&'()*+,;=:".contains(c))
+            {
+                errs.push(FieldError::invalid(
+                    FIELD,
+                    quoted(path),
+                    format!("Invalid path (regex used for validation is '{HTTP_PATH_FMT}')"),
+                ));
+            }
+        }
+        _ => errs.push(FieldError::invalid(
+            FIELD,
+            quoted(managed_by),
+            "must be a domain-prefixed path (such as \"acme.io/foo\")",
+        )),
+    }
+    if managed_by.len() > MAX_MANAGED_BY_LENGTH {
+        errs.push(FieldError::too_long(FIELD, MAX_MANAGED_BY_LENGTH));
+    }
+}
+
+fn validate_pod_failure_policy(errs: &mut Vec<FieldError>, spec: &Value) {
+    const ACTIONS: [&str; 4] = ["Count", "FailIndex", "FailJob", "Ignore"];
+    let rules = spec["podFailurePolicy"]["rules"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if rules.len() > MAX_POD_FAILURE_POLICY_RULES {
+        errs.push(FieldError::too_many(
+            "spec.podFailurePolicy.rules",
+            rules.len(),
+            MAX_POD_FAILURE_POLICY_RULES,
+        ));
+    }
+    let container_names: Vec<&str> = ["containers", "initContainers"]
+        .iter()
+        .flat_map(|k| spec["template"]["spec"][k].as_array().into_iter().flatten())
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    for (i, rule) in rules.iter().enumerate() {
+        let path = format!("spec.podFailurePolicy.rules[{i}]");
+        let action_path = format!("{path}.action");
+        match rule["action"].as_str().unwrap_or_default() {
+            "" => errs.push(FieldError::required(
+                &action_path,
+                &format!("valid values: [{}]", ACTIONS.map(quoted).join(" ")),
+            )),
+            "FailIndex" => {
+                if spec["backoffLimitPerIndex"].is_null() {
+                    errs.push(FieldError::invalid(
+                        &action_path,
+                        quoted("FailIndex"),
+                        "requires the backoffLimitPerIndex to be set",
+                    ));
+                }
+            }
+            a if !ACTIONS.contains(&a) => errs.push(FieldError::not_supported(
+                &action_path,
+                quoted(a),
+                &quoted_list(&ACTIONS),
+            )),
+            _ => {}
+        }
+        let on_exit_codes = &rule["onExitCodes"];
+        let conditions = rule["onPodConditions"].as_array().map_or(0, Vec::len);
+        if !on_exit_codes.is_null() {
+            validate_on_exit_codes(
+                errs,
+                on_exit_codes,
+                &format!("{path}.onExitCodes"),
+                &container_names,
+            );
+        }
+        if conditions > 0 {
+            validate_on_pod_conditions(
+                errs,
+                &rule["onPodConditions"],
+                &format!("{path}.onPodConditions"),
+            );
+        }
+        if !on_exit_codes.is_null() && conditions > 0 {
+            errs.push(FieldError::invalid_omit_value(
+                &path,
+                "specifying both OnExitCodes and OnPodConditions is not supported",
+            ));
+        }
+        if on_exit_codes.is_null() && conditions == 0 {
+            errs.push(FieldError::invalid_omit_value(
+                &path,
+                "specifying one of OnExitCodes and OnPodConditions is required",
+            ));
+        }
+    }
+}
+
+fn validate_on_pod_conditions(errs: &mut Vec<FieldError>, patterns: &Value, path: &str) {
+    const STATUSES: [&str; 3] = ["False", "True", "Unknown"];
+    let patterns = patterns.as_array().map_or(&[][..], Vec::as_slice);
+    if patterns.len() > MAX_POD_FAILURE_POLICY_ON_POD_CONDITIONS_PATTERNS {
+        errs.push(FieldError::too_many(
+            path,
+            patterns.len(),
+            MAX_POD_FAILURE_POLICY_ON_POD_CONDITIONS_PATTERNS,
+        ));
+    }
+    for (j, pattern) in patterns.iter().enumerate() {
+        let ty = pattern["type"].as_str().unwrap_or_default();
+        for msg in Format::QualifiedName.validate(ty) {
+            errs.push(FieldError::invalid(
+                &format!("{path}[{j}].type"),
+                quoted(ty),
+                msg,
+            ));
+        }
+        let status_path = format!("{path}[{j}].status");
+        match pattern["status"].as_str().unwrap_or_default() {
+            "" => errs.push(FieldError::required(
+                &status_path,
+                &format!("valid values: [{}]", STATUSES.map(quoted).join(" ")),
+            )),
+            s if !STATUSES.contains(&s) => errs.push(FieldError::not_supported(
+                &status_path,
+                quoted(s),
+                &quoted_list(&STATUSES),
+            )),
+            _ => {}
+        }
+    }
+}
+
+fn validate_on_exit_codes(
+    errs: &mut Vec<FieldError>,
+    req: &Value,
+    path: &str,
+    container_names: &[&str],
+) {
+    const OPERATORS: [&str; 2] = ["In", "NotIn"];
+    let operator = req["operator"].as_str().unwrap_or_default();
+    let operator_path = format!("{path}.operator");
+    match operator {
+        "" => errs.push(FieldError::required(
+            &operator_path,
+            &format!("valid values: [{}]", OPERATORS.map(quoted).join(" ")),
+        )),
+        o if !OPERATORS.contains(&o) => errs.push(FieldError::not_supported(
+            &operator_path,
+            quoted(o),
+            &quoted_list(&OPERATORS),
+        )),
+        _ => {}
+    }
+    if let Some(name) = req["containerName"]
+        .as_str()
+        .filter(|n| !container_names.contains(n))
+    {
+        errs.push(FieldError::invalid(
+            &format!("{path}.containerName"),
+            quoted(name),
+            "must be one of the container or initContainer names in the pod template",
+        ));
+    }
+    let values_path = format!("{path}.values");
+    let values: Vec<i64> = req["values"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+        .unwrap_or_default();
+    if values.is_empty() {
+        errs.push(FieldError::invalid(
+            &values_path,
+            "[]",
+            "at least one value is required",
+        ));
+    } else if values.len() > MAX_POD_FAILURE_POLICY_ON_EXIT_CODES_VALUES {
+        errs.push(FieldError::too_many(
+            &values_path,
+            values.len(),
+            MAX_POD_FAILURE_POLICY_ON_EXIT_CODES_VALUES,
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (j, v) in values.iter().enumerate() {
+        let value_path = format!("{values_path}[{j}]");
+        if operator == "In" && *v == 0 {
+            errs.push(FieldError::invalid(
+                &value_path,
+                v,
+                "must not be 0 for the In operator",
+            ));
+        }
+        if !seen.insert(*v) {
+            errs.push(FieldError::duplicate(&value_path, v));
+        }
+    }
+    if values.windows(2).any(|w| w[0] > w[1]) {
+        errs.push(FieldError::invalid(
+            &values_path,
+            format!("{values:?}").replace(", ", " "),
+            "must be ordered",
+        ));
+    }
+}
+
+/// Caller guarantees `completionMode: Indexed`.
+fn validate_success_policy(errs: &mut Vec<FieldError>, spec: &Value) {
+    let rules = spec["successPolicy"]["rules"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let rules_path = "spec.successPolicy.rules";
+    if rules.is_empty() {
+        errs.push(FieldError::required(
+            rules_path,
+            "at least one rules must be specified when the successPolicy is specified",
+        ));
+    }
+    if rules.len() > MAX_SUCCESS_POLICY_RULES {
+        errs.push(FieldError::too_many(
+            rules_path,
+            rules.len(),
+            MAX_SUCCESS_POLICY_RULES,
+        ));
+    }
+    // Upstream dereferences completions, which an Indexed Job without it has already been
+    // rejected for.
+    let completions = spec["completions"].as_i64();
+    for (i, rule) in rules.iter().enumerate() {
+        let path = format!("{rules_path}[{i}]");
+        let (indexes, count) = (
+            rule["succeededIndexes"].as_str(),
+            rule["succeededCount"].as_i64(),
+        );
+        if indexes.is_none() && count.is_none() {
+            errs.push(FieldError::required(
+                &path,
+                "at least one of succeededCount or succeededIndexes must be specified",
+            ));
+        }
+        let mut total_indexes = 0;
+        if let Some(s) = indexes {
+            let field = format!("{path}.succeededIndexes");
+            if s.len() > MAX_SUCCESS_POLICY_SUCCEEDED_INDEXES_LIMIT {
+                errs.push(FieldError::too_long(
+                    &field,
+                    MAX_SUCCESS_POLICY_SUCCEEDED_INDEXES_LIMIT,
+                ));
+            }
+            if let Some(c) = completions {
+                match validate_indexes_format(s, c) {
+                    Ok(t) => total_indexes = t,
+                    Err(e) => errs.push(FieldError::invalid(
+                        &field,
+                        quoted(s),
+                        format!("error parsing succeededIndexes: {e}"),
+                    )),
+                }
+            }
+        }
+        if let Some(n) = count {
+            let field = format!("{path}.succeededCount");
+            if n < 0 {
+                errs.push(FieldError::invalid(
+                    &field,
+                    n,
+                    "must be greater than or equal to 0",
+                ));
+            }
+            if let Some(c) = completions.filter(|c| n > *c) {
+                errs.push(FieldError::invalid(
+                    &field,
+                    n,
+                    format!(
+                        "must be less than or equal to {c} (the number of specified completions)"
+                    ),
+                ));
+            }
+            if indexes.is_some() && n > total_indexes {
+                errs.push(FieldError::invalid(
+                    &field,
+                    n,
+                    format!("must be less than or equal to {total_indexes} (the number of indexes in the specified succeededIndexes field)"),
+                ));
+            }
+        }
+    }
+}
+
+/// `validateGangMinCount`: a gang cannot need more pods than the Job runs in parallel.
+fn validate_gang_min_count(errs: &mut Vec<FieldError>, spec: &Value) {
+    let min_count = &spec["scheduling"]["schedulingPolicy"]["gang"]["minCount"];
+    let parallelism = spec["parallelism"].as_i64().unwrap_or(1);
+    if let Some(m) = min_count.as_i64().filter(|m| *m > parallelism) {
+        errs.push(FieldError::invalid(
+            "spec.scheduling.schedulingPolicy.gang.minCount",
+            m,
+            format!("must not be greater than parallelism ({parallelism})"),
+        ));
+    }
+}
+
+/// `ValidateLabelSelector` plus the check that the selector matches the template's labels.
+/// An absent selector is the manual-selector rule's error, not reported twice.
+fn validate_selector(errs: &mut Vec<FieldError>, spec: &Value) {
+    let selector = &spec["selector"];
+    if selector.is_null() {
+        return;
+    }
+    let before = errs.len();
+    if let Some(labels) = selector["matchLabels"].as_object() {
+        for (k, v) in labels {
+            for msg in Format::QualifiedName.validate(k) {
+                errs.push(FieldError::invalid(
+                    "spec.selector.matchLabels",
+                    quoted(k),
+                    msg,
+                ));
+            }
+            let v = v.as_str().unwrap_or_default();
+            for msg in Format::LabelValue.validate(v) {
+                errs.push(FieldError::invalid(
+                    "spec.selector.matchLabels",
+                    quoted(v),
+                    msg,
+                ));
+            }
+        }
+    }
+    for (i, expr) in selector["matchExpressions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let path = format!("spec.selector.matchExpressions[{i}]");
+        let values = expr["values"].as_array().map_or(&[][..], Vec::as_slice);
+        match expr["operator"].as_str().unwrap_or_default() {
+            "In" | "NotIn" if values.is_empty() => errs.push(FieldError::required(
+                &format!("{path}.values"),
+                "must be specified when `operator` is 'In' or 'NotIn'",
+            )),
+            "Exists" | "DoesNotExist" if !values.is_empty() => errs.push(FieldError::forbidden(
+                &format!("{path}.values"),
+                "may not be specified when `operator` is 'Exists' or 'DoesNotExist'",
+            )),
+            "In" | "NotIn" | "Exists" | "DoesNotExist" => {}
+            op => errs.push(FieldError::invalid(
+                &format!("{path}.operator"),
+                quoted(op),
+                "not a valid selector operator",
+            )),
+        }
+        let key = expr["key"].as_str().unwrap_or_default();
+        for msg in Format::QualifiedName.validate(key) {
+            errs.push(FieldError::invalid(
+                &format!("{path}.key"),
+                quoted(key),
+                msg,
+            ));
+        }
+        for (j, v) in values.iter().enumerate() {
+            let v = v.as_str().unwrap_or_default();
+            for msg in Format::LabelValue.validate(v) {
+                errs.push(FieldError::invalid(
+                    &format!("{path}.values[{j}]"),
+                    quoted(v),
+                    msg,
+                ));
+            }
+        }
+    }
+    if errs.len() > before {
+        return;
+    }
+    let template_labels: std::collections::BTreeMap<String, String> = spec["template"]["metadata"]
+        ["labels"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+        .collect();
+    let Ok(parsed) = serde_json::from_value::<LabelSelector>(selector.clone()) else {
+        return;
+    };
+    if !label_selector_matches(Some(&parsed), &template_labels) {
+        errs.push(FieldError::invalid(
+            "spec.template.metadata.labels",
+            &spec["template"]["metadata"]["labels"],
+            "`selector` does not match template `labels`",
+        ));
+    }
+}
+
+fn validate_restart_policy(errs: &mut Vec<FieldError>, spec: &Value) {
+    const FIELD: &str = "spec.template.spec.restartPolicy";
+    match spec["template"]["spec"]["restartPolicy"]
+        .as_str()
+        .unwrap_or_default()
+    {
+        "" | "Always" => errs.push(FieldError::required(
+            FIELD,
+            "valid values: \"OnFailure\", \"Never\"",
+        )),
+        "Never" => {}
+        policy @ "OnFailure" => {
+            if !spec["podFailurePolicy"].is_null() {
+                errs.push(FieldError::invalid(
+                    FIELD,
+                    quoted(policy),
+                    "only \"Never\" is supported when podFailurePolicy is specified",
+                ));
+            }
+        }
+        other => errs.push(FieldError::not_supported(
+            FIELD,
+            quoted(other),
+            "\"OnFailure\", \"Never\"",
+        )),
+    }
 }
 
 /// Same nil-vs-set distinction as Go pointers, but a set value compares with Go zero values
@@ -227,6 +735,139 @@ fn allows_mutable_pod_template(job: &Value) -> bool {
         && job["status"]["active"].as_i64().unwrap_or(0) == 0
 }
 
+/// Pod-template fields upstream types as Go pointers (or struct pointers): a set zero value
+/// (`false`, `0`, `""`, `{}`) differs from absent under `apiequality.Semantic.DeepEqual`.
+/// Every other field is a plain value where zero equals absent.
+fn is_pointer_field(parent: &str, key: &str) -> bool {
+    match key {
+        "activeDeadlineSeconds"
+        | "terminationGracePeriodSeconds"
+        | "automountServiceAccountToken"
+        | "shareProcessNamespace"
+        | "setHostnameAsFQDN"
+        | "enableServiceLinks"
+        | "preemptionPolicy"
+        | "runtimeClassName"
+        | "hostUsers"
+        | "hostnameOverride"
+        | "priority"
+        | "os"
+        | "securityContext"
+        | "affinity"
+        | "dnsConfig"
+        | "seLinuxOptions"
+        | "windowsOptions"
+        | "hostProcess"
+        | "gmsaCredentialSpec"
+        | "gmsaCredentialSpecName"
+        | "runAsUserName"
+        | "runAsUser"
+        | "runAsGroup"
+        | "runAsNonRoot"
+        | "fsGroup"
+        | "fsGroupChangePolicy"
+        | "seccompProfile"
+        | "appArmorProfile"
+        | "supplementalGroupsPolicy"
+        | "seLinuxChangePolicy"
+        | "privileged"
+        | "readOnlyRootFilesystem"
+        | "allowPrivilegeEscalation"
+        | "procMount"
+        | "capabilities"
+        | "lifecycle"
+        | "livenessProbe"
+        | "readinessProbe"
+        | "startupProbe"
+        | "postStart"
+        | "preStop"
+        | "stopSignal"
+        | "exec"
+        | "httpGet"
+        | "tcpSocket"
+        | "grpc"
+        | "sleep"
+        | "service"
+        | "localhostProfile"
+        | "valueFrom"
+        | "fieldRef"
+        | "resourceFieldRef"
+        | "configMapKeyRef"
+        | "secretKeyRef"
+        | "configMapRef"
+        | "secretRef"
+        | "optional"
+        | "defaultMode"
+        | "mode"
+        | "sizeLimit"
+        | "tolerationSeconds"
+        | "minDomains"
+        | "nodeAffinityPolicy"
+        | "nodeTaintsPolicy"
+        | "labelSelector"
+        | "namespaceSelector"
+        | "nodeAffinity"
+        | "podAffinity"
+        | "podAntiAffinity"
+        | "emptyDir"
+        | "hostPath"
+        | "secret"
+        | "configMap"
+        | "projected"
+        | "downwardAPI"
+        | "persistentVolumeClaim"
+        | "csi"
+        | "ephemeral" => true,
+        "resources" => parent == "spec",
+        "image" => parent == "volumes",
+        "value" => parent == "options",
+        "readOnly" => parent == "csi",
+        "type" => parent == "hostPath",
+        "restartPolicy" => matches!(
+            parent,
+            "containers" | "initContainers" | "ephemeralContainers"
+        ),
+        "name" => parent == "clusterTrustBundle",
+        _ => false,
+    }
+}
+
+/// `strip_zero_value_fields` for a pod template: plain zero values and empty collections
+/// compare as absent, pointer-typed fields keep their set zero values so
+/// `allowPrivilegeEscalation: false` -> unset (which defaults to true for new pods) is a change.
+fn strip_template_zero_values(v: &Value) -> Value {
+    fn walk(v: &Value, parent: &str) -> Value {
+        match v {
+            Value::Object(m) => Value::Object(
+                m.iter()
+                    .filter_map(|(k, val)| {
+                        let val = walk(val, k);
+                        let keep = if is_pointer_field(parent, k) {
+                            !val.is_null()
+                        } else {
+                            !is_zero(&val)
+                        };
+                        keep.then(|| (k.clone(), val))
+                    })
+                    .collect(),
+            ),
+            Value::Array(a) => Value::Array(a.iter().map(|e| walk(e, parent)).collect()),
+            other => other.clone(),
+        }
+    }
+    fn is_zero(v: &Value) -> bool {
+        match v {
+            Value::Null => true,
+            Value::Bool(b) => !b,
+            Value::Number(n) => n.as_f64() == Some(0.0),
+            Value::String(s) => s.is_empty(),
+            Value::Array(a) => a.is_empty(),
+            Value::Object(o) => o.is_empty(),
+        }
+    }
+    walk(v, "")
+}
+
 fn copy_field(dst: &mut Value, src: &Value, key: &str) {
     if let Some(m) = dst.as_object_mut() {
         if src[key].is_null() {
@@ -247,7 +888,7 @@ fn adopt_scheduling_directives(old_t: &mut Value, new_t: &Value) {
             if let Some(m) = old_t["spec"]["affinity"].as_object_mut() {
                 m.remove("nodeAffinity");
             }
-            if strip_zero_value_fields(&old_t["spec"]["affinity"])
+            if strip_template_zero_values(&old_t["spec"]["affinity"])
                 .as_object()
                 .is_some_and(|m| m.is_empty())
             {
@@ -300,7 +941,7 @@ fn validate_pod_template_update(errs: &mut Vec<FieldError>, old: &Value, new: &V
     }
     let suspended = old["spec"]["suspend"].as_bool() == Some(true);
     if !suspended || !allow {
-        if strip_zero_value_fields(new_t) != strip_zero_value_fields(&old_t) {
+        if strip_template_zero_values(new_t) != strip_template_zero_values(&old_t) {
             errs.push(FieldError::invalid(
                 "spec.template",
                 new_t,
@@ -309,7 +950,8 @@ fn validate_pod_template_update(errs: &mut Vec<FieldError>, old: &Value, new: &V
         }
     } else {
         adopt_container_resources(&mut old_t["spec"], &new_t["spec"]);
-        if strip_zero_value_fields(&new_t["spec"]) != strip_zero_value_fields(&old_t["spec"]) {
+        if strip_template_zero_values(&new_t["spec"]) != strip_template_zero_values(&old_t["spec"])
+        {
             errs.push(FieldError::invalid(
                 "spec.template.spec",
                 &new_t["spec"],
@@ -416,16 +1058,19 @@ fn parse_index_interval(s: &str, completions: i64) -> Result<(i64, i64), String>
     Ok((x, y))
 }
 
-fn validate_indexes_format(s: &str, completions: i64) -> Result<(), String> {
+/// Number of indexes the string names, or why it is malformed.
+fn validate_indexes_format(s: &str, completions: i64) -> Result<i64, String> {
     let mut last: Option<i64> = None;
+    let mut total = 0;
     for interval in s.split(',').filter(|_| !s.is_empty()) {
         let (x, y) = parse_index_interval(interval, completions)?;
         if let Some(l) = last.filter(|l| *l >= x) {
             return Err(format!("non-increasing order, previous: {l}, current: {x}"));
         }
+        total += y - x + 1;
         last = Some(y);
     }
-    Ok(())
+    Ok(total)
 }
 
 fn validate_failed_not_overlap_completed(

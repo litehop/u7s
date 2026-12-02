@@ -367,7 +367,7 @@ fn template_kinds() -> Vec<Kind> {
             "/apis/batch/v1/namespaces/default/jobs",
             "batch/v1",
             "Job",
-            json!({"spec": {"selector": null, "manualSelector": false, "template": job["template"]}}),
+            json!({"spec": {"selector": null, "manualSelector": false, "suspend": true, "template": job["template"]}}),
         ),
         simple(
             "CronJob",
@@ -406,7 +406,10 @@ fn set_template_label(v: &mut Value, path: &[&str], value: Value) {
     for p in path {
         cur = &mut cur[*p];
     }
-    cur["metadata"]["labels"] = value;
+    // Merged, not replaced: a Job's generated selector must keep matching its template labels.
+    for (k, val) in value.as_object().unwrap() {
+        cur["metadata"]["labels"][k] = val.clone();
+    }
 }
 
 fn nested(path: &[&str], leaf: Value) -> Value {
@@ -434,15 +437,12 @@ async fn overlong_pod_template_label_is_rejected_on_every_workload_kind_and_writ
                 k.label
             );
             let msg = resp["message"].as_str().unwrap_or_default();
-            // A Job's template is frozen on update, so its immutability error is reported
-            // first; the label can never reach storage either way.
-            if k.kind == "Job" && path_name != "POST" {
-                assert!(
-                    msg.contains("spec.template") && msg.contains("field is immutable"),
-                    "{msg}"
-                );
-                return;
-            }
+            assert!(
+                !msg.contains("field is immutable"),
+                "{} via {path_name}: the seeded Job is suspended so its template labels are \
+                 mutable; an immutability error would mask the label rule: {msg}",
+                k.label
+            );
             assert!(
                 msg.contains(&want) && msg.contains("must be no more than 63 characters"),
                 "{} via {path_name}: wrong message: {msg}",
