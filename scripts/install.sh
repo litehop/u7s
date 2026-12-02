@@ -322,9 +322,11 @@ SCHEDULER_UNIT_FILE=/etc/systemd/system/u7s-scheduler.service
 # write_private <dest>: stdin to <dest> as a 0600 file, root-owned (root reads
 # every file written this way). mktemp creates the temp file 0600, so there is
 # no window at a looser mode, and the rename replaces an older install's 0644 file.
+# The temp is a dotfile beside <dest> (same filesystem, so mv stays an atomic rename)
+# so a half-written copy never carries a unit-file name in /etc/systemd/system.
 write_private() {
   local dest="$1" tmp
-  tmp="$(mktemp "$dest.XXXXXX")" || return 1
+  tmp="$(mktemp "$(dirname "$dest")/.$(basename "$dest").XXXXXX")" || return 1
   if cat > "$tmp" && mv -f "$tmp" "$dest"; then return 0; fi
   rm -f "$tmp"
   return 1
@@ -572,7 +574,7 @@ fetch_tarball() {
     file://*)
       if [ ! -f "${url#file://}.sig" ] || [ ! -f "${checksum_url#file://}.sig" ]; then
         echo "error: ${url#file://}.sig and ${checksum_url#file://}.sig must exist: a tarball fetched by URL is always signature-verified, even a local file:// one." >&2
-        echo "       For an unsigned local build pass it as --tarball <path> (trusted as supplied) instead." >&2
+        echo "       To install an unsigned local tarball, pass it as --tarball <path> (trusted as supplied) instead." >&2
         exit 1
       fi ;;
   esac
@@ -644,6 +646,9 @@ stage_binaries() {
     found="$(find "$STAGE_DIR" -type f -name "$bin" | head -n1)"
     if [ -z "$found" ]; then
       echo "error: tarball is missing required binary: $bin" >&2
+      if [ "$bin" = u7s-ca-refresh ]; then
+        echo "error: this tarball predates the worker CA refresh script; use a release newer than v0.4.7 (or a build of this commit or later) -- there is no compatibility fallback" >&2
+      fi
       exit 1
     fi
     if [ ! -x "$found" ]; then
@@ -1348,6 +1353,11 @@ hmac_sha256() {
   } | openssl dgst -sha256 -binary
 }
 
+# The CA bundle (PEM) embedded in a cluster-info kubeconfig file, empty when absent.
+cluster_info_ca_pem() {
+  { sed -n 's/^ *certificate-authority-data: *//p' "$1" | head -n1 | base64 -d; } 2>/dev/null || true
+}
+
 # kubeadm-style discovery: fetch the anonymous kube-public/cluster-info over an
 # unverified connection, require the bootstrapsigner's detached HS256 JWS for
 # this token's id to verify under the token secret, then pin the CA it carries
@@ -1385,7 +1395,7 @@ discover_cluster_ca() {
   # The CA data is a bundle (several CERTIFICATE blocks while a CA is being succeeded):
   # the pin must match one of its certs, and the whole bundle is then trusted.
   local ca_pem pinned=0 hashes=""
-  ca_pem="$(sed -n 's/^ *certificate-authority-data: *//p' "$work/kubeconfig.yaml" | head -n1 | base64 -d)"
+  ca_pem="$(cluster_info_ca_pem "$work/kubeconfig.yaml")"
   rm -rf "$work"
   if ! grep -q '^-----BEGIN CERTIFICATE-----$' <<<"$ca_pem"; then
     echo "error: cluster-info carries no CA certificate -- refusing to join" >&2
@@ -1863,6 +1873,10 @@ verify_worker_identity() {
   fi
 }
 
+worker_server_url() {
+  sed -n 's/^ *server: *//p' "$STATE_DIR/kubeconfig" | head -n1
+}
+
 # GET $1 on the API server named in the worker's kubeconfig, as the node.
 worker_api_get() {
   local path="$1" cert key server
@@ -1870,8 +1884,8 @@ worker_api_get() {
   cert="$(current_client_cert)" || return 1
   key="$STATE_DIR/kubelet-client.key"
   [ "$cert" = "$STATE_DIR/kubelet/pki/kubelet-client-current.pem" ] && key="$cert"
-  server="$(sed -n 's/^ *server: *//p' "$STATE_DIR/kubeconfig" | head -n1)"
-  curl --proto '=https' --tlsv1.2 -fsSL --cacert "$STATE_DIR/ca.pem" --cert "$cert" --key "$key" "$@" "$server$path"
+  server="$(worker_server_url)"
+  curl --proto '=https' --tlsv1.2 -fsSL --cacert "${WORKER_API_CA:-$STATE_DIR/ca.pem}" --cert "$cert" --key "$key" "$@" "$server$path"
 }
 
 # Upgrade-path IPv6 forwarding check. Failing to read the Node must not abort
@@ -1932,6 +1946,35 @@ wait_for_upgraded_worker() {
   else
     echo "Node $NODE_NAME is Ready; kubelet rotated its client certificate ($fp_before -> $fp_after)."
   fi
+}
+
+# Installs the hourly u7s-ca-refresh timer on a worker. The unit runs the
+# u7s-ca-refresh script that ships in the (signed) release tarball and is
+# installed beside the binaries, so it is versioned with them and works when
+# install.sh itself was piped.
+install_ca_refresh_timer() {
+  write_private /etc/systemd/system/u7s-ca-refresh.service <<EOF
+[Unit]
+Description=Refresh the cluster CA bundle on this worker
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$BIN_DIR/u7s-ca-refresh
+EOF
+  write_private /etc/systemd/system/u7s-ca-refresh.timer <<EOF
+[Unit]
+Description=Hourly cluster CA bundle refresh
+
+[Timer]
+OnBootSec=5min
+OnCalendar=hourly
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
 }
 
 # Control-plane upgrades keep the cluster identity: the apiserver only generates
@@ -2457,7 +2500,7 @@ fi
 
 install -d -m 0755 "$BIN_DIR"
 if [ "$WORKER_MODE" -eq 1 ]; then
-  stage_binaries kubelet
+  stage_binaries kubelet u7s-ca-refresh
 else
   stage_binaries u7s-apiserver u7s-scheduler kubelet kube-controller-manager
 fi
@@ -2566,6 +2609,7 @@ if [ "$WORKER_MODE" -eq 1 ]; then
   # --- Join an existing cluster via the CSR API, or upgrade an
   # already-joined worker in place (kubelet binary + kubelet.service only,
   # kubeconfig/kubelet-client.* untouched) -------------------------------
+  install_ca_refresh_timer || exit 1
   if [ "$JOIN_MODE" -eq 1 ]; then
     join_cluster
   else
@@ -2616,6 +2660,8 @@ WantedBy=multi-user.target
 EOF
 
   systemctl daemon-reload
+  systemctl enable u7s-ca-refresh.timer
+  systemctl restart u7s-ca-refresh.timer
   systemctl enable kubelet.service
   systemctl restart kubelet.service
 
