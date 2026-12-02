@@ -106,6 +106,10 @@ pub struct Apiserver {
 
 impl Apiserver {
     pub async fn start(name: &str) -> Apiserver {
+        Self::start_with_bin(name, apiserver_bin()).await
+    }
+
+    pub async fn start_with_bin(name: &str, bin: PathBuf) -> Apiserver {
         let dir = std::env::temp_dir().join(format!("u7s-kcm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -113,13 +117,17 @@ impl Apiserver {
             dir,
             port: free_port(),
             child: None,
-            bin: apiserver_bin(),
+            bin,
         };
         s.boot().await;
         s
     }
 
     async fn boot(&mut self) {
+        // Concurrent boots in one test binary contend (4 at once took 58s vs 4.2s serial),
+        // so a loaded runner blew the readiness deadline.
+        static BOOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _boot = BOOT.lock().await;
         let d = |f: &str| self.dir.join(f).to_string_lossy().into_owned();
         let log = std::fs::OpenOptions::new()
             .create(true)
@@ -161,9 +169,25 @@ impl Apiserver {
                     }
                 }
             }
-            assert!(Instant::now() < deadline, "apiserver not ready");
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                panic!(
+                    "apiserver exited before ready ({status}):\n{}",
+                    self.log_tail()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "apiserver not ready after 90s:\n{}",
+                self.log_tail()
+            );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+    }
+
+    fn log_tail(&self) -> String {
+        let log = std::fs::read_to_string(self.dir.join("apiserver.log")).unwrap_or_default();
+        let lines: Vec<&str> = log.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
     }
 
     pub fn stop(&mut self) {
