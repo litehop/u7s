@@ -189,13 +189,8 @@ impl Spec {
         self.parallelism.unwrap_or(1)
     }
 
-    /// The API default is 6, or unbounded when each index has its own limit.
     pub fn backoff_limit(&self) -> i32 {
-        self.backoff_limit
-            .unwrap_or(match self.backoff_limit_per_index {
-                Some(_) => i32::MAX,
-                None => 6,
-            })
+        self.backoff_limit.unwrap_or(6)
     }
 
     pub fn indexed(&self) -> bool {
