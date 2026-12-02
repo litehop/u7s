@@ -10,7 +10,6 @@ on:
   push:
     branches-ignore:
       - 'gh-readonly-queue/**'
-      - main
   merge_group:
 
 concurrency:
@@ -35,8 +34,38 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: OS version
+        id: os-version
+        run: |
+          . /etc/os-release
+          echo "v=$VERSION_ID" >> "$GITHUB_OUTPUT"
+      - name: rustc version
+        id: rustc-version
+        run: echo "v=$(rustc -V)" >> "$GITHUB_OUTPUT"
+      # Own key prefix, not e2e-focus's release-bin: this apiserver carries pki-test-knobs, so the
+      # two binaries differ and must never be served from one another's entry. Same source hash,
+      # so a PR that touches no crates hits main's entry instead of a ~10 min fat-LTO rebuild.
+      - name: Restore release binary cache
+        id: release-bin-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/release/u7s-apiserver
+            target/release/u7s-scheduler
+          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', 'crates/**/*.proto') }}
       - name: Build apiserver with pki-test-knobs and the scheduler
+        if: steps.release-bin-cache.outputs.cache-hit != 'true'
         run: cargo build --locked --release -p u7s-apiserver --features pki-test-knobs && cargo build --locked --release -p u7s-scheduler
+      # Split restore/save so a failed build is never cached. Not saved from the merge queue
+      # (its ref's caches are readable by nothing but itself); main saves, PRs read it.
+      - name: Save release binary cache
+        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target/release/u7s-apiserver
+            target/release/u7s-scheduler
+          key: pki-release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/*.rs', 'crates/**/*.proto') }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pki-rotation-binaries
@@ -49,6 +78,8 @@ jobs:
   suite:
     name: ${{ matrix.suite }}
     needs: build
+    # main runs only the build job, to seed the binary cache PRs restore.
+    if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
