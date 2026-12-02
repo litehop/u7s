@@ -48,6 +48,7 @@ fetch_k8s_binary "$STAGE" arm64 kubectl
 echo "==> fetching CNI plugins v$CNI_PLUGINS_VERSION (pinned sha256)" >&2
 fetch_cni_plugins_for_arch "$STAGE/cni-plugins" arm64
 
+install -m 0755 "$ROOT_DIR/scripts/u7s-ca-refresh.sh" "$STAGE/u7s-ca-refresh"
 cp "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$STAGE/"
 cp "$ROOT_DIR"/manifests/*.yaml "$STAGE/manifests/"
 

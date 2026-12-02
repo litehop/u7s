@@ -192,14 +192,20 @@ The worker learns the Service and pod ranges from the cluster, so it takes no
 CIDR flags. A token whose join failed after the certificate was issued is
 consumed; mint a new one.
 
-A join also installs `u7s-ca-refresh.timer`, which hourly runs the saved copy
-of `install.sh --refresh-ca` (`/opt/u7s/bin/u7s-install.sh`; keep the script
-saved, not piped). It fetches the cluster CA bundle from `kube-public/cluster-info`
-over TLS verified against the worker's current `ca.pem`, and replaces `ca.pem`
-and restarts kubelet only if the new bundle contains or is signed by a currently
-trusted CA. Anything else fails the unit (`systemctl --failed`, `journalctl -u
-u7s-ca-refresh`) and changes nothing; a worker offline for a whole CA overlap
-must re-join with a fresh token.
+A join also installs `u7s-ca-refresh.timer`, which hourly runs
+`/opt/u7s/bin/u7s-ca-refresh`. That script ships in the signed release tarball
+beside the binaries, so it is versioned with them and works when `install.sh`
+is piped. It fetches the cluster CA bundle from `kube-public/cluster-info`
+anonymously over TLS verified against the worker's current `ca.pem`, and
+replaces `ca.pem` and restarts kubelet only if the new bundle contains a
+currently trusted certificate or a CA certificate signed by one (a leaf never
+counts) and the apiserver's certificate verifies under it. This is weaker than
+kubeadm discovery, which also checks the token JWS and a CA hash pin: the token
+is gone and there is no pin, so trust rests on the current CA alone. Anything
+else fails the unit (`systemctl --failed`, `journalctl -u u7s-ca-refresh`) and
+changes nothing; a worker offline for a whole CA overlap must re-join with a
+fresh token. An existing worker gets the script and the timer by re-running
+`install.sh` (the no-flag upgrade).
 
 ## Files, logs and reinstalling
 
