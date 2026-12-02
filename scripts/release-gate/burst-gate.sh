@@ -49,6 +49,8 @@
 #   --burst-pods N    size of the large burst (default 20); the verdict names it
 #   --confirm         release-gate mode, run on a QUIET host (~1 h): --runs (default 3) full runs at
 #                     20 pods. Reports the gated no-swap burst size or FAIL.
+#   --all-runs        keep running after a valid FAIL (diagnostics). By default the gate stops at the
+#                     first valid FAIL, since every run must pass and the verdict can no longer change
 #   --keep            do not delete the VMs afterwards
 #   --memory GiB      override the template's VM memory (applies from boot, so it can break the install)
 #   --overload-pods N --overload-mib M
@@ -110,7 +112,7 @@ COREDNS_REQ=0; ZRAM_MIB=0; CAPTURE=0; RAMP=""; PROBE_KILL_SECS=180
 BURST_PODS=20; CONFIRM=0; CONFIRM_SIZES="20"
 RUNS=3; KEEP=0; MEMORY=""; TARBALL_DIR=""; OUT=""
 OVERLOAD_PODS=0; OVERLOAD_MIB=0; NO_WORKLOAD=0; OVERLOAD_WINDOW_SECS=600
-BURST_CAP_SECS=300; WEDGE_SECS=60; WEDGE_STALL_SECS=120
+BURST_CAP_SECS=300; WEDGE_SECS=60; WEDGE_STALL_SECS=120; ALL_RUNS=0
 BACKEND=lima; RELEASE=""; EXP_TARBALL=""; INSTALL_ONLY=0; EXP_TAG=""; BOOT_DISK_TYPE=""
 RUN_WALL_SECS="${RG_RUN_WALL_SECS:-3300}"
 MAX_INVALID_RUNS="${MAX_INVALID_RUNS:-3}"
@@ -121,6 +123,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --runs) RUNS="$2"; shift 2 ;;
     --keep) KEEP=1; shift ;;
+    --all-runs) ALL_RUNS=1; shift ;;
     --coredns-requests) COREDNS_REQ=1; shift ;;
     --zram-mib) ZRAM_MIB="$2"; shift 2 ;;
     --capture) CAPTURE=1; shift ;;
@@ -319,7 +322,7 @@ host_state() {
 }
 
 NONCE="$(rg_nonce)"; PLATFORMS=""
-knees=""; overall=0; passed=0; valid=0; invalid=0; preempted=0; attempt=0; invalid_reasons=""
+knees=""; overall=0; passed=0; valid=0; invalid=0; preempted=0; attempt=0; invalid_reasons=""; short_circuit=""
 while [ "$valid" -lt "$RUNS" ] && [ $((invalid + preempted)) -lt "$MAX_INVALID_RUNS" ]; do
   attempt=$((attempt + 1))
   VM="$(rg_vm_name "$BACKEND" "$STAMP" "$attempt" "$NONCE")"
@@ -453,11 +456,16 @@ while [ "$valid" -lt "$RUNS" ] && [ $((invalid + preempted)) -lt "$MAX_INVALID_R
   esac
   [ -s "$RUN_OUT/out/samples.tsv" ] && { [ -z "$EXP_TAG" ] || printf '%s\n\n' "$EXP_TAG"; "$HERE/summarize.sh" "$RUN_OUT/out" "$PLATFORM"; } | tee "$RUN_OUT/summary.md"
   [ "$KEEP" = 1 ] || { vm_delete "$VM" && VMS="${VMS/ $VM/}"; }
+  if [ "$ALL_RUNS" != 1 ] && [ "$status" = FAIL ] && [ -z "$RAMP" ] && [ "$valid" -lt "$RUNS" ] && ! rg_pass_reachable "$passed" "$valid"; then
+    short_circuit="short-circuit after run $attempt/$RUNS"
+    echo "valid FAIL on run $attempt: $passed/$RUNS can no longer pass; stopping ($short_circuit; --all-runs to continue)"
+    break
+  fi
 done
 
 echo "$passed" > "$OUT/passed"
 echo "$valid" > "$OUT/valid"
-if [ "$overall" != 0 ]; then verdict=FAIL; rc=1
+if [ "$overall" != 0 ]; then verdict="FAIL${short_circuit:+ ($short_circuit)}"; rc=1
 elif [ "$valid" -lt "$RUNS" ] && [ "$preempted" -gt 0 ]; then verdict="PREEMPTED (only $valid/$RUNS valid runs; $preempted preempted, $invalid invalid)"; rc=3
 elif [ "$valid" -lt "$RUNS" ]; then verdict="INVALID (only $valid/$RUNS valid runs$invalid_reasons)"; rc=3
 else verdict=PASS; rc=0; fi

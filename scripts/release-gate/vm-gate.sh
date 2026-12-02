@@ -41,7 +41,7 @@ res() {
   { grep -v "^$1=" "$OUT/results.env" 2>/dev/null; echo "$1=$2"; } > "$OUT/results.tmp"
   mv "$OUT/results.tmp" "$OUT/results.env"
 }
-phase() { { echo "# $(cat "$OUT/phase" 2>/dev/null)"; cat "$OUT/burst-progress.log" 2>/dev/null; } >> "$OUT/burst-progress.hist"; : > "$OUT/burst-progress.log"; echo "$1" > "$OUT/phase"; log "phase: $1"; }
+phase() { { echo "# $(cat "$OUT/phase" 2>/dev/null)"; cat "$OUT/burst-progress.log" 2>/dev/null; } >> "$OUT/burst-progress.hist"; : > "$OUT/burst-progress.log"; echo "$1" > "$OUT/phase"; status "phase: $1"; }
 k() { timeout -k 1 "${K_TIMEOUT:-30}" kubectl --kubeconfig "$KCFG" "$@"; }
 kw() { kubectl --kubeconfig "$KCFG" "$@"; }
 
@@ -197,6 +197,29 @@ diag_pods() {
   done < "$d/pods.txt"
 }
 
+GATE_T0="$(date +%s)"
+status() { rg_status_line "$OUT/status.log" "$GATE_T0" "$@" | tee -a "$OUT/run.log"; }
+
+# rg_wait_workload with the gate's reporting. A stall or stuck signature fails the run and skips
+# every later phase; the backstop (slow but still progressing) is logged and the run goes on, as
+# the fixed waits did. Args: name namespace selector deployment|- backstop-secs.
+wait_workload() {
+  local name="$1" t0=$SECONDS rc=0
+  rg_wait_workload "$@" || rc=$?
+  res "phase_secs_$name" "$((SECONDS - t0))"
+  case "$rc" in
+    0) status "$name Ready after ${RG_WAIT_SECS}s" ;;
+    3) status "WARN $RG_WAIT_REASON" ;;
+    *)
+      status "FAIL $RG_WAIT_REASON"
+      diag_pods "$name-watchdog"
+      k -n "$2" get events > "$OUT/pod-diag/$name-watchdog/events.txt" 2>&1
+      res workload_fail "$RG_WAIT_REASON"
+      exit 1 ;;
+  esac
+  return "$rc"
+}
+
 if [ "$ZRAM_MIB" -gt 0 ]; then
   zram_fail() {
     log "zram_setup=failed:$1"; res zram_setup "failed:$1"; res install_ok 0
@@ -228,6 +251,7 @@ SAMPLER_PID=$!
 install_args=()
 if [ -n "$INSTALL_TARBALL" ]; then log "install.sh --tarball $INSTALL_TARBALL (experiment)"; install_args=(--tarball "$INSTALL_TARBALL"); else log "zero-arg install.sh"; fi
 install_t0=$SECONDS
+status "install start"
 if ! bash "$RG/install.sh" ${install_args[@]+"${install_args[@]}"} > "$OUT/install.log" 2>&1; then
   log "install.sh failed (tail of $OUT/install.log):"; tail -20 "$OUT/install.log" | tee -a "$OUT/run.log"
   res install_ok 0; exit 1
@@ -240,6 +264,8 @@ done
 if [ "$ready_wait_ok" != 1 ]; then log "node never Ready after install"; res install_ok 0; exit 1; fi
 res install_ok 1
 res install_secs "$((SECONDS - install_t0))"
+res phase_secs_install "$((SECONDS - install_t0))"
+status "install done, node Ready after $((SECONDS - install_t0))s"
 if [ "$INSTALL_ONLY" = 1 ]; then log "install-only: stopping after node Ready"; exit 0; fi
 NODE="$(k get nodes -o jsonpath='{.items[0].metadata.name}')"
 rm -f "$RG"/u7s-gate-*.tar.gz*
@@ -267,7 +293,7 @@ wedge_monitor & MONITOR_PID=$!
 [ "$CAPTURE" = 1 ] && { bash "$RG/vm-capture.sh" "$OUT" "$KCFG" 5 & CAPTURE_PID=$!; }
 if [ "$COREDNS_REQ" = 1 ]; then
   k -n kube-system set resources deployment/coredns --requests=cpu=100m,memory=70Mi >> "$OUT/run.log" 2>&1
-  kw -n kube-system rollout status deployment/coredns --timeout=180s >> "$OUT/run.log" 2>&1 || log "coredns rollout not complete"
+  wait_workload coredns kube-system k8s-app=kube-dns deployment/coredns 180 || log "coredns rollout not complete"
   log "coredns requests applied"
 fi
 
@@ -283,12 +309,10 @@ if [ "$NO_WORKLOAD" = 1 ]; then
 else
 k apply -f "$RG/wordpress/mariadb-emptydir.yaml" -f "$RG/wordpress/wordpress.yaml" >> "$OUT/run.log" 2>&1
 for _ in $(seq 1 60); do k -n default get pod mariadb-0 >/dev/null 2>&1 && break; sleep 2; done
-wait_rc=0
-wait_out="$(kw -n default wait --for=condition=Ready pod/mariadb-0 --timeout=300s 2>&1)" || wait_rc=$?
-echo "$wait_out" >> "$OUT/run.log"
-MARIADB_READY="$(rg_wait_ready_state "$wait_rc" "$wait_out")"
-[ "$MARIADB_READY" = 1 ] || { log "mariadb-0 not Ready in 300s (wait state=$MARIADB_READY)"; diag_pods mariadb-not-ready; }
-kw -n default wait --for=condition=Available deployment/pehelypress --timeout=300s >> "$OUT/run.log" 2>&1 || log "pehelypress not Available in 300s"
+MARIADB_READY=1
+wait_workload mariadb default app.kubernetes.io/name=mariadb - 300 || MARIADB_READY=0
+[ "$MARIADB_READY" = 1 ] || { log "mariadb-0 not Ready in 300s"; diag_pods mariadb-not-ready; }
+wait_workload pehelypress default app.kubernetes.io/name=pehelypress deployment/pehelypress 300 || log "pehelypress not Available in 300s"
 WP_IP="$(k get svc pehelypress -o jsonpath='{.spec.clusterIP}')"
 wp_code() { curl -s -o /dev/null -m "${WP_TIMEOUT:-10}" -w '%{http_code}' "http://$WP_IP/"; }
 for _ in $(seq 1 100); do wp_code >/dev/null; done
@@ -317,7 +341,7 @@ sleep "$SETTLE_STEP"
 
 phase warmup
 k create deployment rg-burst --image="$PAUSE_IMAGE" --replicas=1 >> "$OUT/run.log" 2>&1
-kw wait --for=condition=Available deployment/rg-burst --timeout=300s >> "$OUT/run.log" 2>&1 || log "warm-up pod not Available"
+wait_workload warmup default app=rg-burst deployment/rg-burst 300 || log "warm-up pod not Available"
 
 if [ "$OVERLOAD_PODS" -gt 0 ]; then
   # BestEffort pods (oom_score_adj 1000, killable) that each hold OVERLOAD_MIB of anonymous memory in a

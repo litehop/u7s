@@ -170,8 +170,12 @@ done
 "$HERE/burst-gate.sh" --runs 1 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
 assert "--runs 1 creates exactly one VM" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 1 ] && echo 1 || echo 0)"
 : > "$LIMA_CALLS"; rm -rf "$TMP/out-runs"
-"$HERE/burst-gate.sh" --runs 2 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
-assert "--runs 2 creates exactly two VMs" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 2 ] && echo 1 || echo 0)"
+"$HERE/burst-gate.sh" --runs 2 --all-runs --tarball-dir "$TMP/tb" --out "$TMP/out-runs" >/dev/null 2>&1 || true
+assert "--runs 2 --all-runs creates exactly two VMs" "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 2 ] && echo 1 || echo 0)"
+: > "$LIMA_CALLS"; rm -rf "$TMP/out-runs"
+"$HERE/burst-gate.sh" --runs 2 --tarball-dir "$TMP/tb" --out "$TMP/out-runs" > "$TMP/out-runs.out" 2>&1 || true
+assert "after the first valid FAIL of --runs 2 the gate stops: 2/2 is unreachable, so a second VM only burns an hour (short-circuit)" \
+  "$([ "$(grep -c '^create ' "$LIMA_CALLS")" = 1 ] && grep -q 'GATE: 0/2 runs passed.*FAIL (short-circuit after run 1/2)' "$TMP/out-runs.out" && echo 1 || echo 0)"
 
 # Watch-stream reader: a burst is done only when readyReplicas reaches the target.
 assert "rg_wait_ready succeeds when readyReplicas reaches the target mid-stream" \
@@ -796,7 +800,7 @@ assert "the project id is scrubbed from the console stderr of a failing preempti
   "$(! grep -q 'p-secret' "$TMP/out-gops.out" && grep -q 'operations denied for <project>' "$TMP/out-gops.out" && echo 1 || echo 0)"
 unset GCLOUD_OPS_ERR
 export GCLOUD_DESCRIBE_ERR=1
-gcp_gate out-gdel --runs 2
+gcp_gate out-gdel --runs 2 --all-runs
 assert "a VPS delete that keeps failing never aborts the gate: every attempt still runs, and the leaked VPS is named loudly" \
   "$([ "$rc" = 1 ] && [ "$(grep -c 'instances create' "$GCLOUD_CALLS")" = 2 ] && grep -q 'LEAKED GCP VPS u7s-rg-' "$TMP/out-gdel.out" && grep -q 'GATE: 0/2' "$TMP/out-gdel.out" && [ -s "$TMP/out-gdel/leaked-vps.txt" ] && echo 1 || echo 0)"
 assert "a failed delete is retried (a transient describe error must not leak a billing VPS)" \
