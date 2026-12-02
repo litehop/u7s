@@ -10,9 +10,20 @@
 //! `watch.Broadcaster` with `DropIfChannelFull` over a `maxQueuedEvents` (1000) channel
 //! (`tools/record/event.go`, `apimachinery/pkg/watch/mux.go`).
 //!
-//! Cost per remembered key is about 200 bytes (uid 36 + reason + message ~100 as the `String`, 24
-//! of `String` header, 16 of `Instant`, ~16 of hash-table slack), so the cap is ~200 KiB. A queued
-//! Event is a ~1 KiB body plus path, so the queue is ~256 KiB at most.
+//! The message is cut to `MESSAGE_MAX` bytes before it is keyed or queued, with the same
+//! `" ..."` suffix kube-scheduler's `truncateMessage` uses. client-go's recorder does not truncate;
+//! the apiserver rejects a `message` over `NoteLengthLimit` (1024, `pkg/apis/core/validation/
+//! events.go`, release-1.37), so a longer one would only be posted to fail. The filter keys on the
+//! uid, reason and a 64-bit hash of the message, never the message itself. A shed Event is not
+//! recorded in the filter, so the next sync retries it.
+//!
+//! Worst case: a key is at most 36 (uid) + 128 (reason limit) + 17 (hash) bytes, +24 `String`
+//! header, +16 `Instant`, +~16 table slack, about 240 B, times 512 keys is ~120 KiB (reasons are
+//! short literals, so ~75 KiB in practice). A queued Event is the 1 KiB message, ~0.7 KiB of fixed
+//! JSON and, at the name limits (253 B name three times, 63 B namespace three times, uid), ~1.2
+//! KiB of names, plus the path: ~3 KiB, times 48 slots is ~144 KiB. Total ~264 KiB worst, ~170 KiB
+//! typical. Before, with the message uncapped, neither bound held. (A message of control
+//! characters JSON-escapes up to 6x; no call site produces one.)
 
 use hyper::StatusCode;
 use jiff::Timestamp;
@@ -30,8 +41,9 @@ use std::{
 use tokio::sync::mpsc;
 
 const REPEAT_WINDOW: Duration = Duration::from_secs(600);
-const REMEMBERED_MAX: usize = 1024;
-const QUEUE_MAX: usize = 256;
+const REMEMBERED_MAX: usize = 512;
+const QUEUE_MAX: usize = 48;
+const MESSAGE_MAX: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -58,10 +70,13 @@ pub struct Recorder {
 struct RepeatFilter(Mutex<HashMap<String, Instant>>);
 
 impl RepeatFilter {
-    fn first_in_window(&self, key: String, now: Instant) -> bool {
+    fn is_repeat(&self, key: &str, now: Instant) -> bool {
+        matches!(self.0.lock().unwrap().get(key), Some(at) if now.duration_since(*at) < REPEAT_WINDOW)
+    }
+
+    fn record(&self, key: String, now: Instant) {
         let mut recent = self.0.lock().unwrap();
         match recent.get(&key) {
-            Some(at) if now.duration_since(*at) < REPEAT_WINDOW => return false,
             Some(_) => {}
             None if recent.len() >= REMEMBERED_MAX => {
                 recent.retain(|_, at| now.duration_since(*at) < REPEAT_WINDOW);
@@ -78,8 +93,27 @@ impl RepeatFilter {
             None => {}
         }
         recent.insert(key, now);
-        true
     }
+}
+
+fn truncate_message(mut message: String) -> String {
+    const SUFFIX: &str = " ...";
+    if message.len() > MESSAGE_MAX {
+        let mut end = MESSAGE_MAX - SUFFIX.len();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str(SUFFIX);
+    }
+    message
+}
+
+fn dedup_key(uid: &str, reason: &str, message: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    message.hash(&mut h);
+    format!("{uid}/{reason}/{:016x}", h.finish())
 }
 
 struct Post {
@@ -111,13 +145,16 @@ impl PostQueue {
         }
     }
 
-    fn enqueue(&self, p: Post) {
+    /// Returns whether the Event was queued; false means it was shed.
+    fn enqueue(&self, p: Post) -> bool {
         if self.tx.try_send(p).is_err() {
             let n = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             if n.is_power_of_two() {
                 tracing::warn!("event queue full: {n} Events dropped so far");
             }
+            return false;
         }
+        true
     }
 }
 
@@ -146,8 +183,9 @@ impl Recorder {
 
     /// Queues the Event for posting; never blocks.
     pub fn emit(&self, subject: &Subject, kind: Kind, reason: &str, message: String) {
-        let dedup = format!("{}/{reason}/{message}", subject.uid);
-        if !self.repeats.first_in_window(dedup, Instant::now()) {
+        let message = truncate_message(message);
+        let dedup = dedup_key(subject.uid, reason, &message);
+        if self.repeats.is_repeat(&dedup, Instant::now()) {
             return;
         }
         let nanos = SystemTime::now()
@@ -163,10 +201,13 @@ impl Recorder {
             Timestamp::now().as_second(),
             nanos,
         );
-        self.queue.enqueue(Post {
+        let queued = self.queue.enqueue(Post {
             path: format!("/api/v1/namespaces/{}/events", subject.namespace),
             body: body.to_string(),
         });
+        if queued {
+            self.repeats.record(dedup, Instant::now());
+        }
     }
 }
 
@@ -235,14 +276,26 @@ mod tests {
         assert_eq!(e["source"]["component"], "cronjob-controller");
     }
 
+    fn first_in_window(f: &RepeatFilter, key: &str, now: Instant) -> bool {
+        if f.is_repeat(key, now) {
+            return false;
+        }
+        f.record(key.to_string(), now);
+        true
+    }
+
     #[test]
     fn identical_event_inside_the_window_is_dropped_so_a_hot_sync_does_not_flood_the_namespace() {
         let f = RepeatFilter::default();
         let t0 = Instant::now();
-        assert!(f.first_in_window("u1/MissSchedule/m".into(), t0));
-        assert!(!f.first_in_window("u1/MissSchedule/m".into(), t0 + Duration::from_secs(5)));
-        assert!(f.first_in_window("u1/MissSchedule/other".into(), t0));
-        assert!(f.first_in_window("u1/MissSchedule/m".into(), t0 + REPEAT_WINDOW));
+        assert!(first_in_window(&f, "u1/MissSchedule/m", t0));
+        assert!(!first_in_window(
+            &f,
+            "u1/MissSchedule/m",
+            t0 + Duration::from_secs(5)
+        ));
+        assert!(first_in_window(&f, "u1/MissSchedule/other", t0));
+        assert!(first_in_window(&f, "u1/MissSchedule/m", t0 + REPEAT_WINDOW));
     }
 
     #[test]
@@ -252,17 +305,17 @@ mod tests {
         let t0 = Instant::now();
         for i in 0..REMEMBERED_MAX * 5 {
             let at = t0 + Duration::from_millis(i as u64);
-            assert!(f.first_in_window(format!("u/R/{i}"), at));
+            assert!(first_in_window(&f, &format!("u/R/{i}"), at));
             assert!(f.0.lock().unwrap().len() <= REMEMBERED_MAX);
         }
         let last = t0 + Duration::from_millis((REMEMBERED_MAX * 5) as u64);
         let newest = format!("u/R/{}", REMEMBERED_MAX * 5 - 1);
         assert!(
-            !f.first_in_window(newest, last),
+            !first_in_window(&f, &newest, last),
             "eviction must drop the oldest, not the newest, or hot repeats would flood again"
         );
         assert!(
-            f.first_in_window("u/R/0".into(), last),
+            first_in_window(&f, "u/R/0", last),
             "the oldest key was evicted so it is posted again"
         );
     }
@@ -338,5 +391,77 @@ mod tests {
         }
         assert_eq!(*seen.lock().unwrap(), ["0", "1", "2", "3", "4"]);
         assert_eq!(q.dropped.load(Ordering::SeqCst), 0);
+    }
+
+    fn recorder_with(queue: PostQueue) -> Recorder {
+        Recorder {
+            queue,
+            component: "test",
+            repeats: RepeatFilter::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_shed_event_is_posted_once_the_queue_drains_not_suppressed_for_the_window() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Semaphore;
+
+        let gate = Arc::new(Semaphore::new(0));
+        let posted = Arc::new(AtomicUsize::new(0));
+        let (g, p) = (gate.clone(), posted.clone());
+        let r = recorder_with(PostQueue::spawn(1, move |_| {
+            let (g, p) = (g.clone(), p.clone());
+            async move {
+                g.acquire().await.unwrap().forget();
+                p.fetch_add(1, Ordering::SeqCst);
+            }
+        }));
+        let s = subject();
+        r.emit(&s, Kind::Warning, "R", "one".into());
+        tokio::task::yield_now().await;
+        r.emit(&s, Kind::Warning, "R", "two".into());
+        r.emit(&s, Kind::Warning, "R", "shed".into());
+        assert_eq!(r.queue.dropped.load(Ordering::SeqCst), 1);
+
+        gate.add_permits(10);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while posted.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(Instant::now() < deadline, "queued Events were never posted");
+        }
+        r.emit(&s, Kind::Warning, "R", "shed".into());
+        while posted.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(
+                Instant::now() < deadline,
+                "a shed Event was remembered, so users never see it"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_message_is_stored_truncated_so_keys_and_queued_bodies_stay_bounded() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s = seen.clone();
+        let r = recorder_with(PostQueue::spawn(4, move |p| {
+            let s = s.clone();
+            async move { s.lock().unwrap().push(p.body) }
+        }));
+        r.emit(&subject(), Kind::Warning, "R", "é".repeat(32 * 1024));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while seen.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            assert!(Instant::now() < deadline, "queued Events were never posted");
+        }
+        let body: Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
+        let m = body["message"].as_str().unwrap();
+        assert!(
+            m.len() <= MESSAGE_MAX,
+            "apiserver rejects notes over 1024: {}",
+            m.len()
+        );
+        assert!(m.ends_with(" ..."));
+        let key = r.repeats.0.lock().unwrap().keys().next().unwrap().len();
+        assert!(key < 100, "the key must not carry the message: {key}");
     }
 }
