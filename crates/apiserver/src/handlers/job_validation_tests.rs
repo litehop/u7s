@@ -500,6 +500,256 @@ fn create_reports_every_field_error_in_one_status_with_upstream_cause_shape() {
     assert_eq!(d["causes"][2]["reason"], "FieldValueRequired");
 }
 
+fn create_errors(edits: &[(&str, Value)]) -> Vec<String> {
+    let mut obj = indexed();
+    for (ptr, v) in edits {
+        set(&mut obj, ptr, v);
+    }
+    validate_job(&obj).iter().map(ToString::to_string).collect()
+}
+
+/// Each create-time `ValidateJobSpec` rule must reject its bad input at the upstream field
+/// path; a Job that slips through would be stored and then misbehave in the controller (a
+/// podFailurePolicy that can never match, a successPolicy naming indexes past completions, a
+/// pod template the controller can never run to completion).
+#[test]
+fn create_time_spec_rules_reject_at_the_upstream_field_path() {
+    let exit = |op: &str, values: Value| json!({"rules": [{"action": "FailJob", "onExitCodes": {"operator": op, "values": values}}]});
+    type Case<'a> = (&'a str, Vec<(&'a str, Value)>, &'a str);
+    let cases: Vec<Case> = vec![
+        (
+            "restartPolicy Always",
+            vec![("/spec/template/spec/restartPolicy", json!("Always"))],
+            "spec.template.spec.restartPolicy: Required value: valid values: \"OnFailure\", \"Never\"",
+        ),
+        (
+            "restartPolicy unset",
+            vec![("/spec/template/spec/restartPolicy", Value::Null)],
+            "spec.template.spec.restartPolicy: Required value",
+        ),
+        (
+            "restartPolicy bogus",
+            vec![("/spec/template/spec/restartPolicy", json!("Sometimes"))],
+            "spec.template.spec.restartPolicy: Unsupported value: \"Sometimes\"",
+        ),
+        (
+            "podFailurePolicy needs Never",
+            vec![
+                ("/spec/template/spec/restartPolicy", json!("OnFailure")),
+                ("/spec/podReplacementPolicy", json!("Failed")),
+                ("/spec/podFailurePolicy", exit("In", json!([1]))),
+            ],
+            "only \"Never\" is supported when podFailurePolicy is specified",
+        ),
+        (
+            "managedBy not domain-prefixed",
+            vec![("/spec/managedBy", json!("nodomain"))],
+            "spec.managedBy: Invalid value: \"nodomain\": must be a domain-prefixed path",
+        ),
+        (
+            "managedBy too long",
+            vec![("/spec/managedBy", json!(format!("acme.io/{}", "a".repeat(60))))],
+            "spec.managedBy: Too long: may not be more than 63 bytes",
+        ),
+        (
+            "managedBy bad host",
+            vec![("/spec/managedBy", json!("Bad_Host/x"))],
+            "spec.managedBy: Invalid value: \"Bad_Host\"",
+        ),
+        (
+            "action missing",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"onExitCodes": {"operator": "In", "values": [1]}}]}))],
+            "spec.podFailurePolicy.rules[0].action: Required value: valid values: [\"Count\" \"FailIndex\" \"FailJob\" \"Ignore\"]",
+        ),
+        (
+            "action unknown",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Nope", "onExitCodes": {"operator": "In", "values": [1]}}]}))],
+            "spec.podFailurePolicy.rules[0].action: Unsupported value: \"Nope\"",
+        ),
+        (
+            "FailIndex needs backoffLimitPerIndex",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "FailIndex", "onExitCodes": {"operator": "In", "values": [1]}}]}))],
+            "requires the backoffLimitPerIndex to be set",
+        ),
+        (
+            "too many rules",
+            vec![("/spec/podFailurePolicy", json!({"rules": vec![json!({"action": "Count", "onExitCodes": {"operator": "In", "values": [1]}}); 21]}))],
+            "spec.podFailurePolicy.rules: Too many: 21: must have at most 20 items",
+        ),
+        (
+            "exit code operator unknown",
+            vec![("/spec/podFailurePolicy", exit("Maybe", json!([1])))],
+            "spec.podFailurePolicy.rules[0].onExitCodes.operator: Unsupported value: \"Maybe\"",
+        ),
+        (
+            "exit code containerName not in template",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count", "onExitCodes": {"operator": "In", "containerName": "ghost", "values": [1]}}]}))],
+            "onExitCodes.containerName: Invalid value: \"ghost\"",
+        ),
+        (
+            "exit codes empty",
+            vec![("/spec/podFailurePolicy", exit("In", json!([])))],
+            "onExitCodes.values: Invalid value: []: at least one value is required",
+        ),
+        (
+            "In operator rejects 0",
+            vec![("/spec/podFailurePolicy", exit("In", json!([0])))],
+            "onExitCodes.values[0]: Invalid value: 0: must not be 0 for the In operator",
+        ),
+        (
+            "exit codes duplicate",
+            vec![("/spec/podFailurePolicy", exit("In", json!([2, 2])))],
+            "onExitCodes.values[1]: Duplicate value: 2",
+        ),
+        (
+            "exit codes unordered",
+            vec![("/spec/podFailurePolicy", exit("NotIn", json!([3, 1])))],
+            "onExitCodes.values: Invalid value: [3 1]: must be ordered",
+        ),
+        (
+            "exit codes too many",
+            vec![("/spec/podFailurePolicy", exit("NotIn", json!((1..=256).collect::<Vec<_>>())))],
+            "onExitCodes.values: Too many: 256: must have at most 255 items",
+        ),
+        (
+            "rule needs a requirement",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count"}]}))],
+            "spec.podFailurePolicy.rules[0]: Invalid value: specifying one of OnExitCodes and OnPodConditions is required",
+        ),
+        (
+            "rule rejects both requirements",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count",
+                "onExitCodes": {"operator": "In", "values": [1]},
+                "onPodConditions": [{"type": "Ready", "status": "True"}]}]}))],
+            "specifying both OnExitCodes and OnPodConditions is not supported",
+        ),
+        (
+            "pod condition type invalid",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count", "onPodConditions": [{"type": "bad type", "status": "True"}]}]}))],
+            "onPodConditions[0].type: Invalid value: \"bad type\"",
+        ),
+        (
+            "pod condition status unknown",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count", "onPodConditions": [{"type": "Ready", "status": "Maybe"}]}]}))],
+            "onPodConditions[0].status: Unsupported value: \"Maybe\": supported values: \"False\", \"True\", \"Unknown\"",
+        ),
+        (
+            "too many pod condition patterns",
+            vec![("/spec/podFailurePolicy", json!({"rules": [{"action": "Count", "onPodConditions": vec![json!({"type": "Ready", "status": "True"}); 21]}]}))],
+            "onPodConditions: Too many: 21: must have at most 20 items",
+        ),
+        (
+            "successPolicy needs Indexed",
+            vec![
+                ("/spec/completionMode", json!("NonIndexed")),
+                ("/spec/successPolicy", json!({"rules": [{"succeededCount": 1}]})),
+            ],
+            "spec.successPolicy: Invalid value: {\"rules\":[{\"succeededCount\":1}]}: requires indexed completion mode",
+        ),
+        (
+            "successPolicy needs rules",
+            vec![("/spec/successPolicy", json!({"rules": []}))],
+            "spec.successPolicy.rules: Required value: at least one rules must be specified",
+        ),
+        (
+            "successPolicy too many rules",
+            vec![("/spec/successPolicy", json!({"rules": vec![json!({"succeededCount": 1}); 21]}))],
+            "spec.successPolicy.rules: Too many: 21: must have at most 20 items",
+        ),
+        (
+            "successPolicy rule empty",
+            vec![("/spec/successPolicy", json!({"rules": [{}]}))],
+            "spec.successPolicy.rules[0]: Required value: at least one of succeededCount or succeededIndexes must be specified",
+        ),
+        (
+            "successPolicy index out of range",
+            vec![("/spec/successPolicy", json!({"rules": [{"succeededIndexes": "0-5"}]}))],
+            "succeededIndexes: Invalid value: \"0-5\": error parsing succeededIndexes: too large index",
+        ),
+        (
+            "successPolicy count above completions",
+            vec![("/spec/successPolicy", json!({"rules": [{"succeededCount": 4}]}))],
+            "succeededCount: Invalid value: 4: must be less than or equal to 3 (the number of specified completions)",
+        ),
+        (
+            "successPolicy count above listed indexes",
+            vec![("/spec/successPolicy", json!({"rules": [{"succeededIndexes": "0-1", "succeededCount": 3}]}))],
+            "must be less than or equal to 2 (the number of indexes in the specified succeededIndexes field)",
+        ),
+        (
+            "gang minCount above parallelism",
+            vec![("/spec/scheduling", json!({"schedulingPolicy": {"gang": {"minCount": 4}}}))],
+            "spec.scheduling.schedulingPolicy.gang.minCount: Invalid value: 4: must not be greater than parallelism (3)",
+        ),
+        (
+            "selector does not match template labels",
+            vec![("/spec/selector", json!({"matchLabels": {"app": "other"}}))],
+            "spec.template.metadata.labels: Invalid value: {\"app\":\"j\"}: `selector` does not match template `labels`",
+        ),
+        (
+            "selector operator unknown",
+            vec![("/spec/selector", json!({"matchExpressions": [{"key": "app", "operator": "Sort"}]}))],
+            "spec.selector.matchExpressions[0].operator: Invalid value: \"Sort\": not a valid selector operator",
+        ),
+        (
+            "selector In needs values",
+            vec![("/spec/selector", json!({"matchExpressions": [{"key": "app", "operator": "In"}]}))],
+            "spec.selector.matchExpressions[0].values: Required value",
+        ),
+        (
+            "selector Exists forbids values",
+            vec![("/spec/selector", json!({"matchExpressions": [{"key": "app", "operator": "Exists", "values": ["j"]}]}))],
+            "spec.selector.matchExpressions[0].values: Forbidden",
+        ),
+        (
+            "selector label value invalid",
+            vec![("/spec/selector", json!({"matchLabels": {"app": "bad value"}}))],
+            "spec.selector.matchLabels: Invalid value: \"bad value\"",
+        ),
+    ];
+    for (name, edits, want) in cases {
+        let errs = create_errors(&edits);
+        assert!(
+            errs.iter().any(|e| e.contains(want)),
+            "{name}: expected an error containing {want:?}, got {errs:?}"
+        );
+    }
+}
+
+/// The valid counterparts must pass, so the new rules cannot turn into blanket rejections
+/// of ordinary Jobs.
+#[test]
+fn well_formed_policies_pass_create_validation() {
+    let ok = |edits: &[(&str, Value)]| {
+        let errs = create_errors(edits);
+        assert!(errs.is_empty(), "{edits:?} must be valid: {errs:?}");
+    };
+    ok(&[("/spec/managedBy", json!("example.com/controller"))]);
+    ok(&[("/spec/template/spec/restartPolicy", json!("OnFailure"))]);
+    ok(&[
+        ("/spec/podReplacementPolicy", json!("Failed")),
+        (
+            "/spec/podFailurePolicy",
+            json!({"rules": [
+                {"action": "FailJob", "onExitCodes": {"containerName": "c", "operator": "In", "values": [1, 2, 3]}},
+                {"action": "Ignore", "onPodConditions": [{"type": "DisruptionTarget", "status": "True"}]}
+            ]}),
+        ),
+    ]);
+    ok(&[(
+        "/spec/successPolicy",
+        json!({"rules": [{"succeededIndexes": "0-1", "succeededCount": 2}, {"succeededCount": 3}]}),
+    )]);
+    ok(&[(
+        "/spec/scheduling",
+        json!({"schedulingPolicy": {"gang": {"minCount": 3}}}),
+    )]);
+    ok(&[(
+        "/spec/selector",
+        json!({"matchLabels": {"app": "j"}, "matchExpressions": [{"key": "app", "operator": "In", "values": ["j"]}]}),
+    )]);
+}
+
 #[test]
 fn indexed_job_name_must_leave_room_for_the_index_suffix() {
     let mut obj = indexed();
@@ -802,4 +1052,166 @@ fn success_policy_job_cannot_complete_without_success_criteria() {
     assert!(validate_job_status_update(&old, &new)
         .iter()
         .any(|e| e.message.contains("already has Complete=true")));
+}
+
+/// A frozen template compares like upstream's `Semantic.DeepEqual` on typed structs: pointer
+/// fields distinguish a set zero from absent. `allowPrivilegeEscalation: false` -> unset would
+/// silently re-enable privilege escalation (the default for unset is true) and `runAsUser: 0`
+/// -> unset changes the identity the pods run as, so both must stay immutable.
+#[test]
+fn frozen_template_distinguishes_pointer_zero_values_from_absent() {
+    for zero in [
+        json!({"allowPrivilegeEscalation": false}),
+        json!({"runAsUser": 0}),
+    ] {
+        let mut old = indexed();
+        old["spec"]["template"]["spec"]["containers"][0]["securityContext"] = zero.clone();
+        let mut unset = old.clone();
+        unset["spec"]["template"]["spec"]["containers"][0]["securityContext"] = json!({});
+        assert_eq!(
+            fields(&validate_job_update(&old, &unset)),
+            ["spec.template"],
+            "{zero}: set zero -> unset field must be refused"
+        );
+        let mut dropped = old.clone();
+        dropped["spec"]["template"]["spec"]["containers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("securityContext");
+        assert_eq!(
+            fields(&validate_job_update(&old, &dropped)),
+            ["spec.template"],
+            "{zero}: removing the securityContext must be refused"
+        );
+        assert!(
+            validate_job_update(&old, &old).is_empty(),
+            "an unchanged set zero must still pass"
+        );
+    }
+}
+
+/// Non-pointer zero values and empty collections are absent for upstream's typed comparison,
+/// so a writer that omits `readOnly: false` or sends `[]` must not hit a spurious immutable
+/// error (a controller hot-loop otherwise).
+#[test]
+fn frozen_template_treats_non_pointer_zero_values_as_absent() {
+    let mut old = indexed();
+    old["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
+        json!([{"name": "v", "mountPath": "/v", "readOnly": false}]);
+    old["spec"]["template"]["spec"]["containers"][0]["args"] = json!([]);
+    old["spec"]["template"]["spec"]["hostNetwork"] = json!(false);
+    let mut new = old.clone();
+    new["spec"]["template"]["spec"]["containers"][0]["volumeMounts"] =
+        json!([{"name": "v", "mountPath": "/v"}]);
+    new["spec"]["template"]["spec"]["containers"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("args");
+    new["spec"]["template"]["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("hostNetwork");
+    assert!(validate_job_update(&old, &new).is_empty());
+}
+
+/// `hostProcess: false` -> `{}` flips a Windows pod from explicitly non-HostProcess to
+/// unset; typed `*bool` comparison sees that change, so the frozen template must refuse it.
+#[test]
+fn frozen_template_distinguishes_windows_pointer_zero_values_from_absent() {
+    for zero in [
+        json!({"hostProcess": false}),
+        json!({"runAsUserName": ""}),
+        json!({"gmsaCredentialSpec": ""}),
+        json!({"gmsaCredentialSpecName": ""}),
+    ] {
+        let mut old = indexed();
+        old["spec"]["template"]["spec"]["securityContext"] = json!({"windowsOptions": zero});
+        let mut new = old.clone();
+        new["spec"]["template"]["spec"]["securityContext"] = json!({"windowsOptions": {}});
+        assert_eq!(
+            fields(&validate_job_update(&old, &new)),
+            ["spec.template"],
+            "{zero}: set zero -> unset Windows option must be refused"
+        );
+    }
+}
+
+fn cronjob(job_spec: Value) -> Value {
+    let mut obj = json!({
+        "apiVersion": "batch/v1", "kind": "CronJob",
+        "metadata": {"name": "cj", "namespace": "default"},
+        "spec": {"schedule": "*/1 * * * *", "jobTemplate": {"spec": job_spec}}
+    });
+    crate::handlers::defaults::apply_defaults("batch", "cronjobs", &mut obj);
+    obj
+}
+
+fn cronjob_template(restart: Option<&str>) -> Value {
+    let mut pod = json!({"containers": [{"name": "c", "image": "busybox"}]});
+    if let Some(r) = restart {
+        pod["restartPolicy"] = json!(r);
+    }
+    json!({"template": {"spec": pod}})
+}
+
+fn cronjob_causes(res: Result<(), StatusError>) -> Vec<(String, String)> {
+    res.map_or_else(|e| causes(&e), |()| Vec::new())
+}
+
+/// The CronJob controller copies `jobTemplate.spec` into every child Job unchanged, so a
+/// template that the Job rules reject (restartPolicy omitted/Always) would be accepted and
+/// then fail every child Job forever. It must be refused at the CronJob itself.
+#[test]
+fn cronjob_template_is_validated_with_job_rules_at_the_job_template_path() {
+    use crate::handlers::defaults::validate_resource_or_invalid as create;
+    for restart in [None, Some("Always")] {
+        let got = cronjob_causes(create(
+            "batch",
+            "cronjobs",
+            &cronjob(cronjob_template(restart)),
+        ));
+        assert_eq!(
+            got.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["spec.jobTemplate.spec.template.spec.restartPolicy"],
+            "restartPolicy {restart:?}"
+        );
+    }
+    assert!(create(
+        "batch",
+        "cronjobs",
+        &cronjob(cronjob_template(Some("OnFailure")))
+    )
+    .is_ok());
+
+    let mut spec = cronjob_template(Some("Never"));
+    spec["backoffLimit"] = json!(-1);
+    spec["selector"] = json!({"matchLabels": {"a": "b"}});
+    spec["manualSelector"] = json!(true);
+    let got = cronjob_causes(create("batch", "cronjobs", &cronjob(spec)));
+    let mut paths: Vec<_> = got.iter().map(|c| c.0.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "spec.jobTemplate.spec.backoffLimit",
+            "spec.jobTemplate.spec.manualSelector",
+            "spec.jobTemplate.spec.selector"
+        ],
+        "selector/manualSelector are rejected, not turned into the Job's selector rules"
+    );
+}
+
+/// An update that breaks the template goes through the same validation as create.
+#[test]
+fn cronjob_update_that_breaks_the_template_is_rejected() {
+    use crate::handlers::defaults::validate_resource_update_or_invalid as update;
+    let old = cronjob(cronjob_template(Some("Never")));
+    let new = cronjob(cronjob_template(Some("Always")));
+    let got = cronjob_causes(update("batch", "cronjobs", Some(&old), &new));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert_eq!(
+        got[0].0,
+        "spec.jobTemplate.spec.template.spec.restartPolicy"
+    );
+    assert!(update("batch", "cronjobs", Some(&old), &old).is_ok());
 }
