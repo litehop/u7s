@@ -1058,6 +1058,8 @@ fn build_routes(state: AppState) -> Router {
         // other endpoint. The bootstrap system:monitoring
         // ClusterRole already grants nonResourceURLs access to it.
         .route("/metrics", get(handlers::metrics::metrics))
+        // u7s-only metadata feed for the controller manager's garbage collector; not in discovery.
+        .route(handlers::gc_feed::PATH, get(handlers::gc_feed::gc_feed))
         // Server version — public via system:public-info-viewer (sonobuoy, kubectl version)
         .route("/version", get(handlers::discovery::version))
         // OIDC SA issuer discovery — RBAC-gated via system:service-account-issuer-discovery ClusterRole
@@ -1931,6 +1933,31 @@ async fn seed_rbac(store: &SqliteStore) -> anyhow::Result<()> {
         "system:kube-controller-manager",
         "ClusterRoleBinding"
     );
+
+    // ClusterRole + binding: u7s:gc-metadata-feed — the identity/ownerReference/deletion-state
+    // stream of EVERY object in the cluster (secrets and CRs included), so it is bound to the
+    // controller manager's identity only. The broad list/watch grant above does not cover it:
+    // the feed is a non-resource URL.
+    let key = keys::group_object_key(GROUP, "clusterroles", None, "u7s:gc-metadata-feed");
+    let body = serde_json::json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRole",
+        "metadata": { "name": "u7s:gc-metadata-feed", "uid": "00000000-0000-0000-0000-000000000214", "creationTimestamp": TS },
+        "rules": [
+            { "nonResourceURLs": [handlers::gc_feed::PATH], "verbs": ["get"] }
+        ]
+    });
+    put!(key, body, "u7s:gc-metadata-feed", "ClusterRole");
+
+    let key = keys::group_object_key(GROUP, "clusterrolebindings", None, "u7s:gc-metadata-feed");
+    let body = serde_json::json!({
+        "apiVersion": "rbac.authorization.k8s.io/v1",
+        "kind": "ClusterRoleBinding",
+        "metadata": { "name": "u7s:gc-metadata-feed", "uid": "00000000-0000-0000-0000-000000000215", "creationTimestamp": TS },
+        "subjects": [{ "kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "system:kube-controller-manager" }],
+        "roleRef": { "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "u7s:gc-metadata-feed" }
+    });
+    put!(key, body, "u7s:gc-metadata-feed", "ClusterRoleBinding");
 
     // -----------------------------------------------------------------------
     // ClusterRole: system:kube-scheduler — scheduler needs watch on pods/nodes
@@ -5997,6 +6024,38 @@ mod tests {
         }
     }
 
+    // The feed exposes the identity and ownership metadata of every object in the cluster, so
+    // only the controller manager (and system:masters) may read it: an ordinary user, a
+    // monitoring scraper and an unauthenticated caller must get 403/401, not a stream.
+    #[tokio::test]
+    async fn gc_feed_is_readable_by_controller_manager_and_admin_only() {
+        use axum::http::StatusCode;
+        let store = std::sync::Arc::new(make_store());
+        seed_rbac(&store).await.expect("seed must not fail");
+        let app = seeded_rbac_app(&store).await;
+        let path = handlers::gc_feed::PATH;
+
+        assert_eq!(
+            status_of(&app, path, Some("kcm-token")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_of(&app, path, Some("root-token")).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            status_of(&app, path, Some("alice-token")).await,
+            StatusCode::FORBIDDEN,
+            "an ordinary authenticated user must not read every object's ownership metadata"
+        );
+        assert_eq!(
+            status_of(&app, path, Some("mon-token")).await,
+            StatusCode::FORBIDDEN,
+            "system:monitoring is scoped to health/metrics, not object metadata"
+        );
+        assert_eq!(status_of(&app, path, None).await, StatusCode::FORBIDDEN);
+    }
+
     /// Clusters seeded before the `/*` grants existed must gain them on restart.
     #[tokio::test]
     async fn seed_rbac_adds_health_subpath_grants_to_an_existing_monitoring_role() {
@@ -9591,6 +9650,15 @@ mod tests {
                 username: "mon".into(),
                 uid: String::new(),
                 groups: vec!["system:monitoring".into()],
+                extra: Default::default(),
+            },
+        );
+        tokens.insert(
+            "kcm-token".to_owned(),
+            auth::UserInfo {
+                username: "system:kube-controller-manager".into(),
+                uid: String::new(),
+                groups: vec![],
                 extra: Default::default(),
             },
         );

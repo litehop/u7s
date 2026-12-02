@@ -1644,6 +1644,8 @@ mod tests {
                 false,
             ),
             (Method::GET, "/version", None, false),
+            // A feed that held an in-flight seat for its 30-minute lifetime would drain the pool.
+            (Method::GET, "/u7s/gc-feed", None, true),
             (Method::GET, "/healthz", Some("watch=true"), false),
         ];
         for (method, path, query, want) in cases {

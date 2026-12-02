@@ -341,8 +341,9 @@ async fn seeded_cluster_roles_match_upstream_except_listed_deviations() {
     );
     assert_eq!(
         id_diff(&seeded, &upstream),
-        // Identity for the in-process manifest applier; has no upstream counterpart.
-        set(&["system:bootstrap-installer"]),
+        // Identity for the in-process manifest applier and the u7s-only GC metadata feed grant;
+        // neither has an upstream counterpart.
+        set(&["system:bootstrap-installer", "u7s:gc-metadata-feed"]),
         "seeded ClusterRoles with no upstream counterpart"
     );
 
@@ -410,6 +411,8 @@ async fn seeded_cluster_role_bindings_match_upstream_except_listed_deviations() 
             "system:bootstrap-installer",
             // Lets the kube-system/monitoring ServiceAccount mint a scrape token.
             "u7s:monitoring",
+            // Grants the controller manager the u7s-only GC metadata feed.
+            "u7s:gc-metadata-feed",
         ]),
         "seeded ClusterRoleBindings with no upstream counterpart"
     );

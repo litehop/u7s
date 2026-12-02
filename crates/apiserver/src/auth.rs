@@ -893,6 +893,9 @@ pub(crate) fn is_long_running_request(
     path: &str,
     query: Option<&str>,
 ) -> bool {
+    if path == crate::handlers::gc_feed::PATH {
+        return true;
+    }
     let parsed = parse_path(path);
     if parsed.resource.is_empty() {
         return false;

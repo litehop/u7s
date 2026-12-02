@@ -455,7 +455,7 @@ pub(crate) async fn build_aggregated_discovery<S: Store>(
 /// Read `DiscoveryCache`'s warm snapshot, rebuilding it first if cold. Mirrors
 /// `fetch_mutating_configs`'s read pattern (admission.rs): clone the `Arc` under a short-lived
 /// read lock so a concurrent rebuild can never hand out a torn/partial snapshot.
-async fn cached_core_and_crd_groups<S: Store>(
+pub(crate) async fn cached_core_and_crd_groups<S: Store>(
     state: &AppState<S>,
 ) -> Arc<Vec<CachedDiscoveryGroup>> {
     let warm = state.discovery_cache.groups.read().unwrap().clone();

@@ -25,6 +25,7 @@ mod exclude_resource_rules_tests;
 pub mod field_selector;
 #[cfg(test)]
 mod field_selector_tests;
+pub mod gc_feed;
 pub mod generic;
 pub mod job_validation;
 #[cfg(test)]
