@@ -70,11 +70,9 @@ jobs:
       # actions/cache's combined action saves unconditionally on a cache miss in its
       # Post step, even if the build step failed. Split restore/save lets us gate the
       # save on build success so a partially-failed build is never cached as valid.
-      # Not saved from the merge queue: its ref's caches are readable by nothing but itself, and
-      # main's push run rebuilds the same tree regardless. PR refs still save so a later push to
-      # the same PR with unchanged crates hits.
+      # Saved only from main (PR and merge-queue refs read main's entry; their own entries are waste).
       - name: Save release binary cache
-        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
+        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
