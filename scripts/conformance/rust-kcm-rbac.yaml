@@ -55,6 +55,10 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments/status", "deployments/finalizers"]
     verbs: ["update"]
+  # event recorder (cronjob-controller)
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create"]
   # cronjob-controller (Jobs: create from the template, delete for Replace and history limits;
   # the CronJob: live read before a status write, status and finalizers for blockOwnerDeletion)
   - apiGroups: ["batch"]

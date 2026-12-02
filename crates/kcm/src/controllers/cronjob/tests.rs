@@ -593,3 +593,90 @@ fn active_ref_round_trips_through_the_cache_shape() {
         }]
     );
 }
+
+fn note_lines(plan: &logic::Plan) -> Vec<(&'static str, &'static str, String)> {
+    plan.notes
+        .iter()
+        .map(|n| {
+            let kind = match n.kind {
+                crate::events::Kind::Normal => "Normal",
+                crate::events::Kind::Warning => "Warning",
+            };
+            (kind, n.reason, n.message.clone())
+        })
+        .collect()
+}
+
+#[test]
+fn every_reason_that_idles_a_sync_leaves_an_event_so_describe_explains_why_no_job_started() {
+    let one = |spec: Value, status: Value, now: i64| {
+        let notes = note_lines(&start_decision(&cron_job(spec, status), now));
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        notes.into_iter().next().unwrap()
+    };
+    assert_eq!(
+        one(json!({"timeZone": "Not/AZone"}), json!({}), T0 + 5 * MIN),
+        (
+            "Warning",
+            "UnknownTimeZone",
+            "invalid timeZone: \"Not/AZone\": unknown time zone Not/AZone".into()
+        )
+    );
+    let (kind, reason, msg) = one(json!({"schedule": "99 * * * *"}), json!({}), T0 + 5 * MIN);
+    assert_eq!((kind, reason), ("Warning", "UnparseableSchedule"));
+    assert!(
+        msg.starts_with("unparseable schedule: \"99 * * * *\" : "),
+        "{msg}"
+    );
+    let (kind, reason, msg) = one(json!({"schedule": "0 0 31 2 *"}), json!({}), T0 + 5 * MIN);
+    assert_eq!((kind, reason), ("Warning", "InvalidSchedule"));
+    assert!(msg.starts_with("invalid schedule: 0 0 31 2 * : "), "{msg}");
+    assert_eq!(
+        one(
+            json!({"concurrencyPolicy": "Forbid"}),
+            json!({"lastScheduleTime": "2016-05-19T10:00:00Z", "active": [active("running")]}),
+            T0 + MIN + 5
+        ),
+        (
+            "Normal",
+            "JobAlreadyActive",
+            "Not starting job because prior execution is running and concurrency policy is Forbid"
+                .into()
+        )
+    );
+}
+
+#[test]
+fn a_started_job_and_a_suspended_cronjob_record_no_decision_event() {
+    let cj = cron_job(
+        json!({}),
+        json!({"lastScheduleTime": "2016-05-19T10:00:00Z"}),
+    );
+    assert!(note_lines(&start_decision(&cj, T0 + MIN + 5)).is_empty());
+    let cj = cron_job(json!({"suspend": true}), json!({}));
+    assert!(note_lines(&start_decision(&cj, T0 + MIN + 5)).is_empty());
+}
+
+#[test]
+fn a_tz_prefixed_schedule_warns_it_is_unsupported_like_upstream() {
+    let cj = cron_job(json!({"schedule": "CRON_TZ=UTC * * * * *"}), json!({}));
+    let notes = note_lines(&start_decision(&cj, T0 + MIN + 5));
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].1, "UnsupportedSchedule");
+}
+
+#[test]
+fn finished_active_job_leaves_a_saw_completed_job_event_with_its_condition() {
+    let cj = cron_job(json!({}), json!({"active": [active("bad")]}));
+    let mut work = Work::new(&cj);
+    scan_jobs(
+        &mut work,
+        &[job("job-bad", "bad", &[("Failed", "True")], None, None)],
+    );
+    assert_eq!(work.notes.len(), 1);
+    assert_eq!(work.notes[0].reason, "SawCompletedJob");
+    assert_eq!(
+        work.notes[0].message,
+        "Saw completed job: job-bad, condition: Failed"
+    );
+}
