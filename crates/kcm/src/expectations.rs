@@ -48,6 +48,11 @@ impl Expectations {
         self.set(key, 0, pending);
     }
 
+    /// Creates and deletes expected from one sync.
+    pub fn expect(&self, key: &str, creations: usize, deletions: impl IntoIterator<Item = String>) {
+        self.set(key, creations as i64, deletions.into_iter().collect());
+    }
+
     fn set(&self, key: &str, add: i64, pending: HashSet<String>) {
         self.0.lock().unwrap().insert(
             key.to_owned(),
@@ -121,6 +126,19 @@ mod tests {
         assert!(!e.satisfied("ns/rs"));
         e.deletion_observed("ns/rs", "ns/b");
         assert!(e.satisfied("ns/rs"));
+    }
+
+    #[test]
+    fn one_sync_can_expect_creates_and_deletes_together() {
+        let e = Expectations::default();
+        e.expect("ns/ds", 1, ["ns/old".into()]);
+        e.creation_observed("ns/ds");
+        assert!(
+            !e.satisfied("ns/ds"),
+            "a rolling update creates on one node and deletes on another in one sync; the delete must still be awaited"
+        );
+        e.deletion_observed("ns/ds", "ns/old");
+        assert!(e.satisfied("ns/ds"));
     }
 
     #[test]

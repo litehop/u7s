@@ -284,6 +284,52 @@ struct RawContainer {
 }
 
 #[derive(Deserialize)]
+struct RawFieldRequirement {
+    key: String,
+    operator: String,
+    values: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNodeSelectorTerm {
+    match_fields: Option<Vec<RawFieldRequirement>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawNodeSelector {
+    node_selector_terms: Option<Vec<RawNodeSelectorTerm>>,
+}
+
+#[derive(Deserialize)]
+struct RawNodeAffinity {
+    #[serde(rename = "requiredDuringSchedulingIgnoredDuringExecution")]
+    required: Option<RawNodeSelector>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawAffinity {
+    node_affinity: Option<RawNodeAffinity>,
+}
+
+/// The node a DaemonSet pod is pinned to by its required node affinity: the single value of the
+/// first `metadata.name In` field requirement. `None` if there is none or it is not a single
+/// value, which makes the pod ineligible for a DaemonSet's node accounting.
+fn affinity_node(a: Option<RawAffinity>) -> Option<Arc<str>> {
+    let terms = a?.node_affinity?.required?.node_selector_terms?;
+    let req = terms
+        .into_iter()
+        .flat_map(|t| t.match_fields.into_iter().flatten())
+        .find(|r| r.key == "metadata.name" && r.operator == "In")?;
+    match req.values.as_deref() {
+        Some([one]) => Some(intern(one)),
+        _ => None,
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawPodSpec {
     node_name: Option<String>,
@@ -291,12 +337,15 @@ struct RawPodSpec {
     subdomain: Option<Box<str>>,
     containers: Option<Vec<RawContainer>>,
     init_containers: Option<Vec<RawContainer>>,
+    affinity: Option<RawAffinity>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(from = "RawPodSpec")]
 pub struct PodSpec {
     pub node_name: Option<Arc<str>>,
+    /// The node a still-unscheduled DaemonSet pod is pinned to by node affinity.
+    pub affinity_node: Option<Arc<str>>,
     pub hostname: Option<Box<str>>,
     pub subdomain: Option<Box<str>>,
     /// Containers' named ports, then sidecars' (init containers with restartPolicy Always), in
@@ -327,6 +376,7 @@ impl From<RawPodSpec> for PodSpec {
             .collect();
         PodSpec {
             node_name: r.node_name.as_deref().map(intern),
+            affinity_node: affinity_node(r.affinity),
             hostname: r.hostname,
             subdomain: r.subdomain,
             named_ports,
@@ -566,9 +616,11 @@ impl Object for Pod {
 namespaced_object!(NarrowPod, NarrowRs, NarrowNs, NarrowCm);
 
 /// Shared projection of `/api/v1/nodes`.
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Taint {
     pub key: String,
+    pub value: Option<String>,
+    pub effect: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

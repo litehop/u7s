@@ -9,7 +9,7 @@
 //! from a stale cache is rejected and redone rather than applied.
 
 pub(crate) mod logic;
-mod template;
+pub(crate) mod template;
 pub mod types;
 
 use super::{
