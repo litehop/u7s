@@ -107,7 +107,7 @@ assert "provision (runs every boot) does not re-enable the CRI-O bridge conflist
 assert "provision does not undo install.sh's enabled kubelet.service on reboot" \
   "$(no 'systemctl disable kubelet')"
 assert "provision installs no apt kubelet or kubernetes-cni package (pkgs.k8s.io's signing key expires 2026-12-29)" \
-  "$(grep -qE 'pkgs\.k8s\.io|kubernetes-apt-keyring|apt-get install.*(kubelet|kubernetes-cni)' <<<"$SCRIPT_CODE" && echo 0 || echo 1)"
+  "$(grep -vE '^ *rm ' <<<"$SCRIPT_CODE" | grep -qE 'pkgs\.k8s\.io|kubernetes-apt-keyring|apt-get install.*(kubelet|kubernetes-cni)' && echo 0 || echo 1)"
 assert "no comment claims a golden clone re-runs this file's script" \
   "$(grep -qi 'incl. golden clones' "$LIMA_YAML" && echo 0 || echo 1)"
 
