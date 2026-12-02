@@ -15,7 +15,7 @@ use u7s_kcm::{informer::decode_page, narrow::Pod, store::Store};
 
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
-/// The live-byte counter is process-wide, so measurements must not overlap.
+/// The live-byte counter is process-wide, so measurements, fixture building included, must not overlap.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 unsafe impl GlobalAlloc for Counting {
@@ -244,12 +244,12 @@ const MAX_BYTES_PER_REPLICA_SET: usize = 2048;
 fn cached_replicaset_stays_small_enough_that_a_hundred_of_them_are_noise() {
     use u7s_kcm::controllers::replicaset::types::ReplicaSet;
     let n = 200;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(replica_set).collect::<Vec<_>>(),
     })
     .to_string();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let before = LIVE.load(Relaxed);
     let mut m: Store<ReplicaSet> = Store::new();
     decode_page(&body, &mut m).unwrap();
@@ -319,12 +319,12 @@ fn bytes_per_object<T: u7s_kcm::informer::Object>(
     n: usize,
     make: fn(usize) -> serde_json::Value,
 ) -> usize {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let body = serde_json::json!({
         "metadata": {"resourceVersion": "9999"},
         "items": (0..n).map(make).collect::<Vec<_>>(),
     })
     .to_string();
-    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let before = LIVE.load(Relaxed);
     let mut m: Store<T> = Store::new();
     decode_page(&body, &mut m).unwrap();
