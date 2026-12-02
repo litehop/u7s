@@ -204,7 +204,9 @@ kubeadm discovery, which also checks the token JWS and a CA hash pin: the token
 is gone and there is no pin, so trust rests on the current CA alone. Anything
 else fails the unit (`systemctl --failed`, `journalctl -u u7s-ca-refresh`) and
 changes nothing; a worker offline for a whole CA overlap must re-join with a
-fresh token. An existing worker gets the script and the timer by re-running
+fresh token. A bundle that keeps the current CA is accepted whole, extra roots
+included; only a cluster-admin can write `kube-public/cluster-info`, so that
+role decides what workers trust. An existing worker gets the script and the timer by re-running
 `install.sh` (the no-flag upgrade).
 
 ## Files, logs and reinstalling

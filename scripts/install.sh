@@ -646,6 +646,9 @@ stage_binaries() {
     found="$(find "$STAGE_DIR" -type f -name "$bin" | head -n1)"
     if [ -z "$found" ]; then
       echo "error: tarball is missing required binary: $bin" >&2
+      if [ "$bin" = u7s-ca-refresh ]; then
+        echo "error: this tarball predates the worker CA refresh script; use a release newer than v0.4.7 (or a build of this commit or later) -- there is no compatibility fallback" >&2
+      fi
       exit 1
     fi
     if [ ! -x "$found" ]; then

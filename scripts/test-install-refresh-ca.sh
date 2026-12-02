@@ -47,6 +47,12 @@ mkleaf() { # name issuer -> $WORK/name.pem: a non-CA serving cert issued by $iss
 mkleaf leafA rootA
 mkleaf srvB rootB
 mkleaf srvX rootX
+# a non-CA leaf whose subject merely spells CA:TRUE, signed by the trusted root
+openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj "/CN=CA:TRUE" \
+  -keyout "$WORK/cnleaf.key" -out "$WORK/cnleaf.csr" 2>/dev/null
+printf 'basicConstraints=CA:FALSE\n' > "$WORK/cnleaf.ext"
+openssl x509 -req -in "$WORK/cnleaf.csr" -CA "$WORK/rootA.pem" -CAkey "$WORK/rootA.key" -CAcreateserial \
+  -days 30 -extfile "$WORK/cnleaf.ext" -out "$WORK/cnleaf.pem" 2>/dev/null
 # The apiserver mid-rotation: serving cert from the new root, chain carrying the cross-signed
 # intermediate, so it verifies under the old root (fetch) and under the new one (probe).
 cat "$WORK/srvB.pem" "$WORK/crossB.pem" > "$WORK/chainB.pem"
@@ -159,6 +165,12 @@ run
 assert "a leaf plus a foreign root is rejected too: the leaf must not smuggle the foreign root in" \
   "$([ "$RC" -ne 0 ] && has 'refusing to trust' && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
 
+reset_ca
+info_json "$WORK/cnleaf.pem" > "$INFO"
+run
+assert "a non-CA leaf whose subject CN is the text CA:TRUE is rejected: only the basicConstraints extension may make a cert a CA, not any substring of its dump" \
+  "$([ "$RC" -ne 0 ] && has 'refusing to trust' && ! restarted && [ "$(cksum < "$SD/ca.pem")" = "$before" ] && echo 1 || echo 0)"
+
 # --- fetch failure ------------------------------------------------------------
 reset_ca
 FETCH_FAIL=1 run
@@ -224,6 +236,12 @@ if command -v systemd-analyze >/dev/null 2>&1; then
 fi
 
 # --- wiring -------------------------------------------------------------------
+SB="$WORK/stage"; mkdir -p "$SB"
+{ awk '/^stage_binaries\(\) \{$/,/^}$/' "$INSTALL"; echo 'STAGE_DIR="$1"; BIN_DIR="$2"; stage_binaries u7s-ca-refresh'; } > "$WORK/stage.sh"
+RC=0; OUT="$(bash "$WORK/stage.sh" "$SB" "$WORK/sbin" 2>&1)" || RC=$?
+assert "a pinned tarball without u7s-ca-refresh fails the worker install loudly, naming the file and the minimum release, instead of leaving a timer that runs nothing" \
+  "$([ "$RC" -ne 0 ] && has 'missing required binary: u7s-ca-refresh' && has 'newer than v0.4.7' && echo 1 || echo 0)"
+
 assert "install.sh stages u7s-ca-refresh from the tarball on the worker path and installs the timer; no --refresh-ca mode or self-copy remains" \
   "$(grep -q '^  stage_binaries kubelet u7s-ca-refresh$' "$INSTALL" && grep -q '^  install_ca_refresh_timer || exit 1$' "$INSTALL" && grep -q 'restart u7s-ca-refresh.timer' "$INSTALL" && ! grep -qE 'refresh-ca|REFRESH_CA|u7s-install\.sh|refresh_worker_ca' "$INSTALL" && echo 1 || echo 0)"
 for b in scripts/build-release-tarball.sh scripts/release-gate/build-arm64-tarball.sh scripts/release-gate/build-experiment-tarball.sh .github/actions/e2e-focus-run/action.yml; do
