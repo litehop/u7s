@@ -5,10 +5,10 @@ upstream kube-apiserver.
 
 | Limit | Value | Response |
 |---|---|---|
-| Request body size | 3 MiB per request (same as upstream) | 413 `RequestEntityTooLarge` Status |
+| Request body size | 3 MiB per request (same as upstream), except proxy subresources (pods, services, nodes), which are streamed with no cap | 413 `RequestEntityTooLarge` Status |
 | Shared in-flight body budget | 6 MiB across all concurrent requests | 429 with `Retry-After: 1` |
 | Body read deadline | 60 s for the body to finish arriving | 504 `Timeout` Status |
-| Proxy response-header timeout | 60 s from request sent to upstream headers; also bounds dialing on direct paths; the tunnel path has two 60 s waits (CONNECT answer, then the pod request) | 504 `Timeout` Status |
+| Proxy response-header timeout | 60 s from the last request-body byte sent to upstream headers; also bounds dialing on direct paths; the tunnel path has two 60 s waits (CONNECT answer, then the pod request) | 504 `Timeout` Status |
 
 The body budget is taken as bytes arrive, not from `Content-Length`, so a slow
 client holds only what it has sent. Bytes are returned when the request
@@ -38,8 +38,19 @@ limit as every other request, for two waits:
   of the request being sent, else 504. Dialing konnectivity and its TLS
   handshake are bounded at 30 s and 10 s, as in upstream's transport.
 
-Proxy request bodies also count against the shared 6 MiB budget (429 when
-exhausted). The budget is returned as soon as the response headers arrive.
+Proxy request bodies are not size-capped (as upstream) and are streamed: each
+chunk is forwarded to the pod, service endpoint or kubelet as it arrives, with
+backpressure, so per-request memory is one chunk whatever the body size. The
+body reserves only the chunk in flight from the shared 6 MiB budget, not
+everything read so far. The 60 s body deadline applies to the whole upload, so
+a proxied body must arrive in 60 s (429 if the budget is exhausted by other
+requests, 504 on the deadline). A client-declared `Content-Length` is
+forwarded; a body without one is sent chunked. The response-header wait is
+measured from the last body byte handed to the upstream, so a long upload does
+not use up the time the backend has to answer.
+
+The same 3 MiB cap stays on aggregated-API request bodies (they are not a
+`/proxy` subresource and are buffered before being forwarded).
 
 Once the headers have arrived the response body is streamed with no time
 limit. The one exception is `text/html`: it is buffered (at most 3 MiB) to

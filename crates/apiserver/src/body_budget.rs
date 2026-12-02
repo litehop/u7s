@@ -4,7 +4,7 @@
 // patching, and mirrored into the watch ring, so the memory a request costs scales with
 // its body size, not with the request count the inflight pools bound. This layer:
 //   - rejects a declared Content-Length above MAX_BODY_BYTES with 413 before any body
-//     byte is read;
+//     byte is read (not for proxy requests, which are streamed);
 //   - reserves body bytes from a shared budget incrementally, as each chunk arrives, and
 //     holds them until the handler's future finishes (or the client disconnects), or, for
 //     proxy handlers, until they call BodyBudgetRelease once upstream has answered with
@@ -20,7 +20,8 @@
 //     into the Status object kubectl and client-go expect.
 //
 // Streamed bodies (exec, attach, log, portforward, watch) are not metered. Proxy
-// requests are: their handlers buffer the whole body before dialling upstream.
+// requests are, but their handlers forward the body as it arrives, so they have no size cap
+// and reserve only the chunk in flight.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -32,6 +33,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, Response, StatusCode};
 use axum::response::IntoResponse as _;
 use futures_util::StreamExt as _;
+use hyper::body::Body as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Layer;
 use tower_service::Service;
@@ -56,6 +58,13 @@ impl BodyBudgetLayer {
         BodyBudgetLayer {
             budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES)),
         }
+    }
+}
+
+#[cfg(test)]
+impl BodyBudgetLayer {
+    pub(crate) fn reserved(&self) -> usize {
+        BODY_BUDGET_BYTES - self.budget.available_permits()
     }
 }
 
@@ -117,10 +126,19 @@ impl BodyBudgetRelease {
     }
 }
 
-fn meter(body: Body, budget: Arc<Semaphore>, held: Arc<Held>) -> Body {
+/// `streamed` bodies are forwarded chunk by chunk, so only the chunk in flight is
+/// reserved: the previous chunk's bytes are returned when the next one is requested.
+/// Other bodies are buffered whole and keep everything read until the request ends.
+fn meter(body: Body, budget: Arc<Semaphore>, held: Arc<Held>, streamed: bool) -> Body {
+    if body.is_end_stream() {
+        return body;
+    }
     let frames = futures_util::stream::unfold(
         (body.into_data_stream(), budget, held),
-        |(mut s, budget, held)| async move {
+        move |(mut s, budget, held)| async move {
+            if streamed {
+                held.permit.lock().unwrap().take();
+            }
             let item = s.next().await?;
             if let Err(e) = &item {
                 if crate::inflight::is_body_timeout(e) {
@@ -166,7 +184,8 @@ where
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let mut inner = self.inner.clone();
 
-        if declared_length(&req).is_some_and(|n| n > crate::MAX_BODY_BYTES) {
+        let proxy = is_proxy_request(req.uri().path());
+        if !proxy && declared_length(&req).is_some_and(|n| n > crate::MAX_BODY_BYTES) {
             let resp = too_large(crate::MAX_BODY_BYTES);
             return Box::pin(async move { Ok(resp) });
         }
@@ -178,7 +197,7 @@ where
         });
         let req = if is_metered(&req) {
             let budget = Arc::clone(&self.budget);
-            let mut req = req.map(|b| meter(b, budget, Arc::clone(&held)));
+            let mut req = req.map(|b| meter(b, budget, Arc::clone(&held), proxy));
             req.extensions_mut()
                 .insert(BodyBudgetRelease(Arc::clone(&held)));
             req
@@ -528,15 +547,60 @@ mod tests {
         stalled_body_is_cut_with_504(CM).await;
     }
 
-    /// Proxy is exempt from inflight seats but its buffered body draws on the budget, so a
+    /// Proxy is exempt from inflight seats but its body draws on the budget, so a
     /// trickling proxy POST must be cut too, or one principal pins the budget indefinitely.
     #[tokio::test(start_paused = true)]
     async fn stalled_proxy_body_times_out_with_504_and_releases_its_budget() {
         stalled_body_is_cut_with_504("/api/v1/namespaces/default/pods/p/proxy/x").await;
     }
 
-    /// Proxy handlers buffer the request body up to the limit, so it must draw on the same
-    /// budget; if proxy were exempt, concurrent proxied POSTs would bypass the cap entirely.
+    /// A proxied body is forwarded as it arrives, so it must not be refused for its size and
+    /// must hold only the chunk in flight: reserving everything read would make two large
+    /// uploads starve every other write, and a size cap would refuse what upstream accepts.
+    #[tokio::test]
+    async fn proxy_body_over_limit_is_not_refused_and_holds_only_the_chunk_in_flight() {
+        const MIB: usize = 1024 * 1024;
+        let layer = BodyBudgetLayer::new();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = layer.clone();
+        let seen = Arc::clone(&peak);
+        let router = Router::new()
+            .fallback(move |body: Body| {
+                let (probe, seen) = (probe.clone(), Arc::clone(&seen));
+                async move {
+                    let mut stream = body.into_data_stream();
+                    let mut total = 0usize;
+                    while let Some(chunk) = stream.next().await {
+                        total += chunk.unwrap().len();
+                        seen.fetch_max(probe.reserved(), Ordering::SeqCst);
+                    }
+                    total.to_string()
+                }
+            })
+            .layer(layer.clone());
+        let chunk = Bytes::from(vec![b'a'; MIB]);
+        let n = 8usize;
+        let body = Body::from_stream(futures_util::stream::iter(
+            (0..n).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+        ));
+        let mut req = post_req(body, Some(n * MIB));
+        *req.uri_mut() = "/api/v1/namespaces/default/pods/p/proxy/x".parse().unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "an 8 MiB proxied body was refused"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MIB,
+            "a streamed body must reserve only the chunk in flight, not the bytes read so far"
+        );
+        assert_eq!(layer.reserved(), 0);
+    }
+
+    /// Proxy bodies draw on the same budget; if proxy were exempt, concurrent proxied POSTs
+    /// would bypass it entirely.
     #[tokio::test]
     async fn proxy_bodies_are_metered_and_shed_with_429() {
         let layer = BodyBudgetLayer::new();

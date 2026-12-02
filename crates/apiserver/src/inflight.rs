@@ -107,7 +107,7 @@ const MUTATING_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max time a request may take to deliver its body once admitted. Matches the 60s default
 /// of kube-apiserver's timeout filter (`filters/timeout.go`), which is what ends a stalled
 /// upstream body read. Only the body read is bounded here, not the handler. Applies to
-/// mutating requests and to proxy requests (whose handlers buffer the body); the
+/// mutating requests and to proxy requests (whose handlers forward the body as it arrives); the
 /// exec/attach/portforward streams stay unbounded.
 pub(crate) const MUTATING_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -387,6 +387,9 @@ impl Drop for WaiterGuard {
 fn with_body_deadline(req: Request<Body>) -> Request<Body> {
     let deadline = tokio::time::Instant::now() + MUTATING_BODY_TIMEOUT;
     req.map(|body| {
+        if hyper::body::Body::is_end_stream(&body) {
+            return body;
+        }
         let frames =
             futures_util::stream::unfold(body.into_data_stream(), move |mut s| async move {
                 match tokio::time::timeout_at(deadline, s.next()).await {
@@ -452,7 +455,7 @@ where
             return Box::pin(async move { inner.call(req).await });
         }
         if is_long_running_request(req.method(), req.uri().path(), req.uri().query()) {
-            // No seat, but a buffered proxy body must still arrive in time or one
+            // No seat, but a proxy body must still arrive in time or one
             // principal could hold body budget indefinitely.
             let req = if is_proxy_request(req.uri().path()) {
                 with_body_deadline(req)
