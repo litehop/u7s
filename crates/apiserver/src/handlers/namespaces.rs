@@ -7811,18 +7811,24 @@ mod spec_finalizers_pin_tests {
         let state = make_state();
         create(&state, "jp-bad").await;
         let before = stored(&state, "jp-bad").await.unwrap();
-        for ops in [
-            serde_json::json!({"op": "add"}),
-            serde_json::json!([{"op": "bogus", "path": "/metadata/labels/x"}]),
-            serde_json::json!([{"op": "remove", "path": "/metadata/labels/nope/deeper"}]),
+        for (ops, want) in [
+            (serde_json::json!({"op": "add"}), StatusCode::BAD_REQUEST),
+            (serde_json::json!(["add"]), StatusCode::BAD_REQUEST),
+            (
+                serde_json::json!([{"op": "bogus", "path": "/metadata/labels/x"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "remove", "path": "/metadata/labels/nope/deeper"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
         ] {
             let err = json_patch(&state, "jp-bad", ops.clone())
                 .await
                 .expect_err("malformed json-patch must fail");
-            assert!(
-                err.0 == StatusCode::UNPROCESSABLE_ENTITY || err.0 == StatusCode::BAD_REQUEST,
-                "{ops}: got {}",
-                err.0
+            assert_eq!(
+                err.0, want,
+                "{ops}: upstream answers 400 for a patch that fails to decode and 422 for one that fails to apply"
             );
         }
         assert_eq!(stored(&state, "jp-bad").await.unwrap(), before);
