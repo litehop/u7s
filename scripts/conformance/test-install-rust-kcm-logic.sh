@@ -50,7 +50,8 @@ fi
 IPAM="$(node_ipam_flags <<<"$GO_UNIT_IN --allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56 --service-cluster-ip-range=10.96.0.0/12 --node-cidr-mask-size-ipv4=24 --node-cidr-mask-size-ipv6=64 --leader-elect=false")"
 [ "$IPAM" = "--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56 --service-cluster-ip-range=10.96.0.0/12 --node-cidr-mask-size-ipv4=24 --node-cidr-mask-size-ipv6=64" ] \
   && ok "node-ipam flags are lifted from the Go unit" || bad "node-ipam flags not extracted: $IPAM"
-rust_unit /usr/local/bin/u7s-kcm "$PORTED" "$IPAM" | grep -q -- '--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56' \
+RUST_UNIT="$(rust_unit /usr/local/bin/u7s-kcm "$PORTED" "$IPAM")"
+grep -q -- '--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56' <<<"$RUST_UNIT" \
   && ok "Rust unit carries the node-ipam flags, so podCIDRs are allocated with the cluster's ranges" || bad "Rust unit lacks node-ipam flags"
 
 restart_count_clean u7s-kcm 0 2>/dev/null && ok "zero restarts passes" || bad "a clean run was rejected"
