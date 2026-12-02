@@ -939,3 +939,85 @@ rg_phase_durations() {
 
 # "Every run must pass" stays reachable only while no valid run has failed. $1 passed, $2 valid.
 rg_pass_reachable() { [ "$1" = "$2" ]; }
+
+# --- install stage ---
+# Watches an install.sh that runs in the background writing RG_INSTALL_LOG and its exit code to
+# RG_INSTALL_RC. Progress: install log growth (apt's own output, incl. the 404 re-update retry
+# lines, is part of it), dpkg.log growth (a legitimate dpkg lock holder), and each unit's state
+# and journal tail. Stuck: install.sh exited non-zero, a unit failed or auto-restarted
+# RG_STUCK_RESTARTS times. A missing/failing systemctl or journalctl is a harness error.
+RG_INSTALL_UNITS="${RG_INSTALL_UNITS:-u7s-apiserver u7s-kcm kubelet crio}"
+RG_INSTALL_STALL_SECS="${RG_INSTALL_STALL_SECS:-120}"
+RG_INSTALL_BACKSTOP_SECS="${RG_INSTALL_BACKSTOP_SECS:-900}"
+RG_DPKG_LOG="${RG_DPKG_LOG:-/var/log/dpkg.log}"
+RG_DPKG_LOCKS="${RG_DPKG_LOCKS:-/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock}"
+
+rg_install_ready() {
+  [ "$(cat "$RG_INSTALL_RC" 2>/dev/null)" = 0 ] || return 1
+  [ "$(k get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]
+}
+
+rg_install_probe() {
+  local t u out rc kv
+  for t in systemctl journalctl; do
+    command -v "$t" > /dev/null 2>&1 || { echo "install error|$t not found"; return 0; }
+  done
+  echo "log $(cat "$RG_INSTALL_LOG" 2>/dev/null | wc -lc | tr -s ' ')"
+  echo "dpkg $(cat "$RG_DPKG_LOG" 2>/dev/null | wc -c | tr -d ' ')"
+  echo "install rc|$(cat "$RG_INSTALL_RC" 2>/dev/null)"
+  for u in $RG_INSTALL_UNITS; do
+    rc=0; out="$(systemctl show -p ActiveState,SubState,NRestarts "$u" 2>&1)" || rc=$?
+    [ "$rc" = 0 ] || { echo "install error|systemctl show $u rc=$rc: $(printf '%s\n' "$out" | head -n 1)"; return 0; }
+    kv="$(printf '%s\n' "$out" | tr '\n' ' ')"
+    echo "unit|$u|$kv"
+    rc=0; out="$(journalctl -u "$u" --no-pager -q -o cat -n 200 2>&1)" || rc=$?
+    [ "$rc" = 0 ] || { echo "install error|journalctl -u $u rc=$rc: $(printf '%s\n' "$out" | head -n 1)"; return 0; }
+    echo "journal $u $(printf '%s\n' "$out" | cksum)"
+  done
+}
+
+rg_install_stuck() {
+  local line u kv state n
+  while IFS= read -r line; do
+    case "$line" in
+      "install error|"*) echo "HARNESS ${line#install error|}"; return 0 ;;
+      "install rc|"[1-9]*)
+        echo "install.sh exited ${line#install rc|}: $(tail -n 3 "$RG_INSTALL_LOG" 2>/dev/null | tr '\n' '|')"; return 0 ;;
+      "unit|"*)
+        IFS='|' read -r _ u kv <<< "$line"
+        state="${kv##*ActiveState=}"; state="${state%% *}"
+        n="${kv##*NRestarts=}"; n="${n%% *}"
+        if [ "$state" = failed ]; then echo "unit $u failed ($kv)"; return 0; fi
+        if _rg_is_num "$n" && [ "$n" -ge "$RG_STUCK_RESTARTS" ]; then
+          echo "unit $u auto-restarted ${n}x (limit $RG_STUCK_RESTARTS)"; return 0
+        fi ;;
+    esac
+  done <<< "$1"
+}
+
+# Holder of the apt/dpkg lock, from fuser or lsof; prints nothing when unlocked or when neither
+# tool exists.
+rg_dpkg_lock_holder() {
+  local l out
+  for l in $RG_DPKG_LOCKS; do
+    [ -e "$l" ] || continue
+    if command -v fuser > /dev/null 2>&1; then out="$(fuser -v "$l" 2>&1 | tr -s ' \n' ' ')"
+    elif command -v lsof > /dev/null 2>&1; then out="$(lsof -t "$l" 2> /dev/null | tr '\n' ' ')"
+    else return 0; fi
+    [ -z "${out// /}" ] || { echo "$l held by: $out"; return 0; }
+  done
+}
+
+# rg_wait_install LOG RCFILE: return codes and RG_WAIT_* as rg_wait_progress; a non-zero reason
+# carries the last install log line and the apt/dpkg lock holder when the lock is held. Needs
+# the caller's k().
+rg_wait_install() {
+  local rc=0 holder
+  RG_INSTALL_LOG="$1"; RG_INSTALL_RC="$2"
+  rg_wait_progress rg_install_ready rg_install_probe rg_install_stuck "$RG_INSTALL_STALL_SECS" "$RG_INSTALL_BACKSTOP_SECS" || rc=$?
+  if [ "$rc" != 0 ]; then
+    holder="$(rg_dpkg_lock_holder)"
+    RG_WAIT_REASON="install $RG_WAIT_REASON; last log line: $(tail -n 1 "$RG_INSTALL_LOG" 2>/dev/null)${holder:+; apt/dpkg lock $holder}"
+  fi
+  return "$rc"
+}
