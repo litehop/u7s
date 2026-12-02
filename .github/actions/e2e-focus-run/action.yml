@@ -131,11 +131,30 @@ runs:
     - name: Install sonobuoy CLI
       if: steps.cache-sonobuoy.outputs.cache-hit != 'true'
       shell: bash
+      env:
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+        # From sonobuoy_0.57.3_checksums.txt in the v0.57.3 release.
+        SONOBUOY_SHA256_AMD64: 6728e04f62068465c56e2d317f4a5392520bf00c836aeaba970ae913f943718c
+        SONOBUOY_SHA256_ARM64: 958edd774ff6a23f8eaefc2ea2c361b05caa8d7980ab8443e552e7f7bf100ab1
       run: |
+        set -euo pipefail
+        . scripts/lib/release-fetch.sh
+        case "$RUNNER_ARCH_NAME" in
+          X64) arch=amd64; want="$SONOBUOY_SHA256_AMD64" ;;
+          ARM64) arch=arm64; want="$SONOBUOY_SHA256_ARM64" ;;
+          *) echo "error: unsupported runner arch $RUNNER_ARCH_NAME" >&2; exit 1 ;;
+        esac
         mkdir -p ~/bin
         tgz="$(mktemp)"
-        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_amd64.tar.gz"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_${arch}.tar.gz"
+        got="$(sha256_of "$tgz")"
+        if [ "$got" != "$want" ]; then
+          rm -f "$tgz"
+          echo "error: sonobuoy tarball sha256 mismatch (got $got, want $want)" >&2
+          exit 1
+        fi
         tar -xz -C ~/bin -f "$tgz" sonobuoy
+        rm -f "$tgz"
         chmod +x ~/bin/sonobuoy
 
     - name: Install skopeo
