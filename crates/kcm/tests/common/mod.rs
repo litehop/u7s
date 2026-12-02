@@ -114,7 +114,8 @@ impl Apiserver {
     }
 
     /// `free_port()` releases the port before the apiserver binds it, so another
-    /// process can take it in between; `boot` recovers by re-picking.
+    /// process can take it in between; `boot` recovers by re-picking. `restart` keeps
+    /// its port (proxies dial it) and retries the same port while the old socket clears.
     pub async fn start_on(name: &str, bin: PathBuf, port: u16) -> Apiserver {
         let dir = std::env::temp_dir().join(format!("u7s-kcm-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -125,11 +126,11 @@ impl Apiserver {
             child: None,
             bin,
         };
-        s.boot().await;
+        s.boot(true).await;
         s
     }
 
-    async fn boot(&mut self) {
+    async fn boot(&mut self, repick: bool) {
         // Concurrent boots in one test binary contend (4 at once took 58s vs 4.2s serial),
         // so a loaded runner blew the readiness deadline.
         static BOOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -143,15 +144,19 @@ impl Apiserver {
                 return;
             };
             let log = std::fs::read_to_string(self.dir.join("apiserver.log")).unwrap_or_default();
-            let lost_port_race = log
-                .get(log_start..)
-                .is_some_and(|l| l.contains("binding --listen"));
+            let lost_port_race = log.get(log_start..).is_some_and(|l| {
+                l.contains("binding --listen") && l.contains("Address already in use")
+            });
             assert!(
                 lost_port_race && attempt < BIND_ATTEMPTS,
                 "apiserver exited before ready ({status}, attempt {attempt}/{BIND_ATTEMPTS}):\n{}",
                 self.log_tail()
             );
-            self.port = free_port();
+            if repick {
+                self.port = free_port();
+            } else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
         }
     }
 
@@ -235,7 +240,7 @@ impl Apiserver {
 
     pub async fn restart(&mut self) {
         self.stop();
-        self.boot().await;
+        self.boot(false).await;
     }
 
     fn admin_at(&self, port: u16) -> anyhow_free::Result<HyperApiClient> {

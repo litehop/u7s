@@ -19,3 +19,13 @@ async fn boot_recovers_when_the_picked_port_is_taken_before_the_apiserver_binds(
     );
     drop(squatter);
 }
+
+#[tokio::test]
+#[should_panic(expected = "apiserver exited before ready")]
+async fn restart_keeps_its_port_so_proxies_dialing_it_do_not_go_stale() {
+    let mut s = Apiserver::start("harness-restart-port").await;
+    let port = s.port;
+    s.stop();
+    let _squatter = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    s.restart().await;
+}
