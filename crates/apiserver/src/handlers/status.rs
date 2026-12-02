@@ -177,6 +177,12 @@ pub(crate) async fn admit_status_write<S: Store>(
     new: serde_json::Value,
     kind: &str,
 ) -> Result<serde_json::Value, crate::status::StatusError> {
+    if target.group == "batch" && kind == "Job" {
+        let errs = super::job_validation::validate_job_status_update(old, &new);
+        if !errs.is_empty() {
+            return Err(Status::invalid_fields("batch", "Job", target.name, &errs));
+        }
+    }
     let api_version = if target.group.is_empty() {
         target.version.to_owned()
     } else {

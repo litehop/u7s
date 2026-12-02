@@ -97,7 +97,11 @@ BULK_SHA_FIXED=9a9d51d71548adf01a4cdfcc6ed472bfeacb6396b8fca69bc03dfef7d50f81a6
 VPC_MTU=1460
 EV_SCRIPT=/tmp/real-cloud-evidence.sh
 EV_DIR=/tmp/beep-evidence
-SONOBUOY_VERSION="${U7S_E2E_SONOBUOY_VERSION:-0.57.3}"
+# Digests from sonobuoy_0.57.3_checksums.txt; the version and digests must equal
+# .github/actions/e2e-focus-run/action.yml (scripts/e2e-install/test-sonobuoy-pins-logic.sh).
+SONOBUOY_VERSION=0.57.3
+SONOBUOY_SHA256_AMD64=6728e04f62068465c56e2d317f4a5392520bf00c836aeaba970ae913f943718c
+SONOBUOY_SHA256_ARM64=958edd774ff6a23f8eaefc2ea2c361b05caa8d7980ab8443e552e7f7bf100ab1
 SONOBUOY_FOCUS='IPv6DualStack|dual-stack|DualStack|ipFamilyPolicy'
 SONOBUOY_POLLS="${U7S_E2E_SONOBUOY_POLLS:-360}"
 SB="sudo sonobuoy --kubeconfig /var/lib/u7s/kubeconfig"
@@ -363,7 +367,7 @@ assert_dual_workload() {
 sonobuoy_dual() {
   local kver status results
   kver="$(on_cp "$KC get node $CP_NODE -o jsonpath='{.status.nodeInfo.kubeletVersion}'")" || fail "reading the kubelet version"
-  on_cp "curl -fsSL https://github.com/vmware-tanzu/sonobuoy/releases/download/v$SONOBUOY_VERSION/sonobuoy_${SONOBUOY_VERSION}_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin sonobuoy" || fail "installing sonobuoy $SONOBUOY_VERSION on $CP"
+  on_cp "set -e; case \$(uname -m) in x86_64) arch=amd64; want=$SONOBUOY_SHA256_AMD64 ;; aarch64) arch=arm64; want=$SONOBUOY_SHA256_ARM64 ;; *) echo unsupported arch \$(uname -m) >&2; exit 1 ;; esac; d=\$(mktemp -d); curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o \$d/sb.tgz https://github.com/vmware-tanzu/sonobuoy/releases/download/v$SONOBUOY_VERSION/sonobuoy_${SONOBUOY_VERSION}_linux_\$arch.tar.gz; got=\$(sha256sum \$d/sb.tgz | cut -d' ' -f1); [ \"\$got\" = \"\$want\" ] || { echo sonobuoy tarball sha256 mismatch: got \$got, want \$want >&2; exit 1; }; sudo tar -xz -C /usr/local/bin -f \$d/sb.tgz sonobuoy; rm -rf \$d" || fail "installing sonobuoy $SONOBUOY_VERSION on $CP"
   on_cp "$SB run --plugin e2e --e2e-focus '$SONOBUOY_FOCUS' --kube-conformance-image registry.k8s.io/conformance:$kver" || fail "sonobuoy run"
   for _ in $(seq 1 "$SONOBUOY_POLLS"); do
     status="$(on_cp "$SB status" 2>/dev/null)" || status=

@@ -163,8 +163,14 @@ async fn create_owned_job(admin: &Admin, name: &str, cj: &Value) -> Value {
 }
 
 async fn finish_job(admin: &Admin, name: &str, condition: &str, started: &str, completed: &str) {
+    let precondition = if condition == "Complete" {
+        "SuccessCriteriaMet"
+    } else {
+        "FailureTarget"
+    };
+    let cond = |t: &str| json!({"type": t, "status": "True", "lastTransitionTime": started});
     let mut status = json!({"startTime": started,
-        "conditions": [{"type": condition, "status": "True", "lastTransitionTime": started}]});
+        "conditions": [cond(precondition), cond(condition)]});
     if condition == "Complete" {
         status["completionTime"] = json!(completed);
     }
