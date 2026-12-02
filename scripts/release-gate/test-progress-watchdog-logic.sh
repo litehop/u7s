@@ -39,6 +39,14 @@ case "$*" in
 esac
 EOF
 chmod +x "$TMP/bin/kubectl"
+
+# Fake journalctl -k: prints $FAKE_DIR/klog ("<epoch> kernel: <msg>" lines, as -o short-unix).
+cat > "$TMP/bin/journalctl" <<'EOF'
+#!/usr/bin/env bash
+if [ -f "$FAKE_DIR/klog_fail" ]; then echo "Failed to open journal" >&2; exit 1; fi
+cat "$FAKE_DIR/klog" 2>/dev/null || true
+EOF
+chmod +x "$TMP/bin/journalctl"
 PATH="$TMP/bin:$PATH"
 k() { kubectl "$@"; }
 
@@ -154,6 +162,38 @@ echo "1/1/1/1" > "$FAKE_DIR/deploy.0"
 assert "all replicas updated and Ready -> ready" "$(yes_if rg_wl_ready)"
 echo "///" > "$FAKE_DIR/deploy.0"
 assert "empty deployment status (not created yet) is not ready" "$(no_if rg_wl_ready)"
+
+# ---- kernel-log stuck signals ----
+FUT=$(( $(date +%s) + 1000 ))
+klog_case() { # label expect(stuck|ok) line [ts]
+  reset
+  echo "$RUNNING" > "$FAKE_DIR/pods.0"
+  printf '%s kernel: %s\n' "${4:-$FUT}" "$3" > "$FAKE_DIR/klog"
+  wait_mariadb 60
+  if [ "$2" = stuck ]; then
+    assert "$1 -> stuck (rc 2) immediately with the kernel line as evidence: the workload can never recover, so waiting out the stall window wastes the run" \
+      "$([ "$RC" = 2 ] &&[[ "$RG_WAIT_REASON" == *"kernel: "*"$3"* ]] && echo 1 || echo 0)"
+  else
+    assert "$1 -> not stuck (falls to the stall window, rc 1): flagging benign kernel noise would FAIL healthy runs" "$([ "$RC" = 1 ] && echo 1 || echo 0)"
+  fi
+}
+AA='apparmor="DENIED" operation="signal" class="signal" profile="crio-default" comm="mariadbd" requested_mask="send" signal=term peer="crio-default//&unconfined"'
+klog_case "AppArmor signal-to-unconfined (mariadb incident)" stuck "$AA"
+assert "the incident signature in the kernel evidence names the known incident" "$([[ "$RG_WAIT_REASON" == *"known incident: mariadb-apparmor-signal-hang"* ]] && echo 1 || echo 0)"
+klog_case "AppArmor DENIED under crio-default" stuck 'audit: type=1400 apparmor="DENIED" operation="open" profile="crio-default" name="/x"'
+klog_case "AppArmor DENIED under u7s-default" stuck 'audit: type=1400 apparmor="DENIED" operation="mknod" profile="u7s-default" name="/x"'
+klog_case "seccomp kill" stuck 'audit: type=1326 audit(1.2:3): auid=0 uid=0 comm="x" sig=31 arch=c000003e syscall=1 compat=0 ip=0x1 code=0x80000000'
+klog_case "OOM kill (oom-kill:)" stuck 'oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),task=mariadbd,pid=9'
+klog_case "OOM kill (Out of memory)" stuck 'Out of memory: Killed process 9 (mariadbd) total-vm:1kB'
+klog_case "AppArmor DENIED under an unrelated profile" ok 'audit: type=1400 apparmor="DENIED" operation="open" profile="snap.foo" name="/x"'
+klog_case "seccomp log-only action" ok 'audit: type=1326 audit(1.2:3): comm="x" sig=0 code=0x7ffc0000'
+klog_case "denial from before the stage began" ok "$AA" 1000
+
+reset
+echo "$RUNNING" > "$FAKE_DIR/pods.0"; : > "$FAKE_DIR/klog_fail"
+wait_mariadb 60
+assert "an unreadable kernel log is a harness error (rc 4, INVALID), not a workload verdict" \
+  "$([ "$RC" = 4 ] && [ "$(rg_wait_outcome_key "$RC")" = harness_error ] && [[ "$RG_WAIT_REASON" == *"kernel log unreadable"* ]] && echo 1 || echo 0)"
 
 # ---- short-circuit decision, status line, verdict ----
 assert "0 passed of 1 valid: 3/3 is unreachable, the gate stops" "$(no_if rg_pass_reachable 0 1)"
