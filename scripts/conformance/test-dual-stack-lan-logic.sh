@@ -176,7 +176,9 @@ check "kubelet config clusterDNS is replaced (not appended) and idempotent, othe
   "resolvConf: /etc/resolv.conf|clusterDNS:|  - 10.97.0.10|  - fd00:97::a|clusterDomain: cluster.local" "$(paste -sd'|' "$kcfg")"
 rm -f "$kcfg"
 check "04-start-kcm.sh takes its CIDR flags from the rig helper" \
-  "1" "$(grep -cF '$KCM_CIDR_FLAGS' "$DIR/04-start-kcm.sh")"
+  "helper-used" "$(grep -qF 'KCM_CIDR_FLAGS="$(rig_kcm_cidr_flags' "$DIR/04-start-kcm.sh" && echo helper-used)"
+check "04-start-kcm.sh has no hand-written CIDR flags (a literal would skip the dual-stack family/mask handling)" \
+  "0" "$(grep -cE -- '--(cluster-cidr|node-cidr-mask-size)' "$DIR/04-start-kcm.sh")"
 check "run-all.sh forwards --dual-stack to lima-start.sh, which starts KCM" \
   "1" "$(grep -c 'lima-start.sh" --with-kcm.*_DUAL_STACK_ARG' "$DIR/run-all.sh")"
 check "lima-start.sh forwards --dual-stack to KCM" \
