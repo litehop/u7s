@@ -89,9 +89,46 @@ fi
 
 TOKEN=$("$SCRIPT_DIR/gh-app-token.sh")
 
-{
-  printf 'header = "Authorization: token %s"\n' "$TOKEN"
-  printf 'header = "Accept: application/vnd.github+json"\n'
-  printf 'header = "Content-Type: application/json"\n'
-  printf 'data-binary = "@%s"\n' "$BODY_FILE"
-} | curl -sSf -X POST -K - "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER/reviews"
+RESP_FILE=$(mktemp)
+trap 'rm -f "$BODY_FILE" "$RESP_FILE"' EXIT
+
+# No -f: it discards the response body, which is where GitHub explains a 422.
+post_review() {
+  CURL_RC=0
+  HTTP_CODE=$({
+    printf 'header = "Authorization: token %s"\n' "$TOKEN"
+    printf 'header = "Accept: application/vnd.github+json"\n'
+    printf 'header = "Content-Type: application/json"\n'
+    printf 'data-binary = "@%s"\n' "$BODY_FILE"
+  } | curl -sS -X POST -K - -o "$RESP_FILE" -w '%{http_code}' \
+    "https://api.github.com/repos/$REPO/pulls/$PR_NUMBER/reviews") || CURL_RC=$?
+  if [ "$CURL_RC" -ne 0 ]; then
+    echo "gh-app-review.sh: curl failed (exit $CURL_RC)" >&2
+    exit "$CURL_RC"
+  fi
+}
+
+post_review
+
+# GitHub rejects the whole review with 422 "Line could not be resolved" when
+# any inline comment targets a line outside the PR diff. The findings still
+# matter, so fold the inline comments into the body and post once more.
+if [ "$HTTP_CODE" = "422" ] \
+  && jq -e '(.errors // []) | tostring | test("could not be resolved")' "$RESP_FILE" >/dev/null 2>&1 \
+  && jq -e '(.comments // []) | length > 0' "$BODY_FILE" >/dev/null; then
+  echo "gh-app-review.sh: inline comment outside the diff; retrying with comments folded into the body" >&2
+  FOLDED=$(mktemp)
+  jq '.body += "\n\n" + (.comments | map("- `\(.path):\(.line)` \(.body)") | join("\n")) | .comments = []' \
+    "$BODY_FILE" > "$FOLDED"
+  mv "$FOLDED" "$BODY_FILE"
+  post_review
+fi
+
+if [[ "$HTTP_CODE" =~ ^2[0-9][0-9]$ ]]; then
+  cat "$RESP_FILE"
+else
+  echo "gh-app-review.sh: HTTP $HTTP_CODE from GitHub" >&2
+  jq -r '"message: \(.message // "")", (.errors // [] | map("error: " + tostring)[])' "$RESP_FILE" >&2 2>/dev/null \
+    || head -c 2000 "$RESP_FILE" >&2
+  exit 1
+fi

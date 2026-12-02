@@ -83,6 +83,7 @@ export CURL_ARGV_CAPTURE="$WORK/curl-argv"
 export CURL_STDIN_CAPTURE="$WORK/curl-stdin"
 export CURL_BODY_CAPTURE="$WORK/curl-body"
 export CURL_CALLED_MARKER="$WORK/curl-called"
+export CURL_COUNT_FILE="$WORK/curl-count"
 cat > "$STUBDIR/curl" <<'STUBEOF'
 #!/usr/bin/env bash
 touch "$CURL_CALLED_MARKER"
@@ -93,7 +94,22 @@ BODYPATH=$(printf '%s\n' "$CFG" | sed -n 's/^data-binary = "@\(.*\)"$/\1/p')
 if [ -n "$BODYPATH" ] && [ -r "$BODYPATH" ]; then
   cp "$BODYPATH" "$CURL_BODY_CAPTURE"
 fi
-printf '%s\n' "$CANNED_RESPONSE"
+OUT=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "-o" ] && OUT="$2"
+  shift
+done
+# STUB_CODES is a space-separated status sequence, one per curl call.
+N=$(( $(cat "$CURL_COUNT_FILE" 2>/dev/null || echo 0) + 1 ))
+printf '%s' "$N" > "$CURL_COUNT_FILE"
+CODE=$(printf '%s\n' "${STUB_CODES:-200}" | awk -v n="$N" '{print $n}')
+CODE=${CODE:-200}
+if [ "$CODE" = "200" ]; then
+  printf '%s\n' "$CANNED_RESPONSE" > "$OUT"
+else
+  printf '%s\n' "$STUB_ERR_BODY" > "$OUT"
+fi
+printf '%s' "$CODE"
 STUBEOF
 chmod +x "$STUBDIR/curl"
 
@@ -231,6 +247,32 @@ RUN_OUT=$(printf '%s' "$PAYLOAD" | PATH="$STUBDIR:$PATH" STUB_TOKEN_FAIL=1 "$SCR
 RUN_ERR=$(cat "$WORK/stderr" 2>/dev/null || echo "")
 assert "a failing token mint aborts the wrapper (non-zero exit, empty stdout) before curl ever runs" \
   "$([ "$RUN_RC" -ne 0 ] && [ -z "$RUN_OUT" ] && [ ! -e "$CURL_CALLED_MARKER" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 8. A non-2xx response must surface GitHub's message and errors on stderr.
+# ---------------------------------------------------------------------------
+ERR_422='{"message":"Unprocessable Entity","errors":["Line could not be resolved"]}'
+rm -f "$CURL_COUNT_FILE"
+RUN_OUT=$(printf 'finding\n' | PATH="$STUBDIR:$PATH" STUB_CODES="422" STUB_ERR_BODY='{"message":"Unprocessable Entity","errors":["Body is too long"]}' \
+  "$SCRATCH/gh-app-review.sh" 9 --event COMMENT 2>"$WORK/stderr") && RUN_RC=0 || RUN_RC=$?
+RUN_ERR=$(cat "$WORK/stderr")
+assert "a 422 exits non-zero and prints GitHub's message and errors -- 'curl: (56)' alone made the failure undiagnosable" \
+  "$([ "$RUN_RC" -ne 0 ] && grep -q 'HTTP 422' <<<"$RUN_ERR" && grep -q 'Unprocessable Entity' <<<"$RUN_ERR" && grep -q 'Body is too long' <<<"$RUN_ERR" && echo 1 || echo 0)"
+assert "an unrelated 422 is not retried (one curl call)" \
+  "$([ "$(cat "$CURL_COUNT_FILE")" = "1" ] && echo 1 || echo 0)"
+assert "the error path never echoes the token" \
+  "$(! grep -qF "$STUB_TOKEN" <<<"$RUN_ERR" && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 9. An inline comment outside the diff must not lose the review.
+# ---------------------------------------------------------------------------
+rm -f "$CURL_COUNT_FILE" "$CURL_BODY_CAPTURE"
+RUN_OUT=$(printf 'summary\n' | PATH="$STUBDIR:$PATH" STUB_CODES="422 200" STUB_ERR_BODY="$ERR_422" \
+  "$SCRATCH/gh-app-review.sh" 9 --event REQUEST_CHANGES --comment src/a.rs 184 RIGHT 'off-diff finding' 2>"$WORK/stderr") && RUN_RC=0 || RUN_RC=$?
+assert "an off-diff inline comment (422 'could not be resolved') is retried once and the review posts (exit 0) -- otherwise the reviewer cannot post at all" \
+  "$([ "$RUN_RC" -eq 0 ] && [ "$(cat "$CURL_COUNT_FILE")" = "2" ] && [ "$RUN_OUT" = "$CANNED_RESPONSE" ] && echo 1 || echo 0)"
+assert "the retried payload has no inline comments and carries the finding with path:line in the body" \
+  "$([ "$(jq '.comments|length' "$CURL_BODY_CAPTURE")" = "0" ] && jq -e '.body | contains("src/a.rs:184") and contains("off-diff finding") and contains("summary")' "$CURL_BODY_CAPTURE" >/dev/null && echo 1 || echo 0)"
 
 # --- mutation self-check (CLAUDE.md rule 14) ---------------------------------
 # Without `set -e`, TOKEN=$(gh-app-token.sh) swallows the stub's failure and
