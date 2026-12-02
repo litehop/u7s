@@ -29,6 +29,8 @@ jobs:
         with:
           persist-credentials: false
       - name: Install pinned Rust toolchain
+        env:
+          RUSTUP_MAX_RETRIES: "10"
         run: rustup toolchain install
       # save-if: only main writes the shared cache; branches restore it read-only.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -68,8 +70,11 @@ jobs:
       # actions/cache's combined action saves unconditionally on a cache miss in its
       # Post step, even if the build step failed. Split restore/save lets us gate the
       # save on build success so a partially-failed build is never cached as valid.
+      # Not saved from the merge queue: its ref's caches are readable by nothing but itself, and
+      # main's push run rebuilds the same tree regardless. PR refs still save so a later push to
+      # the same PR with unchanged crates hits.
       - name: Save release binary cache
-        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success()
+        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
