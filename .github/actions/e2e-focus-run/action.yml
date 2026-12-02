@@ -220,6 +220,7 @@ runs:
         cp "$HOME"/k8s-bins/* "$TREE/"
         cp "$HOME"/cni-plugins/* "$TREE/cni-plugins/"
         cp manifests/*.yaml "$TREE/manifests/"
+        install -m 0755 scripts/u7s-ca-refresh.sh "$TREE/u7s-ca-refresh"
         echo "U7S_TREE=$TREE" >> "$GITHUB_ENV"
 
     - name: Run scripts/install.sh
