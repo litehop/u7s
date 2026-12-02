@@ -80,14 +80,51 @@ pub struct NarrowRs {
     pub spec: Option<RsSpec>,
 }
 
+/// A condition with the fields controllers compare or age. Node-lifecycle ages the heartbeat and
+/// transition times; the namespace controller diffs the whole set against what it would write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjCondition {
+    #[serde(rename = "type", deserialize_with = "interned_str")]
+    pub type_: Arc<str>,
+    #[serde(deserialize_with = "interned_str")]
+    pub status: Arc<str>,
+    #[serde(default, deserialize_with = "interned")]
+    pub reason: Option<Arc<str>>,
+    pub message: Option<Box<str>>,
+    #[serde(default, deserialize_with = "creation_time")]
+    pub last_heartbeat_time: Option<i64>,
+    #[serde(default, deserialize_with = "creation_time")]
+    pub last_transition_time: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NsStatus {
     pub phase: Option<String>,
+    pub conditions: Option<Vec<ObjCondition>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct NsSpec {
+    #[serde(default, deserialize_with = "interned_list")]
+    pub finalizers: Box<[Arc<str>]>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NsMeta {
+    pub name: String,
+    pub uid: Option<Box<str>>,
+    pub resource_version: Option<Box<str>>,
+    #[serde(default, deserialize_with = "deletion_time")]
+    pub deletion_timestamp: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct NarrowNs {
-    pub metadata: Meta,
+    pub metadata: NsMeta,
+    #[serde(default)]
+    pub spec: NsSpec,
     pub status: Option<NsStatus>,
 }
 
@@ -136,6 +173,16 @@ fn intern(s: &str) -> Arc<str> {
 fn interned<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Arc<str>>, D::Error> {
     let s: Option<String> = Deserialize::deserialize(d)?;
     Ok(s.as_deref().map(intern))
+}
+
+fn interned_str<'de, D: Deserializer<'de>>(d: D) -> Result<Arc<str>, D::Error> {
+    let s: String = Deserialize::deserialize(d)?;
+    Ok(intern(&s))
+}
+
+fn interned_list<'de, D: Deserializer<'de>>(d: D) -> Result<Box<[Arc<str>]>, D::Error> {
+    let v: Option<Vec<String>> = Deserialize::deserialize(d)?;
+    Ok(v.unwrap_or_default().iter().map(|s| intern(s)).collect())
 }
 
 fn creation_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
@@ -772,7 +819,16 @@ impl Object for Pod {
     }
 }
 
-namespaced_object!(NarrowPod, NarrowRs, NarrowNs, NarrowCm);
+namespaced_object!(NarrowPod, NarrowRs, NarrowCm);
+
+impl Object for NarrowNs {
+    fn namespace(&self) -> &str {
+        ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
 
 /// Shared projection of `/api/v1/nodes`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -785,17 +841,27 @@ pub struct Taint {
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NodeSpec {
     pub taints: Option<Vec<Taint>>,
+    #[serde(rename = "podCIDR")]
+    pub pod_cidr: Option<Box<str>>,
+    #[serde(default, rename = "podCIDRs")]
+    pub pod_cidrs: Box<[Box<str>]>,
+    #[serde(default)]
+    pub unschedulable: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct NodeStatus {
-    pub conditions: Option<Vec<Cond>>,
+    pub conditions: Option<Vec<ObjCondition>>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodeMeta {
     pub name: String,
+    pub uid: Option<Box<str>>,
     pub labels: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "deletion_time")]
+    pub deletion_timestamp: Option<i64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1293,5 +1359,74 @@ mod tests {
             "initContainerStatuses": [{"name": "i", "restartCount": 4}]}}));
         let s = p.status.unwrap();
         assert_eq!((s.total_restarts, s.max_restarts), (9, 3));
+    }
+
+    #[test]
+    fn node_keeps_what_ipam_and_lifecycle_read_and_drops_the_rest() {
+        let n: Node = serde_json::from_value(json!({
+            "metadata": {"name": "n1", "uid": "u-1", "deletionTimestamp": "2026-01-01T00:00:00Z",
+                "labels": {"topology.kubernetes.io/zone": "z"}, "annotations": {"a": "b"}},
+            "spec": {"podCIDR": "10.244.1.0/24", "podCIDRs": ["10.244.1.0/24", "fd00::/64"],
+                "unschedulable": true, "providerID": "x"},
+            "status": {"conditions": [{"type": "Ready", "status": "Unknown",
+                "reason": "NodeStatusUnknown", "message": "Kubelet stopped posting node status.",
+                "lastHeartbeatTime": "2026-01-02T03:04:05Z",
+                "lastTransitionTime": "2026-01-02T03:05:05Z"}], "images": [{"names": ["x"]}]}}))
+        .unwrap();
+        let spec = n.spec.unwrap();
+        assert_eq!(spec.pod_cidr.as_deref(), Some("10.244.1.0/24"));
+        assert_eq!(
+            spec.pod_cidrs.len(),
+            2,
+            "dual-stack nodes carry both families"
+        );
+        assert!(spec.unschedulable);
+        assert!(n.metadata.deletion_timestamp.is_some());
+        let c = &n.status.unwrap().conditions.unwrap()[0];
+        assert_eq!(
+            (&*c.type_, &*c.status, c.reason.as_deref()),
+            ("Ready", "Unknown", Some("NodeStatusUnknown"))
+        );
+        assert_eq!(
+            c.last_transition_time.unwrap() - c.last_heartbeat_time.unwrap(),
+            60,
+            "node-lifecycle ages a node by these two times; they must survive decode"
+        );
+    }
+
+    #[test]
+    fn node_without_cidrs_reads_as_unallocated_not_as_an_error() {
+        let n: Node =
+            serde_json::from_value(json!({"metadata": {"name": "n1"}, "spec": {}})).unwrap();
+        let spec = n.spec.unwrap();
+        assert!(spec.pod_cidr.is_none() && spec.pod_cidrs.is_empty() && !spec.unschedulable);
+        assert!(n.metadata.deletion_timestamp.is_none());
+    }
+
+    #[test]
+    fn namespace_keeps_finalizers_conditions_and_the_deletion_mark() {
+        let ns = |v| serde_json::from_value::<NarrowNs>(v).unwrap();
+        let a = ns(
+            json!({"metadata": {"name": "a", "uid": "u", "deletionTimestamp": "garbage"},
+            "spec": {"finalizers": ["kubernetes", "example.com/hold"]},
+            "status": {"phase": "Terminating", "conditions": [
+                {"type": "NamespaceContentRemaining", "status": "True", "reason": "SomeResourcesRemain",
+                 "message": "pods", "lastTransitionTime": "2026-01-02T03:04:05Z"}]}}),
+        );
+        assert!(
+            a.metadata.deletion_timestamp.is_some(),
+            "an unparseable stamp still means terminating"
+        );
+        assert_eq!(a.spec.finalizers.len(), 2);
+        let c = &a.status.as_ref().unwrap().conditions.as_ref().unwrap()[0];
+        assert_eq!(c.message.as_deref(), Some("pods"));
+        let b = ns(json!({"metadata": {"name": "b"}, "status": {"conditions": [
+            {"type": "NamespaceContentRemaining", "status": "True"}]}}));
+        assert!(b.spec.finalizers.is_empty() && b.metadata.deletion_timestamp.is_none());
+        let bc = &b.status.unwrap().conditions.unwrap()[0];
+        assert!(
+            Arc::ptr_eq(&c.type_, &bc.type_),
+            "condition types repeat across hundreds of namespaces and must share one allocation"
+        );
     }
 }

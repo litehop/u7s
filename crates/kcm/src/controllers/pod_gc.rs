@@ -83,7 +83,10 @@ fn node_is_out_of_service(n: &Node) -> bool {
         .status
         .as_ref()
         .and_then(|s| s.conditions.as_ref())
-        .is_some_and(|c| c.iter().any(|c| c.type_ == "Ready" && c.status == "True"));
+        .is_some_and(|c| {
+            c.iter()
+                .any(|c| &*c.type_ == "Ready" && &*c.status == "True")
+        });
     let tainted = n
         .spec
         .as_ref()

@@ -110,7 +110,30 @@ deletes under `partition`/`maxUnavailable` for OrderedReady and Parallel, PVC ow
 `persistentVolumeClaimRetentionPolicy`, revision choice and history trimming), IO in `mod.rs`.
 Pods are named `<set>-<ordinal>` from `ordinals.start` and carry their ControllerRevision's name
 in `controller-revision-hash`; revisions carry the hash in `controller.kubernetes.io/hash`. No
-Pod projection change (N unchanged). Deviations: Phase 3 state doc, "StatefulSet deviations".
+Pod projection change (N unchanged). Deviations: no Events, no consistency store; claims come
+from a narrowed `narrow::Pvc` informer (0.65 kB, limit 768), so a create racing the cache fails
+AlreadyExists and retries; pod `volumes` drift is not repaired; a revision's template is
+compared canonically; the current revision is read live for pods below the partition;
+ControllerRevision bodies get Go's zero-value structs (`add_value_structs`). Cached set 1.6 kB
+(limit 2048), claim templates kept as JSON text.
+
+## Phase 3d: daemonset-controller and cron schedules
+
+DaemonSet deviations: no Events, no StaleControllerConsistency store; `last-applied` dropped
+from the cache; a status write is skipped when counts are unchanged; Node `spec.unschedulable`
+is honoured only via the unschedulable taint's default toleration; affinity requirement syntax
+is not re-validated. Pods are pinned by `metadata.name In [node]` affinity; the cache keeps
+that node (`affinity_node`, +16 B/pod). Cached: 1.3 kB (limit 2048); ControllerRevision 0.7 kB
+(canonical template only; limit 1536); ReplicaSet about 1.5 kB (limit 2048); CronJob 0.5 kB;
+Job 0.6 kB (limit 640).
+
+Cron schedules: `controllers/cronjob/schedule.rs` parses robfig/cron v3's grammar and hands
+croner 5 an explicit pattern; the zone-less default is the KCM process's zone
+(`TimeZone::system()`, resolved once in `run`). `testdata/robfig_schedule.tsv` gates it; the
+`gen:` rows come from `testdata/gen/`. Hours carry a step so croner treats every job as an
+interval job: robfig runs a 01:00 job twice on fall-back and skips 02:00 in a gap. Every
+pod-termination path of the Job controller removes the tracking finalizer once and counts once
+(`Sim` tests in `controllers/job/logic/tests.rs`).
 
 ## Phase 2 gate
 
