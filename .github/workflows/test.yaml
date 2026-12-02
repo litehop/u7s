@@ -98,9 +98,13 @@ jobs:
         run: scripts/run-script-tests.sh
 
   # runs the whole suite _and_ checks coverage too
+  # Debuginfo off: llvm-cov reads instrumentation counters, not DWARF, and debuginfo dominates
+  # compile and link time.
   test-coverage:
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     permissions:
       contents: read
     steps:
