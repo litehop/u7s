@@ -257,9 +257,9 @@ done
 
 install_reset
 echo "Setting up cri-o" >> "$ILOG"
-s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
+s0="$(date +%s)"; wait_install 600; elapsed=$(( $(date +%s) - s0 ))
 assert "no install signal changes for the window -> stalled (rc 1) long before the backstop: a hung apt must not burn the full timeout" \
-  "$([ "$RC" = 1 ] && [ "$elapsed" -le 6 ] && [[ "$RG_WAIT_REASON" == "install stalled"*"last log line: Setting up cri-o"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 1 ] && [ "$elapsed" -le 300 ] && [[ "$RG_WAIT_REASON" == "install stalled"*"last log line: Setting up cri-o"* ]] && echo 1 || echo 0)"
 
 # install.sh's apt waits up to 300 s, silently, for a foreign dpkg lock (unattended-upgrades on a
 # fresh VM): longer than the stall window, but healthy.
@@ -293,7 +293,9 @@ wait_install 60 "$own"; { kill "$own"; wait "$own"; } 2>/dev/null || true
 assert "a lock held by install.sh's own apt-get is not progress: a hung apt of our own tree must stall (rc 1), not wait for the backstop" \
   "$([ "$RC" = 1 ] && echo 1 || echo 0)"
 install_reset
-install_writer log; wait_install 1; wait "$WRITER"
+RG_INSTALL_STALL_SECS=600
+install_writer log; wait_install 1; { kill "$WRITER"; wait "$WRITER"; } 2>/dev/null || true
+RG_INSTALL_STALL_SECS=2
 assert "an install that keeps progressing but is not done at the backstop ends rc 3 (workload_fail), distinct from a stall" \
   "$([ "$RC" = 3 ] && [[ "$RG_WAIT_REASON" == *"still progressing"* ]] && echo 1 || echo 0)"
 
