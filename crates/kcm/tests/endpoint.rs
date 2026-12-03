@@ -6,42 +6,15 @@ mod common;
 use common::*;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::endpoint::NAME;
+
+const CONTROLLERS: &[&str] = &[NAME];
+const WITHIN: Duration = Duration::from_secs(30);
 
 const PODS: &str = "/api/v1/namespaces/default/pods";
 const SERVICES: &str = "/api/v1/namespaces/default/services";
 const ENDPOINTS: &str = "/api/v1/namespaces/default/endpoints";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn send(
     admin: &Admin,
@@ -146,14 +119,6 @@ async fn addresses(admin: &Admin, name: &str) -> Option<(Vec<String>, Vec<String
     Some((ips("addresses"), ips("notReadyAddresses")))
 }
 
-async fn eventually(what: &str, mut ok: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !ok().await {
-        assert!(Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ready_and_not_ready_pods_land_in_separate_lists_of_a_labelled_managed_endpoints() {
     let api = Apiserver::start("ep-basic").await;
@@ -162,10 +127,11 @@ async fn ready_and_not_ready_pods_land_in_separate_lists_of_a_labelled_managed_e
     create_service(&admin, "web", web_spec()).await;
     create_pod(&admin, "web-1", "10.1.0.1", true, json!({})).await;
     create_pod(&admin, "web-2", "10.1.0.2", false, json!({})).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "Endpoints never listed ready and not-ready pods apart",
+        WITHIN,
         async || {
             addresses(&admin, "web").await
                 == Some((vec!["10.1.0.1".into()], vec!["10.1.0.2".into()]))
@@ -214,10 +180,15 @@ async fn a_terminating_pod_leaves_the_endpoints_so_it_stops_receiving_new_connec
     )
     .await;
     create_pod(&admin, "web-2", "10.1.0.2", true, json!({})).await;
-    let _kcm = Kcm::start(&api);
-    eventually("both pods never became ready endpoints", async || {
-        addresses(&admin, "web").await == Some((vec!["10.1.0.1".into(), "10.1.0.2".into()], vec![]))
-    })
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true(
+        "both pods never became ready endpoints",
+        WITHIN,
+        async || {
+            addresses(&admin, "web").await
+                == Some((vec!["10.1.0.1".into(), "10.1.0.2".into()], vec![]))
+        },
+    )
     .await;
 
     ok(
@@ -228,9 +199,11 @@ async fn a_terminating_pod_leaves_the_endpoints_so_it_stops_receiving_new_connec
         "application/json",
     )
     .await;
-    eventually("a terminating pod stayed in the Endpoints", async || {
-        addresses(&admin, "web").await == Some((vec!["10.1.0.2".into()], vec![]))
-    })
+    eventually_true(
+        "a terminating pod stayed in the Endpoints",
+        WITHIN,
+        async || addresses(&admin, "web").await == Some((vec!["10.1.0.2".into()], vec![])),
+    )
     .await;
 }
 
@@ -263,13 +236,14 @@ async fn deleting_a_service_deletes_its_endpoints_and_orphans_left_from_downtime
         "application/json",
     )
     .await;
-    let _kcm = Kcm::start(&api);
-    eventually("web Endpoints never created", async || {
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true("web Endpoints never created", WITHIN, async || {
         addresses(&admin, "web").await.is_some()
     })
     .await;
-    eventually(
+    eventually_true(
         "an Endpoints with no Service survived the startup sweep",
+        WITHIN,
         async || addresses(&admin, "orphan").await.is_none(),
     )
     .await;
@@ -295,7 +269,7 @@ async fn deleting_a_service_deletes_its_endpoints_and_orphans_left_from_downtime
         "application/json",
     )
     .await;
-    eventually("the Endpoints outlived its Service", async || {
+    eventually_true("the Endpoints outlived its Service", WITHIN, async || {
         addresses(&admin, "web").await.is_none()
     })
     .await;
@@ -319,9 +293,10 @@ async fn a_service_without_a_selector_keeps_its_hand_written_endpoints() {
     )
     .await;
     create_service(&admin, "web", web_spec()).await;
-    let _kcm = Kcm::start(&api);
-    eventually(
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true(
         "controller never reached the selector Service",
+        WITHIN,
         async || addresses(&admin, "web").await.is_some(),
     )
     .await;

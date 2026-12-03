@@ -270,6 +270,94 @@ impl Drop for Apiserver {
     }
 }
 
+/// The real `u7s-kcm` binary running `controllers` against `api`; killed on drop.
+pub struct Kcm(Child);
+
+impl Kcm {
+    pub fn start(api: &Apiserver, controllers: &[&str]) -> Kcm {
+        Kcm::start_with(api, controllers, &[])
+    }
+
+    pub fn start_with(api: &Apiserver, controllers: &[&str], extra_args: &[&str]) -> Kcm {
+        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
+        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
+            .unwrap()
+            .replace(":6443", &format!(":{}", api.port));
+        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
+        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
+            .args(["--kubeconfig", &d("kcm-kubeconfig")])
+            .args(["--root-ca-file", &d("ca-bundle.pem")])
+            .args(["--controllers", &controllers.join(",")])
+            .args(extra_args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap())
+    }
+}
+
+impl Drop for Kcm {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Polls `get` every 100ms until `ok`; fails only when the observed state stops changing for
+/// `within` (see `Stall`), so a slow-but-advancing run is not mistaken for a hang.
+pub async fn eventually<F, Fut, T: std::fmt::Debug>(
+    what: &str,
+    within: Duration,
+    get: F,
+    ok: impl Fn(&T) -> bool,
+) -> T
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let mut stall = Stall::new(within);
+    loop {
+        let v = get().await;
+        if ok(&v) {
+            return v;
+        }
+        stall.check(format!("{v:?}"), what, &v);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Polls `get` every 50ms until `ok`; a hard `guard` deadline that only catches hangs, however
+/// the state changes.
+pub async fn eventually_hang_guard<F, Fut, T: std::fmt::Debug>(
+    what: &str,
+    guard: Duration,
+    get: F,
+    ok: impl Fn(&T) -> bool,
+) -> T
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let deadline = Instant::now() + guard;
+    loop {
+        let v = get().await;
+        if ok(&v) {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Polls a boolean condition every 200ms until it holds, with a hard `within` deadline.
+pub async fn eventually_true(what: &str, within: Duration, mut ok: impl AsyncFnMut() -> bool) {
+    let deadline = Instant::now() + within;
+    while !ok().await {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 pub struct Admin(pub HyperApiClient);
 
 impl Admin {

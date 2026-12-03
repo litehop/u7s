@@ -8,40 +8,12 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::{process::Command, time::Duration};
 use u7s_kcm::controllers::root_ca_cert_publisher::{apply, Action, CONFIGMAP, NAME};
 
+const CONTROLLERS: &[&str] = &[NAME];
+
 const WITHIN: Duration = Duration::from_secs(30);
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn create_ns(admin: &Admin, name: &str) {
     let body = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}});
@@ -121,7 +93,7 @@ fn root_ca(api: &Apiserver) -> String {
 async fn new_namespace_gets_the_ca_configmap_pods_need_for_projected_tokens() {
     let api = Apiserver::start("rootca-new").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "fresh").await;
     let ca = root_ca(&api);
     eventually(
@@ -143,7 +115,7 @@ fn has_description(c: &Value) -> bool {
 async fn deleted_configmap_is_recreated_so_new_pods_still_start() {
     let api = Apiserver::start("rootca-del").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "victim").await;
     let ca = root_ca(&api);
     let first = eventually(&admin, "victim", "initial publish", holds_root_ca(&ca)).await;
@@ -163,7 +135,7 @@ async fn deleted_configmap_is_recreated_so_new_pods_still_start() {
 async fn edited_configmap_is_restored_so_pods_never_trust_a_wrong_ca() {
     let api = Apiserver::start("rootca-edit").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "tampered").await;
     let ca = root_ca(&api);
     eventually(&admin, "tampered", "initial publish", holds_root_ca(&ca)).await;

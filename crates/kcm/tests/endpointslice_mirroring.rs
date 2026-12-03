@@ -7,43 +7,15 @@ mod common;
 use common::*;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::endpointslice_mirroring::NAME;
+
+const CONTROLLERS: &[&str] = &[NAME];
 
 const SERVICES: &str = "/api/v1/namespaces/default/services";
 const ENDPOINTS: &str = "/api/v1/namespaces/default/endpoints";
 const SLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
 const MANAGED_BY: &str = "endpointslicemirroring-controller.k8s.io";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn send(
     admin: &Admin,
@@ -114,14 +86,6 @@ fn addresses(slices: &[Value]) -> Vec<String> {
     v
 }
 
-async fn eventually(what: &str, within: Duration, mut ok: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + within;
-    while !ok().await {
-        assert!(Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_custom_endpoints_is_mirrored_updated_and_cleaned_up_on_delete() {
     let api = Apiserver::start("mirror-lifecycle").await;
@@ -134,9 +98,9 @@ async fn a_custom_endpoints_is_mirrored_updated_and_cleaned_up_on_delete() {
         &["10.9.0.1"],
     )
     .await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "kube-proxy would never see the custom endpoint: no slice was mirrored",
         Duration::from_secs(30),
         async || addresses(&slices_of(&admin, "ext").await) == ["10.9.0.1"],
@@ -170,7 +134,7 @@ async fn a_custom_endpoints_is_mirrored_updated_and_cleaned_up_on_delete() {
         "application/json",
     )
     .await;
-    eventually(
+    eventually_true(
         "a changed Endpoints must reach its slice",
         Duration::from_secs(30),
         async || addresses(&slices_of(&admin, "ext").await) == ["10.9.0.1", "10.9.0.2"],
@@ -196,7 +160,7 @@ async fn a_custom_endpoints_is_mirrored_updated_and_cleaned_up_on_delete() {
         "application/json",
     )
     .await;
-    eventually(
+    eventually_true(
         "slices of a deleted Endpoints would route to dead addresses",
         Duration::from_secs(30),
         async || slices_of(&admin, "ext").await.is_empty(),
@@ -220,9 +184,9 @@ async fn skip_mirror_endpoints_and_services_with_selectors_get_no_slices() {
     create_endpoints(&admin, "selected", json!({}), &["10.9.0.4"]).await;
     create_service(&admin, "ext", None).await;
     create_endpoints(&admin, "ext", json!({}), &["10.9.0.5"]).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "the control Endpoints was never mirrored, so this test proves nothing",
         Duration::from_secs(30),
         async || addresses(&slices_of(&admin, "ext").await) == ["10.9.0.5"],
@@ -262,8 +226,8 @@ async fn a_service_gaining_a_selector_loses_its_mirrored_slices() {
     let admin = api.admin();
     create_service(&admin, "ext", None).await;
     create_endpoints(&admin, "ext", json!({}), &["10.9.0.6"]).await;
-    let _kcm = Kcm::start(&api);
-    eventually("never mirrored", Duration::from_secs(30), async || {
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true("never mirrored", Duration::from_secs(30), async || {
         slices_of(&admin, "ext").await.len() == 1
     })
     .await;
@@ -276,7 +240,7 @@ async fn a_service_gaining_a_selector_loses_its_mirrored_slices() {
         "application/merge-patch+json",
     )
     .await;
-    eventually(
+    eventually_true(
         "the endpoint controller would fight a stale mirrored slice for the same Service",
         Duration::from_secs(30),
         async || slices_of(&admin, "ext").await.is_empty(),
@@ -290,8 +254,8 @@ async fn a_deleted_service_loses_its_mirrored_slices() {
     let admin = api.admin();
     create_service(&admin, "ext", None).await;
     create_endpoints(&admin, "ext", json!({}), &["10.9.0.7"]).await;
-    let _kcm = Kcm::start(&api);
-    eventually("never mirrored", Duration::from_secs(30), async || {
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true("never mirrored", Duration::from_secs(30), async || {
         slices_of(&admin, "ext").await.len() == 1
     })
     .await;
@@ -304,7 +268,7 @@ async fn a_deleted_service_loses_its_mirrored_slices() {
         "application/json",
     )
     .await;
-    eventually(
+    eventually_true(
         "slices outliving their Service stay routable",
         Duration::from_secs(30),
         async || slices_of(&admin, "ext").await.is_empty(),

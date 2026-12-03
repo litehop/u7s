@@ -6,49 +6,17 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::time::Duration;
 use u7s_kcm::controllers::{replicaset, replicationcontroller, serviceaccount};
+
+const CONTROLLERS: &[&str] = &[
+    replicaset::NAME,
+    replicationcontroller::NAME,
+    serviceaccount::NAME,
+];
 
 const WITHIN: Duration = Duration::from_secs(30);
 const NS: &str = "default";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        // The serviceaccount controller gives the namespace the `default` ServiceAccount that
-        // pod admission requires.
-        let names = [
-            replicaset::NAME,
-            replicationcontroller::NAME,
-            serviceaccount::NAME,
-        ]
-        .join(",");
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &names])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn call(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> (u16, Value) {
     let (st, b) = admin
@@ -112,23 +80,6 @@ fn live(p: &Value) -> bool {
     p["metadata"]["deletionTimestamp"].is_null()
 }
 
-/// Polls `get` until `ok` accepts its value; panics with the last value.
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let mut stall = Stall::new(WITHIN);
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        stall.check(format!("{v:?}"), what, &v);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 async fn live_pods_owned_by(admin: &Admin, uid: &str) -> Vec<Value> {
     pods(admin)
         .await
@@ -162,7 +113,13 @@ async fn rs_status(admin: &Admin, name: &str) -> Value {
 }
 
 async fn wait_for_pods(admin: &Admin, uid: &str, n: usize, what: &str) -> Vec<Value> {
-    eventually(what, || live_pods_owned_by(admin, uid), |p| p.len() == n).await
+    eventually(
+        what,
+        WITHIN,
+        || live_pods_owned_by(admin, uid),
+        |p| p.len() == n,
+    )
+    .await
 }
 
 async fn mark_ready(admin: &Admin, name: &str) {
@@ -182,7 +139,7 @@ async fn mark_ready(admin: &Admin, name: &str) {
 async fn a_replicaset_gets_its_pods_and_reports_them_in_status() {
     let api = Apiserver::start("rs-create").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_rs(&admin, "web", 3, "web").await;
     let uid = rs_uid(&admin, "web").await;
 
@@ -205,6 +162,7 @@ async fn a_replicaset_gets_its_pods_and_reports_them_in_status() {
 
     let status = eventually(
         "status.replicas never reached 3",
+        WITHIN,
         || rs_status(&admin, "web"),
         |s| s["replicas"] == 3 && s["observedGeneration"] == 1,
     )
@@ -220,7 +178,7 @@ async fn a_replicaset_gets_its_pods_and_reports_them_in_status() {
 async fn ready_pods_are_reported_ready_and_available() {
     let api = Apiserver::start("rs-ready").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_rs(&admin, "web", 2, "web").await;
     let uid = rs_uid(&admin, "web").await;
     let created = wait_for_pods(&admin, &uid, 2, "pods never created").await;
@@ -229,6 +187,7 @@ async fn ready_pods_are_reported_ready_and_available() {
     }
     eventually(
         "readyReplicas never reached 2",
+        WITHIN,
         || rs_status(&admin, "web"),
         |s| s["readyReplicas"] == 2 && s["availableReplicas"] == 2,
     )
@@ -239,7 +198,7 @@ async fn ready_pods_are_reported_ready_and_available() {
 async fn a_deleted_pod_is_replaced_and_scaling_down_deletes_the_surplus() {
     let api = Apiserver::start("rs-scale").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_rs(&admin, "web", 3, "web").await;
     let uid = rs_uid(&admin, "web").await;
     let created = wait_for_pods(&admin, &uid, 3, "initial pods").await;
@@ -274,7 +233,7 @@ async fn a_deleted_pod_is_replaced_and_scaling_down_deletes_the_surplus() {
 async fn a_pod_relabelled_out_of_the_selector_is_released_and_replaced() {
     let api = Apiserver::start("rs-release").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_rs(&admin, "web", 2, "web").await;
     let uid = rs_uid(&admin, "web").await;
     let created = wait_for_pods(&admin, &uid, 2, "initial pods").await;
@@ -291,6 +250,7 @@ async fn a_pod_relabelled_out_of_the_selector_is_released_and_replaced() {
 
     eventually(
         "the relabelled pod was never released (still owned, or deleted)",
+        WITHIN,
         || async {
             pods(&admin)
                 .await
@@ -311,10 +271,11 @@ async fn a_pod_relabelled_out_of_the_selector_is_released_and_replaced() {
 async fn a_matching_orphan_pod_is_adopted_instead_of_creating_another() {
     let api = Apiserver::start("rs-adopt").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     // The default ServiceAccount must exist before any pod is admitted.
     eventually(
         "default ServiceAccount",
+        WITHIN,
         || async {
             call(
                 &admin,
@@ -355,7 +316,7 @@ async fn a_matching_orphan_pod_is_adopted_instead_of_creating_another() {
 async fn a_replication_controller_is_driven_by_the_same_code() {
     let api = Apiserver::start("rc-create").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     must(
         &admin,
         Method::POST,
@@ -382,6 +343,7 @@ async fn a_replication_controller_is_driven_by_the_same_code() {
     );
     let status = eventually(
         "RC status never updated",
+        WITHIN,
         || async {
             must(
                 &admin,
