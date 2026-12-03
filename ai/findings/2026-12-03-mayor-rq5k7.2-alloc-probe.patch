@@ -1,0 +1,109 @@
+diff --git a/crates/kcm/src/main.rs b/crates/kcm/src/main.rs
+index ff0af429..4ffdb1a5 100644
+--- a/crates/kcm/src/main.rs
++++ b/crates/kcm/src/main.rs
+@@ -95,6 +95,7 @@ async fn run() {
+             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+         )
+         .init();
++    dbg_spawn();
+     let Args {
+         kubeconfig,
+         root_ca_file,
+@@ -134,3 +135,96 @@ async fn run() {
+     }
+     std::process::exit(1);
+ }
++
++// ---- audit instrumentation (not committed) ----
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
++static LIVE: AtomicUsize = AtomicUsize::new(0);
++static NALLOC: AtomicUsize = AtomicUsize::new(0);
++static PEAK: AtomicUsize = AtomicUsize::new(0);
++static BUCKET: [AtomicUsize; 65] = [const { AtomicUsize::new(0) }; 65];
++struct Counting;
++unsafe impl GlobalAlloc for Counting {
++    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
++        let p = System.alloc(l);
++        if !p.is_null() {
++            let now = LIVE.fetch_add(l.size(), Relaxed) + l.size();
++            PEAK.fetch_max(now, Relaxed);
++            NALLOC.fetch_add(1, Relaxed);
++            BUCKET[(usize::BITS - l.size().leading_zeros()) as usize].fetch_add(1, Relaxed);
++        }
++        p
++    }
++    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
++        System.dealloc(p, l);
++        LIVE.fetch_sub(l.size(), Relaxed);
++        NALLOC.fetch_sub(1, Relaxed);
++    }
++    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
++        let q = System.realloc(p, l, n);
++        if !q.is_null() {
++            let now = LIVE.fetch_add(n, Relaxed) + n;
++            PEAK.fetch_max(now, Relaxed);
++            LIVE.fetch_sub(l.size(), Relaxed);
++            BUCKET[(usize::BITS - n.leading_zeros()) as usize].fetch_add(1, Relaxed);
++        }
++        q
++    }
++}
++#[global_allocator]
++static A: Counting = Counting;
++#[repr(C)]
++struct MallInfo2 {
++    arena: usize,
++    ordblks: usize,
++    smblks: usize,
++    hblks: usize,
++    hblkhd: usize,
++    usmblks: usize,
++    fsmblks: usize,
++    uordblks: usize,
++    fordblks: usize,
++    keepcost: usize,
++}
++extern "C" {
++    fn mallinfo2() -> MallInfo2;
++    fn malloc_trim(pad: usize) -> i32;
++}
++fn dbg_stats(tag: &str) {
++    let m = unsafe { mallinfo2() };
++    eprintln!(
++        "MEMSTAT {tag} live_bytes={} live_allocs={} arena={} inuse={} free={} mmap={} keepcost={}",
++        LIVE.load(Relaxed),
++        NALLOC.load(Relaxed),
++        m.arena,
++        m.uordblks,
++        m.fordblks,
++        m.hblkhd,
++        m.keepcost
++    );
++    let hist: Vec<String> = (12..40)
++        .filter_map(|i| {
++            let n = BUCKET[i].load(Relaxed);
++            (n > 0).then(|| format!("<2^{i}:{n}"))
++        })
++        .collect();
++    eprintln!("MEMSTAT {tag} peak_live={} allocs_ge4k {}", PEAK.load(Relaxed), hist.join(" "));
++}
++fn dbg_spawn() {
++    tokio::spawn(async {
++        use tokio::signal::unix::{signal, SignalKind};
++        let mut a = signal(SignalKind::user_defined1()).unwrap();
++        let mut b = signal(SignalKind::user_defined2()).unwrap();
++        loop {
++            tokio::select! {
++                _ = a.recv() => dbg_stats("sample"),
++                _ = b.recv() => {
++                    dbg_stats("pre-trim");
++                    let r = unsafe { malloc_trim(0) };
++                    eprintln!("malloc_trim -> {r}");
++                    dbg_stats("post-trim");
++                }
++            }
++        }
++    });
++}
