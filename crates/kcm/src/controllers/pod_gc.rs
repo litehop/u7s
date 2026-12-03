@@ -251,8 +251,8 @@ pub(crate) fn rfc3339(secs: i64) -> String {
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let pods = ctx.informers.informer::<Pod>(Config::new("/api/v1/pods"));
     let nodes = ctx.informers.informer::<Node>(Config::new("/api/v1/nodes"));
-    pods.wait_synced().await;
-    nodes.wait_synced().await;
+    pods.wait_synced().await?;
+    nodes.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let mut quarantine = Quarantine::default();

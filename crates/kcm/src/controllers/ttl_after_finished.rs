@@ -113,7 +113,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             q_jobs.add(format!("{}/{}", new.namespace(), new.name()));
         }
     });
-    jobs.wait_synced().await;
+    jobs.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (client, jobs, q2) = (&ctx.client, &jobs, q.clone());

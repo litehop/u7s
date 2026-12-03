@@ -57,8 +57,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         recorder: Recorder::new(ctx.client.clone(), NAME),
     });
     c.subscribe();
-    c.cron_jobs.wait_synced().await;
-    c.jobs.wait_synced().await;
+    c.cron_jobs.wait_synced().await?;
+    c.jobs.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let q = c.queue.clone();

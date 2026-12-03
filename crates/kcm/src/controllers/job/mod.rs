@@ -69,8 +69,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         backoffs: Mutex::default(),
     });
     c.subscribe();
-    c.jobs.wait_synced().await;
-    c.pods.wait_synced().await;
+    c.jobs.wait_synced().await?;
+    c.pods.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (a, b) = (c.clone(), c.clone());

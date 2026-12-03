@@ -108,8 +108,8 @@ pub async fn run_kind<T: Workload>(ctx: Ctx, name: &str) -> Result<(), String> {
         expect: Expectations::default(),
     });
     c.subscribe();
-    c.owners.wait_synced().await;
-    c.pods.wait_synced().await;
+    c.owners.wait_synced().await?;
+    c.pods.wait_synced().await?;
     tracing::info!("{name} started");
 
     let q = c.queue.clone();

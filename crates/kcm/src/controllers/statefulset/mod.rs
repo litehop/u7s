@@ -70,10 +70,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         queue: workqueue::queue(),
     });
     c.subscribe();
-    c.sets.wait_synced().await;
-    c.revisions.wait_synced().await;
-    c.pods.wait_synced().await;
-    c.claims.wait_synced().await;
+    c.sets.wait_synced().await?;
+    c.revisions.wait_synced().await?;
+    c.pods.wait_synced().await?;
+    c.claims.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let c1 = c.clone();
