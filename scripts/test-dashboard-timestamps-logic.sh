@@ -67,7 +67,7 @@ printf -- '---\nupdated: 2000-01-01T00:00 JST\n---\nbody 1\nupdated: keep me\n' 
 stamp_json() { jq -n --arg f "$1" '{tool_name: "Edit", tool_input: {file_path: $f}}'; }
 stamp_json "$DASH" | bash "$STAMP"
 line=$(sed -n 2p "$DASH")
-assert "stamp rewrites updated: to JST now" "$(printf '%s' "$line" | grep -qE '^updated: [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2} JST$' && [ "$line" != "updated: 2000-01-01T00:00 JST" ] && echo 1 || echo 0)"
+assert "stamp rewrites updated: to JST now" "$([[ "$line" =~ ^updated:\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}\ JST$ ]] && [ "$line" != "updated: 2000-01-01T00:00 JST" ] && echo 1 || echo 0)"
 assert "stamp leaves every other line alone (body 'updated:' included)" "$([ "$(sed -n '1p;3,$p' "$DASH")" = "$(printf -- '---\n---\nbody 1\nupdated: keep me')" ] && echo 1 || echo 0)"
 
 before=$(cat "$DASH")
