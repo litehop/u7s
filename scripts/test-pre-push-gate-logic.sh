@@ -47,15 +47,20 @@ check "remote branch delete adds no code so must not run the workspace test suit
   "$(cargo_ran "(delete) $ZERO refs/heads/old $NEW")"
 check "branch with a new commit must still run the gate" 1 \
   "$(cargo_ran "refs/heads/feature $NEW refs/heads/feature $ZERO")"
-check "tag on an unmerged commit must still run the gate" 1 \
+check "tag-only push of an unmerged commit must skip the gate: archive tags must not depend on the test suite" 0 \
   "$(cargo_ran "refs/tags/v2 $NEW refs/tags/v2 $ZERO")"
 check "mixed push of main-tag plus new branch commit must run the gate" 1 \
   "$(cargo_ran "refs/tags/v1 $MAIN refs/tags/v1 $ZERO
 refs/heads/feature $NEW refs/heads/feature $ZERO")"
 
 git -C "$R" update-ref -d refs/remotes/origin/main
-check "unresolvable origin/main must fail safe and run the gate" 1 \
+check "tag-only push skips the gate even when origin/main is unresolvable" 0 \
   "$(cargo_ran "refs/tags/v1 $MAIN refs/tags/v1 $ZERO")"
+check "unresolvable origin/main must still fail safe and run the gate for a branch push" 1 \
+  "$(cargo_ran "refs/heads/feature $NEW refs/heads/feature $ZERO")"
+check "a tag pushed together with a new branch commit still runs the gate (the branch needs it)" 1 \
+  "$(cargo_ran "refs/tags/v2 $NEW refs/tags/v2 $ZERO
+refs/heads/feature $NEW refs/heads/feature $ZERO")"
 
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" -eq 0 ]

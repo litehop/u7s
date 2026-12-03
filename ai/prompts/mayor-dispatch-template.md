@@ -665,8 +665,9 @@ net recommendation in 2–3 sentences with specific timing + dispatch shape.
 
 One PR has a failing check that isn't obviously irrelevant. Sections:
 the failing check name + log lines verbatim; 2–3 root-cause hypotheses;
-worktree at `<WORKTREE_ROOT>/<branch-name>-fix` checking out the existing
-branch (not a new one); boundary block; investigation steps; pick the fix:
+stay on the harness-created `worker/agent-<id>` branch, check out the PR
+head's commit on it (no new local branch name), push `HEAD:<pr-branch>`;
+boundary block; investigation steps; pick the fix:
 (A) surgical / (B) medium / (C) skip + file follow-on bead (appropriate when
 stance allows a safe-out and the fix proves deeper than the bead's scope);
 verify locally; **push to the existing PR branch, not main**; return under 300
@@ -719,10 +720,11 @@ Critical learnings:
 
 A review left findings on an already-open PR; the fix needs to land as new
 commits on that branch. Dispatch a FRESH worker (`isolation="worktree"`)
-that checks out the EXISTING PR branch — mirrors Shape 5's worktree
-convention — rather than a `SendMessage`-resume of the worker that opened
-the PR. Sections: worktree at `<WORKTREE_ROOT>/<branch-name>-fix` checking
-out the existing branch; boundary block; a TIGHT brief listing exact
+that works from the EXISTING PR branch's commits (Shape 5's convention)
+rather than a `SendMessage`-resume of the worker that opened
+the PR. Sections: stay on the harness-created `worker/agent-<id>` branch,
+reset it to the PR head and push `HEAD:<pr-branch>` (no new local branch
+name); boundary block; a TIGHT brief listing exact
 `file:line` sites from the review, with "mirror the adjacent pattern,
 LSP-jump don't full-read"; quality gates; push to the existing branch, not
 main; return under 200 words with sites fixed + verification.
