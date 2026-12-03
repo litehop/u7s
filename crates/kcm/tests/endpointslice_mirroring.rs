@@ -275,3 +275,58 @@ async fn a_deleted_service_loses_its_mirrored_slices() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_endpoints_in_a_terminating_namespace_is_dropped_quietly_not_retried_forever() {
+    let api = Apiserver::start("mirror-ns-terminating").await;
+    let admin = api.admin();
+    admin.create_namespace("doomed").await;
+    ok(
+        &admin,
+        Method::POST,
+        "/api/v1/namespaces/doomed/services",
+        Some(
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "ext"},
+            "spec": {"ports": [{"name": "http", "port": 80}]}}),
+        ),
+        "application/json",
+    )
+    .await;
+    ok(
+        &admin,
+        Method::POST,
+        "/api/v1/namespaces/doomed/endpoints",
+        Some(
+            json!({"apiVersion": "v1", "kind": "Endpoints", "metadata": {"name": "ext"},
+            "subsets": [{"addresses": [{"ip": "10.9.0.9"}],
+                         "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}]}]}),
+        ),
+        "application/json",
+    )
+    .await;
+    admin.terminate_namespace("doomed").await;
+    create_service(&admin, "live", None).await;
+    create_endpoints(&admin, "live", json!({}), &["10.9.0.1"]).await;
+    let kcm = Kcm::start_logged(&api, CONTROLLERS);
+
+    eventually_true(
+        "the controller stopped serving other namespaces",
+        Duration::from_secs(30),
+        async || addresses(&slices_of(&admin, "live").await) == ["10.9.0.1"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_namespace_not_retried(&kcm.log(), "doomed");
+    let doomed = ok(
+        &admin,
+        Method::GET,
+        "/apis/discovery.k8s.io/v1/namespaces/doomed/endpointslices",
+        None,
+        "application/json",
+    )
+    .await;
+    assert!(
+        doomed["items"].as_array().unwrap().is_empty(),
+        "nothing may be mirrored into a terminating namespace: {doomed}"
+    );
+}

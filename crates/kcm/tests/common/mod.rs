@@ -271,7 +271,10 @@ impl Drop for Apiserver {
 }
 
 /// The real `u7s-kcm` binary running `controllers` against `api`; killed on drop.
-pub struct Kcm(Child);
+pub struct Kcm {
+    child: Child,
+    log: PathBuf,
+}
 
 impl Kcm {
     pub fn start(api: &Apiserver, controllers: &[&str]) -> Kcm {
@@ -279,28 +282,58 @@ impl Kcm {
     }
 
     pub fn start_with(api: &Apiserver, controllers: &[&str], extra_args: &[&str]) -> Kcm {
+        Kcm::spawn(api, controllers, extra_args, Stdio::inherit())
+    }
+
+    /// Like `start`, but stderr goes to a file readable through `log()`.
+    pub fn start_logged(api: &Apiserver, controllers: &[&str]) -> Kcm {
+        let log = std::fs::File::create(api.dir.join("kcm.log")).unwrap();
+        Kcm::spawn(api, controllers, &[], Stdio::from(log))
+    }
+
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(&self.log).unwrap_or_default()
+    }
+
+    fn spawn(api: &Apiserver, controllers: &[&str], extra_args: &[&str], stderr: Stdio) -> Kcm {
         let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
         let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
             .unwrap()
             .replace(":6443", &format!(":{}", api.port));
         std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &controllers.join(",")])
-            .args(extra_args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
+        Kcm {
+            child: Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
+                .args(["--kubeconfig", &d("kcm-kubeconfig")])
+                .args(["--root-ca-file", &d("ca-bundle.pem")])
+                .args(["--controllers", &controllers.join(",")])
+                .args(extra_args)
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .unwrap(),
+            log: api.dir.join("kcm.log"),
+        }
     }
 }
 
 impl Drop for Kcm {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+/// Fails if `log` shows a controller sync touching `ns` being retried as an error. A namespace
+/// being deleted refuses every create, so retrying it can never succeed and just burns backoff.
+pub fn assert_namespace_not_retried(log: &str, ns: &str) {
+    let retried: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains("failed, retrying") && l.contains(ns))
+        .collect();
+    assert!(
+        retried.is_empty(),
+        "a terminating namespace must end the sync quietly, not as a retried error: {retried:#?}"
+    );
 }
 
 /// Polls `get` every 100ms until `ok`; fails only when the observed state stops changing for
@@ -368,6 +401,37 @@ impl Admin {
             .await
             .unwrap_or_else(|e| panic!("{path}: {e:#}"));
         assert!(st.is_success(), "{path}: {st} {b}");
+    }
+
+    pub async fn create_namespace(&self, name: &str) {
+        let body = serde_json::json!({
+            "apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}});
+        self.call(
+            Method::POST,
+            "/api/v1/namespaces",
+            Some(body.to_string()),
+            "application/json",
+        )
+        .await;
+    }
+
+    /// Deletes `name` and returns once it is `Terminating`. With no namespace controller running
+    /// it stays that way, so the apiserver answers every create in it with 403
+    /// `NamespaceTerminating`.
+    pub async fn terminate_namespace(&self, name: &str) {
+        let path = format!("/api/v1/namespaces/{name}");
+        self.call(Method::DELETE, &path, None, "application/json")
+            .await;
+        let (st, b) = self
+            .0
+            .request_with_content_type(Method::GET, &path, None, "application/json")
+            .await
+            .unwrap();
+        let ns: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert!(
+            st.is_success() && ns["status"]["phase"] == "Terminating",
+            "namespace {name} must linger as Terminating for the test to mean anything: {st} {b}"
+        );
     }
 
     pub async fn create_cm(&self, name: &str, pad: usize) {

@@ -464,3 +464,45 @@ async fn updating_a_slice_keeps_the_finalizers_and_annotations_other_writers_put
     );
     assert_eq!(s["metadata"]["annotations"]["example.com/note"], "keep");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_in_a_terminating_namespace_is_dropped_quietly_not_retried_forever() {
+    let api = Apiserver::start("eps-ns-terminating").await;
+    let admin = api.admin();
+    admin.create_namespace("doomed").await;
+    ok(
+        &admin,
+        Method::POST,
+        "/api/v1/namespaces/doomed/services",
+        Some(
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
+            "spec": {"selector": {"app": "web"}, "ports": [{"name": "http", "port": 80}]}}),
+        ),
+        "application/json",
+    )
+    .await;
+    admin.terminate_namespace("doomed").await;
+    create_service(&admin, "live", json!({"app": "web"}), json!({})).await;
+    let kcm = Kcm::start_logged(&api, CONTROLLERS);
+
+    eventually_true(
+        "the controller stopped serving other namespaces",
+        Duration::from_secs(30),
+        async || !slices_of(&admin, "live").await.is_empty(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_namespace_not_retried(&kcm.log(), "doomed");
+    let doomed = ok(
+        &admin,
+        Method::GET,
+        "/apis/discovery.k8s.io/v1/namespaces/doomed/endpointslices",
+        None,
+        "application/json",
+    )
+    .await;
+    assert!(
+        doomed["items"].as_array().unwrap().is_empty(),
+        "nothing may be created in a terminating namespace: {doomed}"
+    );
+}

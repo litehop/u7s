@@ -306,3 +306,46 @@ async fn a_service_without_a_selector_keeps_its_hand_written_endpoints() {
         "user-managed backends must not be erased"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_in_a_terminating_namespace_is_dropped_quietly_not_retried_forever() {
+    let api = Apiserver::start("ep-ns-terminating").await;
+    let admin = api.admin();
+    admin.create_namespace("doomed").await;
+    ok(
+        &admin,
+        Method::POST,
+        "/api/v1/namespaces/doomed/services",
+        Some(
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
+            "spec": web_spec()}),
+        ),
+        "application/json",
+    )
+    .await;
+    admin.terminate_namespace("doomed").await;
+    create_service(&admin, "live", web_spec()).await;
+    let kcm = Kcm::start_logged(&api, CONTROLLERS);
+
+    eventually_true(
+        "the controller stopped serving other namespaces",
+        WITHIN,
+        async || addresses(&admin, "live").await.is_some(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_namespace_not_retried(&kcm.log(), "doomed");
+    let (st, _) = send(
+        &admin,
+        Method::GET,
+        "/api/v1/namespaces/doomed/endpoints/web",
+        None,
+        "application/json",
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "nothing may be created in a terminating namespace"
+    );
+}
