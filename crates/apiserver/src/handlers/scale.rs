@@ -680,7 +680,11 @@ async fn scale_patch_impl<S: Store>(
     let expected_rv = if is_json_patch {
         None
     } else {
-        crate::util::parse_resource_version(patch_body["metadata"]["resourceVersion"].as_str())?
+        crate::util::parse_resource_version(
+            crate::object_meta::decode_request_meta(&patch_body["metadata"])?
+                .resource_version
+                .as_deref(),
+        )?
     };
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),

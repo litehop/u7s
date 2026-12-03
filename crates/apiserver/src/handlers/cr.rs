@@ -6319,7 +6319,11 @@ pub async fn patch_cr_status<S: Store>(
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
     crate::handlers::status::reject_patch_identity_mismatch(&patch, &name, None)?;
-    let expected_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
         &key,
