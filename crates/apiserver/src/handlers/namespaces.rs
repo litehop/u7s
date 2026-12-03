@@ -197,7 +197,7 @@ pub(crate) async fn create_namespace<S: Store>(
 
     // Assign a UID if none provided — required for owner references and garbage collection.
     {
-        let meta: ObjectMeta = ObjectMeta::deserialize(&obj.body["metadata"]).unwrap_or_default();
+        let meta = crate::object_meta::decode_request_meta(&obj.body["metadata"])?;
         if meta.uid.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
             obj.body["metadata"]["uid"] =
                 serde_json::Value::String(uuid::Uuid::new_v4().to_string());

@@ -991,6 +991,36 @@ fn store_err_cr(
     }
 }
 
+/// A patch that names a `resourceVersion` is a precondition on the stored revision, as for
+/// built-ins; the patched object carries it because `obj` was stamped with the stored one.
+fn enforce_patched_resource_version(
+    patched: &serde_json::Value,
+    stored_revision: u64,
+    group: &str,
+    plural: &str,
+    name: &str,
+    kind: &str,
+) -> Result<(), crate::status::StatusError> {
+    let pinned = crate::util::parse_resource_version(
+        crate::object_meta::decode_request_meta(&patched["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
+    match pinned {
+        Some(expected) if expected != stored_revision => Err(store_err_cr(
+            u7s_store::StoreError::RevisionMismatch {
+                expected,
+                current: stored_revision,
+            },
+            group,
+            plural,
+            name,
+            kind,
+        )),
+        _ => Ok(()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // openAPIV3Schema validation
 // ---------------------------------------------------------------------------
@@ -5511,6 +5541,7 @@ pub async fn patch_cr<S: Store>(
     // obj is deserialized directly from the stored bytes above and the patch below mutates
     // it in place, so this clone is the only pre-patch snapshot available to pass as
     // old_object to run_validating_webhooks.
+    obj["metadata"]["resourceVersion"] = serde_json::Value::String(stored.revision.to_string());
     let old = obj.clone();
 
     let (manager, force) = crate::field_manager::forwarded_query(&headers);
@@ -5554,6 +5585,8 @@ pub async fn patch_cr<S: Store>(
             obj["status"] = s;
         }
     }
+
+    enforce_patched_resource_version(&obj, stored.revision, &group, &plural, &name, &ctx.kind)?;
 
     let warn_header = apply_cr_field_validation(
         &mut obj,
@@ -5860,6 +5893,7 @@ pub async fn patch_cr_namespaced<S: Store>(
     // obj is deserialized directly from the stored bytes above and the patch below mutates
     // it in place, so this clone is the only pre-patch snapshot available to pass as
     // old_object to run_validating_webhooks.
+    obj["metadata"]["resourceVersion"] = serde_json::Value::String(stored.revision.to_string());
     let old = obj.clone();
 
     let (manager, force) = crate::field_manager::forwarded_query(&headers);
@@ -5903,6 +5937,8 @@ pub async fn patch_cr_namespaced<S: Store>(
             obj["status"] = s;
         }
     }
+
+    enforce_patched_resource_version(&obj, stored.revision, &group, &plural, &name, &ctx.kind)?;
 
     let warn_header = apply_cr_field_validation(
         &mut obj,

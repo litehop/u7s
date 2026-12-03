@@ -745,11 +745,7 @@ fn parse_crd(body: &Bytes) -> Result<CustomResourceDefinition, crate::status::St
 }
 
 fn store_err_crd(err: StoreError, name: &str) -> crate::status::StatusError {
-    match err {
-        StoreError::NotFound { .. } => Status::not_found(GROUP, PLURAL, name),
-        StoreError::AlreadyExists { .. } => Status::already_exists(name, KIND),
-        other => Status::internal(other.to_string()),
-    }
+    super::generic::store_err(err, GROUP, PLURAL, name, KIND)
 }
 
 fn stamp_server_fields(crd: &mut CustomResourceDefinition) {
