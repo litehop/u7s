@@ -11,6 +11,7 @@ pub(super) mod types;
 
 use super::Ctx;
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Event, Object},
     narrow::{Node, Pod},
     store::Store,
@@ -166,7 +167,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     tokio::select! {
         () = pod_worker => Err("pod queue closed".into()),
-        () = sync => Err("work queue closed".into()),
+        never = sync => match never {},
     }
 }
 
@@ -222,7 +223,7 @@ async fn apply_group(
             .request(Method::POST, &base, Some(s.body()))
             .await
             .map_err(|e| format!("create {base}: {e:#}"))?;
-        if st == StatusCode::FORBIDDEN && body.contains("NamespaceTerminating") {
+        if namespace_terminating(&body) {
             return Ok(());
         }
         if !st.is_success() {

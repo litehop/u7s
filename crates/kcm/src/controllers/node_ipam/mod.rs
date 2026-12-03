@@ -21,8 +21,7 @@ use politeia::HyperApiClient;
 use serde_json::json;
 use std::{
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
-};
+    };
 
 pub const NAME: &str = "node-ipam-controller";
 /// Upstream `cidrUpdateWorkers`.
@@ -256,9 +255,7 @@ fn emit_node_event(
     msg: String,
 ) {
     let uid = node.metadata.uid.as_deref().unwrap_or("");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let nanos = crate::time::since_epoch();
     let mut body = event_body(
         &Subject {
             api_version: "v1",
@@ -324,14 +321,11 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             }
         }
     });
-    tracing::info!("{NAME} started");
-
     let (client, nodes, allocator) = (&ctx.client, &nodes, &allocator);
-    workqueue::run(q, WORKERS, workqueue::RETRY, |name| async move {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |name| async move {
         sync(client, nodes, allocator, &name).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn sync(
@@ -382,7 +376,7 @@ async fn sync(
                 Method::PATCH,
                 &format!("/api/v1/nodes/{name}"),
                 Some(patch_body(&reserved)),
-                "application/strategic-merge-patch+json",
+                crate::api::STRATEGIC_PATCH,
             )
             .await
         {

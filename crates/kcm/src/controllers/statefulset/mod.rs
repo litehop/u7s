@@ -16,16 +16,18 @@ pub mod types;
 
 use super::{
     daemonset::types::ControllerRevision,
-    deployment::logic::{classify_create, pod_template_hash, CreateOutcome},
+    deployment::logic::pod_template_hash,
     replicaset::{
-        api_error, create_pod, delete_pod, get_json,
         logic::{claim_by, next_availability_check, Claim, NANOS},
-        patch_outcome, slow_start_batch,
-        types::Selector,
     },
     Ctx,
 };
 use crate::{
+    selector::Selector,
+    api::{
+        self, api_error, classify_create, create_pod, delete_pod, get_json, patch_outcome,
+        slow_start_batch, CreateOutcome, MERGE_PATCH, STRATEGIC_PATCH,
+    },
     informer::{Config, Event, Informer},
     narrow::{OwnerRef, PackedLabels, Pod, Pvc},
     workqueue::{self, Queue},
@@ -41,18 +43,15 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{Retention, StatefulSet, StrategyType, REVISION_LABEL};
 
+use crate::time::now_ns;
 pub const NAME: &str = "statefulset-controller";
 /// Upstream default of `--concurrent-statefulset-syncs`.
 const WORKERS: usize = 5;
-/// Upstream `retry.DefaultRetry`: how often a conflicting status write is repeated.
-const STATUS_UPDATE_ATTEMPTS: usize = 5;
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
-const STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
-const MERGE_PATCH: &str = "application/merge-patch+json";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = Arc::new(Controller {
@@ -74,22 +73,12 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     c.revisions.wait_synced().await?;
     c.pods.wait_synced().await?;
     c.claims.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let c1 = c.clone();
-    workqueue::run(c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
+    workqueue::serve(NAME, c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
         let c = c1.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
+    .await
 }
 
 fn set_path(set: &StatefulSet) -> String {
@@ -1033,34 +1022,22 @@ impl Controller {
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
         let path = set_path(set);
         let url = format!("{path}/status");
-        for _ in 0..STATUS_UPDATE_ATTEMPTS {
-            let Some(mut live) = get_json(&self.client, &path).await? else {
-                return Ok(());
-            };
-            if live["metadata"]["uid"].as_str().unwrap_or("") != set.uid {
-                return Ok(());
-            }
-            if !live["status"].is_object() {
-                live["status"] = json!({});
-            }
-            for (k, v) in status.json().as_object().into_iter().flatten() {
-                live["status"][k] = v.clone();
-            }
-            let (st, body) = self
-                .client
-                .request(Method::PUT, &url, Some(live.to_string()))
-                .await
-                .map_err(|e| format!("PUT {url}: {e:#}"))?;
-            if st.is_success() || st == StatusCode::NOT_FOUND {
-                return Ok(());
-            }
-            if st != StatusCode::CONFLICT {
-                return Err(api_error(&format!("PUT {url}"), st, &body));
-            }
-        }
-        Err(format!(
-            "PUT {url}: conflict after {STATUS_UPDATE_ATTEMPTS} attempts"
-        ))
+        let (client, url_ref) = (&self.client, &url);
+        let computed = status.json();
+        api::put_status(
+            &url,
+            &set.uid,
+            api::STATUS_ATTEMPTS_RETRY_ON_CONFLICT,
+            || get_json(client, &path),
+            |live| async move {
+                client
+                    .request(Method::PUT, url_ref, Some(live.to_string()))
+                    .await
+                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
+            },
+            |live| api::merge_status(live, &computed),
+        )
+        .await
     }
 }
 

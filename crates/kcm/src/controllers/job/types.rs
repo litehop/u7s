@@ -2,10 +2,8 @@
 //! whole status, which it rewrites. Status round-trips losslessly, so a PUT never drops a field.
 
 use crate::{
-    controllers::{
-        pod_gc::rfc3339,
-        replicaset::types::{IntoSelector, LabelSelector, Selector},
-    },
+    controllers::pod_gc::rfc3339,
+    selector::{IntoSelector, LabelSelector, Selector},
     time::parse_time,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
