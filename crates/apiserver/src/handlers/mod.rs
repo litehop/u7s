@@ -47,6 +47,8 @@ mod pom_coverage_tests;
 pub mod proxy;
 #[cfg(test)]
 mod put_server_owned_metadata_tests;
+#[cfg(test)]
+mod request_meta_cas_tests;
 pub mod resource;
 pub mod scale;
 #[cfg(test)]

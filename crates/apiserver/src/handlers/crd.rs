@@ -2167,7 +2167,11 @@ pub async fn put_crd_status<S: Store>(
 
     // Dry-run: return the would-be status object without persisting — mirrors
     // put_resource_status's dry-run early-return.
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     super::resource::require_builtin_resourceversion_on_update(GROUP, PLURAL, expected_rv, &name)?;
     if is_dry_run_header(&headers) {
         return Ok(Json(current.body));

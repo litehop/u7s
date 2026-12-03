@@ -621,7 +621,11 @@ pub(crate) async fn replace_pod<S: Store>(
         )));
     }
 
-    let expected_revision = parse_resource_version(obj.resource_version())?;
+    let expected_revision = parse_resource_version(
+        crate::object_meta::decode_request_meta(&obj.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
 
     // Fetch the stored object to compare spec (needed for generation tracking).
     let key = object_key("pods", ns.as_str(), &name);
@@ -2715,8 +2719,7 @@ pub(crate) async fn replace_pod_status<S: Store>(
     // CAS on the INCOMING body's resourceVersion, not the stored object's: a client
     // holding a stale snapshot must get 409 and retry, not silently clobber a concurrent
     // write.
-    let incoming_meta: ObjectMeta =
-        ObjectMeta::deserialize(&incoming["metadata"]).unwrap_or_default();
+    let incoming_meta = crate::object_meta::decode_request_meta(&incoming["metadata"])?;
     let expected_rv = parse_resource_version(incoming_meta.resource_version.as_deref())?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
@@ -3058,7 +3061,11 @@ pub(crate) async fn patch_pod_status<S: Store>(
 
     // PATCH is not a conditional operation — re-read and re-apply when a concurrent write
     // advances the stored rv between our read and write, unless the patch pins one.
-    let client_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
         &key,
@@ -3669,8 +3676,7 @@ pub(crate) async fn patch_pod_resize<S: Store>(
     // CAS on the INCOMING body's resourceVersion. This route serves both PUT and PATCH:
     // a PUT client sends its rv and must get 409 on a stale write; a PATCH omits rv and
     // is re-applied to the fresh pod on a lost race.
-    let incoming_meta: ObjectMeta =
-        ObjectMeta::deserialize(&incoming["metadata"]).unwrap_or_default();
+    let incoming_meta = crate::object_meta::decode_request_meta(&incoming["metadata"])?;
     let expected_rv = parse_resource_version(incoming_meta.resource_version.as_deref())?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
@@ -4066,7 +4072,17 @@ pub(crate) async fn patch_ephemeral_containers<S: Store>(
     };
 
     let key = object_key("pods", ns.as_str(), &name);
-    let mut gu = GuaranteedUpdate::new(state.store.clone(), &key, None, ("", "pods", &name, "Pod"));
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
+    let mut gu = GuaranteedUpdate::new(
+        state.store.clone(),
+        &key,
+        client_rv,
+        ("", "pods", &name, "Pod"),
+    );
     let current_obj = loop {
         let stored = gu.read_existing().await?;
 
@@ -4140,8 +4156,7 @@ pub(crate) async fn put_ephemeral_containers<S: Store>(
     let key = object_key("pods", ns.as_str(), &name);
     // CAS on the INCOMING body's resourceVersion, not the stored object's, so a stale
     // PUT is rejected with 409.
-    let incoming_meta: ObjectMeta =
-        ObjectMeta::deserialize(&incoming["metadata"]).unwrap_or_default();
+    let incoming_meta = crate::object_meta::decode_request_meta(&incoming["metadata"])?;
     let expected_rv = parse_resource_version(incoming_meta.resource_version.as_deref())?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
