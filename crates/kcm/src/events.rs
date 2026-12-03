@@ -52,13 +52,24 @@ pub enum Kind {
     Warning,
 }
 
-/// What an Event is about.
+/// What an Event is about. An empty `namespace` marks a cluster-scoped object: its Events are
+/// stored in `default` with no namespace on `involvedObject`, as client-go does.
 pub struct Subject<'a> {
     pub api_version: &'a str,
     pub kind: &'a str,
     pub namespace: &'a str,
     pub name: &'a str,
     pub uid: &'a str,
+}
+
+impl Subject<'_> {
+    fn event_namespace(&self) -> &str {
+        if self.namespace.is_empty() {
+            "default"
+        } else {
+            self.namespace
+        }
+    }
 }
 
 pub struct Recorder {
@@ -200,7 +211,7 @@ impl Recorder {
             nanos,
         );
         let queued = self.queue.enqueue(Post {
-            path: format!("/api/v1/namespaces/{}/events", subject.namespace),
+            path: format!("/api/v1/namespaces/{}/events", subject.event_namespace()),
             body: body.to_string(),
         });
         if queued {
@@ -226,7 +237,7 @@ pub fn event_body(
         "apiVersion": "v1", "kind": "Event",
         "metadata": {
             "name": format!("{}.{nanos:x}", subject.name),
-            "namespace": subject.namespace,
+            "namespace": subject.event_namespace(),
         },
         "involvedObject": {
             "apiVersion": subject.api_version, "kind": subject.kind,
@@ -272,6 +283,19 @@ mod tests {
         assert_eq!(e["involvedObject"]["uid"], "u1");
         assert_eq!(e["type"], "Normal");
         assert_eq!(e["source"]["component"], "cronjob-controller");
+    }
+
+    #[test]
+    fn cluster_scoped_event_lands_in_default_with_no_involved_namespace_so_describe_node_lists_it()
+    {
+        let s = Subject {
+            namespace: "",
+            kind: "Node",
+            ..subject()
+        };
+        let e = event_body(&s, "c", Kind::Normal, "r", "m", 0, 1);
+        assert_eq!(e["metadata"]["namespace"], "default");
+        assert_eq!(e["involvedObject"]["namespace"], "");
     }
 
     fn first_in_window(f: &RepeatFilter, key: &str, now: Instant) -> bool {

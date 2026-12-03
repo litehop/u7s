@@ -10,18 +10,18 @@ mod cidrset;
 
 use super::Ctx;
 use crate::{
-    events::{event_body, Kind, Subject},
-    informer::{Config, Event},
+    events::{Kind, Recorder, Subject},
+    informer::{Config, Event, Informer},
     narrow::Node,
     workqueue,
 };
 use cidrset::{Cidr, CidrSet};
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
 use serde_json::json;
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
-    };
+};
 
 pub const NAME: &str = "node-ipam-controller";
 /// Upstream `cidrUpdateWorkers`.
@@ -112,6 +112,8 @@ impl Flags {
 /// One bitmap per cluster CIDR, in `--cluster-cidr` order; a Node's `podCIDRs[i]` lives in set `i`.
 struct RangeAllocator {
     sets: Vec<CidrSet>,
+    /// Blocks reserved for a Node whose podCIDR patch has not been confirmed or refused.
+    pending: HashMap<String, Vec<Cidr>>,
 }
 
 impl RangeAllocator {
@@ -122,7 +124,10 @@ impl RangeAllocator {
             .zip(&p.mask_sizes)
             .map(|(c, m)| CidrSet::new(*c, *m).map_err(|e| e.to_string()))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut ra = RangeAllocator { sets };
+        let mut ra = RangeAllocator {
+            sets,
+            pending: HashMap::new(),
+        };
         for svc in &p.services {
             ra.filter_out_service_range(&p.clusters, svc);
         }
@@ -203,6 +208,39 @@ impl RangeAllocator {
         }
         Ok(got)
     }
+
+    /// The blocks held for `name`: its unconfirmed reservation if there is one, else a new one.
+    fn reserve(&mut self, name: &str) -> Result<Vec<Cidr>, String> {
+        if let Some(p) = self.pending.get(name) {
+            return Ok(p.clone());
+        }
+        let got = self.allocate()?;
+        self.pending.insert(name.to_owned(), got.clone());
+        Ok(got)
+    }
+
+    /// The Node holds its reserved blocks now; they stay occupied.
+    fn settle(&mut self, name: &str) {
+        self.pending.remove(name);
+    }
+
+    /// Returns the Node's unconfirmed reservation, if any, to the pool.
+    fn abandon(&mut self, name: &str) {
+        if let Some(p) = self.pending.remove(name) {
+            self.release_all(&p);
+        }
+    }
+
+    /// The Node has podCIDRs: occupy them and drop a reservation that differs.
+    fn adopt(&mut self, name: &str, cidrs: &[Box<str>]) -> Result<(), String> {
+        let parsed = self.parse_node_cidrs(cidrs)?;
+        if self.pending.get(name).is_some_and(|p| *p == parsed) {
+            self.settle(name);
+        } else {
+            self.abandon(name);
+        }
+        self.occupy_node(cidrs)
+    }
 }
 
 /// Whether the apiserver definitely did not apply a patch it answered, so the blocks reserved for
@@ -247,56 +285,44 @@ fn patch_body(cidrs: &[Cidr]) -> String {
 }
 
 /// A Node event as client-go posts it: in `default`, with no namespace on the involved object.
-fn emit_node_event(
-    client: &Arc<HyperApiClient>,
-    node: &Node,
-    kind: Kind,
-    reason: &str,
-    msg: String,
-) {
-    let uid = node.metadata.uid.as_deref().unwrap_or("");
-    let nanos = crate::time::since_epoch();
-    let mut body = event_body(
+fn status_change(recorder: &Recorder, node: &Node, status: &str) {
+    recorder.emit(
         &Subject {
             api_version: "v1",
             kind: "Node",
-            namespace: "default",
+            namespace: "",
             name: &node.metadata.name,
-            uid,
+            uid: node.metadata.uid.as_deref().unwrap_or(""),
         },
-        COMPONENT,
-        kind,
-        reason,
-        &msg,
-        nanos.as_secs() as i64,
-        nanos.as_nanos(),
-    );
-    body["involvedObject"]["namespace"] = json!("");
-    let client = client.clone();
-    tokio::spawn(async move {
-        match client
-            .request(
-                Method::POST,
-                "/api/v1/namespaces/default/events",
-                Some(body.to_string()),
-            )
-            .await
-        {
-            Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => {}
-            Ok((st, b)) => tracing::warn!("post node event: HTTP {st}: {b}"),
-            Err(e) => tracing::warn!("post node event: {e:#}"),
-        }
-    });
-}
-
-fn status_change(client: &Arc<HyperApiClient>, node: &Node, status: &str) {
-    emit_node_event(
-        client,
-        node,
         Kind::Normal,
         status,
         format!("Node {} status is now: {status}", node.metadata.name),
     );
+}
+
+/// Subscribes to Node changes, then occupies the CIDRs of the Nodes already cached. Subscribing
+/// first means a Node deleted after the snapshot still reaches the release handler; the other
+/// order leaves a Node deleted in the gap holding its blocks until restart. `between` runs after
+/// the first step so a test can delete a Node inside that gap.
+fn attach(
+    nodes: &Informer<Node>,
+    allocator: &Arc<Mutex<RangeAllocator>>,
+    queue: &workqueue::Queue,
+    between: impl FnOnce(),
+) -> Result<(), String> {
+    let (q, released) = (queue.clone(), allocator.clone());
+    nodes.subscribe(move |ev| match ev {
+        Event::Applied { new, .. } => q.add(new.metadata.name.clone()),
+        Event::Deleted(n) => {
+            let mut a = released.lock().unwrap();
+            if let Err(e) = a.release_node(node_cidrs_of(n)) {
+                tracing::error!("releasing CIDRs of deleted node {}: {e}", n.metadata.name);
+            }
+            a.abandon(&n.metadata.name);
+        }
+    });
+    between();
+    nodes.with(|store| allocator.lock().unwrap().occupy_all(store.iter()))
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -304,36 +330,52 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         tracing::info!("{NAME}: --allocate-node-cidrs is not set, idle");
         std::future::pending::<()>().await;
     }
-    let mut allocator = RangeAllocator::new(&ctx.node_ipam.params()?)?;
+    let allocator = RangeAllocator::new(&ctx.node_ipam.params()?)?;
     let nodes = ctx.informers.informer::<Node>(Config::new("/api/v1/nodes"));
     nodes.wait_synced().await?;
-    nodes.with(|store| allocator.occupy_all(store.iter()))?;
     let allocator = Arc::new(Mutex::new(allocator));
-
     let q = workqueue::queue();
-    let (q_nodes, released) = (q.clone(), allocator.clone());
-    nodes.subscribe(move |ev| match ev {
-        Event::Applied { new, .. } => q_nodes.add(new.metadata.name.clone()),
-        Event::Deleted(n) => {
-            let cidrs = node_cidrs_of(n);
-            if let Err(e) = released.lock().unwrap().release_node(cidrs) {
-                tracing::error!("releasing CIDRs of deleted node {}: {e}", n.metadata.name);
-            }
-        }
-    });
-    let (client, nodes, allocator) = (&ctx.client, &nodes, &allocator);
+    attach(&nodes, &allocator, &q, || {})?;
+
+    let recorder = Recorder::new(ctx.client.clone(), COMPONENT);
+    let (client, nodes, allocator, recorder) = (&ctx.client, &nodes, &allocator, &recorder);
     workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |name| async move {
-        sync(client, nodes, allocator, &name).await
+        let patch = |body: String| {
+            let path = format!("/api/v1/nodes/{name}");
+            async move {
+                client
+                    .request_with_content_type(
+                        Method::PATCH,
+                        &path,
+                        Some(body),
+                        crate::api::STRATEGIC_PATCH,
+                    )
+                    .await
+            }
+        };
+        sync(nodes, allocator, &name, patch, |n, reason| {
+            status_change(recorder, n, reason)
+        })
+        .await
     })
     .await
 }
 
-async fn sync(
-    client: &Arc<HyperApiClient>,
-    nodes: &crate::informer::Informer<Node>,
+/// Gives the Node a block per family. Blocks reserved for a Node stay reserved across retries
+/// until the patch is known to have landed or been refused, so a flapping apiserver neither
+/// drains the pool nor hands the Node two blocks.
+async fn sync<E, B, Fut>(
+    nodes: &Informer<Node>,
     allocator: &Mutex<RangeAllocator>,
     name: &str,
-) -> Result<(), String> {
+    patch: impl Fn(String) -> Fut,
+    notify: impl Fn(&Node, &str),
+) -> Result<(), String>
+where
+    E: std::fmt::Display,
+    B: std::fmt::Display,
+    Fut: std::future::Future<Output = Result<(StatusCode, B), E>>,
+{
     let Some(node) = nodes.get("", name) else {
         return Ok(());
     };
@@ -342,27 +384,30 @@ async fn sync(
     }
     let existing = node_cidrs_of(&node);
     if !existing.is_empty() {
-        return allocator.lock().unwrap().occupy_node(existing);
+        return allocator.lock().unwrap().adopt(name, existing);
     }
 
-    let reserved = allocator.lock().unwrap().allocate();
+    let reserved = allocator.lock().unwrap().reserve(name);
     let reserved = match reserved {
         Ok(r) => r,
         Err(e) => {
-            status_change(client, &node, "CIDRNotAvailable");
+            notify(&node, "CIDRNotAvailable");
             return Err(e);
         }
     };
     let Some(latest) = nodes.get("", name) else {
-        allocator.lock().unwrap().release_all(&reserved);
+        allocator.lock().unwrap().abandon(name);
         return Ok(());
     };
     let current = node_cidrs_of(&latest);
     match reconcile(current, &reserved) {
-        Reconcile::AlreadySet => return Ok(()),
+        Reconcile::AlreadySet => {
+            allocator.lock().unwrap().settle(name);
+            return Ok(());
+        }
         Reconcile::Release => {
             tracing::error!("node {name} already has CIDRs {current:?}; releasing the new ones");
-            allocator.lock().unwrap().release_all(&reserved);
+            allocator.lock().unwrap().abandon(name);
             return Ok(());
         }
         Reconcile::Patch => {}
@@ -371,20 +416,13 @@ async fn sync(
     let mut last = String::new();
     let mut rejected = true;
     for _ in 0..PATCH_RETRIES {
-        match client
-            .request_with_content_type(
-                Method::PATCH,
-                &format!("/api/v1/nodes/{name}"),
-                Some(patch_body(&reserved)),
-                crate::api::STRATEGIC_PATCH,
-            )
-            .await
-        {
+        match patch(patch_body(&reserved)).await {
             Ok((st, _)) if st.is_success() => {
                 tracing::info!(
                     "set node {name} podCIDRs {:?}",
                     reserved.iter().map(Cidr::to_string).collect::<Vec<_>>()
                 );
+                allocator.lock().unwrap().settle(name);
                 return Ok(());
             }
             Ok((st, body)) => {
@@ -397,15 +435,9 @@ async fn sync(
             }
         }
     }
-    emit_node_event(
-        client,
-        &latest,
-        Kind::Normal,
-        "CIDRAssignmentFailed",
-        format!("Node {name} status is now: CIDRAssignmentFailed"),
-    );
+    notify(&latest, "CIDRAssignmentFailed");
     if rejected {
-        allocator.lock().unwrap().release_all(&reserved);
+        allocator.lock().unwrap().abandon(name);
     }
     Err(format!("patching podCIDRs of node {name}: {last}"))
 }
@@ -654,6 +686,116 @@ mod tests {
             reconcile(&node_cidrs(&["10.0.9.0/24"]), &reserved),
             Reconcile::Release,
             "a node assigned elsewhere must not keep a second reservation"
+        );
+    }
+
+    fn two_block_pool() -> Mutex<RangeAllocator> {
+        let mut f = flags("10.0.0.0/24");
+        f.node_cidr_mask_size = Some(25);
+        Mutex::new(allocator(&f))
+    }
+
+    async fn sync_with(
+        nodes: &Informer<Node>,
+        a: &Mutex<RangeAllocator>,
+        name: &str,
+        status: StatusCode,
+    ) -> (Result<(), String>, Vec<String>) {
+        let events = Mutex::new(Vec::new());
+        let r = sync(
+            nodes,
+            a,
+            name,
+            |_| async move { Ok::<_, String>((status, "")) },
+            |_, reason| events.lock().unwrap().push(reason.to_owned()),
+        )
+        .await;
+        (r, events.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn persistent_apiserver_5xx_keeps_one_reservation_so_the_pool_is_not_drained_and_new_nodes_still_get_a_podcidr(
+    ) {
+        let nodes = Informer::<Node>::detached();
+        nodes.apply(node("a", &[]));
+        let a = two_block_pool();
+        for _ in 0..10 {
+            let (r, _) = sync_with(&nodes, &a, "a", StatusCode::INTERNAL_SERVER_ERROR).await;
+            assert!(r.is_err());
+        }
+        assert_eq!(
+            a.lock().unwrap().sets[0].allocated(),
+            1,
+            "each retry reserved a fresh block"
+        );
+        assert!(a.lock().unwrap().reserve("b").is_ok());
+    }
+
+    #[tokio::test]
+    async fn retry_after_5xx_patches_the_same_block_so_a_landed_first_patch_is_not_contradicted() {
+        let nodes = Informer::<Node>::detached();
+        nodes.apply(node("a", &[]));
+        let a = two_block_pool();
+        let first = a.lock().unwrap().reserve("a").unwrap();
+        sync_with(&nodes, &a, "a", StatusCode::GATEWAY_TIMEOUT).await.0.unwrap_err();
+        assert_eq!(a.lock().unwrap().reserve("a").unwrap(), first);
+        nodes.apply(node("a", &[&first[0].to_string()]));
+        let (r, _) = sync_with(&nodes, &a, "a", StatusCode::OK).await;
+        r.unwrap();
+        assert!(a.lock().unwrap().pending.is_empty());
+        assert_eq!(a.lock().unwrap().sets[0].allocated(), 1);
+    }
+
+    #[tokio::test]
+    async fn definite_rejection_frees_the_reservation_so_a_forbidden_node_does_not_hold_a_block() {
+        let nodes = Informer::<Node>::detached();
+        nodes.apply(node("a", &[]));
+        let a = two_block_pool();
+        sync_with(&nodes, &a, "a", StatusCode::FORBIDDEN).await.0.unwrap_err();
+        assert_eq!(a.lock().unwrap().sets[0].allocated(), 0);
+    }
+
+    #[tokio::test]
+    async fn node_deleted_while_patch_outcome_is_unknown_returns_its_reservation() {
+        let nodes = Informer::<Node>::detached();
+        let n = node("a", &[]);
+        nodes.apply(n.clone());
+        let a = Arc::new(two_block_pool());
+        let q = workqueue::queue();
+        attach(&nodes, &a, &q, || {}).unwrap();
+        sync_with(&nodes, &a, "a", StatusCode::INTERNAL_SERVER_ERROR).await.0.unwrap_err();
+        nodes.remove(n);
+        assert_eq!(
+            a.lock().unwrap().sets[0].allocated(),
+            0,
+            "pending block of a vanished node leaked"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_pool_reports_cidr_not_available_each_attempt_for_the_recorder_to_dedupe() {
+        let nodes = Informer::<Node>::detached();
+        let a = two_block_pool();
+        a.lock().unwrap().reserve("x").unwrap();
+        a.lock().unwrap().reserve("y").unwrap();
+        nodes.apply(node("z", &[]));
+        let (r, ev) = sync_with(&nodes, &a, "z", StatusCode::OK).await;
+        r.unwrap_err();
+        assert_eq!(ev, ["CIDRNotAvailable"]);
+    }
+
+    #[tokio::test]
+    async fn node_deleted_between_occupy_and_subscribe_does_not_leak_its_blocks_until_restart() {
+        let nodes = Informer::<Node>::detached();
+        let n = node("a", &["10.0.0.0/25"]);
+        nodes.apply(n.clone());
+        let a = Arc::new(two_block_pool());
+        let q = workqueue::queue();
+        attach(&nodes, &a, &q, || nodes.remove(n)).unwrap();
+        assert_eq!(
+            a.lock().unwrap().sets[0].allocated(),
+            0,
+            "deleted node's block stays occupied: pool shrinks permanently"
         );
     }
 
