@@ -55,6 +55,10 @@ new_sandbox() {
   git -C "$dir" config user.name "Test"
 }
 
+# Sandbox worktrees are created seconds before each run; the mtime-busy guard
+# is off except in the tests that exercise it.
+export BUSY_MINUTES=0
+
 SANDBOX_ROOT=$(mktemp -d)
 trap 'rm -rf "$SANDBOX_ROOT"' EXIT
 # Default `gh`: no open PRs. Every destructive step queries open PRs, so a
@@ -64,6 +68,15 @@ mkdir -p "$STUB_GH_DEFAULT"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$STUB_GH_DEFAULT/gh"
 chmod +x "$STUB_GH_DEFAULT/gh"
 export PATH="$STUB_GH_DEFAULT:$PATH"
+# The busy check's full `lsof -n -Fn` listing takes seconds on a loaded host;
+# tests that do not exercise it get a canned listing (section 12b sets
+# REAL_LSOF=1). Per-pid lsof calls (STEP A) always reach the real binary.
+STUB_LSOF="$SANDBOX_ROOT/stub-lsof"
+mkdir -p "$STUB_LSOF"
+REAL_LSOF_BIN=$(command -v lsof)
+printf '#!/usr/bin/env bash\nif [ "$*" = "-n -Fn" ] && [ -z "${REAL_LSOF:-}" ]; then echo n/dev/null; else exec %s "$@"; fi\n' "$REAL_LSOF_BIN" > "$STUB_LSOF/lsof"
+chmod +x "$STUB_LSOF/lsof"
+export PATH="$STUB_LSOF:$PATH"
 
 # ---------------------------------------------------------------------------
 # 1. STEP A -- orphaned host process detection.
@@ -2028,6 +2041,148 @@ assert "STEP G removes a worktree whose HEAD is contained in an archive tag -- t
   "$([ ! -d "$W/ai/worktrees/agent-wtag" ] && [ ! -d "$W/ai/worktrees/agent-wunpushed" ] && echo 1 || echo 0)"
 assert "STEP G still keeps the dirty worktree when nothing is live -- an empty live set must not waive the uncommitted-work guard" \
   "$([ -d "$W/ai/worktrees/agent-wdirty" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 12b. A worktree that is in use, or whose remote refs / ignored files cannot
+#      be trusted, is never removed or reclaimed, whatever --live-agents says.
+# ---------------------------------------------------------------------------
+BUSY_PIDS=()
+cleanup_busy() {
+  local p
+  for p in ${BUSY_PIDS[@]+"${BUSY_PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
+  rm -rf "$SANDBOX_ROOT"
+}
+trap cleanup_busy EXIT
+
+BARE_B="$SANDBOX_ROOT/origin-b.git"
+git init -q --bare "$BARE_B"
+B="$SANDBOX_ROOT/step-g-busy-repo"
+new_sandbox "$B"
+printf 'x\n' > "$B/file.txt"
+printf "target/\ntemp/\n" > "$B/.gitignore"
+git -C "$B" add -A
+git -C "$B" commit -q -m initial
+git -C "$B" remote add origin "$BARE_B"
+git -C "$B" push -q origin main
+mkdir -p "$B/ai/worktrees" "$B/temp/review-scratch"
+STUB_GH_B="$SANDBOX_ROOT/stub-gh-b"
+mkdir -p "$STUB_GH_B"
+printf '#!/usr/bin/env bash\n' > "$STUB_GH_B/gh"
+chmod +x "$STUB_GH_B/gh"
+
+# Pushed clean non-live worktree with target/, every mtime aged past the busy window.
+mk_b() {  # id
+  git -C "$B" branch "fix-$1" main
+  git -C "$B" push -q origin "fix-$1"
+  git -C "$B" worktree add -q "$B/ai/worktrees/agent-$1" "fix-$1"
+  mkdir -p "$B/ai/worktrees/agent-$1/target"
+  echo big > "$B/ai/worktrees/agent-$1/target/blob"
+}
+age_b() {  # path
+  find "$1" -exec touch -t 202001010000 {} +
+}
+run_b() {  # step [args]; sandbox repo B, nothing live, 30-minute busy window
+  REAL_LSOF=1 BUSY_MINUTES=30 LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$B" PATH="$STUB_GH_B:$PATH" call "$@" 2>&1
+}
+
+mk_b bidle
+mk_b bcwd
+mk_b bfresh
+mk_b blive
+mk_b bcmd
+git -C "$B" worktree add -q --detach "$B/temp/review-scratch/sidle" main
+git -C "$B" worktree add -q --detach "$B/temp/review-scratch/sbusy" main
+for d in bidle bcmd bcwd bfresh blive; do age_b "$B/ai/worktrees/agent-$d"; done
+age_b "$B/temp/review-scratch/sidle"
+age_b "$B/temp/review-scratch/sbusy"
+echo fresh > "$B/ai/worktrees/agent-bfresh/target/blob2"
+(cd "$B/ai/worktrees/agent-bcwd" && exec sleep 300) &
+BUSY_PIDS+=("$!")
+(cd "$B/temp/review-scratch/sbusy" && exec sleep 300) &
+BUSY_PIDS+=("$!")
+bash -c 'sleep 300; : "$0"' "$B/ai/worktrees/agent-bcmd/Cargo.toml" &
+BUSY_PIDS+=("$!")
+sleep 1
+
+B_OUT=$(REAL_LSOF=1 LIVE_AGENTS="blive" BUSY_MINUTES=30 WORKTREE_HYGIENE_REPO_ROOT="$B" PATH="$STUB_GH_B:$PATH" call step_g_fix_round_worktrees 2>&1 || true)
+assert "STEP G removes an idle aged worktree (control: the busy cases below differ only by the busy signal)" \
+  "$([ ! -d "$B/ai/worktrees/agent-bidle" ] && echo 1 || echo 0)"
+assert "STEP G keeps a worktree with a process cwd inside it and leaves its target/ -- a 'completed' worker's background build must not be pulled away" \
+  "$([ -f "$B/ai/worktrees/agent-bcwd/target/blob" ] && echo 1 || echo 0)"
+assert "...and logs BUSY loudly" \
+  "$(printf '%s\n' "$B_OUT" | drain_grep -q 'BUSY: .*agent-bcwd' && echo 1 || echo 0)"
+assert "STEP G keeps a worktree with a file modified in the last 30 minutes and leaves its target/ -- a cargo build may be writing it" \
+  "$([ -f "$B/ai/worktrees/agent-bfresh/target/blob" ] && [ -d "$B/ai/worktrees/agent-bfresh" ] && echo 1 || echo 0)"
+assert "STEP G keeps a worktree that only a process command line names (cargo test --manifest-path <worktree>/Cargo.toml has its cwd elsewhere) -- cwd and open-file checks alone miss it" \
+  "$([ -f "$B/ai/worktrees/agent-bcmd/target/blob" ] && echo 1 || echo 0)"
+assert "STEP G keeps a clean live-id worktree untouched (live-id short-circuit) -- the one guard --live-agents exists for" \
+  "$([ -f "$B/ai/worktrees/agent-blive/target/blob" ] && echo 1 || echo 0)"
+assert "STEP G removes an idle temp/review-scratch worktree" \
+  "$([ ! -d "$B/temp/review-scratch/sidle" ] && echo 1 || echo 0)"
+assert "STEP G keeps a temp/review-scratch worktree a process is working in -- its dir name never matches a live agent id, so only the busy check protects it" \
+  "$([ -d "$B/temp/review-scratch/sbusy" ] && echo 1 || echo 0)"
+
+# Ignored temp/ files are salvaged before removal; research caches and VM disks are not.
+mk_b btemp
+mkdir -p "$B/ai/worktrees/agent-btemp/temp/e2e-run1" "$B/ai/worktrees/agent-btemp/temp/u7s" "$B/ai/worktrees/agent-btemp/temp/research/up-target"
+echo evidence > "$B/ai/worktrees/agent-btemp/temp/e2e-run1/result.txt"
+echo cfg > "$B/ai/worktrees/agent-btemp/temp/u7s/kubeconfig"
+echo disk > "$B/ai/worktrees/agent-btemp/temp/u7s/diffdisk"
+echo cache > "$B/ai/worktrees/agent-btemp/temp/research/up-target/blob"
+age_b "$B/ai/worktrees/agent-btemp"
+run_b step_g_fix_round_worktrees >/dev/null || true
+B_SALV=$(ls -d "$B"/temp/hygiene-salvage/btemp-*-temp 2>/dev/null | sed -n 1p || true)
+assert "STEP G copies a removed worktree's ignored temp/ (e2e archives, workdirs) to temp/hygiene-salvage before removing it -- git worktree remove deletes ignored files silently" \
+  "$([ ! -d "$B/ai/worktrees/agent-btemp" ] && [ -f "$B_SALV/e2e-run1/result.txt" ] && [ -f "$B_SALV/u7s/kubeconfig" ] && echo 1 || echo 0)"
+assert "...but leaves out temp/research caches and VM disk images -- re-fetchable or too large to keep" \
+  "$([ -n "$B_SALV" ] && [ ! -e "$B_SALV/research" ] && [ ! -e "$B_SALV/u7s/diffdisk" ] && echo 1 || echo 0)"
+
+# Failed salvage keeps the worktree: block the salvage dir with a plain file.
+mk_b bblock
+mkdir -p "$B/ai/worktrees/agent-bblock/temp/e2e-run2"
+echo evidence > "$B/ai/worktrees/agent-bblock/temp/e2e-run2/result.txt"
+age_b "$B/ai/worktrees/agent-bblock"
+mv "$B/temp/hygiene-salvage" "$B/temp/hygiene-salvage.real"
+: > "$B/temp/hygiene-salvage"
+B_RC=0
+B_OUT=$(run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "STEP G keeps a worktree whose temp/ could not be salvaged and returns 1 -- removing it would destroy the only copy" \
+  "$([ -f "$B/ai/worktrees/agent-bblock/temp/e2e-run2/result.txt" ] && [ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE FAILED' && echo 1 || echo 0)"
+rm -f "$B/temp/hygiene-salvage"
+mv "$B/temp/hygiene-salvage.real" "$B/temp/hygiene-salvage"
+
+# A failed patch write must not claim "saved", and an existing patch is never overwritten.
+mk_b bdirty
+printf 'edit\n' > "$B/ai/worktrees/agent-bdirty/file.txt"
+age_b "$B/ai/worktrees/agent-bdirty"
+REAL_DATE=$(command -v date)
+STUB_DATE="$SANDBOX_ROOT/stub-date"
+mkdir -p "$STUB_DATE"
+printf '#!/usr/bin/env bash\nif [ "$*" = "-u +%%Y%%m%%dT%%H%%M%%SZ" ]; then echo 20250101T000000Z; else exec %s "$@"; fi\n' "$REAL_DATE" > "$STUB_DATE/date"
+chmod +x "$STUB_DATE/date"
+PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees >/dev/null || true
+B_PATCH=$(ls "$B"/temp/hygiene-salvage/bdirty-20250101T000000Z-*.patch 2>/dev/null | sed -n 1p || true)
+assert "salvage patch name carries a to-the-second UTC stamp and the short HEAD sha" \
+  "$([ -n "$B_PATCH" ] && [ -s "$B_PATCH" ] && echo 1 || echo 0)"
+echo sentinel > "$B_PATCH"
+age_b "$B/ai/worktrees/agent-bdirty"
+B_RC=0
+B_OUT=$(PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "a colliding salvage name is never overwritten, is reported as failed (no 'patch saved' line) and exits 1 -- a clobbered patch is lost work" \
+  "$([ "$(cat "$B_PATCH")" = sentinel ] && [ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE FAILED' && ! printf '%s\n' "$B_OUT" | drain_grep -q 'patch saved' && echo 1 || echo 0)"
+
+# Stale remote refs: a failed fetch must remove nothing.
+mk_b bstale
+age_b "$B/ai/worktrees/agent-bstale"
+git -C "$B" remote set-url origin "$SANDBOX_ROOT/no-such-origin.git"
+B_OUT=$(run_b step_g_fix_round_worktrees || true)
+assert "STEP G removes nothing and warns when 'git fetch --prune origin' fails -- stale remote refs can call a commit pushed after the remote deleted it" \
+  "$([ -d "$B/ai/worktrees/agent-bstale" ] && printf '%s\n' "$B_OUT" | drain_grep -q 'fetch --prune origin failed' && echo 1 || echo 0)"
+age_b "$B/ai/worktrees/agent-bstale"
+git -C "$B" remote set-url origin "$BARE_B"
+run_b step_g_fix_round_worktrees >/dev/null || true
+assert "...and removes it again once the fetch works (the keep above was due to the fetch, not the worktree)" \
+  "$([ ! -d "$B/ai/worktrees/agent-bstale" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 13. Free-space exit bit.

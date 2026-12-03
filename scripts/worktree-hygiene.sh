@@ -119,6 +119,16 @@
 #   the only place a red main audit gets noticed. Runs under both
 #   --live-agents and --no-live-workers; never skipped by a guard.
 #
+# --busy-minutes N (default 30): STEP L/G/K never touch a worktree (nor reclaim
+#   its target/) while a process has its cwd or an open file under it, a process
+#   command line names it, or any file under it (target/ included) changed in the
+#   last N minutes; 0 disables the mtime check. ListAgents shows workers
+#   "completed" while background builds still run, so this is independent of
+#   --live-agents. STEP G runs `git fetch --prune origin` first and removes
+#   nothing if that fails, and copies a worktree's ignored temp/ contents (bar
+#   temp/research and VM disk images) to temp/hygiene-salvage/ before removal,
+#   keeping the worktree if the copy fails.
+#
 # Exit codes (OR-able bits, plus the refusal code):
 #   0 = clean tick, nothing found.
 #   1 = an anomaly for the mayor to look at (STEP A kill-verify failure, STEP G/K/L
@@ -953,19 +963,112 @@ reapable_worktree_scope() {
 # remote as a bundle) under temp/hygiene-salvage/ so it survives even if the
 # kept worktree is later deleted by hand.
 salvage_worktree() {
-  local path="$1" id="$2" dir stamp out
+  local path="$1" id="$2" dir stamp out rc=0
   dir="$REPO_ROOT/temp/hygiene-salvage"
-  stamp=$(date -u +%Y-%m-%d)
-  mkdir -p "$dir"
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo nohead)"
+  mkdir -p "$dir" || return 1
   if [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.patch"
-    git -C "$path" diff --binary HEAD >"$out" 2>/dev/null || true
-    echo "worktree-hygiene: STEP G SALVAGE: $path has uncommitted changes; patch saved to $out; worktree kept" >&2
+    if [ ! -e "$out" ] && git -C "$path" diff --binary HEAD >"$out" 2>/dev/null; then
+      echo "worktree-hygiene: STEP G SALVAGE: $path has uncommitted changes; patch saved to $out; worktree kept" >&2
+    else
+      echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write patch $out for $path; worktree kept" >&2
+      rc=1
+    fi
   fi
   if [ -n "$(git -C "$path" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.bundle"
-    git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1 || true
-    echo "worktree-hygiene: STEP G SALVAGE: $path has commits on no remote; bundle saved to $out; worktree kept" >&2
+    if [ ! -e "$out" ] && git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1; then
+      echo "worktree-hygiene: STEP G SALVAGE: $path has commits on no remote; bundle saved to $out; worktree kept" >&2
+    else
+      echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write bundle $out for $path; worktree kept" >&2
+      rc=1
+    fi
+  fi
+  return "$rc"
+}
+
+# Minutes of quiet required of a worktree (any file's mtime, target/ included)
+# before STEP L/G/K may touch it; 0 disables the mtime check. main() resets
+# this from --busy-minutes so a stray inherited value never weakens a real run.
+BUSY_MINUTES="${BUSY_MINUTES:-30}"
+
+# One `lsof` listing of every open path (cwd included) per step: it costs
+# seconds, so it is shared by all worktrees the step examines.
+refresh_busy_snapshot() {
+  BUSY_LSOF=$(lsof -n -Fn 2>/dev/null | grep '^n' || true)
+  BUSY_LSOF_TAKEN=1
+}
+
+# Exit 0 (and print why) iff something may still be using `path`: a process
+# has its cwd or any open file under it, a process command line mentions it
+# (cargo/rustc), or a file under it changed in the last BUSY_MINUTES. The
+# mayor's ListAgents reports workers "completed" while their background
+# builds and tests still run, so liveness alone cannot protect a worktree.
+worktree_busy() {
+  local path="$1" hit
+  [ -n "${BUSY_LSOF_TAKEN:-}" ] || refresh_busy_snapshot
+  if [ -z "$BUSY_LSOF" ]; then
+    echo "lsof listed no open files, so use of the worktree cannot be ruled out"
+    return 0
+  fi
+  hit=$(printf '%s\n' "$BUSY_LSOF" | awk -v p="$path" '{ f = substr($0, 2); if (f == p || index(f, p "/") == 1) { print f; exit } }' || true)
+  if [ -n "$hit" ]; then
+    echo "a process has $hit open (cwd or file)"
+    return 0
+  fi
+  # git reports the canonical /private/var/... on macOS while a command line
+  # may carry the /var/... symlink form, so match both.
+  hit=$(ps -axww -o pid=,command= 2>/dev/null | BUSY_PATH="$path" BUSY_ALT="${path#/private}" awk \
+    'index($0, "worktree-hygiene.sh") == 0 && (index($0, ENVIRON["BUSY_PATH"]) || index($0, ENVIRON["BUSY_ALT"])) { print $1; exit }' || true)
+  if [ -n "$hit" ]; then
+    echo "pid $hit has the worktree path on its command line"
+    return 0
+  fi
+  if [ "$BUSY_MINUTES" -gt 0 ]; then
+    hit=$(find "$path" -mmin "-$BUSY_MINUTES" -print -quit 2>/dev/null || true)
+    if [ -n "$hit" ]; then
+      echo "$hit was modified within the last $BUSY_MINUTES minutes"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Logs and returns 0 iff `path` is busy; callers skip the worktree entirely.
+skip_if_busy() {
+  local why
+  why=$(worktree_busy "$1") || return 1
+  echo "worktree-hygiene: $2 BUSY: $1 is in use ($why); skipping it entirely" >&2
+  return 0
+}
+
+# `git worktree remove` silently deletes gitignored files, and temp/* is
+# ignored. Everything under <path>/temp except temp/research (re-fetchable
+# upstream caches and *-target build output) is copied to
+# temp/hygiene-salvage/<id>-<stamp>-temp/ first. VM disk images are too large
+# and are left to die with the worktree. Returns 1 if the copy failed; the
+# caller must then keep the worktree.
+salvage_ignored_temp() {
+  local path="$1" id="$2" dest stamp
+  [ -d "$path/temp" ] || return 0
+  [ -z "$(find "$path/temp" -path "$path/temp/research" -prune -o \( -type f -o -type l \) \
+    ! -name '*.qcow2' ! -name '*.img' ! -name '*.raw' ! -name '*.vmdk' ! -name '*.iso' ! -name diffdisk ! -name basedisk -print -quit 2>/dev/null)" ] && return 0
+  stamp="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo nohead)"
+  dest="$REPO_ROOT/temp/hygiene-salvage/$id-$stamp-temp"
+  if ! { mkdir -p "$REPO_ROOT/temp/hygiene-salvage" && mkdir "$dest"; } 2>/dev/null; then
+    echo "worktree-hygiene: SALVAGE FAILED: cannot create $dest for $path/temp; worktree kept" >&2
+    return 1
+  fi
+  if (
+    set -o pipefail
+    tar -C "$path/temp" --exclude=./research --exclude='*.qcow2' --exclude='*.img' --exclude='*.raw' \
+      --exclude='*.vmdk' --exclude='*.iso' --exclude=diffdisk --exclude=basedisk -cf - . | tar -C "$dest" -xf -
+  ) 2>/dev/null; then
+    echo "worktree-hygiene: SALVAGE: copied ignored files of $path/temp (all but research/ and VM disk images) to $dest" >&2
+  else
+    echo "worktree-hygiene: SALVAGE FAILED: could not copy $path/temp to $dest; worktree kept" >&2
+    return 1
   fi
 }
 
@@ -984,12 +1087,20 @@ worktree_head_preserved() {
 }
 
 step_g_fix_round_worktrees() {
-  local path agent_id branch upstream rc=0 sha removed
+  local path agent_id branch upstream rc=0 sha removed remotes_fresh=1
   load_open_prs || return 1
   load_pull_ref_tips
+  # Local remote-tracking refs may name commits origin has since deleted;
+  # "HEAD is on a remote" is only trusted after a successful prune-fetch.
+  if ! run_cmd git -C "$REPO_ROOT" fetch --prune origin; then
+    echo "worktree-hygiene: STEP G WARNING: git fetch --prune origin failed; remote refs may be stale, so no worktree is removed this run" >&2
+    remotes_fresh=0
+  fi
+  refresh_busy_snapshot
   while IFS=$'\t' read -r path agent_id; do
     [ -n "$path" ] || continue
     agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
+    skip_if_busy "$path" "STEP G" && continue
     removed=0
     branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
     sha=$(git -C "$path" rev-parse HEAD 2>/dev/null || true)
@@ -999,7 +1110,11 @@ step_g_fix_round_worktrees() {
       echo "worktree-hygiene: STEP G: $path is mid rebase/merge/cherry-pick; keeping it" >&2
     elif [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] ||
       { ! worktree_head_preserved "$sha" && ! reachable_from_closed_pr "$sha"; }; then
-      salvage_worktree "$path" "$agent_id"
+      salvage_worktree "$path" "$agent_id" || rc=1
+    elif [ "$remotes_fresh" != 1 ]; then
+      echo "worktree-hygiene: STEP G: $path not removed (remote refs unverified); keeping it" >&2
+    elif ! salvage_ignored_temp "$path" "$agent_id"; then
+      rc=1
     else
       echo "worktree-hygiene: STEP G: removing worktree $path (branch ${branch:-detached}, HEAD $sha is on a remote or archive tag)"
       if run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
@@ -1064,6 +1179,7 @@ worktree_op_in_progress() {
 step_k_detached_verifier_worktrees() {
   local path agent_id sha rc=0
   load_open_prs || return 1
+  refresh_busy_snapshot
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     agent_id=$(agent_id_from_worktree_path "$path" || true)
@@ -1074,6 +1190,8 @@ step_k_detached_verifier_worktrees() {
     [ -z "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] || continue
     sha=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
     head_reachable_from_main_or_open_pr "$sha" || continue
+    skip_if_busy "$path" "STEP K" && continue
+    salvage_ignored_temp "$path" "$agent_id" || { rc=1; continue; }
     echo "worktree-hygiene: STEP K: removing detached-HEAD worktree $path (HEAD $sha reachable from origin/main or an open PR)"
     if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
       echo "worktree-hygiene: STEP K could not remove $path (locked or untracked files?); keeping it" >&2
@@ -1361,6 +1479,7 @@ step_l_merged_fix_round_worktrees() {
   local path agent_id branch tip main_tip rc=0
   run_cmd git -C "$REPO_ROOT" fetch origin main || true
   load_open_prs || return 1
+  refresh_busy_snapshot
   main_tip=$(git -C "$REPO_ROOT" rev-parse --verify -q origin/main) || return 0
   while IFS= read -r path; do
     [ -n "$path" ] || continue
@@ -1376,10 +1495,12 @@ step_l_merged_fix_round_worktrees() {
     has_open_pr "$branch" "$OPEN_PR_BRANCHES" && continue
     worktree_op_in_progress "$path" && continue
     [ -z "$(git -C "$path" status --porcelain 2>/dev/null)" ] || continue
+    skip_if_busy "$path" "STEP L" && continue
     tip=$(git -C "$path" rev-parse HEAD 2>/dev/null) || continue
     [ "$tip" != "$main_tip" ] || continue
     has_open_pr "$tip" "$OPEN_PR_OIDS" && continue
     git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" "$main_tip" 2>/dev/null || continue
+    salvage_ignored_temp "$path" "$agent_id" || { rc=1; continue; }
     echo "worktree-hygiene: STEP L: removing merged fix-round worktree $path (branch $branch is an ancestor of origin/main)"
     if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
       echo "worktree-hygiene: STEP L could not remove $path (locked?); keeping it" >&2
@@ -1411,10 +1532,15 @@ step_free_space() {
 
 main() {
   local live_agents_provided=0 no_live_workers=0
+  BUSY_MINUTES=30
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --min-free-gib)
         MIN_FREE_GIB="${2:-}"
+        shift 2
+        ;;
+      --busy-minutes)
+        BUSY_MINUTES="${2:-}"
         shift 2
         ;;
       --live-agents)
@@ -1431,6 +1557,11 @@ main() {
         ;;
     esac
   done
+
+  if ! [[ "$BUSY_MINUTES" =~ ^[0-9]+$ ]]; then
+    echo "worktree-hygiene: refusing to run -- --busy-minutes needs a non-negative integer, got '$BUSY_MINUTES'." >&2
+    exit 2
+  fi
 
   # Mutually exclusive: each flag is a different affirmative claim about
   # the live-agent set (a specific non-empty set vs. affirmatively empty),
