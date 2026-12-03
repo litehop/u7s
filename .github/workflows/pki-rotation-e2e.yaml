@@ -84,6 +84,8 @@ jobs:
     if: github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      U7S_BIN_DIR: target/ci
     permissions:
       contents: read
     strategy:
