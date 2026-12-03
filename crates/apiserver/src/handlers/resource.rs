@@ -3409,8 +3409,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
     // what we need from obj.body before it's overwritten.
     let rs_revision_info = rs_revision_info(&group, &plural, &obj.body);
 
-    let mut ns_meta: ObjectMeta = ObjectMeta::deserialize(&obj.body["metadata"])
-        .map_err(|e| Status::bad_request(format!("invalid metadata: {e}")))?;
+    let mut ns_meta: ObjectMeta = crate::object_meta::decode_request_meta(&obj.body["metadata"])?;
     ns_meta.namespace = Some(ns.clone());
     obj.body["metadata"] =
         serde_json::to_value(ns_meta).map_err(|e| Status::internal(e.to_string()))?;

@@ -774,3 +774,58 @@ async fn pod_binding_metadata_is_validated_like_pod_create() {
     let (st, resp) = c.call("POST", uri, "application/json", ok).await;
     assert_eq!(st, StatusCode::CREATED, "{resp}");
 }
+
+/// Undecodable metadata (a non-string label value or ownerReference uid) must be a 400 on
+/// every kind and verb: silently defaulting it would store the object with all metadata
+/// blanked and return success.
+#[tokio::test]
+async fn undecodable_metadata_is_400_on_create_and_update_for_every_kind() {
+    let c = cluster().await;
+    let ks = kinds();
+    for k in [&ks[0], &ks[5]] {
+        for (what, meta) in [
+            ("label value", json!({"labels": {"k": 1}})),
+            (
+                "ownerReference uid",
+                json!({"ownerReferences": [{"apiVersion": "v1", "kind": "ConfigMap", "name": "o", "uid": 5}]}),
+            ),
+        ] {
+            let mut b = body(k, "bad", None);
+            for (key, v) in meta.as_object().unwrap() {
+                b["metadata"][key] = v.clone();
+            }
+            let (st, resp) = c
+                .call("POST", k.collection, "application/json", b.clone())
+                .await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{} create with bad {what}: {resp}",
+                k.label
+            );
+
+            let (st, resp) = c
+                .call(
+                    "POST",
+                    k.collection,
+                    "application/json",
+                    body(k, "good", None),
+                )
+                .await;
+            assert_eq!(st, StatusCode::CREATED, "{} seed: {resp}", k.label);
+            let rv = resp["metadata"]["resourceVersion"].clone();
+            let item = format!("{}/good", k.collection);
+            b["metadata"]["name"] = json!("good");
+            b["metadata"]["resourceVersion"] = rv;
+            let (st, resp) = c.call("PUT", &item, "application/json", b).await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{} PUT with bad {what}: {resp}",
+                k.label
+            );
+            let (st, resp) = c.call("DELETE", &item, "application/json", json!({})).await;
+            assert!(st.is_success(), "{} cleanup: {resp}", k.label);
+        }
+    }
+}

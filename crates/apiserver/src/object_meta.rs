@@ -14,6 +14,17 @@ fn invalid(path: &str, value: &str, msg: &str) -> String {
     format!("{path}: Invalid value: {quoted}: {msg}")
 }
 
+/// Decodes a request body's `metadata`, treating an absent one as empty. A field of the wrong
+/// type is a 400 (upstream's decode error); falling back to defaults would store the object
+/// with all its metadata silently dropped, and unvalidated.
+pub(crate) fn decode_request_meta(meta: &Value) -> Result<crate::types::ObjectMeta, StatusError> {
+    if meta.is_null() {
+        return Ok(Default::default());
+    }
+    serde::Deserialize::deserialize(meta)
+        .map_err(|e| Status::bad_request(format!("invalid metadata: {e}")))
+}
+
 /// Violations of `meta`'s labels and annotations, reported under `prefix` + `labels` /
 /// `annotations` (`metadata.` for an object, `spec.template.` for a pod template).
 fn meta_violations(meta: &Value, prefix: &str) -> Vec<String> {
@@ -144,6 +155,13 @@ pub(crate) fn validate_write(
     if ctx.operation != "CREATE" && ctx.operation != "UPDATE" {
         return Ok(());
     }
+    // `managedFields: [{}]` is upstream's documented ownership reset and is resolved by the
+    // field manager, so it is not part of what must decode here.
+    let mut meta = object["metadata"].clone();
+    if let Some(m) = meta.as_object_mut() {
+        m.remove("managedFields");
+    }
+    decode_request_meta(&meta)?;
     let errs = metadata_violations(object, ctx.group, ctx.resource);
     if errs.is_empty() {
         return Ok(());
