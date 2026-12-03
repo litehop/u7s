@@ -8,45 +8,16 @@ use common::*;
 use hyper::Method;
 use jiff::Timestamp;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::{serviceaccount, statefulset};
+
+const CONTROLLERS: &[&str] = &[statefulset::NAME, serviceaccount::NAME];
 
 const HANG_GUARD: Duration = Duration::from_secs(180);
 const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
 const REVISION_LABEL: &str = "controller-revision-hash";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        let controllers = [statefulset::NAME, serviceaccount::NAME].join(",");
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &controllers])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> Value {
     let (st, b) = admin
@@ -58,22 +29,6 @@ async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &st
     serde_json::from_str(&b).unwrap_or(Value::Null)
 }
 
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
 /// Upstream `CreateStatefulPod` returns an AlreadyExists pod create as an error before it sets
 /// the claim's owners, so a foreign pod squatting on an ordinal never gets its claim wired to a
 /// pod the set does not manage.
@@ -81,7 +36,7 @@ where
 async fn a_pod_name_collision_fails_the_sync_before_the_claim_owners_are_set() {
     let api = Apiserver::start("sts-collision").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     must(
         &admin,
         Method::POST,
@@ -98,8 +53,9 @@ async fn a_pod_name_collision_fails_the_sync_before_the_claim_owners_are_set() {
         "volumeClaimTemplates": data_claim(),
         "persistentVolumeClaimRetentionPolicy": retention});
     create_set(&admin, "blk", spec.clone()).await;
-    eventually(
+    eventually_hang_guard(
         "the claim is created before the pod",
+        HANG_GUARD,
         || async {
             let (st, _) = admin
                 .0
@@ -116,14 +72,16 @@ async fn a_pod_name_collision_fails_the_sync_before_the_claim_owners_are_set() {
     )
     .await;
     create_set(&admin, "ok", spec).await;
-    eventually(
+    eventually_hang_guard(
         "the controller must be live for the unblocked set",
+        HANG_GUARD,
         || pod_names(&admin, "ok"),
         |p| p.len() == 1,
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "the unblocked set's claim never got its owner",
+        HANG_GUARD,
         || claim(&admin, "data-ok-0"),
         |c| owner_kinds(c) == ["StatefulSet"],
     )
@@ -235,11 +193,12 @@ async fn revisions(admin: &Admin) -> Vec<Value> {
 async fn ordered_ready_creates_one_pod_at_a_time_and_scales_down_from_the_top() {
     let api = Apiserver::start("sts-ordered").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(&admin, "web", json!({"replicas": 3})).await;
 
-    let first = eventually(
+    let first = eventually_hang_guard(
         "web-0 never appeared",
+        HANG_GUARD,
         || pod_names(&admin, "web"),
         |p| !p.is_empty(),
     )
@@ -267,8 +226,9 @@ async fn ordered_ready_creates_one_pod_at_a_time_and_scales_down_from_the_top() 
         set["metadata"]["uid"]
     );
 
-    eventually(
+    eventually_hang_guard(
         "the set never became fully ready",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "web").await;
             get_set(&admin, "web").await
@@ -304,8 +264,9 @@ async fn ordered_ready_creates_one_pod_at_a_time_and_scales_down_from_the_top() 
     );
 
     patch_set(&admin, "web", json!({"spec": {"replicas": 1}})).await;
-    let left = eventually(
+    let left = eventually_hang_guard(
         "scale down never finished",
+        HANG_GUARD,
         || pod_names(&admin, "web"),
         |p| p.len() == 1,
     )
@@ -321,15 +282,16 @@ async fn ordered_ready_creates_one_pod_at_a_time_and_scales_down_from_the_top() 
 async fn parallel_creates_every_pod_without_waiting_for_readiness() {
     let api = Apiserver::start("sts-parallel").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "par",
         json!({"replicas": 4, "podManagementPolicy": "Parallel"}),
     )
     .await;
-    let all = eventually(
+    let all = eventually_hang_guard(
         "pods never appeared",
+        HANG_GUARD,
         || pod_names(&admin, "par"),
         |p| p.len() == 4,
     )
@@ -341,15 +303,16 @@ async fn parallel_creates_every_pod_without_waiting_for_readiness() {
 async fn ordinals_start_shifts_the_names_and_the_pod_index() {
     let api = Apiserver::start("sts-ordinals").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "off",
         json!({"replicas": 2, "podManagementPolicy": "Parallel", "ordinals": {"start": 5}}),
     )
     .await;
-    let pods = eventually(
+    let pods = eventually_hang_guard(
         "pods never appeared",
+        HANG_GUARD,
         || pods_of(&admin, "off"),
         |p| p.len() == 2,
     )
@@ -395,7 +358,7 @@ fn owner_kinds(c: &Value) -> Vec<String> {
 async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
     let api = Apiserver::start("sts-claim-event").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "solo",
@@ -404,14 +367,16 @@ async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
             "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Retain", "whenDeleted": "Delete"}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "pod never appeared",
+        HANG_GUARD,
         || pod_names(&admin, "solo"),
         |p| p.len() == 1,
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "the claim never got its owner",
+        HANG_GUARD,
         || claim(&admin, "data-solo-0"),
         |c| owner_kinds(c) == ["StatefulSet"],
     )
@@ -424,8 +389,7 @@ async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
         MERGE,
     )
     .await;
-    eventually(
-        "a claim event must requeue the set so the owner is restored; otherwise deleting the set leaks the claim",
+    eventually_hang_guard("a claim event must requeue the set so the owner is restored; otherwise deleting the set leaks the claim", HANG_GUARD,
         || claim(&admin, "data-solo-0"),
         |c| owner_kinds(c) == ["StatefulSet"],
     )
@@ -436,7 +400,7 @@ async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
 async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
     let api = Apiserver::start("sts-pvc").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "db",
@@ -445,8 +409,9 @@ async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
             "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Delete", "whenDeleted": "Delete"}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "pods never appeared",
+        HANG_GUARD,
         || pod_names(&admin, "db"),
         |p| p.len() == 2,
     )
@@ -458,8 +423,9 @@ async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
     );
     let set = get_set(&admin, "db").await;
     for pod in ["data-db-0", "data-db-1"] {
-        let c = eventually(
+        let c = eventually_hang_guard(
             "the claim never got its owner",
+            HANG_GUARD,
             || claim(&admin, pod),
             |c| owner_kinds(c) == ["StatefulSet"],
         )
@@ -475,14 +441,16 @@ async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
     }
 
     patch_set(&admin, "db", json!({"spec": {"replicas": 1}})).await;
-    eventually(
+    eventually_hang_guard(
         "scale down never finished",
+        HANG_GUARD,
         || pod_names(&admin, "db"),
         |p| p.len() == 1,
     )
     .await;
-    let c = eventually(
+    let c = eventually_hang_guard(
         "a scaled-down pod's claim must pass to the pod so deleting the pod collects it",
+        HANG_GUARD,
         || claim(&admin, "data-db-1"),
         |c| owner_kinds(c) == ["Pod"],
     )
@@ -500,8 +468,9 @@ async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
         json!({"spec": {"persistentVolumeClaimRetentionPolicy": {"whenScaled": "Retain", "whenDeleted": "Retain"}}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "switching to Retain must remove every owner so nothing is garbage collected",
+        HANG_GUARD,
         || claim(&admin, "data-db-0"),
         |c| owner_kinds(c).is_empty(),
     )
@@ -512,7 +481,7 @@ async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
 async fn rolling_update_replaces_pods_from_the_top_and_leaves_those_below_the_partition() {
     let api = Apiserver::start("sts-rolling").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "roll",
@@ -520,8 +489,9 @@ async fn rolling_update_replaces_pods_from_the_top_and_leaves_those_below_the_pa
             "updateStrategy": {"type": "RollingUpdate", "rollingUpdate": {"partition": 2}}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "initial rollout",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "roll").await;
             get_set(&admin, "roll").await
@@ -537,8 +507,9 @@ async fn rolling_update_replaces_pods_from_the_top_and_leaves_those_below_the_pa
         json!({"spec": {"template": {"spec": {"containers": [{"name": "c", "image": "pause:2"}]}}}}),
     )
     .await;
-    let set = eventually(
+    let set = eventually_hang_guard(
         "the update never finished below the partition's limit",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "roll").await;
             get_set(&admin, "roll").await
@@ -569,8 +540,9 @@ async fn rolling_update_replaces_pods_from_the_top_and_leaves_those_below_the_pa
         json!({"spec": {"updateStrategy": {"rollingUpdate": {"partition": 0}}}}),
     )
     .await;
-    let done = eventually(
+    let done = eventually_hang_guard(
         "lowering the partition never rolled the rest",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "roll").await;
             get_set(&admin, "roll").await
@@ -594,15 +566,16 @@ async fn rolling_update_replaces_pods_from_the_top_and_leaves_those_below_the_pa
 async fn on_delete_leaves_old_pods_until_they_are_deleted_and_then_recreates_them_updated() {
     let api = Apiserver::start("sts-ondelete").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "od",
         json!({"replicas": 2, "podManagementPolicy": "Parallel", "updateStrategy": {"type": "OnDelete"}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "initial rollout",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "od").await;
             get_set(&admin, "od").await
@@ -616,8 +589,9 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_and_then_recreates_the
         json!({"spec": {"template": {"spec": {"containers": [{"name": "c", "image": "pause:2"}]}}}}),
     )
     .await;
-    let set = eventually(
+    let set = eventually_hang_guard(
         "the new revision never recorded",
+        HANG_GUARD,
         || get_set(&admin, "od"),
         |s| s["status"]["updateRevision"] != s["status"]["currentRevision"],
     )
@@ -640,8 +614,9 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_and_then_recreates_the
         JSON,
     )
     .await;
-    let pods = eventually(
+    let pods = eventually_hang_guard(
         "od-1 never came back updated",
+        HANG_GUARD,
         || pods_of(&admin, "od"),
         |p| {
             p.iter().any(|p| {
@@ -657,15 +632,16 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_and_then_recreates_the
 async fn revision_history_limit_trims_old_revisions_but_never_one_a_pod_uses() {
     let api = Apiserver::start("sts-history").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_set(
         &admin,
         "hist",
         json!({"replicas": 1, "revisionHistoryLimit": 1, "updateStrategy": {"type": "OnDelete"}}),
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "initial rollout",
+        HANG_GUARD,
         || async {
             ready_all(&admin, "hist").await;
             get_set(&admin, "hist").await
@@ -681,15 +657,17 @@ async fn revision_history_limit_trims_old_revisions_but_never_one_a_pod_uses() {
             json!({"spec": {"template": {"spec": {"containers": [{"name": "c", "image": image}]}}}}),
         )
         .await;
-        eventually(
+        eventually_hang_guard(
             "a new revision per template",
+            HANG_GUARD,
             || get_set(&admin, "hist"),
             |s| s["status"]["updateRevision"] != seen,
         )
         .await;
     }
-    let revs = eventually(
+    let revs = eventually_hang_guard(
         "history never trimmed",
+        HANG_GUARD,
         || revisions(&admin),
         |r| r.len() == 3,
     )

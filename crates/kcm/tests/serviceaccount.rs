@@ -7,40 +7,12 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::Duration,
-};
+use std::time::Duration;
 use u7s_kcm::controllers::serviceaccount::NAME;
 
+const CONTROLLERS: &[&str] = &[NAME];
+
 const WITHIN: Duration = Duration::from_secs(30);
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn create_ns(admin: &Admin, name: &str) {
     let body = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}});
@@ -82,7 +54,7 @@ async fn eventually_sa(admin: &Admin, ns: &str, what: &str, ok: impl Fn(&Value) 
 async fn new_namespace_gets_a_default_sa_so_pods_pass_admission() {
     let api = Apiserver::start("sa-new").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "fresh").await;
     eventually_sa(
         &admin,
@@ -97,7 +69,7 @@ async fn new_namespace_gets_a_default_sa_so_pods_pass_admission() {
 async fn deleted_default_sa_is_recreated_so_pods_keep_being_admitted() {
     let api = Apiserver::start("sa-del").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "victim").await;
     let first = eventually_sa(&admin, "victim", "initial default SA", |_| true).await;
 
@@ -144,7 +116,7 @@ async fn terminating_namespace_is_not_given_a_default_sa() {
         .unwrap();
     assert!(st.is_success(), "delete ns: {st} {b}");
 
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "marker").await;
     eventually_sa(&admin, "marker", "controller never started", |_| true).await;
     assert!(
