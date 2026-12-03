@@ -7,41 +7,10 @@ mod common;
 use common::*;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::pod_gc::NAME;
 
 const PODS: &str = "/api/v1/namespaces/default/pods";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver, threshold: i32) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .args(["--terminated-pod-gc-threshold", &threshold.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn send(
     admin: &Admin,
@@ -96,14 +65,6 @@ async fn get_pod(admin: &Admin, name: &str) -> Option<Value> {
     st.is_success().then_some(b)
 }
 
-async fn eventually(what: &str, within: Duration, mut ok: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + within;
-    while !ok().await {
-        assert!(Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn terminated_pods_accumulate_without_bound_so_those_over_the_threshold_are_culled_oldest_first(
 ) {
@@ -118,9 +79,9 @@ async fn terminated_pods_accumulate_without_bound_so_those_over_the_threshold_ar
         set_phase(&admin, name, "Succeeded").await;
     }
     create_pod(&admin, "still-running", json!({}), None).await;
-    let _kcm = Kcm::start(&api, 1);
+    let _kcm = Kcm::start_with(&api, &[NAME], &["--terminated-pod-gc-threshold", "1"]);
 
-    eventually(
+    eventually_true(
         "terminated pods over the threshold were never culled",
         Duration::from_secs(30),
         async || {
@@ -166,9 +127,9 @@ async fn pod_on_a_deleted_node_is_removed_but_pod_on_a_live_node_is_kept() {
     .await;
     assert!(st.is_success(), "delete node: {st} {b}");
     // Deleted before the controller starts, so its first pass starts the 40s quarantine.
-    let _kcm = Kcm::start(&api, 12500);
+    let _kcm = Kcm::start_with(&api, &[NAME], &["--terminated-pod-gc-threshold", "12500"]);
 
-    eventually(
+    eventually_true(
         "a pod bound to a deleted node stays Running forever: no kubelet will ever finish it",
         Duration::from_secs(90),
         async || get_pod(&admin, "orphan").await.is_none(),
@@ -206,9 +167,9 @@ async fn unscheduled_terminating_pod_is_marked_failed_instead_of_hanging_forever
         .await
         .expect("finalizer keeps the pod");
     assert!(pod["metadata"]["deletionTimestamp"].is_string());
-    let _kcm = Kcm::start(&api, 12500);
+    let _kcm = Kcm::start_with(&api, &[NAME], &["--terminated-pod-gc-threshold", "12500"]);
 
-    eventually(
+    eventually_true(
         "an unscheduled terminating pod was left in its non-terminal phase",
         Duration::from_secs(30),
         async || {

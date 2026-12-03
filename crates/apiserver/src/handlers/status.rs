@@ -341,7 +341,11 @@ pub async fn put_resource_status<S: Store>(
         Object::from_bytes(&body).map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
 
     let key = group_object_key(&group, &plural, None, &name);
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -488,7 +492,11 @@ pub async fn patch_resource_status<S: Store>(
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
     reject_patch_identity_mismatch(&patch, &name, None)?;
-    let client_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -749,7 +757,11 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
         }
     };
 
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -930,7 +942,11 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
     reject_patch_identity_mismatch(&patch, &name, Some(&ns))?;
-    let client_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(

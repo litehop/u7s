@@ -32,14 +32,22 @@ struct Args {
     leader_elect: bool,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let thp = u7s_version::thp::disable();
+    tokio::runtime::Runtime::new()?.block_on(run(thp))
+}
+
+async fn run(thp: Result<(), std::io::Error>) -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+
+    if let Err(e) = thp {
+        tracing::warn!("prctl(PR_SET_THP_DISABLE) failed, continuing with THP enabled: {e}");
+    }
 
     let args = Args::parse();
 

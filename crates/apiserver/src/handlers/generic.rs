@@ -518,8 +518,7 @@ pub(crate) fn resolve_name(obj: &mut Object) -> Result<String, crate::status::St
     match obj.name().filter(|n| !n.is_empty()) {
         Some(n) => Ok(n.to_string()),
         None => {
-            let meta: ObjectMeta =
-                ObjectMeta::deserialize(&obj.body["metadata"]).unwrap_or_default();
+            let meta = crate::object_meta::decode_request_meta(&obj.body["metadata"])?;
             let gen = meta.generate_name.as_deref().unwrap_or("");
             if gen.is_empty() {
                 return Err(Status::bad_request(

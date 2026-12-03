@@ -35,7 +35,8 @@ block (paste verbatim into every editing dispatch), and the Lima VM protocol. Th
 resume command, then "what needs the operator now" (decisions, blockers, files
 they are editing), then in-flight work, open PRs, recent merges. Short enough
 that a returning operator re-orients in 30 seconds. Update on every signal —
-don't batch. Don't push dashboard-only commits (waste of CI time).
+don't batch. Don't push dashboard-only commits (waste of CI time). The `updated:`
+frontmatter is hook-stamped on every edit; never type wall-clock times (the hook rejects them).
 
 It is a live SNAPSHOT, not an append-only log — REPLACE stale content, never
 accumulate it:
@@ -251,8 +252,13 @@ didn't die, a STEP G worktree-remove / branch-delete failed, or STEP J's
 2 = refused, no `--live-agents` / `--no-live-workers`; 4 = main's latest
 DECISIVE `cargo audit` run (non-blocking for PRs) is red or couldn't complete
 (cancelled/skipped runs are looked past) — read the advisory IDs in the log
-and dispatch a lockfile bump; 5 = 1+4. A `gh` failure or no decisive run only
-warns.
+and dispatch a lockfile bump; 5 = 1+4; 8 = free space on the worktree volume
+below `--min-free-gib` (default 50), combinable with the others (9, 12, 13).
+A `gh` failure or no decisive run only warns. STEP G removes every non-live,
+tracked-clean `ai/worktrees/agent-<id>` / `temp/review-scratch/*` worktree whose
+HEAD is on a remote or archive tag (any branch name, open PR or not), saves
+dirty/unpushed ones to `temp/hygiene-salvage/` and keeps them, and reclaims
+`target/` of every non-live worktree.
 
 This loop is the drift backstop, not the primary defense: workers are required
 to run `scripts/conformance/reset.sh --host-only` as their own final step before

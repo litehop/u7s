@@ -6,44 +6,15 @@ mod common;
 use common::*;
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
-use std::{
-    collections::BTreeSet,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::{collections::BTreeSet, time::Duration};
 use u7s_kcm::controllers::endpointslice::NAME;
+
+const CONTROLLERS: &[&str] = &[NAME];
 
 const PODS: &str = "/api/v1/namespaces/default/pods";
 const SERVICES: &str = "/api/v1/namespaces/default/services";
 const SLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
 const MANAGED_BY: &str = "endpointslice-controller.k8s.io";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn send(
     admin: &Admin,
@@ -155,14 +126,6 @@ async fn endpoints_of(admin: &Admin, service: &str) -> Vec<(String, Value)> {
     out
 }
 
-async fn eventually(what: &str, within: Duration, mut ok: impl AsyncFnMut() -> bool) {
-    let deadline = Instant::now() + within;
-    while !ok().await {
-        assert!(Instant::now() < deadline, "{what}");
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-}
-
 fn names(eps: &[(String, Value)]) -> Vec<&str> {
     eps.iter().map(|(n, _)| n.as_str()).collect()
 }
@@ -176,9 +139,9 @@ async fn a_service_and_its_pods_get_slices_listing_exactly_the_matching_pods() {
     create_pod(&admin, "web-1", json!({"app": "web"}), "10.1.0.1", true).await;
     create_pod(&admin, "web-2", json!({"app": "web"}), "10.1.0.2", true).await;
     create_pod(&admin, "other", json!({"app": "other"}), "10.1.0.3", true).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "kube-proxy would have no endpoints: the slice never listed both matching pods",
         Duration::from_secs(30),
         async || names(&endpoints_of(&admin, "web").await) == ["web-1", "web-2"],
@@ -222,9 +185,9 @@ async fn a_pod_turning_not_ready_flips_its_endpoint_instead_of_keeping_it_in_rot
     create_node(&admin, "n1").await;
     create_service(&admin, "web", json!({"app": "web"}), json!({})).await;
     create_pod(&admin, "web-1", json!({"app": "web"}), "10.1.0.1", true).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "endpoint never became ready",
         Duration::from_secs(30),
         async || {
@@ -237,7 +200,7 @@ async fn a_pod_turning_not_ready_flips_its_endpoint_instead_of_keeping_it_in_rot
     )
     .await;
     set_status(&admin, "web-1", "10.1.0.1", false).await;
-    eventually(
+    eventually_true(
         "a failing pod stayed ready in its slice, so traffic kept going to it",
         Duration::from_secs(30),
         async || {
@@ -269,8 +232,8 @@ async fn a_terminating_pod_stays_listed_as_serving_and_terminating_but_not_ready
     )
     .await;
     set_status(&admin, "web-1", "10.1.0.1", true).await;
-    let _kcm = Kcm::start(&api);
-    eventually(
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true(
         "endpoint never became ready",
         Duration::from_secs(30),
         async || {
@@ -291,7 +254,7 @@ async fn a_terminating_pod_stays_listed_as_serving_and_terminating_but_not_ready
         "application/json",
     )
     .await;
-    eventually(
+    eventually_true(
         "a terminating pod must be marked terminating so proxies can drain it",
         Duration::from_secs(30),
         async || {
@@ -313,8 +276,8 @@ async fn relabelling_a_pod_moves_it_out_of_the_old_service_and_into_the_new_one(
     create_service(&admin, "blue", json!({"color": "blue"}), json!({})).await;
     create_service(&admin, "green", json!({"color": "green"}), json!({})).await;
     create_pod(&admin, "p", json!({"color": "blue"}), "10.1.0.1", true).await;
-    let _kcm = Kcm::start(&api);
-    eventually(
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true(
         "pod never listed under blue",
         Duration::from_secs(30),
         async || names(&endpoints_of(&admin, "blue").await) == ["p"],
@@ -329,7 +292,7 @@ async fn relabelling_a_pod_moves_it_out_of_the_old_service_and_into_the_new_one(
         "application/merge-patch+json",
     )
     .await;
-    eventually(
+    eventually_true(
         "the pod must leave the Service its old labels matched, not only join the new one",
         Duration::from_secs(30),
         async || {
@@ -357,9 +320,9 @@ async fn a_service_with_more_than_100_endpoints_splits_into_slices_of_at_most_10
         )
         .await;
     }
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "101 endpoints never fully listed",
         Duration::from_secs(60),
         async || endpoints_of(&admin, "big").await.len() == 101,
@@ -385,8 +348,8 @@ async fn restarting_the_controller_adopts_existing_slices_without_writing_or_dup
     create_node(&admin, "n1").await;
     create_service(&admin, "web", json!({"app": "web"}), json!({})).await;
     create_pod(&admin, "web-1", json!({"app": "web"}), "10.1.0.1", true).await;
-    let kcm = Kcm::start(&api);
-    eventually("slice never created", Duration::from_secs(30), async || {
+    let kcm = Kcm::start(&api, CONTROLLERS);
+    eventually_true("slice never created", Duration::from_secs(30), async || {
         names(&endpoints_of(&admin, "web").await) == ["web-1"]
     })
     .await;
@@ -394,7 +357,7 @@ async fn restarting_the_controller_adopts_existing_slices_without_writing_or_dup
     assert_eq!(before.len(), 1);
     drop(kcm);
 
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     tokio::time::sleep(Duration::from_secs(8)).await;
     let after = slices_of(&admin, "web").await;
     assert_eq!(
@@ -434,9 +397,9 @@ async fn publish_not_ready_addresses_keeps_unready_pods_ready_and_a_selectorless
     )
     .await;
     create_pod(&admin, "sts-0", json!({"app": "sts"}), "10.1.0.1", false).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "peers must be discoverable before they are ready (StatefulSet bootstrapping)",
         Duration::from_secs(30),
         async || {
@@ -462,9 +425,9 @@ async fn updating_a_slice_keeps_the_finalizers_and_annotations_other_writers_put
     create_node(&admin, "n1").await;
     create_service(&admin, "web", json!({"app": "web"}), json!({})).await;
     create_pod(&admin, "web-1", json!({"app": "web"}), "10.1.0.1", true).await;
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
 
-    eventually(
+    eventually_true(
         "slice never listed the pod",
         Duration::from_secs(30),
         async || !endpoints_of(&admin, "web").await.is_empty(),
@@ -487,7 +450,7 @@ async fn updating_a_slice_keeps_the_finalizers_and_annotations_other_writers_put
     .await;
 
     set_status(&admin, "web-1", "10.1.0.1", false).await;
-    eventually(
+    eventually_true(
         "the controller never rewrote the slice for the readiness change",
         Duration::from_secs(30),
         async || endpoints_of(&admin, "web").await[0].1["ready"] == json!(false),
@@ -500,4 +463,46 @@ async fn updating_a_slice_keeps_the_finalizers_and_annotations_other_writers_put
         "an update that rewrote the whole object would drop another controller's finalizer"
     );
     assert_eq!(s["metadata"]["annotations"]["example.com/note"], "keep");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_service_in_a_terminating_namespace_is_dropped_quietly_not_retried_forever() {
+    let api = Apiserver::start("eps-ns-terminating").await;
+    let admin = api.admin();
+    admin.create_namespace("doomed").await;
+    ok(
+        &admin,
+        Method::POST,
+        "/api/v1/namespaces/doomed/services",
+        Some(
+            json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "web"},
+            "spec": {"selector": {"app": "web"}, "ports": [{"name": "http", "port": 80}]}}),
+        ),
+        "application/json",
+    )
+    .await;
+    admin.terminate_namespace("doomed").await;
+    create_service(&admin, "live", json!({"app": "web"}), json!({})).await;
+    let kcm = Kcm::start_logged(&api, CONTROLLERS);
+
+    eventually_true(
+        "the controller stopped serving other namespaces",
+        Duration::from_secs(30),
+        async || !slices_of(&admin, "live").await.is_empty(),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_namespace_not_retried(&kcm.log(), "doomed");
+    let doomed = ok(
+        &admin,
+        Method::GET,
+        "/apis/discovery.k8s.io/v1/namespaces/doomed/endpointslices",
+        None,
+        "application/json",
+    )
+    .await;
+    assert!(
+        doomed["items"].as_array().unwrap().is_empty(),
+        "nothing may be created in a terminating namespace: {doomed}"
+    );
 }

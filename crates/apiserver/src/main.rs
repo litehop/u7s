@@ -62,6 +62,14 @@ fn bound_glibc_malloc_arenas() {
     }
 }
 
+/// Opts out of transparent huge pages before the allocator grows; a failure only costs
+/// footprint, so it is reported (tracing does not exist yet) and startup continues.
+fn disable_thp() {
+    if let Err(e) = u7s_version::thp::disable() {
+        eprintln!("warning: prctl(PR_SET_THP_DISABLE) failed, continuing with THP enabled: {e}");
+    }
+}
+
 /// No-op on non-glibc-Linux targets: `libc::mallopt`/`M_ARENA_MAX` are glibc
 /// (ptmalloc2) specifics with no equivalent on macOS's allocator or musl's
 /// dlmalloc, and this binary's production target is
@@ -167,6 +175,7 @@ fn main() -> anyhow::Result<()> {
             std::env::args().skip(1),
         ));
     }
+    disable_thp();
     bound_glibc_malloc_arenas();
     configure_runtime().build()?.block_on(dhat_main())
 }
@@ -211,6 +220,7 @@ fn main() -> anyhow::Result<()> {
             std::env::args().skip(1),
         ));
     }
+    disable_thp();
     bound_glibc_malloc_arenas();
     configure_runtime().build()?.block_on(async {
         let args = Args::parse();

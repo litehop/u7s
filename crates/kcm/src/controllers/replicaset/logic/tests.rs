@@ -533,3 +533,88 @@ fn the_next_availability_check_fires_when_the_first_ready_pod_becomes_available(
         "already available"
     );
 }
+
+/// A mix of every key the deletion order reads: unassigned/assigned, phases, ready with and
+/// without a ready time (several within one log bucket, some exactly equal), restarts, ages.
+fn mixed_pods(n: usize) -> Vec<Arc<Pod>> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move |m: u64| {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (x >> 33) % m
+    };
+    (0..n)
+        .map(|i| {
+            let mut p = pod(&format!("p{i:03}"));
+            p = if next(5) == 0 {
+                p.node("")
+            } else {
+                p.node(&format!("n{}", next(3)))
+            };
+            p = match next(6) {
+                0 => p.set("/status", json!({"phase": "Pending"})),
+                1 => p.set("/status/phase", json!("Unknown")),
+                2 => p.not_ready(),
+                3 => p.set(
+                    "/status/conditions",
+                    json!([{"type": "Ready", "status": "True"}]),
+                ),
+                _ => p.ready_at(&format!("2026-01-01T00:00:{:02}Z", next(4))),
+            };
+            p = p.set(
+                "/status/containerStatuses",
+                json!([{"name": "c", "restartCount": next(3)}]),
+            );
+            p.set(
+                "/metadata/creationTimestamp",
+                json!(format!("2026-01-01T00:00:{:02}Z", next(4))),
+            )
+            .built()
+        })
+        .collect()
+}
+
+#[test]
+fn scale_down_of_many_mixed_pods_does_not_panic_the_sort() {
+    let got = victims(mixed_pods(250), 247);
+    assert_eq!(
+        got.len(),
+        247,
+        "a panicking sort crash-loops the controller-manager on every restart"
+    );
+}
+
+#[test]
+fn scale_down_must_never_crash_the_controller_manager_for_every_controller() {
+    let pods = mixed_pods(40);
+    let rank = |p: &Pod| node_name(p).len() % 3;
+    let ord = |a: &Arc<Pod>, b: &Arc<Pod>| deletion_order(a, rank(a), b, rank(b), NOW);
+    for a in &pods {
+        assert_eq!(ord(a, a), Ordering::Equal);
+        for b in &pods {
+            assert_eq!(
+                ord(a, b),
+                ord(b, a).reverse(),
+                "antisymmetry: sort_by panics when a<b and b<a both hold"
+            );
+            for c in &pods {
+                if ord(a, b) != Ordering::Greater && ord(b, c) != Ordering::Greater {
+                    assert_ne!(
+                        ord(a, c),
+                        Ordering::Greater,
+                        "transitivity: {} <= {} <= {} but {} > {}",
+                        a.metadata.name,
+                        b.metadata.name,
+                        c.metadata.name,
+                        a.metadata.name,
+                        c.metadata.name
+                    );
+                }
+                if ord(a, b) == Ordering::Equal && ord(b, c) == Ordering::Equal {
+                    assert_eq!(ord(a, c), Ordering::Equal, "equality must be transitive");
+                }
+            }
+        }
+    }
+}

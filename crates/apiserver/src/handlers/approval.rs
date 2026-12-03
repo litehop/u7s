@@ -146,7 +146,11 @@ pub async fn put_approval<S: Store>(
 
     let key = group_object_key(GROUP, PLURAL, None, &name);
     // OCC: if incoming has a resourceVersion, it must match the stored one.
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
         &key,
@@ -223,7 +227,11 @@ pub async fn patch_approval<S: Store>(
         serde_json::from_slice(&body)
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
-    let expected_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
         &key,

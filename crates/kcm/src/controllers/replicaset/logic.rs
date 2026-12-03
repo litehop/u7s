@@ -174,62 +174,59 @@ fn log_rank(now_ns: i64, t_secs: i64) -> i64 {
     }
 }
 
-/// Times compare on a log scale (so pods of similar age tie and fall to UID order); a missing
-/// time sorts first (it is "after" every real time).
-fn compare_times(a: Option<i64>, b: Option<i64>, now_ns: i64, uids: (&str, &str)) -> Option<bool> {
-    if a == b {
-        return None;
+/// Times compare on a log scale (so pods of similar age tie and fall to UID order). A missing
+/// time sorts first (it is "after" every real time). Equal buckets always fall to UID, so the
+/// key is (bucket, UID): an exact tie is no tie, or two equal times would straddle a third pod
+/// of the same bucket and the order would not be transitive.
+fn compare_times(a: Option<i64>, b: Option<i64>, now_ns: i64, uids: (&str, &str)) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+        (Some(a), Some(b)) => log_rank(now_ns, a)
+            .cmp(&log_rank(now_ns, b))
+            .then_with(|| uids.0.cmp(uids.1)),
     }
-    let (Some(a), Some(b)) = (a, b) else {
-        return Some(a.is_none());
-    };
-    let diff = log_rank(now_ns, a) - log_rank(now_ns, b);
-    Some(if diff == 0 { uids.0 < uids.1 } else { diff < 0 })
 }
 
-/// Whether `i` is deleted before `j`: upstream `ActivePodsWithRanks.Less`. A pod on a node that
-/// runs more of the owner's pods ("rank") goes first, spreading what remains.
-fn deleted_before(i: &Pod, ri: usize, j: &Pod, rj: usize, now_ns: i64) -> bool {
+/// Upstream `ActivePodsWithRanks.Less` as a total order: a pod that sorts `Less` is deleted
+/// first. A pod on a node that runs more of the owner's pods ("rank") goes first, spreading what
+/// remains. `sort_by` panics on a comparator that is not a total order.
+fn deletion_order(i: &Pod, ri: usize, j: &Pod, rj: usize, now_ns: i64) -> Ordering {
     let (ni, nj) = (node_name(i), node_name(j));
-    if ni != nj && (ni.is_empty() || nj.is_empty()) {
-        return ni.is_empty();
-    }
-    if phase_ordinal(i) != phase_ordinal(j) {
-        return phase_ordinal(i) < phase_ordinal(j);
-    }
-    if is_ready(i) != is_ready(j) {
-        return !is_ready(i);
-    }
-    let (ci, cj) = (
-        i.metadata.annotations.deletion_cost,
-        j.metadata.annotations.deletion_cost,
-    );
-    if ci != cj {
-        return ci < cj;
-    }
-    if ri != rj {
-        return ri > rj;
-    }
     let uids = (
         i.metadata.uid.as_deref().unwrap_or(""),
         j.metadata.uid.as_deref().unwrap_or(""),
     );
-    if is_ready(i) && is_ready(j) {
-        if let Some(r) = compare_times(ready_since(i), ready_since(j), now_ns, uids) {
-            return r;
-        }
-    }
     let restarts = |p: &Pod| p.status.as_ref().map_or(0, |s| s.max_restarts);
-    if restarts(i) != restarts(j) {
-        return restarts(i) > restarts(j);
-    }
-    compare_times(
-        i.metadata.creation_timestamp,
-        j.metadata.creation_timestamp,
-        now_ns,
-        uids,
-    )
-    .unwrap_or(false)
+    ni.is_empty()
+        .cmp(&nj.is_empty())
+        .reverse()
+        .then_with(|| phase_ordinal(i).cmp(&phase_ordinal(j)))
+        .then_with(|| is_ready(i).cmp(&is_ready(j)))
+        .then_with(|| {
+            i.metadata
+                .annotations
+                .deletion_cost
+                .cmp(&j.metadata.annotations.deletion_cost)
+        })
+        .then_with(|| rj.cmp(&ri))
+        .then_with(|| {
+            if is_ready(i) && is_ready(j) {
+                compare_times(ready_since(i), ready_since(j), now_ns, uids)
+            } else {
+                Ordering::Equal
+            }
+        })
+        .then_with(|| restarts(j).cmp(&restarts(i)))
+        .then_with(|| {
+            compare_times(
+                i.metadata.creation_timestamp,
+                j.metadata.creation_timestamp,
+                now_ns,
+                uids,
+            )
+        })
 }
 
 /// The `diff` pods to delete, preferring pods earlier in their startup and on busier nodes.
@@ -249,15 +246,7 @@ pub fn pods_to_delete(
             .drain(..)
             .map(|p| (on_node.get(node_name(&p)).copied().unwrap_or(0), p))
             .collect();
-        ranked.sort_by(|(ri, i), (rj, j)| {
-            if deleted_before(i, *ri, j, *rj, now_ns) {
-                Ordering::Less
-            } else if deleted_before(j, *rj, i, *ri, now_ns) {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
-        });
+        ranked.sort_by(|(ri, i), (rj, j)| deletion_order(i, *ri, j, *rj, now_ns));
         active = ranked.into_iter().map(|(_, p)| p).collect();
     }
     active.truncate(diff);
