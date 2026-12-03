@@ -124,6 +124,29 @@ async fn a_second_projection_of_a_cached_resource_is_refused() {
     assert_eq!(reg.len(), 1);
 }
 
+/// A metadata-only consumer deserializes `PartialObjectMetadata`, a different shape from the
+/// full object. If the registry keyed both by path alone, whichever came second would panic
+/// or be handed the other's cache, so the controller manager would crash at start-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_and_metadata_only_consumers_of_one_resource_get_distinct_informers() {
+    let api = Apiserver::start("meta-key").await;
+    api.admin().create_cm("seed", 10).await;
+    let reg = Registry::new(api.client_via(api.port));
+    let full = reg.informer::<Cm>(Config::new(CM_PATH));
+    let meta = reg.informer::<OtherShape>(Config {
+        metadata_only: true,
+        ..Config::new(CM_PATH)
+    });
+    assert_eq!(reg.len(), 2, "one informer per representation");
+    full.wait_synced().await.unwrap();
+    meta.wait_synced().await.unwrap();
+    assert_eq!(
+        meta.len(),
+        full.len(),
+        "the metadata informer lists the same objects on its own"
+    );
+}
+
 /// A handler panicking while the first list is applied kills the informer before it syncs;
 /// `wait_synced` must report that, or every controller would start on an empty cache and act
 /// on a cluster it believes has no objects.

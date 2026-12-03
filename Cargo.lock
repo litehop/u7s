@@ -2079,12 +2079,13 @@ dependencies = [
 
 [[package]]
 name = "politeia"
-version = "0.4.0"
-source = "git+https://github.com/litehop/politeia?tag=v0.4.0#0c4e69e588d12440627e2f870cdd6851693e3e23"
+version = "0.5.0"
+source = "git+https://github.com/litehop/politeia?tag=v0.5.0#16b8060f5e1dbb0319979ca97555dd6f3b1dd5a0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
  "bytes",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",
