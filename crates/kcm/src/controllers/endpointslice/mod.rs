@@ -166,7 +166,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     tokio::select! {
         () = pod_worker => Err("pod queue closed".into()),
-        () = sync => Err("work queue closed".into()),
+        never = sync => match never {},
     }
 }
 

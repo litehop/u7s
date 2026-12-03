@@ -101,17 +101,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     configmaps.subscribe(move |ev| q_cm.add(ev.object().namespace()));
     namespaces.wait_synced().await?;
     configmaps.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let (client, root_ca) = (&ctx.client, &root_ca);
     let (namespaces, configmaps) = (&namespaces, &configmaps);
-    workqueue::run(q, WORKERS, workqueue::RETRY, |ns| async move {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |ns| async move {
         let (n, c) = (namespaces.get("", &ns), configmaps.get(&ns, CONFIGMAP));
         let action = plan(n.as_deref(), c.as_deref(), root_ca);
         apply(client, &ns, action, root_ca).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 pub async fn apply(

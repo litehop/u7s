@@ -324,14 +324,11 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             }
         }
     });
-    tracing::info!("{NAME} started");
-
     let (client, nodes, allocator) = (&ctx.client, &nodes, &allocator);
-    workqueue::run(q, WORKERS, workqueue::RETRY, |name| async move {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |name| async move {
         sync(client, nodes, allocator, &name).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn sync(

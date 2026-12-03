@@ -59,15 +59,12 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     c.subscribe();
     c.cron_jobs.wait_synced().await?;
     c.jobs.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 fn now_ms() -> i64 {

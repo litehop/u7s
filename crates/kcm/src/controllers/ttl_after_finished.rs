@@ -114,10 +114,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
     jobs.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let (client, jobs, q2) = (&ctx.client, &jobs, q.clone());
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let q2: Queue = q2.clone();
         async move {
             let Some((ns, name)) = key.split_once('/') else {
@@ -135,8 +133,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             }
         }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Job>, String> {

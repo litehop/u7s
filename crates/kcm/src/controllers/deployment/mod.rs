@@ -60,15 +60,12 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     c.deployments.wait_synced().await?;
     c.replica_sets.wait_synced().await?;
     c.pods.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 fn now_secs() -> i64 {

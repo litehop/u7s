@@ -110,15 +110,12 @@ pub async fn run_kind<T: Workload>(ctx: Ctx, name: &str) -> Result<(), String> {
     c.subscribe();
     c.owners.wait_synced().await?;
     c.pods.wait_synced().await?;
-    tracing::info!("{name} started");
-
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(name, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 fn now_ns() -> i64 {

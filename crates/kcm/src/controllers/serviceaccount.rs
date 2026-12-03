@@ -69,17 +69,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     accounts.wait_synced().await?;
     namespaces.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let client = &ctx.client;
     let (namespaces, accounts) = (&namespaces, &accounts);
-    workqueue::run(q, WORKERS, workqueue::RETRY, |ns| async move {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |ns| async move {
         let n = namespaces.get("", &ns);
         let action = plan(n.as_deref(), accounts.get(&ns, DEFAULT_SA).is_some());
         apply(client, &ns, action).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn apply(client: &HyperApiClient, ns: &str, action: Action) -> Result<(), String> {

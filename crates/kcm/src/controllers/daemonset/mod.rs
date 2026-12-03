@@ -93,10 +93,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         async move { c.sync_node_update(&node) }
     });
     tokio::select! {
-        _ = sets => {}
-        _ = nodes => {}
+        never = sets => match never {},
+        never = nodes => match never {},
     }
-    Err("work queue closed".into())
 }
 
 fn now_ns() -> i64 {

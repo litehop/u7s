@@ -74,15 +74,12 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     c.revisions.wait_synced().await?;
     c.pods.wait_synced().await?;
     c.claims.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let c1 = c.clone();
-    workqueue::run(c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
+    workqueue::serve(NAME, c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
         let c = c1.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 fn now_ns() -> i64 {

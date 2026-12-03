@@ -82,8 +82,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let c = b.clone();
         async move { c.sync_orphan(&key).await }
     });
-    tokio::select! { _ = syncs => {}, _ = orphans => {} }
-    Err("work queue closed".into())
+    tokio::select! {
+        never = syncs => match never {},
+        never = orphans => match never {},
+    }
 }
 
 fn now_ms() -> i64 {
