@@ -76,10 +76,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         )),
     });
     c.subscribe();
-    c.sets.wait_synced().await;
-    c.revisions.wait_synced().await;
-    c.pods.wait_synced().await;
-    c.nodes.wait_synced().await;
+    c.sets.wait_synced().await?;
+    c.revisions.wait_synced().await?;
+    c.pods.wait_synced().await?;
+    c.nodes.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (q, nq) = (c.queue.clone(), c.node_queue.clone());

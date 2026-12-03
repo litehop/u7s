@@ -174,9 +174,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
 
-    state.services.wait_synced().await;
-    state.endpoints.wait_synced().await;
-    state.slices.wait_synced().await;
+    state.services.wait_synced().await?;
+    state.endpoints.wait_synced().await?;
+    state.slices.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (client, state) = (&ctx.client, &state);

@@ -57,9 +57,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         queue: workqueue::queue(),
     });
     c.subscribe();
-    c.deployments.wait_synced().await;
-    c.replica_sets.wait_synced().await;
-    c.pods.wait_synced().await;
+    c.deployments.wait_synced().await?;
+    c.replica_sets.wait_synced().await?;
+    c.pods.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let q = c.queue.clone();
