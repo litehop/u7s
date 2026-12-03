@@ -6,3 +6,11 @@ resolver = "2"
 lto = "fat"
 codegen-units = 1
 debug = "line-tables-only"
+
+# CI-only: e2e and PKI builds trade shipped-binary fidelity for build time. Never shipped.
+[profile.ci]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+opt-level = 2
+debug = 0

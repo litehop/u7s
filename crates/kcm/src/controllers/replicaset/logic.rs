@@ -1,8 +1,11 @@
 //! The decisions of the ReplicaSet/ReplicationController controller as pure functions of cached
 //! objects: which pods an owner claims, which to delete first, and what its status reports.
 
-use super::types::{Condition, Owner, Selector, Status};
-use crate::narrow::{Phase, Pod};
+use super::types::{Condition, Owner, Status};
+use crate::{
+    narrow::{Phase, Pod},
+    selector::Selector,
+};
 use serde_json::{json, Value};
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 

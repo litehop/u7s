@@ -792,17 +792,22 @@ pub(crate) fn cr_list_prefix(group: &str, plural: &str, namespace: Option<&str>)
 /// stale/foreign `ownerReference.uid` to manipulate GC's owner-liveness check, or defeating
 /// controllers' "same name, different uid ⇒ different object" recreate-detection.
 /// `generation` is likewise forced to 1, as upstream's customResourceStrategy.PrepareForCreate does.
-fn stamp_cr_fields(obj: &mut serde_json::Value, group: &str, version: &str, kind: &str) {
+fn stamp_cr_fields(
+    obj: &mut serde_json::Value,
+    group: &str,
+    version: &str,
+    kind: &str,
+) -> Result<(), crate::status::StatusError> {
     let api_version = format!("{group}/{version}");
     obj["apiVersion"] = serde_json::Value::String(api_version);
     obj["kind"] = serde_json::Value::String(kind.to_string());
-    let mut meta: crate::types::ObjectMeta =
-        serde_json::from_value(obj["metadata"].take()).unwrap_or_default();
+    let mut meta = crate::object_meta::decode_request_meta(&obj["metadata"])?;
     meta.uid = Some(new_cr_uid());
     meta.generation = Some(1);
     meta.creation_timestamp = Some(utc_now_rfc3339());
     obj["metadata"] = serde_json::to_value(meta).unwrap_or_default();
     crate::handlers::generic::clear_server_owned_on_create(obj);
+    Ok(())
 }
 
 /// Upstream `customResourceStrategy.PrepareForCreate`, run after mutating admission: forces
@@ -913,8 +918,7 @@ fn resolve_cr_metadata(
     let stored_meta: crate::types::ObjectMeta =
         <crate::types::ObjectMeta as serde::Deserialize>::deserialize(&stored["metadata"])
             .unwrap_or_default();
-    let mut incoming_meta: crate::types::ObjectMeta =
-        serde_json::from_value(incoming["metadata"].take()).unwrap_or_default();
+    let mut incoming_meta = crate::object_meta::decode_request_meta(&incoming["metadata"].take())?;
     let incoming_uid_blank = incoming_meta
         .uid
         .as_deref()
@@ -3502,7 +3506,7 @@ pub async fn create_cr<S: Store>(
         apply_crd_schema_defaults(schema, &mut obj);
     }
 
-    stamp_cr_fields(&mut obj, &group, &version, &ctx.kind);
+    stamp_cr_fields(&mut obj, &group, &version, &ctx.kind)?;
 
     let admission_ctx = AdmissionContext {
         group: &group,
@@ -3636,9 +3640,7 @@ pub async fn replace_cr<S: Store>(
         .map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
 
     crate::handlers::json_patch::enforce_patch_identity(&mut obj, &name, None)?;
-    let obj_meta: crate::types::ObjectMeta =
-        <crate::types::ObjectMeta as serde::Deserialize>::deserialize(&obj["metadata"])
-            .unwrap_or_default();
+    let obj_meta = crate::object_meta::decode_request_meta(&obj["metadata"])?;
 
     let expected_revision = parse_resource_version(obj_meta.resource_version.as_deref())?;
 
@@ -4567,7 +4569,7 @@ pub async fn create_cr_namespaced<S: Store>(
     }
 
     obj["metadata"]["namespace"] = serde_json::Value::String(ns.clone());
-    stamp_cr_fields(&mut obj, &group, &version, &ctx.kind);
+    stamp_cr_fields(&mut obj, &group, &version, &ctx.kind)?;
 
     let admission_ctx = AdmissionContext {
         group: &group,
@@ -4740,9 +4742,7 @@ pub async fn replace_cr_namespaced<S: Store>(
         .map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
 
     crate::handlers::json_patch::enforce_patch_identity(&mut obj, &name, Some(&ns))?;
-    let obj_meta: crate::types::ObjectMeta =
-        <crate::types::ObjectMeta as serde::Deserialize>::deserialize(&obj["metadata"])
-            .unwrap_or_default();
+    let obj_meta = crate::object_meta::decode_request_meta(&obj["metadata"])?;
 
     let expected_revision = parse_resource_version(obj_meta.resource_version.as_deref())?;
 
@@ -5409,7 +5409,7 @@ pub async fn patch_cr<S: Store>(
             field_validation.as_deref(),
             is_ssa,
         )?;
-        stamp_cr_fields(&mut obj, &group, &version, &ctx.kind);
+        stamp_cr_fields(&mut obj, &group, &version, &ctx.kind)?;
         if let Some(schema) = ctx.schema.as_deref() {
             apply_crd_schema_defaults(schema, &mut obj);
         }
@@ -5718,10 +5718,9 @@ pub async fn patch_cr_namespaced<S: Store>(
             field_validation.as_deref(),
             is_ssa,
         )?;
-        stamp_cr_fields(&mut obj, &group, &version, &ctx.kind);
+        stamp_cr_fields(&mut obj, &group, &version, &ctx.kind)?;
         {
-            let mut meta: crate::types::ObjectMeta =
-                serde_json::from_value(obj["metadata"].take()).unwrap_or_default();
+            let mut meta = crate::object_meta::decode_request_meta(&obj["metadata"])?;
             meta.namespace = Some(ns.clone());
             obj["metadata"] = serde_json::to_value(meta).unwrap_or_default();
         }
@@ -6067,9 +6066,7 @@ pub async fn put_cr_status<S: Store>(
         )
     };
 
-    let incoming_meta: crate::types::ObjectMeta =
-        <crate::types::ObjectMeta as serde::Deserialize>::deserialize(&incoming["metadata"])
-            .unwrap_or_default();
+    let incoming_meta = crate::object_meta::decode_request_meta(&incoming["metadata"])?;
     let expected_rv = parse_resource_version(incoming_meta.resource_version.as_deref())?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
@@ -11646,7 +11643,7 @@ mod tests {
     #[test]
     fn stamp_cr_sets_uid_and_timestamp_when_absent() {
         let mut obj = serde_json::json!({ "metadata": {} });
-        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget");
+        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget").unwrap();
         assert_eq!(obj["apiVersion"], "example.io/v1");
         assert_eq!(obj["kind"], "Widget");
         let uid = obj["metadata"]["uid"].as_str().unwrap_or("");
@@ -11664,7 +11661,7 @@ mod tests {
     #[test]
     fn stamp_cr_fields_forces_generation_1_over_client_value() {
         let mut obj = serde_json::json!({ "metadata": { "generation": 7 } });
-        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget");
+        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget").unwrap();
         assert_eq!(obj["metadata"]["generation"], 1);
     }
 
@@ -11759,7 +11756,7 @@ mod tests {
                 "creationTimestamp": "2024-01-01T00:00:00Z"
             }
         });
-        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget");
+        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget").unwrap();
         assert_ne!(
             obj["metadata"]["uid"], "attacker-chosen-uid",
             "server must always overwrite a client-supplied uid on create — letting it \
@@ -11789,7 +11786,7 @@ mod tests {
                 }]
             }
         });
-        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget");
+        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget").unwrap();
         let refs = obj["metadata"]["ownerReferences"].as_array();
         assert!(
             refs.is_some() && !refs.unwrap().is_empty(),
@@ -11879,7 +11876,7 @@ mod tests {
     fn stamp_cr_fields_clears_client_deletion_timestamp_on_create() {
         let mut obj = serde_json::json!({ "metadata": {
             "deletionTimestamp": "2026-05-22T00:00:00Z", "deletionGracePeriodSeconds": 0 } });
-        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget");
+        stamp_cr_fields(&mut obj, "example.io", "v1", "Widget").unwrap();
         assert!(obj["metadata"]["deletionTimestamp"].is_null());
         assert!(obj["metadata"]["deletionGracePeriodSeconds"].is_null());
     }

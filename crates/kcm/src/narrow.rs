@@ -1,8 +1,8 @@
 //! Narrow object shapes: only the fields controllers read, so each cached
 //! object stays small. Unknown fields are dropped at decode time.
 
-use crate::controllers::replicaset::types::{IntoSelector, LabelSelector, Selector};
 use crate::informer::Object;
+use crate::selector::{IntoSelector, LabelSelector, Selector};
 use crate::time::parse_time;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{
@@ -229,6 +229,9 @@ impl<'de> Deserialize<'de> for PackedLabels {
         let map: Option<BTreeMap<String, String>> = Deserialize::deserialize(d)?;
         let mut packed = String::new();
         for (k, v) in map.into_iter().flatten() {
+            if k.contains('\0') || v.contains('\0') {
+                continue;
+            }
             if !packed.is_empty() {
                 packed.push('\0');
             }
@@ -1088,6 +1091,17 @@ mod tests {
 
     fn pod(v: serde_json::Value) -> Pod {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn nul_bearing_labels_are_dropped_so_a_value_cannot_forge_extra_labels() {
+        let p: PodMeta = serde_json::from_value(json!({
+            "name": "p",
+            "labels": {"a": "x\u{0}app\u{0}web", "b\u{0}c": "v", "ok": "1"},
+        }))
+        .unwrap();
+        assert_eq!(p.labels.get("app"), None, "forged label must not appear");
+        assert_eq!(p.labels.iter().collect::<Vec<_>>(), vec![("ok", "1")]);
     }
 
     #[test]

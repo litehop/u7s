@@ -442,8 +442,8 @@ impl std::fmt::Display for Namespace {
 /// Typed representation of a Kubernetes `ownerReferences` entry. Read by the
 /// garbage-collector cascade-delete path to decide whether a dependent object
 /// still has a live owner.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
 pub struct OwnerReference {
     pub api_version: String,
     pub kind: String,
