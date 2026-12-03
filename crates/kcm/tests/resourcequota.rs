@@ -98,7 +98,7 @@ async fn used_where(admin: &Admin, name: &str, what: &str, ok: impl Fn(&Value) -
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn finished_pod_releases_its_quota_without_any_delete() {
+async fn finished_pod_is_released_in_status_used_end_to_end() {
     let api = Apiserver::start("rq-finished").await;
     let admin = api.admin();
     let _kcm = controller_running(&api).await;
@@ -120,7 +120,8 @@ async fn finished_pod_releases_its_quota_without_any_delete() {
     assert_eq!(
         (&u["requests.cpu"], &u["count/pods"]),
         (&json!("500m"), &json!("2")),
-        "a Succeeded pod must free its CPU and its slot but still be counted as an object: \
+        "end to end, with the apiserver's own recompute also firing (so this does not isolate the \
+         controller's pod-release trigger, which `pod_released` unit tests cover): a Succeeded pod must free its CPU and its slot but still be counted as an object: \
          a Job namespace otherwise stays full after every run"
     );
 }
