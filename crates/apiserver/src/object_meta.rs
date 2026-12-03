@@ -135,6 +135,14 @@ mod tests {
     }
 
     #[test]
+    fn nul_in_label_key_or_value_is_rejected_so_kcm_nul_packing_cannot_be_forged() {
+        for labels in [json!({"k": "x\u{0}app\u{0}web"}), json!({"k\u{0}x": "v"})] {
+            let errs = metadata_violations(&json!({"metadata": {"labels": labels}}), "", "pods");
+            assert!(!errs.is_empty(), "NUL label accepted: {labels}");
+        }
+    }
+
+    #[test]
     fn label_key_must_be_a_qualified_name() {
         let errs = metadata_violations(
             &json!({"metadata": {"labels": {"bad key": "v"}}}),
