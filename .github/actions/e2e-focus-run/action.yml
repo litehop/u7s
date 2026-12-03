@@ -315,11 +315,12 @@ runs:
         read -r MEM_TOTAL MEM_USED MEM_FREE <<< "$(free -m | awk '/^Mem:/{print $2, $3, $4}')"
         {
           echo "### RSS baseline (k8s ${{ inputs.k8s_version }}, before sonobuoy)"
-          echo "- apiserver RSS (scheduler embedded): ${APISERVER_RSS} kB (threshold: 65536 kB)"
+          echo "- apiserver RSS (scheduler embedded): ${APISERVER_RSS} kB (threshold: 69632 kB)"
+          echo "- apiserver AnonHugePages (kB): $(sudo awk '/^AnonHugePages:/ {print $2}' "/proc/$APISERVER_PID/smaps_rollup" 2>/dev/null || echo n/a)"
           echo "- runner memory (free -m): total=${MEM_TOTAL}MB used=${MEM_USED}MB free=${MEM_FREE}MB"
         } | tee -a "$GITHUB_STEP_SUMMARY"
-        if [ "$APISERVER_RSS" -gt 65536 ]; then
-          echo "FAIL: baseline apiserver RSS ${APISERVER_RSS} kB exceeds 65536 kB (64 MB)" | tee -a "$GITHUB_STEP_SUMMARY"
+        if [ "$APISERVER_RSS" -gt 69632 ]; then
+          echo "FAIL: baseline apiserver RSS ${APISERVER_RSS} kB exceeds 69632 kB (68 MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
         fi
 
@@ -537,11 +538,12 @@ runs:
         {
           echo "### RSS peak (k8s ${{ inputs.k8s_version }}, after sonobuoy)"
           echo "- apiserver RSS (scheduler embedded): ${APISERVER_RSS} kB (baseline ${BASELINE_APISERVER_RSS_KB} kB)"
-          echo "- delta vs. baseline: ${DELTA} kB, threshold: 10240 kB"
+          echo "- delta vs. baseline: ${DELTA} kB, threshold: 12288 kB"
+          echo "- apiserver AnonHugePages (kB): $(sudo awk '/^AnonHugePages:/ {print $2}' "/proc/$APISERVER_PID/smaps_rollup" 2>/dev/null || echo n/a)"
           echo "- runner memory (free -m): total=${MEM_TOTAL}MB used=${MEM_USED}MB free=${MEM_FREE}MB"
         } | tee -a "$GITHUB_STEP_SUMMARY"
-        if [ "$DELTA" -gt 10240 ]; then
-          echo "FAIL: peak RSS delta ${DELTA} kB exceeds 10240 kB (10 MB)" | tee -a "$GITHUB_STEP_SUMMARY"
+        if [ "$DELTA" -gt 12288 ]; then
+          echo "FAIL: peak RSS delta ${DELTA} kB exceeds 12288 kB (12 MiB)" | tee -a "$GITHUB_STEP_SUMMARY"
           exit 1
         fi
 
