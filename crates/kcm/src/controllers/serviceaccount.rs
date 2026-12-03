@@ -8,6 +8,7 @@
 
 use super::Ctx;
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Event, Object},
     narrow::{namespaced_object, Meta, NarrowNs},
     workqueue,
@@ -69,17 +70,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     accounts.wait_synced().await?;
     namespaces.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let client = &ctx.client;
     let (namespaces, accounts) = (&namespaces, &accounts);
-    workqueue::run(q, WORKERS, workqueue::RETRY, |ns| async move {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |ns| async move {
         let n = namespaces.get("", &ns);
         let action = plan(n.as_deref(), accounts.get(&ns, DEFAULT_SA).is_some());
         apply(client, &ns, action).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn apply(client: &HyperApiClient, ns: &str, action: Action) -> Result<(), String> {
@@ -103,13 +101,14 @@ async fn apply(client: &HyperApiClient, ns: &str, action: Action) -> Result<(), 
 /// Already exists (stale cache) or the namespace is terminating: nothing to create, and
 /// retrying cannot help.
 fn tolerated(st: StatusCode, body: &str) -> bool {
-    st == StatusCode::CONFLICT
-        || (st == StatusCode::FORBIDDEN && body.contains("NamespaceTerminating"))
+    st == StatusCode::CONFLICT || namespace_terminating(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NS_TERMINATING: &str = r#"{"kind":"Status","message":"unable to create new content in namespace x because it is being terminated","details":{"causes":[{"reason":"NamespaceTerminating"}]}}"#;
 
     fn ns(phase: Option<&str>) -> NarrowNs {
         serde_json::from_value(json!({"metadata": {"name": "n"}, "status": {"phase": phase}}))
@@ -141,8 +140,15 @@ mod tests {
         assert!(tolerated(StatusCode::CONFLICT, ""));
         assert!(tolerated(
             StatusCode::FORBIDDEN,
-            "unable to create new content in namespace x because it is being terminated: NamespaceTerminating"
+            NS_TERMINATING
         ));
+        assert!(
+            !tolerated(
+                StatusCode::FORBIDDEN,
+                r#"{"message":"quota: NamespaceTerminating is mentioned but is no cause"}"#
+            ),
+            "only the structured cause may suppress an error"
+        );
         assert!(!tolerated(StatusCode::FORBIDDEN, "RBAC: denied"));
         assert!(!tolerated(StatusCode::NOT_FOUND, ""));
     }

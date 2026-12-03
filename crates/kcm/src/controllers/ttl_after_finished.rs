@@ -17,9 +17,10 @@ use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     future::Future,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
+use crate::time::since_epoch;
 pub const NAME: &str = "ttl-after-finished-controller";
 /// Upstream default of `--concurrent-ttl-after-finished-syncs`.
 const WORKERS: usize = 5;
@@ -96,12 +97,6 @@ where
     })
 }
 
-fn now() -> Duration {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-}
-
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let q = workqueue::queue();
     let q_jobs = q.clone();
@@ -114,10 +109,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
     jobs.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let (client, jobs, q2) = (&ctx.client, &jobs, q.clone());
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let q2: Queue = q2.clone();
         async move {
             let Some((ns, name)) = key.split_once('/') else {
@@ -125,7 +118,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             };
             let cached = jobs.get(ns, name);
             let path = format!("/apis/batch/v1/namespaces/{ns}/jobs/{name}");
-            match process(cached.as_deref(), now(), || fetch(client, &path)).await? {
+            match process(cached.as_deref(), since_epoch(), || fetch(client, &path)).await? {
                 Outcome::Nothing => Ok(()),
                 Outcome::Wait(d) => {
                     q2.add_after(key, d);
@@ -135,8 +128,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             }
         }
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Job>, String> {

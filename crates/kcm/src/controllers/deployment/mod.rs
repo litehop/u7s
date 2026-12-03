@@ -14,35 +14,34 @@ pub mod types;
 
 use super::{
     replicaset::{
-        api_error, get_json,
         logic::{claim_by, Claim},
-        patch_outcome,
-        types::{ReplicaSet, Selector},
+        types::ReplicaSet,
     },
     Ctx,
 };
 use crate::{
+    selector::Selector,
+    api::{api_error, classify_create, get_json, patch_outcome, CreateOutcome, MERGE_PATCH, STRATEGIC_PATCH},
     informer::{Config, Event, Informer},
     narrow::Pod,
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
-use logic::{CreateOutcome, Rs, Step};
+use logic::{Rs, Step};
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{Deployment, StrategyType};
 
+use crate::time::now_secs;
 pub const NAME: &str = "deployment-controller";
 /// Upstream default of `--concurrent-deployment-syncs`.
 const WORKERS: usize = 5;
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
-const MERGE_PATCH: &str = "application/merge-patch+json";
-const STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = Arc::new(Controller {
@@ -60,22 +59,12 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     c.deployments.wait_synced().await?;
     c.replica_sets.wait_synced().await?;
     c.pods.wait_synced().await?;
-    tracing::info!("{NAME} started");
-
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    .await
 }
 
 fn rs_path(ns: &str, name: &str) -> String {
@@ -477,7 +466,7 @@ impl Controller {
             .await
             .map_err(|e| format!("POST {path}: {e:#}"))?;
 
-        let (created, already_exists) = match logic::classify_create(st.as_u16(), &resp) {
+        let (created, already_exists) = match classify_create(st.as_u16(), &resp) {
             CreateOutcome::Created => (
                 serde_json::from_str::<ReplicaSet>(&resp)
                     .map(Arc::new)

@@ -37,7 +37,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
 
@@ -189,10 +189,7 @@ impl Recorder {
         if self.repeats.is_repeat(&dedup, Instant::now()) {
             return;
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let nanos = crate::time::since_epoch().as_nanos();
         let body = event_body(
             subject,
             self.component,

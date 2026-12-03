@@ -4,6 +4,7 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    convert::Infallible,
     future::Future,
     sync::{Arc, Mutex},
     task::Poll,
@@ -186,7 +187,7 @@ impl Queue {
 
 /// Syncs keys with `workers` concurrent workers on the calling task, never the same key twice
 /// at once; a failed key is retried with a per-key exponential delay. Never returns.
-pub async fn run<F, Fut>(q: Queue, workers: usize, retry: Retry, sync: F)
+pub async fn run<F, Fut>(q: Queue, workers: usize, retry: Retry, sync: F) -> Infallible
 where
     F: Fn(String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
@@ -205,17 +206,32 @@ where
             }
             q.done(&key);
         }
-        #[allow(unreachable_code)]
-        ()
     };
     let mut all: Vec<_> = (0..workers.max(1)).map(|_| Box::pin(worker())).collect();
-    std::future::poll_fn(|cx| {
+    std::future::poll_fn(|cx| -> Poll<Infallible> {
         for w in &mut all {
             let _ = w.as_mut().poll(cx);
         }
         Poll::Pending
     })
     .await
+}
+
+/// Logs that `name` started and runs the queue. The `Result` exists only so a controller's
+/// `run` can return this directly; it is never `Ok`.
+pub async fn serve<F, Fut>(
+    name: &str,
+    q: Queue,
+    workers: usize,
+    retry: Retry,
+    sync: F,
+) -> Result<(), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    tracing::info!("{name} started");
+    match run(q, workers, retry, sync).await {}
 }
 
 #[cfg(test)]
