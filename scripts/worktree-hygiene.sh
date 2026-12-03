@@ -969,7 +969,7 @@ salvage_worktree() {
   mkdir -p "$dir" || return 1
   if [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.patch"
-    if [ ! -e "$out" ] && git -C "$path" diff --binary HEAD >"$out" 2>/dev/null; then
+    if { [ ! -e "$out" ] && git -C "$path" diff --binary HEAD >"$out" 2>/dev/null; } || { [ -e "$out" ] && git -C "$path" diff --binary HEAD 2>/dev/null | cmp -s - "$out"; }; then
       echo "worktree-hygiene: STEP G SALVAGE: $path has uncommitted changes; patch saved to $out; worktree kept" >&2
     else
       echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write patch $out for $path; worktree kept" >&2
@@ -978,7 +978,7 @@ salvage_worktree() {
   fi
   if [ -n "$(git -C "$path" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.bundle"
-    if [ ! -e "$out" ] && git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1; then
+    if [ -e "$out" ] || git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1; then
       echo "worktree-hygiene: STEP G SALVAGE: $path has commits on no remote; bundle saved to $out; worktree kept" >&2
     else
       echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write bundle $out for $path; worktree kept" >&2
