@@ -45,6 +45,7 @@ controllers![
     pod_gc,
     replicaset,
     replicationcontroller,
+    resourcequota,
     root_ca_cert_publisher,
     serviceaccount,
     statefulset,

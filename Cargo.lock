@@ -3650,6 +3650,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "u7s-proto-generated",
+ "u7s-quota",
  "u7s-scheduler",
  "u7s-sentinel",
  "u7s-store",
@@ -3673,6 +3674,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "u7s-quota",
  "u7s-version",
 ]
 
@@ -3702,6 +3704,13 @@ dependencies = [
  "prost-build",
  "protoc-bin-vendored",
  "u7s-sentinel",
+]
+
+[[package]]
+name = "u7s-quota"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

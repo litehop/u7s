@@ -14,3 +14,4 @@ job-controller
 statefulset-controller
 node-ipam-controller
 disruption-controller
+resourcequota-controller

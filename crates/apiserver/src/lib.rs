@@ -3333,9 +3333,8 @@ pub async fn reconcile_quota_status(store: &SqliteStore) -> bool {
         let live_used = quota::count_quota_usage(store, &quota).await;
 
         // Compare only the keys we computed against current values for those same keys.
-        // KCM writes status.used for all hard-limit resources (including CPU/memory).
-        // We only compute count-based resources (pods, services, …).  Comparing or
-        // replacing the full map would clobber KCM's CPU/memory entries.
+        // The quota controller may also write entries this computation cannot measure;
+        // comparing or replacing the full map would clobber them.
         let current_for_live_keys: std::collections::BTreeMap<String, String> = quota["status"]
             ["used"]
             .as_object()

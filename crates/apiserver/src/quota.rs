@@ -4,10 +4,14 @@
 /// current usage, and deny the request if creation would exceed any quota.
 ///
 /// Design:
+/// - The usage arithmetic (quantities, scopes, per-object charges) lives in `u7s_quota`, shared
+///   with the controller manager's quota controller; this module only reads the store and writes
+///   `status`.
 /// - For every resource kind EXCEPT pods, usage is recomputed on every admission check by
 ///   listing the store, and `status.used` is fully recomputed and written after every
 ///   successful CREATE or DELETE of a quota-covered object. This is correct for pre-alpha
-///   (no in-memory cache needed) and avoids a separate quota controller.
+///   (no in-memory cache needed); the controller manager's quota controller recomputes the
+///   same values periodically and on pod phase changes and deletions.
 /// - For pods specifically, a namespace filling up with N pods makes the full-scan design
 ///   O(N) *per create* (O(N^2) total) — the one resource kind dense enough in practice to hit
 ///   this. Pod-covered quota entries (`pods`/`count/pods`, and resource-request entries like
@@ -15,16 +19,24 @@
 ///   counter: `check_resource_quota` reads it as the O(1) baseline, and every pod create/
 ///   hard-delete call site calls `record_pod_created`/`record_pod_removed` to adjust it by
 ///   exactly that one pod's contribution. A full scan still runs, once, whenever an entry is
-///   missing from `status.used` (a freshly hard-limited resource) — see `pod_count_baseline`
-///   and `pod_resource_milli_baseline`. Non-pod resource kinds are untouched by this and keep
-///   using the full-recompute path above, which also acts as a safety net: it still runs
-///   whenever anything else in the namespace mutates, self-healing any pod-counter drift.
+///   missing from `status.used` (a freshly hard-limited resource) — see `pod_entry_baseline`.
+///   Non-pod resource kinds are untouched by this and keep using the full-recompute path
+///   above, which also acts as a safety net: it still runs whenever anything else in the
+///   namespace mutates, self-healing any pod-counter drift.
 /// - Both count-based quotas (pods, services) and resource-request-based quotas
 ///   (cpu, memory, ephemeral-storage) are enforced at admission.
 ///
 /// Kubernetes spec reference:
 ///   https://kubernetes.io/docs/concepts/policy/resource-quotas/
 use serde_json::Value;
+use u7s_quota::{
+    format_quantity, is_service_type_quota, parse_count,
+    pod::{pod_is_terminal, pod_resource_milli, pod_usage_milli, quota_to_pod_resource},
+    quantity::parse_quantity_milli,
+    quota_resource_covers,
+    scope::{object_matches_scope, object_matches_scope_selector, pod_matches_quota_scope},
+    service_quota_units, source_of, Source, Usage,
+};
 use u7s_store::{ListOptions, Store};
 
 use crate::{
@@ -32,328 +44,11 @@ use crate::{
     status::StatusError,
 };
 
-// ---------------------------------------------------------------------------
-// Supported quota resource names → (group, plural) pairs
-// ---------------------------------------------------------------------------
-
-/// Map a quota resource name (e.g. "count/pods") to the store list prefix
-/// components (group, plural). Returns None for unknown resources.
-fn quota_resource_to_group_plural(resource: &str) -> Option<(&'static str, &'static str)> {
-    match resource {
-        "pods" | "count/pods" => Some(("", "pods")),
-        "services" | "count/services" => Some(("", "services")),
-        "persistentvolumeclaims" | "count/persistentvolumeclaims" => {
-            Some(("", "persistentvolumeclaims"))
-        }
-        "secrets" | "count/secrets" => Some(("", "secrets")),
-        "configmaps" | "count/configmaps" => Some(("", "configmaps")),
-        "replicationcontrollers" | "count/replicationcontrollers" => {
-            Some(("", "replicationcontrollers"))
-        }
-        "resourcequotas" | "count/resourcequotas" => Some(("", "resourcequotas")),
-        "deployments.apps" | "count/deployments.apps" => Some(("apps", "deployments")),
-        "statefulsets.apps" | "count/statefulsets.apps" => Some(("apps", "statefulsets")),
-        "daemonsets.apps" | "count/daemonsets.apps" => Some(("apps", "daemonsets")),
-        "replicasets.apps" | "count/replicasets.apps" => Some(("apps", "replicasets")),
-        "jobs.batch" | "count/jobs.batch" => Some(("batch", "jobs")),
-        "cronjobs.batch" | "count/cronjobs.batch" => Some(("batch", "cronjobs")),
-        _ => None,
-    }
-}
-
-/// Parse a `count/<plural>.<group>` quota resource name that ISN'T one of the static
-/// built-ins above — a CRD-backed resource (e.g. `count/widgets.example.com`) or any other
-/// unregistered `count/*` entry. Splits on the FIRST dot after the `count/` prefix, not the
-/// last, since CRD groups are domain-like and may contain their own dots (`example.com`,
-/// `resource.k8s.io`) while a plural resource name never does — see `resource_group_matches`
-/// for the matching-direction analog of this same asymmetry.
-fn generic_count_group_plural(resource_name: &str) -> Option<(&str, &str)> {
-    let suffix = resource_name.strip_prefix("count/")?;
-    let (plural, group) = suffix.split_once('.')?;
-    Some((group, plural))
-}
-
-/// Parse a resource quantity string as a whole integer count.
-/// Quota hard limits for object counts are always plain integers.
-fn parse_count(s: &str) -> Option<u64> {
-    s.parse::<u64>().ok()
-}
-
-// ---------------------------------------------------------------------------
-// Resource quantity arithmetic (for resource-request quotas)
-// ---------------------------------------------------------------------------
-
-/// Parse the numeric portion of a quantity (everything before the unit suffix) scaled by
-/// `mult`, into a milli-unit integer.
-///
-/// Whole-number input is parsed as `i64` and multiplied exactly — this is the original,
-/// unchanged path and matters for large magnitudes (e.g. multi-exabyte quantities) where
-/// routing through `f64` would lose precision. Only input containing a fractional
-/// component (e.g. "1.5") falls back to `f64` parsing, and the milli-unit result is
-/// rounded to the nearest integer since milli is this representation's finest granularity
-/// — a deliberate, explicit choice rather than the silent truncation-to-zero that `i64`
-/// parsing alone would produce. `NaN`/`inf` are rejected: Rust's `f64::from_str` accepts
-/// them, but they are not valid Kubernetes quantity values. The scaled (post-`mult`) value
-/// is also range-checked against `i64` before the final cast: `f64 as i64` SATURATES to
-/// `i64::MAX`/`i64::MIN` on overflow rather than signaling failure, so without this check a
-/// monster fractional quantity (e.g. "1e19") would be silently accepted as the saturated
-/// max/min instead of rejected as unparseable.
-fn parse_number_milli(s: &str, mult: i64) -> Option<i64> {
-    if let Ok(n) = s.parse::<i64>() {
-        return n.checked_mul(mult);
-    }
-    let f: f64 = s.parse().ok()?;
-    let scaled = f * mult as f64;
-    // `i64::MAX` (2^63 - 1) needs 63 bits and isn't exactly representable in f64's 53-bit
-    // mantissa, so `i64::MAX as f64` rounds UP to 2^63. A strict `>` would let `scaled ==
-    // 2^63.0` through the guard, then saturate to `i64::MAX` on the cast below — so the
-    // upper bound must be `>=`, not `>`. `i64::MIN` (-2^63) is a power of two and IS exact,
-    // so `<` is correct there.
-    if !scaled.is_finite() || scaled < i64::MIN as f64 || scaled >= i64::MAX as f64 {
-        return None;
-    }
-    Some(scaled.round() as i64)
-}
-
-/// Parse a Kubernetes quantity string into a raw integer in milli-units.
-/// For CPU: "500m" → 500, "1" → 1000, "1.5" → 1500.
-/// For memory/storage: "252Mi" → 252*1024*1024*1000, "30Gi" → 30*1024^3*1000.
-/// For plain integers: "2" → 2000.
-/// Fractional quantities (e.g. "1.5", "1.5Gi") are rounded to the nearest milli-unit —
-/// see `parse_number_milli` for why rounding was chosen over rejection.
-/// Returns None if the string cannot be parsed.
-pub(crate) fn parse_quantity_milli(s: &str) -> Option<i64> {
-    if s.is_empty() {
-        return None;
-    }
-    // Milli suffix
-    if let Some(rest) = s.strip_suffix('m') {
-        return parse_number_milli(rest, 1);
-    }
-    // Binary suffixes (Ki, Mi, Gi, Ti, Pi, Ei)
-    let binary_suffixes = [
-        ("Ki", 1024i64),
-        ("Mi", 1024 * 1024),
-        ("Gi", 1024 * 1024 * 1024),
-        ("Ti", 1024 * 1024 * 1024 * 1024),
-        ("Pi", 1024 * 1024 * 1024 * 1024 * 1024),
-        ("Ei", 1024 * 1024 * 1024 * 1024 * 1024 * 1024),
-    ];
-    for (suf, mult) in &binary_suffixes {
-        if let Some(rest) = s.strip_suffix(suf) {
-            return parse_number_milli(rest, mult * 1000);
-        }
-    }
-    // Decimal SI suffixes (k, M, G, T, P, E)
-    let decimal_suffixes = [
-        ("k", 1_000i64),
-        ("M", 1_000_000),
-        ("G", 1_000_000_000),
-        ("T", 1_000_000_000_000),
-        ("P", 1_000_000_000_000_000),
-        ("E", 1_000_000_000_000_000_000),
-    ];
-    for (suf, mult) in &decimal_suffixes {
-        if let Some(rest) = s.strip_suffix(suf) {
-            return parse_number_milli(rest, mult * 1000);
-        }
-    }
-    // Plain integer
-    parse_number_milli(s, 1000)
-}
-
-/// Format a milli-quantity back to a canonical Kubernetes quantity string.
-/// For CPU use format_milli_cpu; for memory/storage use format_milli_bytes.
-fn format_milli_cpu(milli: i64) -> String {
-    if milli == 0 {
-        return "0".to_string();
-    }
-    if milli % 1000 == 0 {
-        (milli / 1000).to_string()
-    } else {
-        format!("{}m", milli)
-    }
-}
-
-fn format_milli_bytes(milli: i64) -> String {
-    if milli == 0 {
-        return "0".to_string();
-    }
-    let bytes = milli / 1000;
-    const EI: i64 = 1024 * 1024 * 1024 * 1024 * 1024 * 1024;
-    const PI: i64 = 1024 * 1024 * 1024 * 1024 * 1024;
-    const TI: i64 = 1024 * 1024 * 1024 * 1024;
-    const GI: i64 = 1024 * 1024 * 1024;
-    const MI: i64 = 1024 * 1024;
-    const KI: i64 = 1024;
-    for (unit, mult) in &[
-        ("Ei", EI),
-        ("Pi", PI),
-        ("Ti", TI),
-        ("Gi", GI),
-        ("Mi", MI),
-        ("Ki", KI),
-    ] {
-        if bytes % mult == 0 {
-            return format!("{}{}", bytes / mult, unit);
-        }
-    }
-    bytes.to_string()
-}
-
-fn format_milli_integer(milli: i64) -> String {
-    (milli / 1000).to_string()
-}
-
-/// Classify a quota resource name into its resource-request category.
-///
-/// Returns (request_or_limits, resource_name_in_container) where:
-/// - request_or_limits: "requests" or "limits"
-/// - resource_name_in_container: the key to look up in container resources
-///
-/// Returns None for count-based resources (handled by `quota_resource_to_group_plural`).
-fn quota_to_pod_resource(quota_resource: &str) -> Option<(&'static str, String)> {
-    // "requests.cpu" → ("requests", "cpu")
-    if let Some(rest) = quota_resource.strip_prefix("requests.") {
-        return Some(("requests", rest.to_string()));
-    }
-    // "limits.cpu" → ("limits", "cpu")
-    if let Some(rest) = quota_resource.strip_prefix("limits.") {
-        return Some(("limits", rest.to_string()));
-    }
-    // Bare resource names that map to requests: cpu, memory, ephemeral-storage, hugepages-*
-    // Also extended resources under other namespaced names are treated as requests.
-    match quota_resource {
-        "cpu" | "memory" | "ephemeral-storage" => Some(("requests", quota_resource.to_string())),
-        // hugepages-* treated as requests
-        s if s.starts_with("hugepages-") => Some(("requests", s.to_string())),
-        _ => None,
-    }
-}
-
-/// Classify a quota resource as CPU, memory/storage, or integer for output formatting.
-fn quantity_format_type(resource_name: &str) -> &'static str {
-    match resource_name {
-        "cpu" => "cpu",
-        r if r.ends_with("cpu") => "cpu",
-        "memory" | "ephemeral-storage" => "bytes",
-        r if r.ends_with("memory") || r.ends_with("storage") => "bytes",
-        r if r.starts_with("hugepages-") => "bytes",
-        _ => "integer",
-    }
-}
-
-/// Extract the total milli-quantity of a resource from a single pod's containers,
-/// plus `spec.overhead` (the RuntimeClass admission plugin's per-pod sandboxing tax,
-/// e.g. gVisor/Kata — see `handlers::pods::apply_runtime_class_overhead`, which runs
-/// well before ResourceQuota admission, so `spec.overhead` is already populated on
-/// both the incoming pod and any stored pod this is called on).
-///
-/// Mirrors upstream's `resourcehelper.PodRequestsAndLimits`: overhead is added to
-/// `requests` unconditionally, and to `limits` only when the pod's containers already
-/// declare a non-zero limit for `resource` — a RuntimeClass never invents a limit that
-/// wasn't there. Without this, a sandboxed pod's true resource footprint is
-/// undercounted against namespace ResourceQuotas (same bug class as the scheduler's
-/// `pod_total_requests` overhead fix in `crates/scheduler/src/lib.rs`).
-///
-/// Returns 0 if the pod is None or has no matching resource entries.
-fn pod_resource_milli(pod: Option<&Value>, field: &str, resource: &str) -> i64 {
-    let pod = match pod {
-        Some(p) => p,
-        None => return 0,
-    };
-    let mut total: i64 = 0;
-    for containers_key in &["containers", "initContainers"] {
-        if let Some(arr) = pod["spec"][containers_key].as_array() {
-            for container in arr {
-                let qty = &container["resources"][field][resource];
-                let milli = match qty {
-                    Value::String(s) => parse_quantity_milli(s),
-                    Value::Number(n) => parse_quantity_milli(&n.to_string()),
-                    _ => None,
-                };
-                total += milli.unwrap_or(0);
-            }
-        }
-    }
-    if field == "requests" || total > 0 {
-        if let Some(val) = pod["spec"]["overhead"][resource].as_str() {
-            if let Some(milli) = parse_quantity_milli(val) {
-                total += milli;
-            }
-        }
-    }
-    total
-}
-
-/// Succeeded/Failed pods no longer consume quota upstream, so admitting one must not charge growth.
-fn pod_is_terminal(pod: Option<&Value>) -> bool {
-    matches!(
-        pod.and_then(|p| p["status"]["phase"].as_str()),
-        Some("Succeeded" | "Failed")
-    )
-}
-
-/// Sum resource requests or limits across all existing pods in a namespace for a given resource.
-/// Returns the total in milli-units.
-async fn sum_pod_resource_milli<S: Store>(
-    store: &S,
-    namespace: &str,
-    quota: &Value,
-    field: &str,
-    resource: &str,
-) -> i64 {
-    let prefix = group_list_prefix("", "pods", Some(namespace));
-    let items = match store.list(&prefix, ListOptions::default()).await {
-        Ok(resp) => resp.items,
-        Err(_) => return 0,
-    };
-
-    let scopes: Vec<&str> = quota["spec"]["scopes"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|s| s.as_str()).collect())
-        .unwrap_or_default();
-    let scope_selector = &quota["spec"]["scopeSelector"];
-    let has_scopes = !scopes.is_empty() || scope_selector.is_object();
-
-    let mut total_milli: i64 = 0;
-    for item in &items {
-        let pod: Value = match serde_json::from_slice(&item.value) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        if has_scopes {
-            let matches = scopes.iter().all(|s| object_matches_scope(s, Some(&pod)));
-            if !matches {
-                continue;
-            }
-            if scope_selector.is_object()
-                && !object_matches_scope_selector(scope_selector, Some(&pod))
-            {
-                continue;
-            }
-        }
-        total_milli += pod_resource_milli(Some(&pod), field, resource);
-    }
-    total_milli
-}
-
-/// Sum resource requests or limits across all pods in a namespace for a given resource.
-/// `field` is "requests" or "limits"; `resource` is e.g. "cpu", "memory", "example.com/dongle".
-async fn sum_pod_resource<S: Store>(
-    store: &S,
-    namespace: &str,
-    quota: &Value,
-    field: &str,
-    resource: &str,
-    format: &str,
-) -> String {
-    let total_milli = sum_pod_resource_milli(store, namespace, quota, field, resource).await;
-    match format {
-        "cpu" => format_milli_cpu(total_milli),
-        "bytes" => format_milli_bytes(total_milli),
-        _ => format_milli_integer(total_milli),
-    }
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 // ---------------------------------------------------------------------------
@@ -375,73 +70,6 @@ async fn fetch_resource_quotas<S: Store>(state: &AppState<S>, namespace: &str) -
             vec![]
         }
     }
-}
-
-/// Returns true if `resource` is a service-type count quota (services.nodeports,
-/// services.loadbalancers). These require filtering services by `spec.type` and
-/// summing a per-service contribution, unlike a plain `services` count which
-/// counts every service equally — so they cannot go through `count_objects`.
-fn is_service_type_quota(resource: &str) -> bool {
-    matches!(
-        resource,
-        "services.nodeports"
-            | "count/services.nodeports"
-            | "services.loadbalancers"
-            | "count/services.loadbalancers"
-    )
-}
-
-/// Units a single Service object contributes to a services.nodeports or
-/// services.loadbalancers quota.
-///
-/// Mirrors upstream Kubernetes ResourceQuota service accounting: a NodePort
-/// service consumes one nodeport per `spec.ports` entry; a LoadBalancer
-/// service consumes the same (it gets allocated NodePorts too, unless
-/// `allocateLoadBalancerNodePorts` is explicitly `false`) and separately
-/// counts as 1 against services.loadbalancers. Without this split, a
-/// NodePort service exhausting services.nodeports would not block a
-/// subsequent LoadBalancer service from allocating more nodeports.
-fn service_quota_units(service: &Value, resource: &str) -> u64 {
-    let svc_type = service["spec"]["type"].as_str().unwrap_or("ClusterIP");
-    let num_ports = service["spec"]["ports"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0) as u64;
-    match resource {
-        "services.nodeports" | "count/services.nodeports" => match svc_type {
-            "NodePort" => num_ports,
-            "LoadBalancer" => {
-                let allocates_node_ports = service["spec"]["allocateLoadBalancerNodePorts"]
-                    .as_bool()
-                    .unwrap_or(true);
-                if allocates_node_ports {
-                    num_ports
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        },
-        "services.loadbalancers" | "count/services.loadbalancers" => {
-            u64::from(svc_type == "LoadBalancer")
-        }
-        _ => 0,
-    }
-}
-
-/// Sum `service_quota_units` across all existing Services in `namespace` for the
-/// given services.* quota resource.
-async fn sum_service_quota_units<S: Store>(store: &S, namespace: &str, resource: &str) -> u64 {
-    let prefix = group_list_prefix("", "services", Some(namespace));
-    let items = match store.list(&prefix, ListOptions::default()).await {
-        Ok(resp) => resp.items,
-        Err(_) => return 0,
-    };
-    items
-        .iter()
-        .filter_map(|item| serde_json::from_slice::<Value>(&item.value).ok())
-        .map(|svc| service_quota_units(&svc, resource))
-        .sum()
 }
 
 /// Count the current number of objects of a given resource kind in a namespace.
@@ -474,264 +102,47 @@ async fn count_objects<S: Store>(store: &S, namespace: &str, group: &str, plural
     }
 }
 
+/// Feed every object of `source` in `namespace` into `usage`.
+async fn add_source<S: Store>(store: &S, namespace: &str, source: &Source, usage: &mut Usage) {
+    let (group, plural) = source.list_target();
+    if !source.reads_body() {
+        let count = count_objects(store, namespace, group, plural).await;
+        usage.add_count(source, count);
+        return;
+    }
+    let prefix = group_list_prefix(group, plural, Some(namespace));
+    let items = match store.list(&prefix, ListOptions::default()).await {
+        Ok(resp) => resp.items,
+        Err(e) => {
+            tracing::warn!("quota: failed to list {plural} in {namespace}: {e}");
+            return;
+        }
+    };
+    for item in &items {
+        if let Ok(obj) = serde_json::from_slice::<Value>(&item.value) {
+            usage.add(source, &obj);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Returns true if a pod body is BestEffort QoS class.
+/// Read the current usage of a pod-sourced quota entry from `quota["status"]["used"]` — the
+/// O(1) baseline `check_resource_quota` uses instead of a full pod-list scan on every admission
+/// (see module docs). `status.used` is kept in sync with the live pods by every pod create/
+/// delete call site (`record_pod_created`, `record_pod_removed`), so it always reflects usage as
+/// of just before the pod currently being admitted. Milli-units.
 ///
-/// A pod is BestEffort when ALL containers (including init containers) have
-/// no `resources.requests` and no `resources.limits`. This matches the
-/// Kubernetes QoS class definition for BestEffort pods.
-pub fn pod_is_best_effort(pod: &Value) -> bool {
-    let spec = &pod["spec"];
-    // Check main containers and init containers.
-    for containers_field in &["containers", "initContainers"] {
-        if let Some(arr) = spec[containers_field].as_array() {
-            for container in arr {
-                let requests = &container["resources"]["requests"];
-                let limits = &container["resources"]["limits"];
-                // Any non-null, non-empty requests or limits means not BestEffort.
-                if requests.as_object().is_some_and(|m| !m.is_empty())
-                    || limits.as_object().is_some_and(|m| !m.is_empty())
-                {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-/// Returns true if the pod has spec.activeDeadlineSeconds set (is a terminating pod).
-///
-/// A pod is Terminating-scoped when it has an active deadline — i.e. it will be
-/// forcibly terminated after a finite time. This matches the Kubernetes definition:
-/// https://kubernetes.io/docs/concepts/workloads/pods/#pod-termination
-fn pod_is_terminating(pod: &Value) -> bool {
-    pod["spec"]["activeDeadlineSeconds"].is_number()
-}
-
-/// Returns true if a single PodAffinityTerm-shaped object declares cross-namespace
-/// affinity — i.e. it sets a non-empty `namespaces` list or a non-null `namespaceSelector`.
-///
-/// Mirrors upstream `crossNamespacePodAffinityTerm`
-/// (pkg/quota/v1/evaluator/core/pods.go, release-1.36).
-fn affinity_term_is_cross_namespace(term: &Value) -> bool {
-    term["namespaces"]
-        .as_array()
-        .is_some_and(|ns| !ns.is_empty())
-        || term["namespaceSelector"].is_object()
-}
-
-/// Returns true if the pod declares at least one cross-namespace podAffinity or
-/// podAntiAffinity term (required or preferred).
-///
-/// Mirrors upstream `usesCrossNamespacePodAffinity`
-/// (pkg/quota/v1/evaluator/core/pods.go, release-1.36): a pod only "uses" cross-namespace
-/// affinity when a term reaches beyond its own namespace via `namespaces` or
-/// `namespaceSelector` — a same-namespace affinity/anti-affinity term (topologyKey only)
-/// does not count.
-fn pod_uses_cross_namespace_affinity(pod: &Value) -> bool {
-    let affinity = &pod["spec"]["affinity"];
-    for kind in ["podAffinity", "podAntiAffinity"] {
-        let terms = &affinity[kind];
-        if terms["requiredDuringSchedulingIgnoredDuringExecution"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(affinity_term_is_cross_namespace))
-        {
-            return true;
-        }
-        if terms["preferredDuringSchedulingIgnoredDuringExecution"]
-            .as_array()
-            .is_some_and(|arr| {
-                arr.iter()
-                    .any(|w| affinity_term_is_cross_namespace(&w["podAffinityTerm"]))
-            })
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Returns true if the object matches the given ResourceQuota scope.
-///
-/// Implemented scopes: BestEffort, NotBestEffort, Terminating, NotTerminating,
-/// CrossNamespacePodAffinity, PriorityClass. Unknown scopes are treated conservatively:
-/// the object is assumed to match (quota applies), which is the safe default.
-fn object_matches_scope(scope: &str, object: Option<&Value>) -> bool {
-    match scope {
-        "BestEffort" => object.is_some_and(pod_is_best_effort),
-        "NotBestEffort" => object.is_none_or(|pod| !pod_is_best_effort(pod)),
-        // A pod matches Terminating iff spec.activeDeadlineSeconds is set.
-        "Terminating" => object.is_some_and(pod_is_terminating),
-        "NotTerminating" => object.is_none_or(|pod| !pod_is_terminating(pod)),
-        // A pod matches CrossNamespacePodAffinity iff it declares a podAffinity or
-        // podAntiAffinity term with `namespaces` or `namespaceSelector` set — i.e. it is
-        // genuinely cross-namespace, not just any pod with affinity/anti-affinity rules.
-        "CrossNamespacePodAffinity" => object.is_some_and(pod_uses_cross_namespace_affinity),
-        // Bare `PriorityClass` (and scopeSelector's Exists operator, routed here from
-        // object_matches_scope_selector) is a plain existence check — In/NotIn are
-        // handled separately by object_matches_scope_selector.
-        "PriorityClass" => object.is_some_and(|pod| {
-            pod["spec"]["priorityClassName"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        }),
-        // Unknown scopes: assume match (conservative — don't silently skip quotas).
-        _ => true,
-    }
-}
-
-/// Returns true if the pod's `spec.priorityClassName` is one of `values`.
-///
-/// A pod with no `priorityClassName` set never matches any non-empty `values` list —
-/// this makes `NotIn` correctly include unclassed pods (they're "not in" any named
-/// priority class) and `In` correctly exclude them.
-fn pod_matches_priority_class(object: Option<&Value>, values: &[&str]) -> bool {
-    object.is_some_and(|pod| {
-        pod["spec"]["priorityClassName"]
-            .as_str()
-            .is_some_and(|pc| values.contains(&pc))
-    })
-}
-
-/// Returns true if the object matches all expressions in a scopeSelector.
-///
-/// Supported operators: Exists (pod must match scopeName), DoesNotExist (must not match),
-/// and In/NotIn for the `PriorityClass` scope (pod's `priorityClassName` in/not-in
-/// `values`). Without In/NotIn support, a quota scoped to e.g. `PriorityClass In
-/// [pclass4]` degenerated to unscoped — every pod counted against it regardless of
-/// priority class (upstream conformance: "should verify ResourceQuota's priority class
-/// scope"). In/NotIn on any other scope name is unimplemented and treated as matching
-/// (conservative default), as are unknown operators.
-fn object_matches_scope_selector(scope_selector: &Value, object: Option<&Value>) -> bool {
-    let exprs = match scope_selector["matchExpressions"].as_array() {
-        Some(arr) => arr,
-        None => return true, // no expressions — matches everything
-    };
-    exprs.iter().all(|expr| {
-        let scope_name = expr["scopeName"].as_str().unwrap_or("");
-        let operator = expr["operator"].as_str().unwrap_or("");
-        match operator {
-            "Exists" => object_matches_scope(scope_name, object),
-            "DoesNotExist" => !object_matches_scope(scope_name, object),
-            "In" | "NotIn" if scope_name == "PriorityClass" => {
-                let values: Vec<&str> = expr["values"]
-                    .as_array()
-                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
-                    .unwrap_or_default();
-                let in_values = pod_matches_priority_class(object, &values);
-                if operator == "In" {
-                    in_values
-                } else {
-                    !in_values
-                }
-            }
-            // In/NotIn for scope names other than PriorityClass — not implemented;
-            // treat as match (conservative default).
-            _ => true,
-        }
-    })
-}
-
-/// Returns true if `quota` restricts pod counting by scope — a non-empty `spec.scopes`
-/// array, or a `spec.scopeSelector` with at least one `matchExpressions` entry.
-///
-/// Safe to use for ANY scope name: `object_matches_scope`'s conservative default
-/// (`_ => true`) makes an unrecognized scope match every pod, so routing through the
-/// scope-filtered path never produces a stricter (wrong) result than the unfiltered count.
-fn quota_has_pod_scopes(quota: &Value) -> bool {
-    quota["spec"]["scopes"]
-        .as_array()
-        .is_some_and(|arr| !arr.is_empty())
-        || quota["spec"]["scopeSelector"]["matchExpressions"]
-            .as_array()
-            .is_some_and(|arr| !arr.is_empty())
-}
-
-/// Count pods in `namespace` that match all scopes on `quota`.
-///
-/// Scopes only apply to pods; other resources are counted without scope filtering.
-/// Returns the number of pods that match every scope in `quota["spec"]["scopes"]`
-/// AND every expression in `quota["spec"]["scopeSelector"]`.
-async fn count_scope_filtered_pods<S: Store>(store: &S, namespace: &str, quota: &Value) -> u64 {
-    let scopes: Vec<&str> = quota["spec"]["scopes"]
-        .as_array()
-        .map(|arr| arr.iter().filter_map(|s| s.as_str()).collect())
-        .unwrap_or_default();
-    let scope_selector = &quota["spec"]["scopeSelector"];
-
-    let prefix = group_list_prefix("", "pods", Some(namespace));
-    let items = match store.list(&prefix, ListOptions::default()).await {
-        Ok(resp) => resp.items,
-        Err(e) => {
-            tracing::warn!("quota: failed to list pods in {namespace}: {e}");
-            return 0;
-        }
-    };
-
-    items
-        .iter()
-        .filter(|item| {
-            let pod: Value = match serde_json::from_slice(&item.value) {
-                Ok(v) => v,
-                Err(_) => return false,
-            };
-            let matches_scopes = scopes
-                .iter()
-                .all(|scope| object_matches_scope(scope, Some(&pod)));
-            let matches_selector = if scope_selector.is_object() {
-                object_matches_scope_selector(scope_selector, Some(&pod))
-            } else {
-                true
-            };
-            matches_scopes && matches_selector
-        })
-        .count() as u64
-}
-
-/// Read the current usage for a `pods`/`count/pods` quota hard-limit entry from
-/// `quota["status"]["used"]` — the O(1) baseline `check_resource_quota` uses instead of a
-/// full pod-list scan on every admission (see module docs). `status.used` is kept exactly in
-/// sync with the live pod count by every pod create/delete call site (`record_pod_created`,
-/// `record_pod_removed`), so it always reflects usage as of just before the pod currently
-/// being admitted.
-///
-/// Falls back to a full scoped/unscoped count when the entry is absent — a ResourceQuota
-/// whose `spec.hard` was just edited to track `pods` for the first time, or one predating
-/// this incremental bookkeeping. The fallback runs at most once per (quota, key): the very
-/// next `record_pod_created`/`record_pod_removed` call populates the entry.
-async fn pod_count_baseline<S: Store>(
+/// Falls back to a full scoped scan when the entry is absent — a ResourceQuota whose
+/// `spec.hard` was just edited to track the resource for the first time. The fallback runs at
+/// most once per (quota, key): the very next `record_pod_*` call populates the entry.
+async fn pod_entry_baseline<S: Store>(
     state: &AppState<S>,
     namespace: &str,
     quota: &Value,
     quota_resource: &str,
-) -> u64 {
-    if let Some(n) = quota["status"]["used"][quota_resource]
-        .as_str()
-        .and_then(parse_count)
-    {
-        return n;
-    }
-    if quota_has_pod_scopes(quota) {
-        count_scope_filtered_pods(&*state.store, namespace, quota).await
-    } else {
-        count_objects(&*state.store, namespace, "", "pods").await
-    }
-}
-
-/// Resource-request-quota analog of `pod_count_baseline` — reads the pod fleet's aggregate
-/// `field`/`resource_key` milli-quantity for `quota_resource` (e.g. `requests.cpu`) from
-/// `status.used`, falling back to a full pod scan only when that entry is missing.
-async fn pod_resource_milli_baseline<S: Store>(
-    state: &AppState<S>,
-    namespace: &str,
-    quota: &Value,
-    quota_resource: &str,
-    field: &str,
-    resource_key: &str,
 ) -> i64 {
     if let Some(m) = quota["status"]["used"][quota_resource]
         .as_str()
@@ -739,57 +150,34 @@ async fn pod_resource_milli_baseline<S: Store>(
     {
         return m;
     }
-    sum_pod_resource_milli(&*state.store, namespace, quota, field, resource_key).await
+    scan_usage(state, namespace, quota, &Source::Pods, quota_resource).await
 }
 
-/// Compute the new `pods`/`count/pods` usage value after a single pod create (`sign = 1`) or
-/// removal (`sign = -1`), for `record_pod_created`/`record_pod_removed` to write back to
-/// `status.used`.
+/// Full-scan usage of one quota entry across the namespace's stored objects of `source`.
+async fn scan_usage<S: Store>(
+    state: &AppState<S>,
+    namespace: &str,
+    quota: &Value,
+    source: &Source,
+    quota_resource: &str,
+) -> i64 {
+    let mut usage = Usage::new(quota, now_secs());
+    add_source(&*state.store, namespace, source, &mut usage).await;
+    usage.milli(quota_resource)
+}
+
+/// New usage of a pod-sourced entry after a pod mutation that moved it by `delta_milli`.
 ///
-/// When `status.used` already has an entry, the new value is a plain +/-1 adjustment of it —
-/// O(1), no store scan. When it's absent, a full scan is the bootstrap: this is only ever
-/// called strictly after the pod's create/delete has already been persisted, so the scan's
-/// result already reflects the mutation and must be used AS-IS, not additionally adjusted by
-/// `sign` — doing so would double-count the very pod that triggered this call.
-async fn pod_count_new_value<S: Store>(
+/// When `status.used` already has an entry, the new value is that entry plus the delta — O(1),
+/// no store scan. When it's absent, a full scan is the bootstrap: this is only ever called
+/// strictly after the pod's mutation has already been persisted, so the scan's result already
+/// reflects it and must be used AS-IS, not additionally adjusted by the delta — doing so would
+/// double-count the very pod that triggered this call.
+async fn pod_entry_new_value<S: Store>(
     state: &AppState<S>,
     namespace: &str,
     quota: &Value,
     quota_resource: &str,
-    sign: i64,
-) -> u64 {
-    match quota["status"]["used"][quota_resource]
-        .as_str()
-        .and_then(parse_count)
-    {
-        Some(old) => {
-            if sign > 0 {
-                old + 1
-            } else {
-                old.saturating_sub(1)
-            }
-        }
-        None => {
-            if quota_has_pod_scopes(quota) {
-                count_scope_filtered_pods(&*state.store, namespace, quota).await
-            } else {
-                count_objects(&*state.store, namespace, "", "pods").await
-            }
-        }
-    }
-}
-
-/// Resource-request-quota analog of `pod_count_new_value`. `delta_milli` is the signed
-/// milli-quantity the triggering pod contributes to `field`/`resource_key` (already carrying
-/// the create/remove sign); when `status.used` has no prior entry, a full scan (already
-/// post-mutation, so already correct) is used instead of `0 + delta_milli`.
-async fn pod_resource_milli_new_value<S: Store>(
-    state: &AppState<S>,
-    namespace: &str,
-    quota: &Value,
-    quota_resource: &str,
-    field: &str,
-    resource_key: &str,
     delta_milli: i64,
 ) -> i64 {
     match quota["status"]["used"][quota_resource]
@@ -797,73 +185,32 @@ async fn pod_resource_milli_new_value<S: Store>(
         .and_then(parse_quantity_milli)
     {
         Some(old) => (old + delta_milli).max(0),
-        None => sum_pod_resource_milli(&*state.store, namespace, quota, field, resource_key).await,
+        None => scan_usage(state, namespace, quota, &Source::Pods, quota_resource).await,
     }
 }
 
-/// Compute live usage counts for all hard-limit entries in a single ResourceQuota object.
+/// Compute live usage for all hard-limit entries in a single ResourceQuota object.
 ///
 /// Returns a map from quota resource name (e.g. `"pods"`, `"count/deployments.apps"`,
-/// `"count/widgets.example.com"`) to a string count (e.g. `"3"`). Entries known to
-/// `quota_resource_to_group_plural` use that mapping; any other `count/<plural>.<group>`
-/// entry (CRD-backed resources) falls back to `generic_count_group_plural`. Anything else
-/// is omitted.
-///
-/// Pod resources are scope-filtered using `quota["spec"]["scopes"]` so that a
-/// Terminating-scoped quota does not count non-terminating pods (and vice versa).
+/// `"count/widgets.example.com"`, `"requests.storage"`) to its formatted usage. Entries
+/// `u7s_quota::source_of` cannot measure are omitted.
 ///
 /// This function is pure with respect to writes — it only reads from the store.
 pub async fn count_quota_usage<S: Store>(
     store: &S,
     quota: &Value,
 ) -> std::collections::BTreeMap<String, String> {
-    let namespace = match quota["metadata"]["namespace"].as_str() {
-        Some(ns) => ns,
-        None => return std::collections::BTreeMap::new(),
+    let Some(namespace) = quota["metadata"]["namespace"].as_str() else {
+        return Default::default();
     };
-    let hard = match quota["spec"]["hard"].as_object() {
-        Some(m) => m,
-        None => return std::collections::BTreeMap::new(),
-    };
-
-    // Is scope filtering needed? Only when the quota has scopes AND those scopes are pod-scopes.
-    let has_pod_scopes = quota_has_pod_scopes(quota);
-
-    let mut used = std::collections::BTreeMap::new();
-    for (resource_name, _) in hard {
-        if is_service_type_quota(resource_name) {
-            let count = sum_service_quota_units(store, namespace, resource_name).await;
-            used.insert(resource_name.clone(), count.to_string());
-        } else if let Some((group, plural)) = quota_resource_to_group_plural(resource_name) {
-            // Pod resources respect scope filtering; other resource types are always counted.
-            let count = if has_pod_scopes && group.is_empty() && plural == "pods" {
-                count_scope_filtered_pods(store, namespace, quota).await
-            } else {
-                let prefix = group_list_prefix(group, plural, Some(namespace));
-                match store.list(&prefix, ListOptions::default()).await {
-                    Ok(resp) => resp.items.len() as u64,
-                    Err(e) => {
-                        tracing::warn!("quota: failed to count {plural} in {namespace}: {e}");
-                        0
-                    }
-                }
-            };
-            used.insert(resource_name.clone(), count.to_string());
-        } else if let Some((group, plural)) = generic_count_group_plural(resource_name) {
-            // CRD-backed (or otherwise unregistered) count/* entry: quota_resource_to_group_plural
-            // has no static mapping for it, but the resource name itself carries the (plural,
-            // group) pair. Without this branch, `used` never gets an entry for it at all — a
-            // ResourceQuota watching a CRD-backed resource sticks at status.used == {} forever,
-            // no matter how many custom resources are created against it.
-            let count = count_objects(store, namespace, group, plural).await;
-            used.insert(resource_name.clone(), count.to_string());
-        } else if let Some((field, resource_key)) = quota_to_pod_resource(resource_name) {
-            let format = quantity_format_type(resource_name);
-            let sum = sum_pod_resource(store, namespace, quota, field, &resource_key, format).await;
-            used.insert(resource_name.clone(), sum);
-        }
+    if !quota["spec"]["hard"].is_object() {
+        return Default::default();
     }
-    used
+    let mut usage = Usage::new(quota, now_secs());
+    for source in usage.sources() {
+        add_source(store, namespace, &source, &mut usage).await;
+    }
+    usage.finish()
 }
 
 /// Recompute and persist `status.used` (and `status.hard`) for every ResourceQuota
@@ -920,10 +267,16 @@ pub async fn update_quota_status<S: Store>(state: &AppState<S>, namespace: &str)
             // status.hard mirrors spec.hard.
             let hard = obj["spec"]["hard"].clone();
 
-            let used_map: serde_json::Map<String, Value> = used
-                .iter()
-                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
-                .collect();
+            // An entry this recompute cannot measure keeps the value another writer put
+            // there, as long as spec.hard still names it.
+            let mut used_map = obj["status"]["used"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            used_map.retain(|k, _| hard.get(k).is_some());
+            for (k, v) in &used {
+                used_map.insert(k.clone(), Value::String(v.clone()));
+            }
 
             obj["status"] = serde_json::json!({
                 "hard": hard,
@@ -1009,7 +362,6 @@ async fn write_quota_used_updates<S: Store>(
         }
     }
 }
-
 /// Incrementally adjust every ResourceQuota's `status.used` in `namespace` for a single pod
 /// that was just created (`sign = 1`) or permanently removed (`sign = -1`) — the write-side
 /// half of the incremental usage counter described in the module docs. Every code path that
@@ -1026,102 +378,66 @@ async fn adjust_pod_quota_usage<S: Store>(
     pod: &Value,
     sign: i64,
 ) {
+    let now = now_secs();
+    adjust_matching_quotas(state, namespace, pod, |key| {
+        Some(sign * pod_usage_milli(key, pod, now))
+    })
+    .await;
+}
+
+/// Write `delta_milli_for(entry)` onto every pod-sourced `status.used` entry of each quota in
+/// `namespace` whose scopes `pod` matches. A pod outside a quota's scope was never counted
+/// toward it, so its create/removal must not touch that quota's usage either — the same gate
+/// `check_resource_quota` applies before admitting the pod in the first place.
+async fn adjust_matching_quotas<S: Store>(
+    state: &AppState<S>,
+    namespace: &str,
+    pod: &Value,
+    delta_milli_for: impl Fn(&str) -> Option<i64>,
+) {
     let quotas = fetch_resource_quotas(state, namespace).await;
-    if quotas.is_empty() {
-        return;
-    }
-
     for quota in &quotas {
-        let quota_name = match quota["metadata"]["name"].as_str() {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let hard = match quota["spec"]["hard"].as_object() {
-            Some(m) => m,
-            None => continue,
-        };
-
-        // A pod that doesn't match this quota's scope was never counted toward it — its
-        // create/removal must not touch this quota's usage either. Mirrors the exact gate
-        // check_resource_quota applies before admitting the pod in the first place.
-        if let Some(scopes) = quota["spec"]["scopes"].as_array() {
-            let matches = scopes
-                .iter()
-                .filter_map(|s| s.as_str())
-                .all(|s| object_matches_scope(s, Some(pod)));
-            if !matches {
-                continue;
-            }
-        }
-        let scope_selector = &quota["spec"]["scopeSelector"];
-        if scope_selector.is_object() && !object_matches_scope_selector(scope_selector, Some(pod)) {
+        if !pod_matches_quota_scope(quota, pod) {
             continue;
         }
-
-        let mut updates: Vec<(String, String)> = Vec::new();
-        for (quota_resource, _) in hard {
-            if quota_resource_covers(quota_resource, "", "pods") {
-                let new_count =
-                    pod_count_new_value(state, namespace, quota, quota_resource, sign).await;
-                updates.push((quota_resource.clone(), new_count.to_string()));
-            }
-        }
-        updates.extend(
-            adjust_pod_resource_quota_usage(state, namespace, quota, hard, |field, key| {
-                sign * pod_resource_milli(Some(pod), field, key)
-            })
-            .await,
-        );
-        if updates.is_empty() {
-            continue;
-        }
-        write_quota_used_updates(state, namespace, &quota_name, updates).await;
+        adjust_quota_entries(state, namespace, quota, &delta_milli_for).await;
     }
 }
 
-/// Compute `status.used` updates for every resource-request-based quota entry
-/// (`requests.cpu`, `requests.memory`, ...) in `hard`, given a per-`(field, resource)` delta
-/// callback. Shared by `adjust_pod_quota_usage` (create/delete: delta is the whole pod's
-/// signed contribution) and `record_pod_resized` (resize: delta is just the pre/post
-/// difference) so both compute a quota's incremental resource-request usage identically —
-/// they differ only in how much of a pod's request counts as the delta. Always calls
-/// `pod_resource_milli_new_value` even for a zero delta: when `status.used` has no prior
-/// entry yet, that call's fallback full scan is what bootstraps it (see
-/// `pod_resource_milli_new_value`'s doc) — skipping on a zero delta would silently defer that
-/// bootstrap and reintroduce an O(n) scan on every subsequent admission check until some other
-/// call happens to carry a non-zero delta for that resource.
-async fn adjust_pod_resource_quota_usage<S: Store>(
+/// Compute and write the `status.used` updates for the entries of `quota` that
+/// `delta_milli_for` returns a delta for. Always evaluates the delta even when it is zero: when
+/// `status.used` has no prior entry yet, `pod_entry_new_value`'s fallback full scan is what
+/// bootstraps it — skipping on a zero delta would silently defer that bootstrap and reintroduce
+/// an O(n) scan on every subsequent admission check.
+async fn adjust_quota_entries<S: Store>(
     state: &AppState<S>,
     namespace: &str,
     quota: &Value,
-    hard: &serde_json::Map<String, Value>,
-    delta_milli_for: impl Fn(&str, &str) -> i64,
-) -> Vec<(String, String)> {
+    delta_milli_for: &impl Fn(&str) -> Option<i64>,
+) {
+    let (Some(quota_name), Some(hard)) = (
+        quota["metadata"]["name"].as_str(),
+        quota["spec"]["hard"].as_object(),
+    ) else {
+        return;
+    };
     let mut updates = Vec::new();
-    for (quota_resource, _) in hard {
-        let (field, resource_key) = match quota_to_pod_resource(quota_resource) {
-            Some(v) => v,
-            None => continue,
+    for quota_resource in hard.keys() {
+        if source_of(quota_resource) != Some(Source::Pods) {
+            continue;
+        }
+        let Some(delta) = delta_milli_for(quota_resource) else {
+            continue;
         };
-        let delta_milli = delta_milli_for(field, &resource_key);
-        let new_milli = pod_resource_milli_new_value(
-            state,
-            namespace,
-            quota,
-            quota_resource,
-            field,
-            &resource_key,
-            delta_milli,
-        )
-        .await;
-        let formatted = match quantity_format_type(quota_resource) {
-            "cpu" => format_milli_cpu(new_milli),
-            "bytes" => format_milli_bytes(new_milli),
-            _ => format_milli_integer(new_milli),
-        };
-        updates.push((quota_resource.clone(), formatted));
+        let new_milli = pod_entry_new_value(state, namespace, quota, quota_resource, delta).await;
+        updates.push((
+            quota_resource.clone(),
+            format_quantity(quota_resource, new_milli),
+        ));
     }
-    updates
+    if !updates.is_empty() {
+        write_quota_used_updates(state, namespace, quota_name, updates).await;
+    }
 }
 
 /// Record that `pod` was just admitted (persisted) in `namespace`. Call exactly once, strictly
@@ -1159,75 +475,23 @@ pub async fn record_pod_resized<S: Store>(
     old_spec: &Value,
     new_pod: &Value,
 ) {
-    let quotas = fetch_resource_quotas(state, namespace).await;
-    if quotas.is_empty() {
-        return;
-    }
     let old_pod = serde_json::json!({ "spec": old_spec });
-
-    for quota in &quotas {
-        let quota_name = match quota["metadata"]["name"].as_str() {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let hard = match quota["spec"]["hard"].as_object() {
-            Some(m) => m,
-            None => continue,
-        };
-
-        if let Some(scopes) = quota["spec"]["scopes"].as_array() {
-            let matches = scopes
-                .iter()
-                .filter_map(|s| s.as_str())
-                .all(|s| object_matches_scope(s, Some(new_pod)));
-            if !matches {
-                continue;
-            }
-        }
-        let scope_selector = &quota["spec"]["scopeSelector"];
-        if scope_selector.is_object()
-            && !object_matches_scope_selector(scope_selector, Some(new_pod))
-        {
-            continue;
-        }
-
-        let updates =
-            adjust_pod_resource_quota_usage(state, namespace, quota, hard, |field, key| {
-                pod_resource_milli(Some(new_pod), field, key)
-                    - pod_resource_milli(Some(&old_pod), field, key)
-            })
-            .await;
-        if updates.is_empty() {
-            continue;
-        }
-        write_quota_used_updates(state, namespace, &quota_name, updates).await;
-    }
-}
-
-/// Returns true if `pod` matches every scope constraint (`spec.scopes` AND
-/// `spec.scopeSelector`) declared on `quota`. A quota with no scope constraints at all
-/// matches unconditionally. Mirrors the identical gate duplicated inline in
-/// `check_resource_quota`, `adjust_pod_quota_usage`, and `record_pod_resized`.
-fn pod_matches_quota_scope(quota: &Value, pod: &Value) -> bool {
-    if let Some(scopes) = quota["spec"]["scopes"].as_array() {
-        let matches = scopes
-            .iter()
-            .filter_map(|s| s.as_str())
-            .all(|s| object_matches_scope(s, Some(pod)));
-        if !matches {
-            return false;
-        }
-    }
-    let scope_selector = &quota["spec"]["scopeSelector"];
-    !(scope_selector.is_object() && !object_matches_scope_selector(scope_selector, Some(pod)))
+    adjust_matching_quotas(state, namespace, new_pod, |key| {
+        let (field, resource) = quota_to_pod_resource(key)?;
+        Some(
+            pod_resource_milli(Some(new_pod), field, resource)
+                - pod_resource_milli(Some(&old_pod), field, resource),
+        )
+    })
+    .await;
 }
 
 /// Adjust every ResourceQuota's `status.used` in `namespace` for a pod whose write just
 /// changed a scope-determining spec field — currently only `activeDeadlineSeconds`, which
-/// toggles Terminating/NotTerminating scope membership (see `pod_is_terminating`); every other
-/// scope-relevant field (`priorityClassName`, container resources, cross-namespace affinity on
-/// an already-scheduled pod) is frozen post-creation by `validate_pod_spec_immutable`, so this
-/// is written generically against ALL scopes rather than hardcoding Terminating, in case that
+/// toggles Terminating/NotTerminating scope membership; every other scope-relevant field
+/// (`priorityClassName`, container resources, cross-namespace affinity on an already-scheduled
+/// pod) is frozen post-creation by `validate_pod_spec_immutable`, so this is written
+/// generically against ALL scopes rather than hardcoding Terminating, in case that
 /// immutability set ever widens. Called (via `record_scope_change_if_spec_changed` in
 /// handlers/pods.rs) from both `patch_pod`'s (PATCH — strategic-merge, merge, JSON Patch, and
 /// SSA all fold into one body before that call) and `replace_pod`'s (PUT) store-write success
@@ -1251,51 +515,24 @@ pub async fn record_pod_scope_changed<S: Store>(
     new_pod: &Value,
 ) {
     let quotas = fetch_resource_quotas(state, namespace).await;
-    if quotas.is_empty() {
-        return;
-    }
     let old_pod = serde_json::json!({ "spec": old_spec });
+    let now = now_secs();
 
     for quota in &quotas {
-        if !quota_has_pod_scopes(quota) {
+        if !u7s_quota::scope::quota_has_pod_scopes(quota) {
             continue;
         }
-        let quota_name = match quota["metadata"]["name"].as_str() {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let hard = match quota["spec"]["hard"].as_object() {
-            Some(m) => m,
-            None => continue,
-        };
-
         let matches_old = pod_matches_quota_scope(quota, &old_pod);
         let matches_new = pod_matches_quota_scope(quota, new_pod);
         if matches_old == matches_new {
-            // No membership change for this quota — nothing to adjust.
             continue;
         }
         let sign: i64 = if matches_new { 1 } else { -1 };
         let resource_pod: &Value = if matches_new { new_pod } else { &old_pod };
-
-        let mut updates: Vec<(String, String)> = Vec::new();
-        for (quota_resource, _) in hard {
-            if quota_resource_covers(quota_resource, "", "pods") {
-                let new_count =
-                    pod_count_new_value(state, namespace, quota, quota_resource, sign).await;
-                updates.push((quota_resource.clone(), new_count.to_string()));
-            }
-        }
-        updates.extend(
-            adjust_pod_resource_quota_usage(state, namespace, quota, hard, |field, key| {
-                sign * pod_resource_milli(Some(resource_pod), field, key)
-            })
-            .await,
-        );
-        if updates.is_empty() {
-            continue;
-        }
-        write_quota_used_updates(state, namespace, &quota_name, updates).await;
+        adjust_quota_entries(state, namespace, quota, &|key| {
+            Some(sign * pod_usage_milli(key, resource_pod, now))
+        })
+        .await;
     }
 }
 
@@ -1388,7 +625,10 @@ async fn check_resource_quota_inner<S: Store>(
                         None => continue,
                     };
                     let existing =
-                        sum_service_quota_units(&*state.store, namespace, quota_resource).await;
+                        scan_usage(state, namespace, quota, &Source::Services, quota_resource)
+                            .await
+                            / 1000;
+                    let existing = existing as u64;
                     let incoming = object
                         .map(|o| service_quota_units(o, quota_resource))
                         .unwrap_or(0);
@@ -1417,21 +657,21 @@ async fn check_resource_quota_inner<S: Store>(
                         Some(l) => l,
                         None => continue,
                     };
-                    let (count_group, count_plural) =
-                        match quota_resource_to_group_plural(quota_resource) {
-                            Some(p) => p,
-                            None => (group, resource),
-                        };
+                    let source = source_of(quota_resource);
                     // Pods: read the incrementally-maintained status.used baseline instead of
-                    // a full namespace pod scan on every admission — see pod_count_baseline —
+                    // a full namespace pod scan on every admission — see pod_entry_baseline —
                     // which is what keeps filling a namespace with pods from being O(n^2).
                     // Scope filtering (a scoped quota's count must only include pods matching
-                    // its scope) lives inside pod_count_baseline's fallback and in every write
+                    // its scope) lives inside pod_entry_baseline's fallback and in every write
                     // to status.used, so it's preserved without re-checking it here. Every
                     // other resource kind still does a full count; they aren't the hot path.
-                    let current = if count_group.is_empty() && count_plural == "pods" {
-                        pod_count_baseline(state, namespace, quota, quota_resource).await
+                    let current = if source == Some(Source::Pods) {
+                        (pod_entry_baseline(state, namespace, quota, quota_resource).await / 1000)
+                            as u64
                     } else {
+                        let (count_group, count_plural) = source
+                            .as_ref()
+                            .map_or((group, resource), Source::list_target);
                         count_objects(&*state.store, namespace, count_group, count_plural).await
                     };
                     if current >= hard_limit {
@@ -1468,35 +708,19 @@ async fn check_resource_quota_inner<S: Store>(
                         };
                         // Same status.used-backed O(1) baseline as Path 1's pod count — see
                         // pod_resource_milli_baseline.
-                        let existing_milli = pod_resource_milli_baseline(
-                            state,
-                            namespace,
-                            quota,
-                            quota_resource,
-                            field,
-                            &resource_key,
-                        )
-                        .await;
+                        let existing_milli =
+                            pod_entry_baseline(state, namespace, quota, quota_resource).await;
                         let incoming_milli = if pod_is_terminal(object) {
                             0
                         } else {
-                            pod_resource_milli(object, field, &resource_key)
-                                - pod_resource_milli(previous, field, &resource_key)
+                            pod_resource_milli(object, field, resource_key)
+                                - pod_resource_milli(previous, field, resource_key)
                         };
                         if (previous.is_none() || incoming_milli > 0)
                             && existing_milli + incoming_milli > hard_milli
                         {
-                            let format = quantity_format_type(quota_resource);
-                            let used_str = match format {
-                                "cpu" => format_milli_cpu(existing_milli),
-                                "bytes" => format_milli_bytes(existing_milli),
-                                _ => format_milli_integer(existing_milli),
-                            };
-                            let req_str = match format {
-                                "cpu" => format_milli_cpu(incoming_milli),
-                                "bytes" => format_milli_bytes(incoming_milli),
-                                _ => format_milli_integer(incoming_milli),
-                            };
+                            let used_str = format_quantity(quota_resource, existing_milli);
+                            let req_str = format_quantity(quota_resource, incoming_milli);
                             tracing::debug!(
                                 quota = %quota_name,
                                 resource = %quota_resource,
@@ -1519,46 +743,6 @@ async fn check_resource_quota_inner<S: Store>(
     }
 
     Ok(())
-}
-
-/// Splits a `"<resource>.<group>"`-shaped quota resource name on the KNOWN `resource`
-/// prefix (not the last dot) and compares the remainder to `group`.
-///
-/// CRD groups are conventionally domain-like (e.g. `example.com`) and DRA's built-in
-/// group is `resource.k8s.io` — both contain dots themselves. Splitting on the LAST dot
-/// (`rfind('.')`) instead mis-parses `"widgets.example.com"` as resource=`"widgets.example"`,
-/// group=`"com"`, so it never matches the real `(resource="widgets", group="example.com")`
-/// pair — silently making `count/widgets.example.com` (or `count/resourceclaims.resource.k8s.io`)
-/// never cover its own resource, so ResourceQuota admission never enforces the hard limit at all
-/// (upstream conformance: "capture the life of a custom resource",
-/// "[DRA] ... count/resourceclaims.resource.k8s.io ResourceQuota").
-fn resource_group_matches(quota_suffix: &str, resource: &str, group: &str) -> bool {
-    quota_suffix
-        .strip_prefix(resource)
-        .and_then(|rest| rest.strip_prefix('.'))
-        == Some(group)
-}
-
-/// Returns true if the quota resource name covers the given (group, plural) resource.
-///
-/// This is a pure function, unit-testable without I/O.
-pub fn quota_resource_covers(quota_resource: &str, group: &str, resource: &str) -> bool {
-    // Direct name match (e.g. "pods" covers pods in core group)
-    if quota_resource == resource && group.is_empty() {
-        return true;
-    }
-    // count/* pattern
-    if let Some(suffix) = quota_resource.strip_prefix("count/") {
-        // suffix may be "pods", "deployments.apps", "widgets.example.com", etc.
-        if suffix == resource && group.is_empty() {
-            return true;
-        }
-        if resource_group_matches(suffix, resource, group) {
-            return true;
-        }
-    }
-    // "deployments.apps" style (no count/ prefix)
-    resource_group_matches(quota_resource, resource, group)
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,233 +839,6 @@ mod tests {
                 .await
                 .is_ok(),
             "a Succeeded pod must not be charged against requests.cpu"
-        );
-    }
-
-    // -- quota_resource_covers --
-
-    /// "pods" quota entry covers core/v1 pods resource.
-    /// Without this match, ResourceQuota for pods is silently skipped.
-    #[test]
-    fn quota_resource_covers_pods() {
-        assert!(
-            quota_resource_covers("pods", "", "pods"),
-            "\"pods\" quota must cover core/v1 pods"
-        );
-    }
-
-    /// "count/pods" covers core/v1 pods.
-    #[test]
-    fn quota_resource_covers_count_pods() {
-        assert!(quota_resource_covers("count/pods", "", "pods"));
-    }
-
-    /// "count/deployments.apps" covers apps/deployments.
-    #[test]
-    fn quota_resource_covers_count_deployments_apps() {
-        assert!(quota_resource_covers(
-            "count/deployments.apps",
-            "apps",
-            "deployments"
-        ));
-        assert!(!quota_resource_covers(
-            "count/deployments.apps",
-            "",
-            "deployments"
-        ));
-    }
-
-    /// "secrets" quota does not cover "pods".
-    #[test]
-    fn quota_resource_covers_mismatch_returns_false() {
-        assert!(!quota_resource_covers("secrets", "", "pods"));
-    }
-
-    /// "count/widgets.example.com" (a CRD count quota, group has its own dot) must cover
-    /// (group="example.com", resource="widgets"). Splitting on the LAST dot instead of the
-    /// known resource prefix would mis-parse this as resource="widgets.example", group="com",
-    /// silently making the quota never apply — the exact bug behind upstream conformance's
-    /// "should create a ResourceQuota and capture the life of a custom resource" (a second CR
-    /// past the count/1 hard limit was admitted instead of rejected).
-    #[test]
-    fn quota_resource_covers_count_crd_with_dotted_group() {
-        assert!(
-            quota_resource_covers("count/widgets.example.com", "example.com", "widgets"),
-            "count/<resource>.<group> must cover the resource even when <group> itself \
-             contains dots (CRD groups are conventionally domain-like)"
-        );
-        assert!(
-            !quota_resource_covers("count/widgets.example.com", "example.com", "gadgets"),
-            "a mismatched resource name must still not match, even with a dotted group"
-        );
-    }
-
-    /// "count/resourceclaims.resource.k8s.io" (DRA's built-in group has two dots) must cover
-    /// (group="resource.k8s.io", resource="resourceclaims") — same root cause as the CRD case
-    /// above, reproduces upstream conformance's "[DRA] control plane supports
-    /// count/resourceclaims.resource.k8s.io ResourceQuota" (a second ResourceClaim past the
-    /// count/1 hard limit was admitted instead of rejected).
-    #[test]
-    fn quota_resource_covers_count_dra_resourceclaims() {
-        assert!(quota_resource_covers(
-            "count/resourceclaims.resource.k8s.io",
-            "resource.k8s.io",
-            "resourceclaims"
-        ));
-    }
-
-    // -- parse_quantity_milli --
-
-    /// A fractional plain-unit quantity ("1.5" CPU cores) must parse per this function's own
-    /// doc comment. Before the fix, the "m"/binary/decimal/plain-integer branches all called
-    /// `.parse::<i64>()` directly, which rejects any string with a decimal point — so a pod
-    /// requesting "1.5" CPU was silently excluded from ResourceQuota usage accounting
-    /// entirely (contributes 0, not 1500), letting a namespace exceed its real CPU quota.
-    #[test]
-    fn parse_quantity_milli_fractional_plain() {
-        assert_eq!(
-            parse_quantity_milli("1.5"),
-            Some(1500),
-            "\"1.5\" CPU cores must resolve to 1500 milli-cores, matching this function's own \
-             documented contract — silently rejecting it would undercount quota usage"
-        );
-    }
-
-    /// A fractional quantity with a binary SI suffix ("1.5Gi" memory) must also parse — the
-    /// same rejection bug applies independently to the binary-suffix branch.
-    #[test]
-    fn parse_quantity_milli_fractional_binary_suffix() {
-        assert_eq!(
-            parse_quantity_milli("1.5Gi"),
-            Some(1_610_612_736_000),
-            "\"1.5Gi\" must resolve to 1.5 * 1024^3 * 1000 milli-bytes; rejecting fractional \
-             binary-suffixed quantities undercounts memory/storage quota usage the same way \
-             fractional CPU does"
-        );
-    }
-
-    /// A negative fractional quantity must round-trip through the same f64 fallback path as
-    /// the positive cases — the sign lives in the numeric parse, not in suffix handling, so a
-    /// naive fix that only handled positive fractions would still reject this.
-    #[test]
-    fn parse_quantity_milli_negative_fractional() {
-        assert_eq!(
-            parse_quantity_milli("-1.5"),
-            Some(-1500),
-            "a negative fractional quantity must parse to its exact negative milli-value, not \
-             be rejected — CEL's quantity().compareTo() can produce negative operands"
-        );
-    }
-
-    /// Whole-number input must stay on the exact i64 path, not get routed through f64 — large
-    /// magnitudes (e.g. multi-exabyte quantities) would lose precision if every input went
-    /// through a float, and this function's callers (quota accounting, CEL quantity()) depend
-    /// on exact integer results for the common non-fractional case.
-    #[test]
-    fn parse_quantity_milli_integer_unaffected_by_fractional_support() {
-        assert_eq!(
-            parse_quantity_milli("2"),
-            Some(2000),
-            "adding fractional support must not change the exact-integer fast path quota \
-             call sites already depend on"
-        );
-        assert_eq!(
-            parse_quantity_milli("30Gi"),
-            Some(30 * 1024 * 1024 * 1024 * 1000),
-            "existing binary-suffix integer quotas must still resolve exactly"
-        );
-    }
-
-    /// `NaN`/`inf` are not valid Kubernetes quantities even though Rust's `f64::from_str`
-    /// happily parses them — without an explicit finite check, the f64 fallback path added
-    /// for fractional support would silently accept them as a "valid" (nonsensical) quota
-    /// value instead of rejecting the malformed input. This only exercises the
-    /// non-finite half of the fallback's guard — see
-    /// `parse_quantity_milli_rejects_overflowing_fractional` for the separate
-    /// finite-but-too-large-to-fit-in-i64 half.
-    #[test]
-    fn parse_quantity_milli_rejects_non_finite() {
-        assert_eq!(
-            parse_quantity_milli("NaN"),
-            None,
-            "\"NaN\" must be rejected, not accepted as a quantity via the fractional fallback"
-        );
-        assert_eq!(
-            parse_quantity_milli("inf"),
-            None,
-            "\"inf\" must be rejected, not accepted as a quantity via the fractional fallback"
-        );
-    }
-
-    /// `"1e19"` is FINITE (unlike `NaN`/`inf` above) but its milli-scaled value
-    /// (1e19 * 1000 = 1e22) overflows `i64::MAX` (~9.22e18). Rust's `f64 as i64` cast
-    /// SATURATES on overflow instead of signaling failure, so before the explicit range
-    /// check this silently returned `Some(i64::MAX)` — a monster fractional CPU/memory
-    /// request would be accepted as the saturated max instead of rejected, corrupting
-    /// ResourceQuota usage accounting with a bogus huge value.
-    #[test]
-    fn parse_quantity_milli_rejects_overflowing_fractional() {
-        assert_eq!(
-            parse_quantity_milli("1e19"),
-            None,
-            "a fractional value whose milli-scaled magnitude exceeds i64::MAX must be \
-             rejected, not silently saturated to i64::MAX"
-        );
-    }
-
-    /// Mirrors the positive-overflow case above but for the negative saturation bound
-    /// (`i64::MIN`) — a naive fix that only range-checked the upper bound would still
-    /// silently accept `"-1e19"` as the saturated minimum.
-    #[test]
-    fn parse_quantity_milli_rejects_negative_overflowing_fractional() {
-        assert_eq!(
-            parse_quantity_milli("-1e19"),
-            None,
-            "a fractional value whose milli-scaled magnitude is below i64::MIN must be \
-             rejected, not silently saturated to i64::MIN"
-        );
-    }
-
-    /// A moderate-looking fractional value combined with a binary suffix ("1e19Gi") must
-    /// also be rejected — the overflow can come from the numeric literal alone, the binary
-    /// multiplier alone, or (as tested here) their product, so the guard must run on the
-    /// fully mult-scaled value, not just the bare parsed float.
-    #[test]
-    fn parse_quantity_milli_rejects_overflowing_fractional_binary_suffix() {
-        assert_eq!(
-            parse_quantity_milli("1e19Gi"),
-            None,
-            "a fractional binary-suffixed quantity that overflows i64 once scaled by the \
-             Gi multiplier must be rejected, not silently saturated"
-        );
-    }
-
-    /// `9223372036854775808` is exactly `2^63`, one past `i64::MAX` (`2^63 - 1`). `i64::MAX`
-    /// itself isn't exactly representable in f64 (63 bits needed, f64 has 53), so `i64::MAX
-    /// as f64` rounds UP to `2^63.0` — a strict `scaled > i64::MAX as f64` guard would let
-    /// `scaled == 2^63.0` through, then saturate to `i64::MAX` on the cast. The upper bound
-    /// must be `>=` to close this exact-boundary hole.
-    #[test]
-    fn parse_quantity_milli_rejects_exact_two_pow_63_boundary() {
-        assert_eq!(
-            parse_quantity_milli("9223372036854775808m"),
-            None,
-            "2^63 milli-units is one past i64::MAX and must be rejected — a `>` (rather \
-             than `>=`) upper-bound check would let this saturate to i64::MAX instead"
-        );
-    }
-
-    /// Sanity check for the boundary fix above: `i64::MAX` itself (one milli-unit below
-    /// `2^63`) must still parse successfully — an overly aggressive `>=` fix applied to the
-    /// wrong operand, or an off-by-one in the other direction, would over-reject the exact
-    /// maximum valid value.
-    #[test]
-    fn parse_quantity_milli_accepts_exact_i64_max() {
-        assert_eq!(
-            parse_quantity_milli("9223372036854775807m"),
-            Some(i64::MAX),
-            "i64::MAX itself is a valid milli-quantity and must not be rejected by the \
-             overflow guard"
         );
     }
 
@@ -2246,304 +1203,6 @@ mod tests {
             result.is_ok(),
             "Burstable pod must NOT be counted against a BestEffort-scoped quota — \
              it does not match the BestEffort scope and should be allowed"
-        );
-    }
-
-    // -- Terminating / NotTerminating scope filtering --
-
-    /// A pod WITH activeDeadlineSeconds must match Terminating (and NOT NotTerminating).
-    /// A pod WITHOUT activeDeadlineSeconds must match NotTerminating (and NOT Terminating).
-    ///
-    /// If these cases fall through to the always-match default, terminating-scope quota
-    /// accounting is wrong: non-terminating pods would be counted against a
-    /// Terminating-scoped quota, causing the ResourceQuota conformance test
-    /// `should verify ResourceQuota with terminating scopes` to fail.
-    #[test]
-    fn terminating_scope_matches_pod_with_active_deadline_seconds() {
-        let terminating_pod = json!({
-            "spec": {
-                "activeDeadlineSeconds": 300,
-                "containers": [{"name": "c", "image": "nginx"}]
-            }
-        });
-        assert!(
-            object_matches_scope("Terminating", Some(&terminating_pod)),
-            "a pod's Terminating-scope membership must follow activeDeadlineSeconds — \
-             else terminating-scope quota accounting is wrong (ResourceQuota conformance)"
-        );
-        assert!(
-            !object_matches_scope("NotTerminating", Some(&terminating_pod)),
-            "a pod's Terminating-scope membership must follow activeDeadlineSeconds — \
-             else terminating-scope quota accounting is wrong (ResourceQuota conformance)"
-        );
-    }
-
-    #[test]
-    fn not_terminating_scope_matches_pod_without_active_deadline_seconds() {
-        let non_terminating_pod = json!({
-            "spec": {
-                "containers": [{"name": "c", "image": "nginx"}]
-            }
-        });
-        assert!(
-            object_matches_scope("NotTerminating", Some(&non_terminating_pod)),
-            "a pod's Terminating-scope membership must follow activeDeadlineSeconds — \
-             else terminating-scope quota accounting is wrong (ResourceQuota conformance)"
-        );
-        assert!(
-            !object_matches_scope("Terminating", Some(&non_terminating_pod)),
-            "a pod's Terminating-scope membership must follow activeDeadlineSeconds — \
-             else terminating-scope quota accounting is wrong (ResourceQuota conformance)"
-        );
-    }
-
-    // -- CrossNamespacePodAffinity scope matching --
-
-    /// A pod whose podAffinity term sets a non-empty `namespaces` list is genuinely
-    /// cross-namespace and must match the CrossNamespacePodAffinity scope. Before this
-    /// fix, every scope name other than the four hard-coded ones fell through to the
-    /// `_ => true` default, so this already passed for the wrong reason — the negative
-    /// test below is what actually pins the fix down.
-    #[test]
-    fn cross_namespace_pod_affinity_scope_matches_pod_with_namespaces_on_pod_affinity() {
-        let pod = json!({
-            "spec": {
-                "affinity": {
-                    "podAffinity": {
-                        "requiredDuringSchedulingIgnoredDuringExecution": [{
-                            "topologyKey": "kubernetes.io/hostname",
-                            "namespaces": ["ns1"]
-                        }]
-                    }
-                }
-            }
-        });
-        assert!(
-            object_matches_scope("CrossNamespacePodAffinity", Some(&pod)),
-            "a podAffinity term with a non-empty `namespaces` list reaches into another \
-             namespace and must match CrossNamespacePodAffinity — else a genuinely \
-             cross-namespace pod would be excluded from the scope's quota accounting"
-        );
-    }
-
-    /// A pod whose podAntiAffinity term sets a `namespaceSelector` (not `namespaces`) is
-    /// also cross-namespace and must match — upstream's `crossNamespacePodAffinityTerm`
-    /// treats `namespaces` and `namespaceSelector` as equally sufficient.
-    #[test]
-    fn cross_namespace_pod_affinity_scope_matches_pod_with_namespace_selector_on_anti_affinity() {
-        let pod = json!({
-            "spec": {
-                "affinity": {
-                    "podAntiAffinity": {
-                        "requiredDuringSchedulingIgnoredDuringExecution": [{
-                            "topologyKey": "kubernetes.io/hostname",
-                            "namespaceSelector": {
-                                "matchLabels": {"team": "foo"}
-                            }
-                        }]
-                    }
-                }
-            }
-        });
-        assert!(
-            object_matches_scope("CrossNamespacePodAffinity", Some(&pod)),
-            "a podAntiAffinity term with a `namespaceSelector` reaches into other \
-             namespaces via label selection and must match CrossNamespacePodAffinity"
-        );
-    }
-
-    /// A pod with a podAntiAffinity term that has NEITHER `namespaces` NOR
-    /// `namespaceSelector` (single-namespace anti-affinity) must NOT match
-    /// CrossNamespacePodAffinity. This is the exact bug reported: before
-    /// this fix, `object_matches_scope`'s `_ => true` fall-through counted every pod with
-    /// ANY affinity/anti-affinity rule against a CrossNamespacePodAffinity-scoped quota,
-    /// so `status.used.pods` incremented for a pod that upstream's conformance test
-    /// explicitly asserts "does not use cross namespace affinity" and must not count.
-    #[test]
-    fn cross_namespace_pod_affinity_scope_does_not_match_single_namespace_anti_affinity() {
-        let pod = json!({
-            "spec": {
-                "affinity": {
-                    "podAntiAffinity": {
-                        "requiredDuringSchedulingIgnoredDuringExecution": [{
-                            "topologyKey": "region",
-                            "labelSelector": {
-                                "matchExpressions": [{
-                                    "key": "security",
-                                    "operator": "In",
-                                    "values": ["S2"]
-                                }]
-                            }
-                        }]
-                    }
-                }
-            }
-        });
-        assert!(
-            !object_matches_scope("CrossNamespacePodAffinity", Some(&pod)),
-            "a podAntiAffinity term scoped to topologyKey only (no `namespaces` or \
-             `namespaceSelector`) stays within its own namespace and must NOT match \
-             CrossNamespacePodAffinity — else every anti-affinity pod wrongly consumes a \
-             CrossNamespacePodAffinity-scoped quota's hard limit"
-        );
-    }
-
-    // -- PriorityClass bare-existence scope matching --
-
-    /// A pod with no `priorityClassName` must NOT match the bare `PriorityClass` scope.
-    ///
-    /// Before this fix, `object_matches_scope` had no arm for the bare scope name
-    /// `"PriorityClass"` (only the In/NotIn branch of `object_matches_scope_selector`
-    /// special-cased it), so it fell through to the conservative `_ => true` default and
-    /// counted every pod — a `spec.scopes: ["PriorityClass"]` quota behaved as unscoped.
-    #[test]
-    fn priority_class_scope_does_not_match_pod_without_priority_class_name() {
-        let pod = json!({
-            "spec": {
-                "containers": [{"name": "c", "image": "nginx"}]
-            }
-        });
-        assert!(
-            !object_matches_scope("PriorityClass", Some(&pod)),
-            "a pod with no priorityClassName set has nothing to scope on and must NOT \
-             match the bare PriorityClass scope — else a PriorityClass-scoped quota would \
-             wrongly count every unclassed pod against its hard limit"
-        );
-    }
-
-    /// A pod with any non-empty `priorityClassName` must match the bare `PriorityClass`
-    /// scope — upstream's check is existence-only, not tied to a specific class name.
-    #[test]
-    fn priority_class_scope_matches_pod_with_priority_class_name() {
-        let pod = json!({ "spec": { "priorityClassName": "system-cluster-critical" } });
-        assert!(
-            object_matches_scope("PriorityClass", Some(&pod)),
-            "a pod that declares any priorityClassName must match the bare PriorityClass \
-             scope, or a PriorityClass-scoped quota would never capture usage for pods \
-             that legitimately belong to it"
-        );
-    }
-
-    /// The same bare-existence semantics must apply when the scope is expressed via
-    /// `scopeSelector.matchExpressions` with `operator: Exists` — that branch of
-    /// `object_matches_scope_selector` routes straight into `object_matches_scope`, so it
-    /// shares the exact bug fixed above (and must share the fix).
-    #[test]
-    fn scope_selector_exists_priority_class_follows_bare_existence_semantics() {
-        let scope_selector = json!({
-            "matchExpressions": [{
-                "scopeName": "PriorityClass",
-                "operator": "Exists"
-            }]
-        });
-        let pod_without_pc = json!({
-            "spec": { "containers": [{"name": "c", "image": "nginx"}] }
-        });
-        let pod_with_pc = json!({ "spec": { "priorityClassName": "pclass8" } });
-
-        assert!(
-            !object_matches_scope_selector(&scope_selector, Some(&pod_without_pc)),
-            "a `scopeSelector` with operator Exists on PriorityClass must NOT match a pod \
-             with no priorityClassName — else the Exists form of the scope diverges from \
-             the bare `spec.scopes: [\"PriorityClass\"]` form for the same pod"
-        );
-        assert!(
-            object_matches_scope_selector(&scope_selector, Some(&pod_with_pc)),
-            "a `scopeSelector` with operator Exists on PriorityClass must match a pod that \
-             declares any priorityClassName — reproduces upstream conformance's \
-             \"should verify ResourceQuota's priority class scope ... (ScopeSelectorOpExists)\""
-        );
-    }
-
-    // -- PriorityClass scopeSelector (In/NotIn) matching --
-
-    /// A quota scoped to `PriorityClass In [pclass4]` must NOT match a pod using a
-    /// different priority class (pclass3), and MUST match a pod using pclass4.
-    ///
-    /// Before this fix, `object_matches_scope_selector`'s `_ => true` catch-all made every
-    /// In/NotIn expression match unconditionally, so a `PriorityClass In [...]` quota
-    /// behaved as fully unscoped: pods with an unrelated priority class still counted
-    /// against its hard pod-count limit. This reproduces upstream conformance's "should
-    /// verify ResourceQuota's priority class scope" — a pod using pclass3 wrongly consumed
-    /// the quota's `pods: 1` hard limit, causing a subsequent unrelated pod create to be
-    /// rejected with "exceeded quota".
-    #[test]
-    fn scope_selector_in_priority_class_matches_only_listed_values() {
-        let scope_selector = json!({
-            "matchExpressions": [{
-                "scopeName": "PriorityClass",
-                "operator": "In",
-                "values": ["pclass4"]
-            }]
-        });
-        let pod_pclass3 = json!({ "spec": { "priorityClassName": "pclass3" } });
-        let pod_pclass4 = json!({ "spec": { "priorityClassName": "pclass4" } });
-
-        assert!(
-            !object_matches_scope_selector(&scope_selector, Some(&pod_pclass3)),
-            "a pod whose priorityClassName is NOT in the scopeSelector's In-list must not \
-             match the quota's scope — else the quota behaves as unscoped"
-        );
-        assert!(
-            object_matches_scope_selector(&scope_selector, Some(&pod_pclass4)),
-            "a pod whose priorityClassName IS in the scopeSelector's In-list must match \
-             the quota's scope"
-        );
-    }
-
-    /// A quota scoped to `PriorityClass NotIn [pclass7]` must match a pod using a
-    /// different priority class and must NOT match a pod using pclass7 itself —
-    /// the exact inverse of the `In` case, both driven by the same operator branch.
-    #[test]
-    fn scope_selector_not_in_priority_class_excludes_only_listed_values() {
-        let scope_selector = json!({
-            "matchExpressions": [{
-                "scopeName": "PriorityClass",
-                "operator": "NotIn",
-                "values": ["pclass7"]
-            }]
-        });
-        let pod_pclass7 = json!({ "spec": { "priorityClassName": "pclass7" } });
-        let pod_other = json!({ "spec": { "priorityClassName": "pclass-other" } });
-
-        assert!(
-            !object_matches_scope_selector(&scope_selector, Some(&pod_pclass7)),
-            "a pod whose priorityClassName IS in the NotIn list must not match the scope"
-        );
-        assert!(
-            object_matches_scope_selector(&scope_selector, Some(&pod_other)),
-            "a pod whose priorityClassName is NOT in the NotIn list must match the scope"
-        );
-    }
-
-    /// pod_is_best_effort returns true for a pod with no resource constraints.
-    #[test]
-    fn pod_is_best_effort_with_no_resources() {
-        let pod = json!({
-            "spec": {
-                "containers": [{"name": "c", "image": "nginx"}]
-            }
-        });
-        assert!(
-            pod_is_best_effort(&pod),
-            "pod with no requests or limits must be BestEffort"
-        );
-    }
-
-    /// pod_is_best_effort returns false when any container has CPU requests.
-    #[test]
-    fn pod_is_best_effort_with_cpu_requests_returns_false() {
-        let pod = json!({
-            "spec": {
-                "containers": [{
-                    "name": "c",
-                    "resources": {"requests": {"cpu": "100m"}}
-                }]
-            }
-        });
-        assert!(
-            !pod_is_best_effort(&pod),
-            "pod with CPU requests must NOT be BestEffort"
         );
     }
 
@@ -3234,5 +1893,108 @@ mod tests {
             "services.loadbalancers must count only the LoadBalancer-type service, not \
              the NodePort-type one"
         );
+    }
+
+    async fn stored_quota(state: &AppState, name: &str) -> Value {
+        let stored = state
+            .store
+            .get(&format!("/registry/resourcequotas/default/{name}"))
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice(&stored.value).unwrap()
+    }
+
+    /// The recompute used to replace `status` wholesale, erasing any `used` entry another
+    /// writer (the quota controller) had put there for a limit this recompute cannot measure,
+    /// and keeping entries for limits that were removed. Both leave `kubectl describe quota`
+    /// wrong until the controller next runs.
+    #[tokio::test]
+    async fn update_quota_status_keeps_entries_it_cannot_measure_and_drops_removed_limits() {
+        let state = make_state();
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "default" },
+            "spec": { "hard": { "pods": "5", "example.com/thing": "3" } },
+            "status": { "used": { "pods": "9", "example.com/thing": "2", "services": "4" } }
+        });
+        seed(&state, "/registry/resourcequotas/default/q", quota).await;
+
+        update_quota_status(&state, "default").await;
+
+        let obj = stored_quota(&state, "q").await;
+        assert_eq!(
+            obj["status"]["used"],
+            json!({ "pods": "0", "example.com/thing": "2" }),
+            "an unmeasurable limit keeps its value, a measured one is recomputed, and a key \
+             spec.hard no longer names is dropped"
+        );
+    }
+
+    /// A claim's storage class splits its usage into extra keys, and `requests.storage` is a
+    /// claim resource, not a pod one. Reporting `requests.storage` as 0 and omitting the class
+    /// keys left a quota showing no usage for claims that exist.
+    #[tokio::test]
+    async fn count_quota_usage_charges_claims_to_their_storage_class() {
+        let state = make_state();
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "default" },
+            "spec": { "hard": {
+                "persistentvolumeclaims": "5",
+                "requests.storage": "10Gi",
+                "gold.storageclass.storage.k8s.io/requests.storage": "10Gi",
+                "silver.storageclass.storage.k8s.io/persistentvolumeclaims": "5",
+            } }
+        });
+        seed(
+            &state,
+            "/registry/persistentvolumeclaims/default/c",
+            json!({
+                "metadata": { "name": "c", "namespace": "default" },
+                "spec": { "storageClassName": "gold",
+                    "resources": { "requests": { "storage": "2Gi" } } }
+            }),
+        )
+        .await;
+
+        let used = count_quota_usage(&*state.store, &quota).await;
+
+        assert_eq!(used["persistentvolumeclaims"], "1");
+        assert_eq!(used["requests.storage"], "2Gi");
+        assert_eq!(
+            used["gold.storageclass.storage.k8s.io/requests.storage"],
+            "2Gi"
+        );
+        assert_eq!(
+            used["silver.storageclass.storage.k8s.io/persistentvolumeclaims"],
+            "0"
+        );
+    }
+
+    /// A pod that already finished freed its `pods` slot (the recompute does not count it).
+    /// Deleting it later must not free a second one, or the counter drifts below the truth and
+    /// admission lets the namespace exceed its limit; `count/pods` still counts every stored pod
+    /// and so does shrink.
+    #[tokio::test]
+    async fn record_pod_removed_does_not_release_a_slot_a_finished_pod_already_released() {
+        let state = make_state();
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "default" },
+            "spec": { "hard": { "pods": "5", "count/pods": "5" } },
+            "status": { "used": { "pods": "1", "count/pods": "2" } }
+        });
+        seed(&state, "/registry/resourcequotas/default/q", quota).await;
+        let finished = json!({ "spec": { "containers": [{ "name": "c" }] },
+            "status": { "phase": "Succeeded" } });
+
+        record_pod_removed(&state, "default", &finished).await;
+
+        let used = stored_quota(&state, "q").await["status"]["used"].clone();
+        assert_eq!(used, json!({ "pods": "1", "count/pods": "1" }));
     }
 }
