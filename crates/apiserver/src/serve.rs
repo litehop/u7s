@@ -23,8 +23,6 @@ use crate::auth::PeerCertificate;
 pub(crate) struct ServeLimits {
     /// Accepted connections in flight, including those still handshaking. Above this
     /// the loop stops calling `accept()` so the kernel backlog absorbs the burst.
-    /// Sized with the h2 connection window (one connection can park up to
-    /// `H2_CONNECTION_WINDOW_BYTES` of unread request body): 128 x 512 KiB = 64 MiB.
     pub max_connections: usize,
     /// Connections one non-loopback source may hold (per IPv4 address, per IPv6 /64),
     /// so a single client or slowloris burst cannot take every slot. Loopback is
@@ -48,8 +46,8 @@ pub(crate) struct ServeLimits {
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            max_connections: 128,
-            max_connections_per_ip: 64,
+            max_connections: 1024,
+            max_connections_per_ip: 256,
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(10),
             h2_idle_timeout: Duration::from_secs(90),
@@ -62,14 +60,17 @@ impl Default for ServeLimits {
 /// its size (h2: one stream window per request in flight; h1: one read buffer per
 /// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
 /// pinned (not left to hyper's 1 MiB defaults, not adaptive) so those totals stay well
-/// under the memory target. h2 flow control is enforced per connection too, and the
-/// connection window is returned only when a handler reads, so it is stream window x
-/// streams: a stream whose handler never reads can then never starve its siblings.
+/// under the memory target. h2 flow control is enforced per connection too, and hyper
+/// returns window only as a handler reads. Only streamed proxy uploads can stall a read
+/// (every other handler reads or drops its body at once), and at most
+/// `MAX_STREAMED_UPLOADS` run at once, so a connection window of one stream window per
+/// upload slot plus one leaves a sibling its own window however many uploads stall. The
+/// bytes parked scale with those slots, not with connections or streams.
 pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
 pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
-pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 8;
+pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
 pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 =
-    H2_STREAM_WINDOW_BYTES * H2_MAX_CONCURRENT_STREAMS;
+    H2_STREAM_WINDOW_BYTES * (crate::body_budget::MAX_STREAMED_UPLOADS as u32 + 1);
 
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
@@ -1210,9 +1211,9 @@ pub(crate) mod tests {
 
     /// h2 enforces the connection window too and returns it only when a handler reads, so
     /// streams whose handlers never read (a stalled upstream, up to the 60 s body deadline)
-    /// hold their share of it. With a connection window equal to one stream window they
+    /// hold their share of it. With a connection window equal to the upload slots' windows they
     /// would leave the siblings on the connection no credit at all and every request on it
-    /// would hang; stream window x max streams leaves each sibling its own window.
+    /// would hang; one extra stream window leaves a sibling its own.
     #[tokio::test]
     async fn stalled_uploads_do_not_starve_a_sibling_stream_on_the_same_h2_connection() {
         let tls = test_tls();
@@ -1238,7 +1239,7 @@ pub(crate) mod tests {
         start(listener, app, &tls, limits).await;
 
         let (sender, _closed) = h2_connect(&tls, addr).await;
-        for _ in 0..H2_MAX_CONCURRENT_STREAMS - 1 {
+        for _ in 0..crate::body_budget::MAX_STREAMED_UPLOADS {
             let body = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
                 Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; 16 * 1024]))
             }));
@@ -1260,12 +1261,72 @@ pub(crate) mod tests {
             .await
             .expect(
                 "a sibling stream hung behind stalled uploads: the h2 connection window is \
-                 smaller than stream window x max streams",
+                 smaller than one stream window per upload slot plus one",
             )
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"4096");
+    }
+
+    /// A controller manager multiplexes every informer watch (~21 and growing) plus its
+    /// requests over one h2 connection. If the stream cap sat at or below that count, the
+    /// extra watches would queue forever and their controllers would never start.
+    #[tokio::test]
+    async fn one_h2_client_can_hold_more_long_lived_watches_than_a_controller_manager_opens() {
+        use futures_util::StreamExt as _;
+        const WATCHES: usize = 40;
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/watch",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(
+                        futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"event\n"))
+                        })
+                        .chain(futures_util::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()),
+                    )
+                }),
+            )
+            .route("/get", axum::routing::get(|| async { "ok" }));
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        let mut open = Vec::new();
+        for i in 0..WATCHES {
+            let mut sender = sender.clone();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                sender.send_request(h2_get("/watch")),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "watch {i} of {WATCHES} stalled: the stream cap is below what one \
+                         controller-manager connection needs"
+                )
+            })
+            .unwrap();
+            assert_eq!(resp.status(), 200);
+            open.push(resp);
+        }
+        let mut sender = sender.clone();
+        let resp =
+            tokio::time::timeout(Duration::from_secs(3), sender.send_request(h2_get("/get")))
+                .await
+                .expect("a plain request hung behind the open watches")
+                .unwrap();
+        assert_eq!(resp.status(), 200);
     }
 
     #[test]
