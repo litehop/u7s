@@ -29,10 +29,10 @@ runs:
       uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
       with:
         name: u7s-e2e-focus-binaries
-        path: target/release
+        path: target/ci
     - name: Make binaries executable
       shell: bash
-      run: chmod +x target/release/u7s-apiserver target/release/u7s-scheduler target/release/u7s-kcm
+      run: chmod +x target/ci/u7s-apiserver target/ci/u7s-scheduler target/ci/u7s-kcm
 
     - name: Add ~/bin to PATH
       shell: bash
@@ -252,7 +252,7 @@ runs:
       run: |
         TREE="$RUNNER_TEMP/u7s-tree"
         mkdir -p "$TREE/cni-plugins" "$TREE/manifests"
-        cp target/release/u7s-apiserver target/release/u7s-scheduler "$TREE/"
+        cp target/ci/u7s-apiserver target/ci/u7s-scheduler "$TREE/"
         cp "$HOME"/k8s-bins/* "$TREE/"
         cp "$HOME"/cni-plugins/* "$TREE/cni-plugins/"
         cp manifests/*.yaml "$TREE/manifests/"
@@ -290,7 +290,7 @@ runs:
       if: inputs.rust_kcm == 'true'
       shell: bash
       run: |
-        sudo scripts/conformance/install-rust-kcm.sh --binary target/release/u7s-kcm --admin-kubeconfig "$PWD/temp/u7s/kubeconfig" | tee -a "$GITHUB_STEP_SUMMARY"
+        sudo scripts/conformance/install-rust-kcm.sh --binary target/ci/u7s-kcm --admin-kubeconfig "$PWD/temp/u7s/kubeconfig" | tee -a "$GITHUB_STEP_SUMMARY"
 
     - name: Load conformance image into cri-o storage
       # Writes straight into the containers/storage graph cri-o's image
