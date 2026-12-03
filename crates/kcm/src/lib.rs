@@ -9,6 +9,5 @@ pub mod narrow;
 pub mod registry;
 pub mod selector;
 pub mod store;
-pub mod thp;
 pub mod time;
 pub mod workqueue;

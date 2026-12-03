@@ -3672,6 +3672,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "u7s-version",
 ]
 
 [[package]]
