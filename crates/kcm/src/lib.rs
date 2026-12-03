@@ -7,5 +7,6 @@ pub mod informer;
 pub mod narrow;
 pub mod registry;
 pub mod store;
+pub mod thp;
 pub mod time;
 pub mod workqueue;
