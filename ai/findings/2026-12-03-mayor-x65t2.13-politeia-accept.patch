@@ -1,0 +1,126 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index f164066..3f4114a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -611,6 +611,16 @@ struct Conn {
+     generation: u64,
+ }
+ 
++pub const ACCEPT_JSON: &str = "application/json";
++
++/// Asks the apiserver for `PartialObjectMetadataList` (falling back to the full list).
++pub const ACCEPT_METADATA_LIST: &str =
++    "application/json;as=PartialObjectMetadataList;g=meta.k8s.io;v=v1,application/json";
++
++/// Asks the apiserver for `PartialObjectMetadata` objects and watch events.
++pub const ACCEPT_METADATA: &str =
++    "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1,application/json";
++
+ /// Idle keep-alive connections retained per client. Each holds TLS buffers, so
+ /// the cap is small; a burst beyond it just closes the surplus.
+ const MAX_IDLE_CONNS: usize = 4;
+@@ -825,8 +835,33 @@ impl HyperApiClient {
+         body: Option<String>,
+         content_type: &str,
+     ) -> anyhow::Result<(hyper::StatusCode, String)> {
+-        self.request_with_content_type_timeout(method, path, body, content_type, REQUEST_TIMEOUT)
+-            .await
++        self.request_with_content_type_timeout(
++            method,
++            path,
++            body,
++            content_type,
++            ACCEPT_JSON,
++            REQUEST_TIMEOUT,
++        )
++        .await
++    }
++
++    /// A bodyless request with an explicit `Accept` (e.g. [`ACCEPT_METADATA_LIST`]).
++    pub async fn request_accept(
++        &self,
++        method: Method,
++        path: &str,
++        accept: &str,
++    ) -> anyhow::Result<(hyper::StatusCode, String)> {
++        self.request_with_content_type_timeout(
++            method,
++            path,
++            None,
++            "application/json",
++            accept,
++            REQUEST_TIMEOUT,
++        )
++        .await
+     }
+ 
+     /// [`request_with_content_type`], but with the request timeout as an explicit
+@@ -839,6 +874,7 @@ impl HyperApiClient {
+         path: &str,
+         body: Option<String>,
+         content_type: &str,
++        accept: &str,
+         request_timeout: std::time::Duration,
+     ) -> anyhow::Result<(hyper::StatusCode, String)> {
+         let call = async move {
+@@ -854,7 +890,7 @@ impl HyperApiClient {
+                 let mut builder = Request::builder()
+                     .method(method.clone())
+                     .uri(format!("{}{path}", self.server))
+-                    .header("Accept", "application/json");
++                    .header("Accept", accept);
+                 if body.is_some() {
+                     builder = builder.header("Content-Type", content_type);
+                 }
+@@ -886,7 +922,7 @@ impl HyperApiClient {
+                     .method(method.clone())
+                     .uri(path)
+                     .header("Host", &host)
+-                    .header("Accept", "application/json");
++                    .header("Accept", accept);
+                 if body.is_some() {
+                     builder = builder
+                         .header("Content-Type", content_type)
+@@ -945,6 +981,16 @@ impl HyperApiClient {
+         &self,
+         path: &str,
+         on_event: impl FnMut(Value),
++    ) -> anyhow::Result<()> {
++        self.watch_stream_accept(path, ACCEPT_JSON, on_event).await
++    }
++
++    /// [`Self::watch_stream`] with an explicit `Accept` (e.g. [`ACCEPT_METADATA`]).
++    pub async fn watch_stream_accept(
++        &self,
++        path: &str,
++        accept: &str,
++        on_event: impl FnMut(Value),
+     ) -> anyhow::Result<()> {
+         // Connecting and sending the initial watch request is not long-lived,
+         // so it gets the same bounded treatment as a normal request. Only the
+@@ -957,7 +1003,7 @@ impl HyperApiClient {
+                 let mut builder = Request::builder()
+                     .method(Method::GET)
+                     .uri(format!("{}{path}", self.server))
+-                    .header("Accept", "application/json");
++                    .header("Accept", accept);
+                 if let Some(h) = self.authorization() {
+                     builder = builder.header("Authorization", h);
+                 }
+@@ -980,7 +1026,7 @@ impl HyperApiClient {
+                 .method(Method::GET)
+                 .uri(path)
+                 .header("Host", &host)
+-                .header("Accept", "application/json");
++                .header("Accept", accept);
+             if let Some(h) = self.authorization() {
+                 builder = builder.header("Authorization", h);
+             }
+@@ -1589,6 +1635,7 @@ mod tests {
+                 "/api/v1/nodes",
+                 None,
+                 "application/json",
++                ACCEPT_JSON,
+                 request_timeout,
+             ),
+         )

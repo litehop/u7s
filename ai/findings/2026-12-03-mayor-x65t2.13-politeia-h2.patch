@@ -1,0 +1,170 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cb4079e..c5372ab 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,7 +17,7 @@ anyhow          = "1"
+ base64          = "0.23"
+ bytes           = "1"
+ http-body-util  = "0.1"
+-hyper           = { version = "1", features = ["http1", "client"] }
++hyper           = { version = "1", features = ["http1", "http2", "client"] }
+ hyper-util      = { version = "0.1", features = ["tokio"] }
+ rustls                = "0.23"
+ rustls-post-quantum   = "0.2"
+diff --git a/src/lib.rs b/src/lib.rs
+index e94344e..f164066 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -205,13 +205,16 @@ fn build_client_config(
+     anyhow::ensure!(!chain.is_empty(), "no certificate in client cert PEM");
+     let key = PrivateKeyDer::from_pem_slice(key_pem).context("parse client key PEM")?;
+ 
+-    let config =
++    let mut config =
+         rustls::ClientConfig::builder_with_provider(Arc::new(rustls_post_quantum::provider()))
+             .with_safe_default_protocol_versions()
+             .context("select TLS protocol versions")?
+             .with_root_certificates(root_store)
+             .with_client_auth_cert(chain, key)
+             .context("configure mTLS client cert (cert/key mismatch?)")?;
++    if use_h2() {
++        config.alpn_protocols = vec![b"h2".to_vec()];
++    }
+     Ok(Arc::new(config))
+ }
+ 
+@@ -592,6 +595,13 @@ pub struct HyperApiClient {
+     pub bearer: Option<BearerSource>,
+     idle: std::sync::Mutex<Vec<Conn>>,
+     connect_timeout: std::time::Duration,
++    h2: std::sync::Mutex<Option<(H2Sender, u64)>>,
++}
++
++type H2Sender = hyper::client::conn::http2::SendRequest<http_body_util::Full<bytes::Bytes>>;
++
++fn use_h2() -> bool {
++    std::env::var_os("POLITEIA_H2").is_some()
+ }
+ 
+ /// An established HTTP/1.1 connection and the connector generation it was
+@@ -665,9 +675,44 @@ impl HyperApiClient {
+             bearer,
+             idle: std::sync::Mutex::new(Vec::new()),
+             connect_timeout: CONNECT_TIMEOUT,
++            h2: std::sync::Mutex::new(None),
+         }
+     }
+ 
++    /// The shared HTTP/2 connection, opened on first use and after it closes or
++    /// the TLS material changes. Every request and watch is a stream on it.
++    async fn h2_sender(&self, host: &str, addr: &str) -> anyhow::Result<(H2Sender, u64)> {
++        let generation = self.connector.generation();
++        if let Some((s, g)) = &*self.h2.lock().unwrap_or_else(|e| e.into_inner()) {
++            if !s.is_closed() && *g == generation {
++                return Ok((s.clone(), *g));
++            }
++        }
++        let connect = async {
++            let (io, generation) = self.connect(host, addr).await?;
++            anyhow::ensure!(
++                io.inner().get_ref().1.alpn_protocol() == Some(b"h2"),
++                "server did not negotiate h2"
++            );
++            let (sender, conn) =
++                hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
++                    .handshake(io)
++                    .await
++                    .context("HTTP/2 handshake")?;
++            tokio::spawn(async move {
++                if let Err(e) = conn.await {
++                    debug!("HTTP/2 connection ended: {e}");
++                }
++            });
++            anyhow::Ok((sender, generation))
++        };
++        let (sender, generation) = tokio::time::timeout(self.connect_timeout, connect)
++            .await
++            .with_context(|| format!("connect to {addr} timed out"))??;
++        *self.h2.lock().unwrap_or_else(|e| e.into_inner()) = Some((sender.clone(), generation));
++        Ok((sender, generation))
++    }
++
+     /// Open a new HTTP/1.1 connection (resolve, TCP connect, TLS handshake),
+     /// bounded by the connect timeout.
+     async fn open(&self, host: &str, addr: &str) -> anyhow::Result<Conn> {
+@@ -804,6 +849,31 @@ impl HyperApiClient {
+                 .map(|s| bytes::Bytes::from(s.to_owned()))
+                 .unwrap_or_default();
+ 
++            if use_h2() {
++                let (mut sender, _) = self.h2_sender(&host, &addr).await?;
++                let mut builder = Request::builder()
++                    .method(method.clone())
++                    .uri(format!("{}{path}", self.server))
++                    .header("Accept", "application/json");
++                if body.is_some() {
++                    builder = builder.header("Content-Type", content_type);
++                }
++                if let Some(h) = self.authorization() {
++                    builder = builder.header("Authorization", h);
++                }
++                let req = builder
++                    .body(http_body_util::Full::new(body_bytes.clone()))
++                    .context("build request")?;
++                sender.ready().await.context("connection not ready")?;
++                let resp = sender.send_request(req).await.context("send request")?;
++                let status = resp.status();
++                let text = String::from_utf8_lossy(
++                    &resp.into_body().collect().await.context("read body")?.to_bytes(),
++                )
++                .into_owned();
++                return anyhow::Ok((status, text));
++            }
++
+             let mut reused = self.take_idle();
+             loop {
+                 let from_pool = reused.is_some();
+@@ -861,7 +931,7 @@ impl HyperApiClient {
+             }
+         };
+ 
+-        tokio::time::timeout(request_timeout, call)
++        tokio::time::timeout(request_timeout, Box::pin(call))
+             .await
+             .with_context(|| format!("request to {path} timed out after {request_timeout:?}"))?
+     }
+@@ -882,6 +952,25 @@ impl HyperApiClient {
+         // indefinitely, guarded instead by the per-frame idle timeout.
+         let setup = async move {
+             let (host, _port, addr) = Self::parse_addr(&self.server, path)?;
++            if use_h2() {
++                let (mut sender, generation) = self.h2_sender(&host, &addr).await?;
++                let mut builder = Request::builder()
++                    .method(Method::GET)
++                    .uri(format!("{}{path}", self.server))
++                    .header("Accept", "application/json");
++                if let Some(h) = self.authorization() {
++                    builder = builder.header("Authorization", h);
++                }
++                let req = builder
++                    .body(http_body_util::Full::new(bytes::Bytes::new()))
++                    .context("build watch request")?;
++                sender.ready().await.context("connection not ready")?;
++                let resp = sender.send_request(req).await.context("send watch request")?;
++                if !resp.status().is_success() {
++                    anyhow::bail!("watch returned HTTP {}", resp.status());
++                }
++                return anyhow::Ok((resp, generation));
++            }
+             let Conn {
+                 mut sender,
+                 generation,
+@@ -909,7 +998,7 @@ impl HyperApiClient {
+             anyhow::Ok((resp, generation))
+         };
+ 
+-        let (resp, generation) = tokio::time::timeout(REQUEST_TIMEOUT, setup)
++        let (resp, generation) = tokio::time::timeout(REQUEST_TIMEOUT, Box::pin(setup))
+             .await
+             .with_context(|| {
+                 format!("watch connect to {path} timed out after {REQUEST_TIMEOUT:?}")

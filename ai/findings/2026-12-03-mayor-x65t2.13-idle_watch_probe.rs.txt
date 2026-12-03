@@ -1,0 +1,282 @@
+//! idle_watch_probe <kubeconfig> <informer|raw> <N> [settle_secs] [h1|h2]
+//!
+//! Opens N idle watches the way u7s-kcm does and prints live heap bytes (counting allocator, with a
+//! per-allocation-size histogram of what N watches added) and `/proc/self/smaps_rollup`.
+//! `informer` runs N list+watch informers on ConfigMaps with a name selector that matches nothing;
+//! `raw` opens N bare politeia watch streams.
+
+use serde::Deserialize;
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    sync::{
+        atomic::{AtomicIsize, AtomicUsize, Ordering::Relaxed},
+        Arc,
+    },
+    time::Duration,
+};
+use u7s_kcm::{
+    informer::{Config, Informer, Object},
+    narrow::Meta,
+};
+
+struct Counting;
+static LIVE: AtomicIsize = AtomicIsize::new(0);
+const SLOTS: usize = 16384;
+static KEYS: [AtomicUsize; SLOTS] = [const { AtomicUsize::new(0) }; SLOTS];
+static CNT: [AtomicIsize; SLOTS] = [const { AtomicIsize::new(0) }; SLOTS];
+
+fn slot(size: usize) -> usize {
+    let mut i = (size.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) & (SLOTS - 1);
+    loop {
+        let k = KEYS[i].load(Relaxed);
+        if k == size {
+            return i;
+        }
+        if k == 0 && KEYS[i].compare_exchange(0, size, Relaxed, Relaxed).is_ok() {
+            return i;
+        }
+        if KEYS[i].load(Relaxed) == size {
+            return i;
+        }
+        i = (i + 1) & (SLOTS - 1);
+    }
+}
+
+fn track(size: usize, d: isize) {
+    LIVE.fetch_add(size as isize * d, Relaxed);
+    CNT[slot(size.max(1))].fetch_add(d, Relaxed);
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        let p = System.alloc(l);
+        if !p.is_null() {
+            track(l.size(), 1);
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l);
+        track(l.size(), -1);
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        let q = System.realloc(p, l, n);
+        if !q.is_null() {
+            track(l.size(), -1);
+            track(n, 1);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: Counting = Counting;
+
+fn snapshot() -> Vec<(usize, isize)> {
+    (0..SLOTS)
+        .filter(|&i| KEYS[i].load(Relaxed) != 0)
+        .map(|i| (KEYS[i].load(Relaxed), CNT[i].load(Relaxed)))
+        .collect()
+}
+
+fn report(base: &[(usize, isize)], n: usize) {
+    let b: std::collections::HashMap<usize, isize> = base.iter().copied().collect();
+    let mut rows: Vec<(usize, isize)> = snapshot()
+        .into_iter()
+        .map(|(s, c)| (s, c - b.get(&s).copied().unwrap_or(0)))
+        .filter(|&(_, d)| d.unsigned_abs() * 4 >= n)
+        .collect();
+    rows.sort_by_key(|&(s, d)| std::cmp::Reverse(s as isize * d));
+    for (s, d) in rows.iter().take(25) {
+        println!(
+            "  size {s:>6} B x {:>6.2}/watch = {:>8.0} B/watch",
+            *d as f64 / n as f64,
+            (*s as isize * *d) as f64 / n as f64
+        );
+    }
+}
+
+#[derive(Deserialize)]
+struct Cm {
+    metadata: Meta,
+}
+
+impl Object for Cm {
+    fn namespace(&self) -> &str {
+        self.metadata.namespace.as_deref().unwrap_or("")
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
+fn maps(tag: &str) {
+    let Ok(s) = std::fs::read_to_string("/proc/self/smaps") else {
+        return;
+    };
+    let mut head = "";
+    for l in s.lines() {
+        if let Some(v) = l.strip_prefix("AnonHugePages:") {
+            if v.trim() != "0 kB" {
+                println!("  {tag} AnonHugePages {} in {head}", v.trim());
+            }
+        }
+        if l.split_whitespace()
+            .next()
+            .is_some_and(|t| t.contains('-') && !t.ends_with(':'))
+        {
+            head = l;
+        } else if let Some(v) = l.strip_prefix("Anonymous:") {
+            let kb: u64 = v.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0);
+            if kb >= 64 {
+                println!("  {tag} anon {kb} kB  {head}");
+            }
+        }
+    }
+}
+
+fn smaps(tag: &str) {
+    if std::env::var_os("PROBE_MAPS").is_some() {
+        maps(tag);
+    }
+    let live = LIVE.load(Relaxed);
+    let Ok(s) = std::fs::read_to_string("/proc/self/smaps_rollup") else {
+        println!("{tag}: live_heap={live} B (no smaps_rollup)");
+        return;
+    };
+    let pick = |k: &str| {
+        s.lines()
+            .find(|l| l.starts_with(k))
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or("?")
+            .to_owned()
+    };
+    println!(
+        "{tag}: live_heap={live} B Rss={} kB Pss={} kB Pss_Anon={} kB",
+        pick("Rss:"),
+        pick("Pss:"),
+        pick("Pss_Anon:")
+    );
+}
+
+fn main() {
+    let thp = || {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("THP_enabled"))
+                    .map(str::to_owned)
+            })
+    };
+    println!("before: {:?}", thp());
+    if std::env::var_os("PROBE_THP0").is_some() {
+        u7s_kcm::thp::disable();
+        println!("thp::disable() called; after: {:?}", thp());
+    }
+    let a: Vec<String> = std::env::args().collect();
+    let (kubeconfig, mode, n) = (a[1].clone(), a[2].clone(), a[3].parse::<usize>().unwrap());
+    let mode = mode.as_str();
+    let settle = Duration::from_secs(a.get(4).map_or(15, |s| s.parse().unwrap()));
+    let h2 = a.get(5).is_some_and(|s| s == "h2");
+    if h2 {
+        std::env::set_var("POLITEIA_H2", "1");
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async move {
+            let client = Arc::new(politeia::kubeconfig_client(&kubeconfig).unwrap());
+            if mode == "meta" {
+                for (label, accept) in [
+                    ("full", politeia::ACCEPT_JSON),
+                    ("metadata", politeia::ACCEPT_METADATA_LIST),
+                ] {
+                    let (st, body) = client
+                        .request_accept(hyper::Method::GET, "/api/v1/pods", accept)
+                        .await
+                        .unwrap();
+                    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    println!(
+                        "LIST pods {label}: {st} {} B kind={} item0.kind={} item0.keys={:?}",
+                        body.len(),
+                        v["kind"],
+                        v["items"][0]["kind"],
+                        v["items"][0]
+                            .as_object()
+                            .map(|o| o.keys().collect::<Vec<_>>())
+                    );
+                }
+                let mut seen = 0;
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    client.watch_stream_accept(
+                        "/api/v1/pods?watch=true",
+                        politeia::ACCEPT_METADATA,
+                        |ev| {
+                            if seen < 1 {
+                                println!("WATCH first event: {ev}");
+                            }
+                            seen += 1;
+                        },
+                    ),
+                )
+                .await;
+                return;
+            }
+            tokio::time::sleep(settle).await;
+            smaps(&format!("{mode} n=0 client-built"));
+            {
+                let fut = client.watch_stream("/x", |_| {});
+                println!(
+                    "size_of watch_stream future: {} B",
+                    std::mem::size_of_val(&fut)
+                );
+            }
+            let base = snapshot();
+            let mut keep: Vec<Informer<Cm>> = Vec::new();
+            for i in 0..n {
+                let path = format!(
+                    "/api/v1/namespaces/default/configmaps?fieldSelector=metadata.name%3Dprobe-{i}"
+                );
+                match mode {
+                    "informer" => {
+                        let mut cfg = Config::new("/api/v1/namespaces/default/configmaps");
+                        cfg.field_selector = Some(format!("metadata.name=probe-{i}"));
+                        let inf = Informer::<Cm>::spawn(client.clone(), cfg);
+                        inf.wait_synced().await;
+                        keep.push(inf);
+                    }
+                    "raw" => {
+                        let c = client.clone();
+                        tokio::spawn(async move {
+                            let url = format!("{path}&watch=true&allowWatchBookmarks=true");
+                            let _ = c.watch_stream(&url, |_| {}).await;
+                        });
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    _ => panic!("mode"),
+                }
+            }
+            tokio::time::sleep(settle).await;
+            smaps(&format!("{mode} n={n} {}", if h2 { "h2" } else { "h1" }));
+            let (w, e): (u64, u64) = keep.iter().fold((0, 0), |(w, e), i| {
+                (
+                    w + i.stats().watches.load(Relaxed),
+                    e + i.stats().errors.load(Relaxed),
+                )
+            });
+            println!(
+                "informer stats: watches_opened={w} errors={e} cached_in_first={}",
+                keep.first().map_or(0, |i| i.len())
+            );
+            if std::env::var_os("PROBE_HIST").is_some() || a.get(6).is_some() {
+                report(&base, n.max(1));
+            }
+            drop(keep);
+        });
+}
