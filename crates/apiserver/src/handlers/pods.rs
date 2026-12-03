@@ -810,6 +810,16 @@ fn is_unbound_or_terminal(pod: &serde_json::Value) -> bool {
         )
 }
 
+/// Upstream `canIgnorePDB`: a finished, unscheduled-or-starting or already-deleting pod has
+/// already disrupted its application, so evicting it must neither be refused by nor spend the
+/// PodDisruptionBudget (a drain would otherwise stall on finished pods).
+fn can_ignore_pdb(pod: &serde_json::Value) -> bool {
+    matches!(
+        pod["status"]["phase"].as_str(),
+        Some("Succeeded" | "Failed" | "Pending")
+    ) || !pod["metadata"]["deletionTimestamp"].is_null()
+}
+
 /// Whether a not-yet-Terminating pod is removed (finalizers permitting) by this delete rather
 /// than left for a kubelet to confirm: an explicit `gracePeriodSeconds=0`, or a pod whose grace
 /// period [`effective_grace_period_seconds`] forces to 0.
@@ -1804,8 +1814,15 @@ pub(crate) async fn evict_pod<S: Store>(
             crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
         }
     } else if !already_terminating {
-        let unhealthy_bypass =
-            check_pdb_allows_eviction(&state, ns.as_str(), &obj.body, dry_run).await?;
+        // A pod that can ignore the PDB neither consults nor spends it. A Pending pod is
+        // still pinned to the revision it was judged at (upstream shouldEnforceResourceVersion),
+        // so one that turned Running and Ready meanwhile is not evicted past the budget; the
+        // empty name marks that no budget is involved.
+        let unhealthy_bypass = if can_ignore_pdb(&obj.body) {
+            (obj.body["status"]["phase"].as_str() == Some("Pending")).then(String::new)
+        } else {
+            check_pdb_allows_eviction(&state, ns.as_str(), &obj.body, dry_run).await?
+        };
 
         // Dry-run: validation passed and this is what a real eviction would soft-delete to
         // (deletionTimestamp stamped); return without persisting.
@@ -1880,9 +1897,13 @@ pub(crate) async fn evict_pod<S: Store>(
                         "Cannot evict pod as it would violate the pod's disruption budget."
                             .to_string(),
                         "DisruptionBudget",
-                        format!(
-                            "The disruption budget {pdb} is still being processed by the server."
-                        ),
+                        if pdb.is_empty() {
+                            "The pod changed while it was being evicted; retry.".to_string()
+                        } else {
+                            format!(
+                                "The disruption budget {pdb} is still being processed by the server."
+                            )
+                        },
                     ));
                 }
                 (other, _) => other?,
@@ -14643,6 +14664,148 @@ mod handler_tests {
         );
     }
 
+    /// Evicts `web-0` (given pod overrides) under a PDB with `disruptionsAllowed: 0` and
+    /// returns the eviction status plus the PDB and pod as stored afterwards.
+    async fn evict_under_exhausted_pdb(
+        pod: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value, Option<serde_json::Value>) {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        seed_pod(&store, "default", "web-0", pod).await;
+        let pdb = serde_json::json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": "web-pdb", "namespace": "default" },
+            "spec": { "selector": { "matchLabels": { "app": "web" } } },
+            "status": { "disruptionsAllowed": 0 }
+        });
+        let pdb_key = "/registry/policy/poddisruptionbudgets/default/web-pdb";
+        store
+            .put(
+                pdb_key,
+                Bytes::from(serde_json::to_vec(&pdb).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/eviction",
+                post(evict_pod),
+            )
+            .layer(auth_layer())
+            .with_state(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/namespaces/default/pods/web-0/eviction")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json_body(&serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": { "name": "web-0", "namespace": "default" }
+            })))
+            .unwrap();
+        let status = app.oneshot(req).await.unwrap().status();
+        let pdb_after: serde_json::Value =
+            serde_json::from_slice(&store.get(pdb_key).await.unwrap().unwrap().value).unwrap();
+        let pod_after = store
+            .get("/registry/pods/default/web-0")
+            .await
+            .unwrap()
+            .map(|s| serde_json::from_slice(&s.value).unwrap());
+        (status, pdb_after, pod_after)
+    }
+
+    fn bound_pod(phase: &str) -> serde_json::Value {
+        serde_json::json!({
+            "metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}},
+            "spec": {"nodeName": "n1", "containers": [{"name": "app", "image": "nginx"}]},
+            "status": {"phase": phase}
+        })
+    }
+
+    /// Draining a node must not be blocked by finished pods: a Succeeded or Failed pod has
+    /// already left the application, so a PDB at 0 disruptions must neither refuse its
+    /// eviction nor have its budget spent on it.
+    #[tokio::test]
+    async fn evict_terminal_pod_ignores_exhausted_pdb_and_leaves_budget_untouched() {
+        for phase in ["Succeeded", "Failed"] {
+            let (status, pdb, pod) = evict_under_exhausted_pdb(bound_pod(phase)).await;
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "{phase} pod eviction must succeed"
+            );
+            assert_eq!(pdb["status"]["disruptionsAllowed"], 0);
+            assert!(
+                pdb["status"]["disruptedPods"].is_null(),
+                "{phase} pod must not be recorded as a PDB disruption"
+            );
+            assert!(pod.is_none(), "{phase} pod is removed outright");
+        }
+    }
+
+    /// A Pending (bound, not yet running) pod serves no traffic, so evicting it must not be
+    /// refused by an exhausted PDB or consume budget meant for Running pods.
+    #[tokio::test]
+    async fn evict_pending_pod_ignores_exhausted_pdb_and_leaves_budget_untouched() {
+        let (status, pdb, pod) = evict_under_exhausted_pdb(bound_pod("Pending")).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "Pending pod eviction must succeed"
+        );
+        assert_eq!(pdb["status"]["disruptionsAllowed"], 0);
+        assert!(pdb["status"]["disruptedPods"].is_null());
+        assert!(
+            !pod.expect("bound Pending pod is soft-deleted")["metadata"]["deletionTimestamp"]
+                .is_null(),
+            "the eviction must actually terminate the pod"
+        );
+    }
+
+    /// Re-evicting a pod that is already terminating (e.g. blocked on a finalizer) must not
+    /// spend a second disruption for the same pod.
+    #[tokio::test]
+    async fn evict_terminating_pod_ignores_exhausted_pdb_and_leaves_budget_untouched() {
+        let mut pod = bound_pod("Running");
+        pod["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z".into();
+        pod["metadata"]["finalizers"] = serde_json::json!(["example.com/hold"]);
+        let (status, pdb, _) = evict_under_exhausted_pdb(pod).await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(pdb["status"]["disruptionsAllowed"], 0);
+        assert!(pdb["status"]["disruptedPods"].is_null());
+    }
+
+    /// The exemption must stay narrow: a Running, Ready pod is what the budget protects, so it
+    /// is still refused at 0 disruptions allowed.
+    #[tokio::test]
+    async fn evict_running_ready_pod_is_still_refused_by_exhausted_pdb() {
+        let mut pod = bound_pod("Running");
+        pod["status"]["conditions"] = serde_json::json!([{"type": "Ready", "status": "True"}]);
+        let (status, pdb, pod) = evict_under_exhausted_pdb(pod).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(pdb["status"]["disruptionsAllowed"], 0);
+        assert!(pod.unwrap()["metadata"]["deletionTimestamp"].is_null());
+    }
+
+    /// Mirrors upstream canIgnorePDB's decision table.
+    #[test]
+    fn can_ignore_pdb_matches_upstream_phases_and_deletion_timestamp() {
+        for phase in ["Succeeded", "Failed", "Pending"] {
+            assert!(can_ignore_pdb(
+                &serde_json::json!({"status": {"phase": phase}})
+            ));
+        }
+        assert!(!can_ignore_pdb(
+            &serde_json::json!({"status": {"phase": "Running"}})
+        ));
+        assert!(can_ignore_pdb(&serde_json::json!({
+            "metadata": {"deletionTimestamp": "2026-01-01T00:00:00Z"},
+            "status": {"phase": "Running"}
+        })));
+    }
+
     /// POST /pods/{name}/eviction on a pod covered by a PodDisruptionBudget with
     /// `disruptionsAllowed: 0` must return 429, not 201.
     ///
@@ -14660,7 +14823,7 @@ mod handler_tests {
             &store,
             "default",
             "web-0",
-            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}, "status": {"phase": "Running"}}),
         )
         .await;
 
@@ -15140,7 +15303,7 @@ mod handler_tests {
             &store,
             "default",
             "web-0",
-            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}, "status": {"phase": "Running"}}),
         )
         .await;
 
@@ -15222,7 +15385,7 @@ mod handler_tests {
             &store,
             "default",
             "web-0",
-            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+            serde_json::json!({"metadata": {"name": "web-0", "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}, "status": {"phase": "Running"}}),
         )
         .await;
 
@@ -15299,7 +15462,7 @@ mod handler_tests {
                 &store,
                 "default",
                 name,
-                serde_json::json!({"metadata": {"name": name, "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}}),
+                serde_json::json!({"metadata": {"name": name, "namespace": "default", "resourceVersion": "1", "labels": {"app": "web"}}, "status": {"phase": "Running"}}),
             )
             .await;
         }
