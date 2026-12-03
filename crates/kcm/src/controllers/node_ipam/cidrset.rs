@@ -8,8 +8,9 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
-/// Largest allowed difference between node and cluster prefix lengths. Upstream limits only IPv6
-/// to this; applying it to IPv4 as well bounds the bitmap at 8 KiB per family.
+/// Largest allowed difference between node and cluster prefix lengths for an IPv6 cluster CIDR
+/// (`clusterSubnetMaxDiff`, "due to the uncompressed bitmap"). Upstream's `NewCIDRSet` applies it
+/// to IPv6 only, so IPv4 accepts any difference, e.g. a /8 cluster CIDR with /26 node blocks.
 const MAX_DIFF: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +126,7 @@ impl CidrSet {
                 cluster.bits()
             )));
         }
-        if node_prefix - cluster.prefix > MAX_DIFF {
+        if cluster.is_v6() && node_prefix - cluster.prefix > MAX_DIFF {
             return Err(Error::Invalid(format!(
                 "the node CIDR size is too big: mask size {node_prefix} is more than {MAX_DIFF} bits longer than cluster CIDR {cluster}"
             )));
@@ -299,10 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn a_range_wider_than_the_bitmap_cap_is_rejected_so_a_typo_cannot_allocate_megabytes() {
+    fn an_ipv6_range_wider_than_the_bitmap_cap_is_rejected_so_a_typo_cannot_allocate_megabytes() {
         let e = CidrSet::new(Cidr::parse("fd00::/32").unwrap(), 64).err();
         assert!(matches!(e, Some(Error::Invalid(m)) if m.contains("too big")));
-        assert!(CidrSet::new(Cidr::parse("10.0.0.0/8").unwrap(), 26).is_err());
+    }
+
+    #[test]
+    fn ipv4_slash8_with_slash26_nodes_is_accepted_as_upstream_does_so_existing_configs_still_start() {
+        let mut s = set("10.0.0.0/8", 26);
+        assert_eq!(next(&mut s), "10.0.0.0/26");
+        assert_eq!(next(&mut s), "10.0.0.64/26");
     }
 
     #[test]
