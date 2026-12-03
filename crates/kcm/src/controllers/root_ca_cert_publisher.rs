@@ -7,6 +7,7 @@
 
 use super::Ctx;
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Object},
     narrow::{NarrowCm, NarrowNs},
     workqueue,
@@ -160,7 +161,7 @@ async fn send(
                     Method::PATCH,
                     &format!("{path}/{CONFIGMAP}"),
                     Some(p.to_string()),
-                    "application/merge-patch+json",
+                    crate::api::MERGE_PATCH,
                 )
                 .await
         }
@@ -170,13 +171,14 @@ async fn send(
 
 /// The namespace is gone or terminating: nothing to publish, and retrying cannot help.
 fn tolerated(st: StatusCode, body: &str) -> bool {
-    st == StatusCode::NOT_FOUND
-        || (st == StatusCode::FORBIDDEN && body.contains("NamespaceTerminating"))
+    st == StatusCode::NOT_FOUND || namespace_terminating(body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NS_TERMINATING: &str = r#"{"kind":"Status","message":"unable to create new content in namespace x because it is being terminated","details":{"causes":[{"reason":"NamespaceTerminating"}]}}"#;
 
     const CA: &str = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
 
@@ -265,8 +267,15 @@ mod tests {
         assert!(tolerated(StatusCode::NOT_FOUND, ""));
         assert!(tolerated(
             StatusCode::FORBIDDEN,
-            "unable to create new content in namespace x because it is being terminated: NamespaceTerminating"
+            NS_TERMINATING
         ));
+        assert!(
+            !tolerated(
+                StatusCode::FORBIDDEN,
+                r#"{"message":"quota: NamespaceTerminating is mentioned but is no cause"}"#
+            ),
+            "only the structured cause may suppress an error"
+        );
         assert!(!tolerated(StatusCode::FORBIDDEN, "RBAC: denied"));
         assert!(!tolerated(StatusCode::CONFLICT, ""));
     }

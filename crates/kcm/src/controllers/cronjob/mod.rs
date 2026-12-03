@@ -17,11 +17,10 @@ mod tests;
 pub mod types;
 
 use super::{
-    deployment::logic::{classify_create, CreateOutcome},
-    replicaset::{api_error, get_json},
     Ctx,
 };
 use crate::{
+    api::{api_error, classify_create, get_json, CreateOutcome},
     events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer},
     narrow::Job,
@@ -34,10 +33,11 @@ use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{ActiveRef, CronJob};
 
+use crate::time::now_ms;
 pub const NAME: &str = "cronjob-controller";
 /// Upstream default of `--concurrent-cron-job-syncs`.
 const WORKERS: usize = 5;
@@ -65,13 +65,6 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         async move { c.sync(&key).await }
     })
     .await
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
 }
 
 fn cron_job_path(ns: &str, name: &str) -> String {

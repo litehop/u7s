@@ -13,6 +13,7 @@ use super::{
     Ctx,
 };
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Event, Informer},
     workqueue::{self, Retry},
 };
@@ -336,7 +337,7 @@ async fn apply(
                 .request(Method::POST, &base, Some(s.body()))
                 .await
                 .map_err(|e| format!("create {base}: {e:#}"))?;
-            if st == StatusCode::FORBIDDEN && body.contains("NamespaceTerminating") {
+            if namespace_terminating(&body) {
                 return Ok(());
             }
             if !st.is_success() {

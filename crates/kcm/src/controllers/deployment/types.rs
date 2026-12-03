@@ -3,8 +3,8 @@
 //! a ReplicaSet) is dropped at decode.
 
 use crate::{
-    controllers::replicaset::types::{IntoSelector, LabelSelector, Selector},
     informer::Object,
+    selector::{IntoSelector, LabelSelector, Selector},
 };
 use serde::Deserialize;
 use serde_json::Value;

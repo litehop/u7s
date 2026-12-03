@@ -2,11 +2,9 @@
 //! `kubectl.kubernetes.io/last-applied-configuration` is dropped at decode.
 
 use crate::{
-    controllers::{
-        deployment::types::IntOrStr,
-        replicaset::types::{IntoSelector, LabelSelector, Selector},
-    },
+    controllers::deployment::types::IntOrStr,
     informer::Object,
+    selector::{IntoSelector, LabelSelector, Selector},
 };
 use serde::Deserialize;
 use serde_json::Value;

@@ -1,4 +1,5 @@
 use super::*;
+use crate::api::{api_error, namespace_terminating};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 #[tokio::test]

@@ -21,8 +21,7 @@ use politeia::HyperApiClient;
 use serde_json::json;
 use std::{
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
-};
+    };
 
 pub const NAME: &str = "node-ipam-controller";
 /// Upstream `cidrUpdateWorkers`.
@@ -256,9 +255,7 @@ fn emit_node_event(
     msg: String,
 ) {
     let uid = node.metadata.uid.as_deref().unwrap_or("");
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
+    let nanos = crate::time::since_epoch();
     let mut body = event_body(
         &Subject {
             api_version: "v1",
@@ -379,7 +376,7 @@ async fn sync(
                 Method::PATCH,
                 &format!("/api/v1/nodes/{name}"),
                 Some(patch_body(&reserved)),
-                "application/strategic-merge-patch+json",
+                crate::api::STRATEGIC_PATCH,
             )
             .await
         {
