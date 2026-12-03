@@ -111,8 +111,9 @@ async fn run() {
             std::process::exit(1);
         }),
     );
+    let informers = Arc::new(Registry::new(client.clone()));
     let ctx = Ctx {
-        informers: Arc::new(Registry::new(client.clone())),
+        informers: informers.clone(),
         client,
         root_ca_file,
         terminated_pod_gc_threshold,
@@ -123,12 +124,13 @@ async fn run() {
         let ctx = ctx.clone();
         set.spawn(async move { (name.clone(), controllers::run(&name, ctx).await) });
     }
-    if let Some(done) = set.join_next().await {
-        match done {
+    tokio::select! {
+        Some(done) = set.join_next() => match done {
             Ok((name, Err(e))) => tracing::error!("controller {name} stopped: {e}"),
             Ok((name, Ok(()))) => tracing::error!("controller {name} returned"),
             Err(e) => tracing::error!("controller task failed: {e}"),
-        }
+        },
+        why = informers.wait_informer_death() => tracing::error!("{why}"),
     }
     std::process::exit(1);
 }

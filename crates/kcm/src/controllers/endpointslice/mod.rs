@@ -146,10 +146,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         .slices
         .subscribe(move |ev| on_slice_event(&q_slice, &tracker, ev));
 
-    state.services.wait_synced().await;
-    state.pods.wait_synced().await;
-    state.nodes.wait_synced().await;
-    state.slices.wait_synced().await;
+    state.services.wait_synced().await?;
+    state.pods.wait_synced().await?;
+    state.nodes.wait_synced().await?;
+    state.slices.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (q_pods, services) = (q.clone(), state.services.clone());
