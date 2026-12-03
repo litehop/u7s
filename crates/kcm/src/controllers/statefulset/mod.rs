@@ -157,6 +157,8 @@ struct Run {
     revs: Revs,
     monotonic: bool,
     first_unavailable: Option<i32>,
+    /// Missing ordinals this sync left without a slot.
+    absent: usize,
 }
 
 impl Controller {
@@ -368,8 +370,10 @@ impl Controller {
             .iter()
             .map(|p| logic::ordinal(&p.metadata.name))
             .collect();
-        let mut replicas: Vec<Slot> = logic::replica_ordinals(set, &pod_ordinals)
-            .into_iter()
+        let (slot_ordinals, absent) = logic::replica_ordinals(set, &pod_ordinals);
+        let mut replicas: Vec<Slot> = slot_ordinals
+            .iter()
+            .copied()
             .map(|ordinal| {
                 let at = if logic::created_at_current(set, ordinal) {
                     &revs.current
@@ -394,7 +398,7 @@ impl Controller {
                 view: view_of(ordinal, Some(p), ""),
             };
             if logic::in_range(set, ordinal) {
-                if let Ok(i) = replicas.binary_search_by_key(&ordinal, |s| s.ordinal) {
+                if let Some(i) = logic::slot_index(&slot_ordinals, ordinal) {
                     replicas[i] = slot;
                 }
             } else if ordinal >= 0 {
@@ -430,6 +434,7 @@ impl Controller {
             template,
             first_unavailable: logic::first_unavailable(&views(&replicas), &views(&condemned)),
             monotonic: !set.parallel,
+            absent,
             revs,
         });
         let errors = self
@@ -474,17 +479,15 @@ impl Controller {
             Ok(m) => m,
             Err(e) => return Some(e),
         };
-        let partition_ordinal = set
-            .start_ordinal
-            .saturating_add(set.rolling.as_ref().map_or(0, |r| r.partition.max(0)));
-        let partition = replicas.partition_point(|s| s.ordinal < partition_ordinal);
         let views: Vec<PodView> = replicas.iter().map(|s| s.view.clone()).collect();
+        let partition = logic::partition_index(set, &views);
         let deletes = logic::rolling_deletes(
             &views,
             partition,
             max_unavailable,
             set.parallel,
             &run.revs.update,
+            run.absent,
         );
         for i in deletes {
             tracing::debug!("{}: deleting {} for update", set.key(), replicas[i].name);

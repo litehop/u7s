@@ -53,8 +53,9 @@ pub fn in_range(set: &StatefulSet, ordinal: i32) -> bool {
 pub const MAX_CREATES_PER_SYNC: usize = 500;
 
 /// The in-range ordinals a sync works on, ascending: those with a pod, plus the lowest
-/// `MAX_CREATES_PER_SYNC` that have none.
-pub fn replica_ordinals(set: &StatefulSet, pod_ordinals: &[i32]) -> Vec<i32> {
+/// `MAX_CREATES_PER_SYNC` that have none. Also returns how many missing ordinals were left out,
+/// which still count as unavailable.
+pub fn replica_ordinals(set: &StatefulSet, pod_ordinals: &[i32]) -> (Vec<i32>, usize) {
     let have: HashSet<i32> = pod_ordinals
         .iter()
         .copied()
@@ -71,7 +72,22 @@ pub fn replica_ordinals(set: &StatefulSet, pod_ordinals: &[i32]) -> Vec<i32> {
         o += 1;
     }
     out.sort_unstable();
-    out
+    let range = (end - i64::from(set.start_ordinal) + 1).max(0) as usize;
+    let absent = range - have.len() - missing;
+    (out, absent)
+}
+
+/// The slot holding `ordinal`; slots are sparse, so an ordinal is not its own index.
+pub fn slot_index(slot_ordinals: &[i32], ordinal: i32) -> Option<usize> {
+    slot_ordinals.binary_search(&ordinal).ok()
+}
+
+/// The index of the first slot the rolling-update partition does not protect.
+pub fn partition_index(set: &StatefulSet, replicas: &[PodView]) -> usize {
+    let ordinal = set
+        .start_ordinal
+        .saturating_add(set.rolling.as_ref().map_or(0, |r| r.partition.max(0)));
+    replicas.partition_point(|v| v.ordinal < ordinal)
 }
 
 pub fn pod_name(set: &StatefulSet, ordinal: i32) -> String {
@@ -259,16 +275,19 @@ pub fn max_unavailable(set: &StatefulSet) -> Result<i32, String> {
 }
 
 /// The slice indexes (ordinal minus start) of the replicas a rolling update deletes now.
-/// `updated_below` is the partition: replicas under it are never touched.
+/// `partition` is an index into `replicas`: those below it are never touched. `absent` counts
+/// missing ordinals that have no slot; each is an unavailable pod.
 pub fn rolling_deletes(
     replicas: &[PodView],
     partition: usize,
     max_unavailable: i32,
     parallel: bool,
     update_revision: &str,
+    absent: usize,
 ) -> Vec<usize> {
     let stale = |v: &PodView| v.revision != update_revision;
     let unavailable = replicas.iter().filter(|v| v.unavailable()).count() as i32;
+    let unavailable = unavailable.saturating_add(i32::try_from(absent).unwrap_or(i32::MAX));
     let needing_update = if parallel {
         replicas
             .iter()
