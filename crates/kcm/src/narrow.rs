@@ -35,6 +35,12 @@ pub struct Meta {
     pub owner_references: Option<Vec<OwnerRef>>,
 }
 
+/// What the apiserver returns for `Accept: ...;as=PartialObjectMetadata`: `metadata` only.
+#[derive(Clone, Debug, Deserialize)]
+pub struct PartialObjectMetadata {
+    pub metadata: Meta,
+}
+
 /// `Object` for a type whose `metadata` has `name` and an optional `namespace`.
 macro_rules! namespaced_object {
     ($($t:ty),+) => {$(
@@ -819,7 +825,7 @@ impl Object for Pod {
     }
 }
 
-namespaced_object!(NarrowPod, NarrowRs, NarrowCm);
+namespaced_object!(NarrowPod, NarrowRs, NarrowCm, PartialObjectMetadata);
 
 impl Object for NarrowNs {
     fn namespace(&self) -> &str {

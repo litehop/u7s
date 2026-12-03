@@ -44,7 +44,7 @@ impl Registry {
     /// The shared informer for `cfg`'s resource, started on first use. Must run inside the
     /// runtime that will drive it.
     pub fn informer<T: Object>(&self, cfg: Config) -> Arc<Informer<T>> {
-        let key = cfg.url_base();
+        let key = cfg.key();
         let mut all = self.informers.lock().unwrap();
         let Some(e) = all.get(&key) else {
             let inf = Arc::new(Informer::<T>::spawn(self.client.clone(), cfg));
