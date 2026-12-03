@@ -3321,7 +3321,7 @@ pub(crate) fn validate_resize_patch(
                         serde_json::Value::Number(n) => n.to_string(),
                         other => other.to_string(),
                     };
-                    match crate::quota::parse_quantity_milli(&text) {
+                    match u7s_quota::quantity::parse_quantity_milli(&text) {
                         None => {
                             return Err(format!(
                                 "Pod {pod_ns}/{pod_name}: spec.{list_key}[name={name}].\
