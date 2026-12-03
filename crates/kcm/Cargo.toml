@@ -11,6 +11,7 @@ doctest = false
 
 [dependencies]
 u7s-version = { path = "../version" }
+u7s-quota   = { path = "../quota" }
 politeia   = { git = "https://github.com/litehop/politeia", tag = "v0.5.0" }
 tokio      = { version = "1", features = ["full"] }
 hyper      = { version = "1", features = ["http1", "client"] }

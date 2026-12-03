@@ -133,6 +133,14 @@ rules:
   - apiGroups: ["*"]
     resources: ["*/scale"]
     verbs: ["get"]
+  # resourcequota-controller (live read before the status write; usage is counted by listing,
+  # which the seeded role already allows)
+  - apiGroups: [""]
+    resources: ["resourcequotas"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["resourcequotas/status"]
+    verbs: ["update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
