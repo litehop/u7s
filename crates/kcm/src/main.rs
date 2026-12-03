@@ -80,22 +80,25 @@ fn flags() -> Result<Args, String> {
 // pool (hostname lookups at informer start) is capped at one thread for the same reason: four
 // concurrent lookups left four arenas behind.
 fn main() {
-    u7s_kcm::thp::disable();
+    let thp = u7s_kcm::thp::disable();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
         .expect("tokio runtime")
-        .block_on(run());
+        .block_on(run(thp));
 }
 
-async fn run() {
+async fn run(thp: Result<(), std::io::Error>) {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
+    if let Err(e) = thp {
+        tracing::warn!("prctl(PR_SET_THP_DISABLE) failed, continuing with THP enabled: {e}");
+    }
     let Args {
         kubeconfig,
         root_ca_file,
