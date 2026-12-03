@@ -1922,6 +1922,7 @@ pub(crate) async fn evict_pod<S: Store>(
                             return Err(e);
                         }
                         attempts += 1;
+                        tokio::time::sleep(eviction_retry_delay()).await;
                         stored = state
                             .store
                             .get(&key)
@@ -1947,9 +1948,20 @@ pub(crate) async fn evict_pod<S: Store>(
 }
 
 /// Upstream `EvictionsRetry.Steps`: attempts at judging and evicting a pod that can ignore its
-/// PDB before the conflict is surfaced. Upstream's 500ms spacing is omitted; the store is
-/// in-process.
+/// PDB before the conflict is surfaced.
 const EVICTION_RETRY_STEPS: u32 = 20;
+
+/// Upstream `EvictionsRetry.Duration`; each retry waits this long, jittered by +-10%.
+const EVICTION_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn eviction_retry_delay() -> std::time::Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let n = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let unit = (n >> 11) as f64 / (1u64 << 53) as f64;
+    EVICTION_RETRY_INTERVAL.mul_f64(0.9 + 0.2 * unit)
+}
 
 /// Bounded retry count for the verify-and-decrement CAS loop below. Upstream's
 /// `EvictionsRetry` (pkg/registry/core/pod/storage/eviction.go) spaces 20 attempts with a
@@ -14799,7 +14811,7 @@ mod handler_tests {
     /// Draining a node must not report a PDB violation when no PDB applies: a kubelet status
     /// write between the handler's read and its delete is retried on the fresh pod, as
     /// upstream's EvictionsRetry loop, and the eviction succeeds without a 429.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn evict_pending_pod_retries_resource_version_conflict_instead_of_429() {
         let (status, _, pod, left) =
             evict_pending_pod_with_racing_writes(vec![pending_pod_with_note(1)]).await;
@@ -14817,7 +14829,7 @@ mod handler_tests {
 
     /// The retry re-judges the pod: one that became Running and Ready during the conflict is
     /// what the budget protects, so it gets the real PDB refusal instead of an eviction.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn evict_pending_pod_that_turns_ready_during_conflict_gets_real_pdb_429() {
         let mut ready = bound_pod("Running");
         ready["apiVersion"] = "v1".into();
@@ -14839,10 +14851,17 @@ mod handler_tests {
     /// A pod that keeps changing past upstream's 20 attempts surfaces the 409 conflict (what
     /// upstream's retry.OnError returns), never a PDB verdict, so the client sees the real
     /// cause.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn evict_pending_pod_with_persistent_conflict_returns_409_after_retry_limit() {
         let racing = (0..25).map(pending_pod_with_note).collect();
+        let started = tokio::time::Instant::now();
         let (status, body, pod, left) = evict_pending_pod_with_racing_writes(racing).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(19 * 450)
+                && elapsed <= std::time::Duration::from_millis(19 * 550),
+            "19 retries must each wait ~500ms +-10% as upstream, so a brief writer burst does not exhaust the attempts; waited {elapsed:?}"
+        );
         assert_eq!(
             status,
             StatusCode::CONFLICT,
