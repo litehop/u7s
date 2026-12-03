@@ -80,6 +80,7 @@ fn flags() -> Result<Args, String> {
 // pool (hostname lookups at informer start) is capped at one thread for the same reason: four
 // concurrent lookups left four arenas behind.
 fn main() {
+    u7s_kcm::thp::disable();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
