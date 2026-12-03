@@ -193,53 +193,53 @@ fn replicas(revs: &[(&str, bool)]) -> Vec<PodView> {
 #[test]
 fn ordered_rolling_update_replaces_from_the_highest_ordinal_down_to_the_partition() {
     let r = replicas(&[("old", true), ("old", true), ("old", true)]);
-    assert_eq!(rolling_deletes(&r, 0, 1, false, "new"), [2]);
+    assert_eq!(rolling_deletes(&r, 0, 1, false, "new", 0), [2]);
     assert_eq!(
-        rolling_deletes(&r, 0, 2, false, "new"),
+        rolling_deletes(&r, 0, 2, false, "new", 0),
         [2, 1],
         "maxUnavailable 2 may take two pods at once"
     );
     assert_eq!(
-        rolling_deletes(&r, 2, 2, false, "new"),
+        rolling_deletes(&r, 2, 2, false, "new", 0),
         [2],
         "the partition protects ordinals below it"
     );
-    assert!(rolling_deletes(&r, 3, 1, false, "new").is_empty());
+    assert!(rolling_deletes(&r, 3, 1, false, "new", 0).is_empty());
 }
 
 #[test]
 fn a_rolling_update_waits_while_the_unavailable_budget_is_spent() {
     let r = replicas(&[("old", true), ("old", false), ("old", true)]);
     assert!(
-        rolling_deletes(&r, 0, 1, false, "new").is_empty(),
+        rolling_deletes(&r, 0, 1, false, "new", 0).is_empty(),
         "one pod is already down and maxUnavailable is 1"
     );
-    assert_eq!(rolling_deletes(&r, 0, 2, false, "new"), [2]);
+    assert_eq!(rolling_deletes(&r, 0, 2, false, "new", 0), [2]);
     let updated = replicas(&[("old", true), ("new", true), ("new", true)]);
-    assert_eq!(rolling_deletes(&updated, 0, 1, false, "new"), [0]);
+    assert_eq!(rolling_deletes(&updated, 0, 1, false, "new", 0), [0]);
     let done = replicas(&[("new", true), ("new", true)]);
-    assert!(rolling_deletes(&done, 0, 1, false, "new").is_empty());
+    assert!(rolling_deletes(&done, 0, 1, false, "new", 0).is_empty());
 }
 
 #[test]
 fn a_terminating_old_pod_is_not_deleted_again_but_still_spends_the_budget() {
     let mut r = replicas(&[("old", true), ("old", true)]);
     r[1] = terminating(r[1].clone());
-    assert!(rolling_deletes(&r, 0, 1, false, "new").is_empty());
-    assert_eq!(rolling_deletes(&r, 0, 2, false, "new"), [0]);
+    assert!(rolling_deletes(&r, 0, 1, false, "new", 0).is_empty());
+    assert_eq!(rolling_deletes(&r, 0, 2, false, "new", 0), [0]);
 }
 
 #[test]
 fn parallel_rolling_update_clears_broken_old_pods_first_then_spends_the_rest_of_the_budget() {
     let r = replicas(&[("old", true), ("old", true), ("old", false), ("old", true)]);
     assert_eq!(
-        rolling_deletes(&r, 0, 2, true, "new"),
+        rolling_deletes(&r, 0, 2, true, "new", 0),
         [2, 3],
         "the unavailable old pod goes first, then one available pod fills the budget of 2"
     );
     let all_down = replicas(&[("old", false), ("old", false), ("old", true)]);
     assert_eq!(
-        rolling_deletes(&all_down, 0, 1, true, "new"),
+        rolling_deletes(&all_down, 0, 1, true, "new", 0),
         [1, 0],
         "pods that are already unavailable are replaced even when the budget is spent: \
          they cost no extra disruption"
@@ -462,6 +462,144 @@ fn claim_refs(refs: Value) -> Vec<Value> {
 fn set_ref() -> Value {
     json!({"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "web", "uid": "set-uid",
         "controller": true, "blockOwnerDeletion": true})
+}
+
+#[test]
+fn a_tenant_must_not_be_able_to_crash_the_controller_manager_for_every_controller_with_huge_replicas(
+) {
+    let s = set(json!({"replicas": i32::MAX}));
+    let got = replica_ordinals(&s, &[0, 1]).0;
+    assert!(got.len() <= 10_000, "{} slots for 2 pods", got.len());
+    assert_eq!(
+        got.len(),
+        2 + MAX_CREATES_PER_SYNC,
+        "slots must not scale with spec.replicas"
+    );
+    assert_eq!(
+        &got[..3],
+        &[0, 1, 2],
+        "existing pods and the lowest missing ordinals come first"
+    );
+
+    let s = set(
+        json!({"replicas": i32::MAX, "ordinals": {"start": i32::MAX - 10},
+        "updateStrategy": {"rollingUpdate": {"partition": i32::MAX}}}),
+    );
+    assert_eq!(
+        s.end_ordinal(),
+        i32::MAX,
+        "end ordinal saturates instead of wrapping"
+    );
+    assert_eq!(replica_ordinals(&s, &[]).0.len(), 11);
+    assert!(
+        created_at_current(&s, 0),
+        "partition math must not overflow"
+    );
+}
+
+#[test]
+fn a_far_away_adopted_pod_costs_one_slot_not_the_gap_below_it() {
+    let s = set(json!({"replicas": i32::MAX}));
+    let got = replica_ordinals(&s, &[2_000_000_000]).0;
+    assert_eq!(got.len(), 1 + MAX_CREATES_PER_SYNC);
+    assert!(got.contains(&2_000_000_000));
+}
+
+#[test]
+fn normal_replica_counts_keep_every_ordinal_in_order() {
+    let s = set(json!({"replicas": 5}));
+    assert_eq!(replica_ordinals(&s, &[1, 3, 9]).0, vec![0, 1, 2, 3, 4]);
+}
+
+fn views_of(ordinals: &[i32], revision: &str) -> Vec<PodView> {
+    ordinals.iter().map(|&o| v(o, revision, true)).collect()
+}
+
+#[test]
+fn a_slot_is_found_by_ordinal_not_by_position_when_ordinals_start_above_zero() {
+    let s = set(json!({"replicas": 3, "ordinals": {"start": 5}}));
+    let (slots, absent) = replica_ordinals(&s, &[6]);
+    assert_eq!(slots, [5, 6, 7]);
+    assert_eq!(absent, 0);
+    assert_eq!(
+        slot_index(&slots, 6),
+        Some(1),
+        "pod web-6 belongs in slot 1; indexing by ordinal would pick the wrong slot"
+    );
+    assert_eq!(slot_index(&slots, 9), None);
+}
+
+#[test]
+fn a_far_away_adopted_pod_does_not_shift_the_slot_of_the_pods_below_it() {
+    let s = set(json!({"replicas": i32::MAX}));
+    let (slots, _) = replica_ordinals(&s, &[2_000_000_000, 3]);
+    assert_eq!(
+        slot_index(&slots, 3),
+        Some(3),
+        "ordinal 3 sits at index 3 only because 0..=2 are present"
+    );
+    assert_eq!(
+        slot_index(&slots, 2_000_000_000),
+        Some(slots.len() - 1),
+        "a pod at ordinal 2e9 must land in the last slot, not at index 2e9"
+    );
+}
+
+#[test]
+fn the_partition_selects_by_ordinal_even_when_slots_are_sparse() {
+    let s = set(json!({"replicas": i32::MAX,
+        "updateStrategy": {"rollingUpdate": {"partition": 600}}}));
+    let slots = views_of(&[0, 1, 2, 700, 2_000_000_000], "old");
+    assert_eq!(
+        partition_index(&s, &slots),
+        3,
+        "ordinals below 600 are protected: three slots, not 600"
+    );
+    let s = set(json!({"replicas": 10, "ordinals": {"start": 5},
+        "updateStrategy": {"rollingUpdate": {"partition": 2}}}));
+    assert_eq!(
+        partition_index(&s, &views_of(&[5, 6, 7, 8], "old")),
+        2,
+        "the partition counts from ordinals.start"
+    );
+}
+
+#[test]
+fn a_rolling_update_over_sparse_slots_goes_highest_ordinal_first_and_keeps_the_partition() {
+    let s = set(json!({"replicas": i32::MAX,
+        "updateStrategy": {"rollingUpdate": {"partition": 6, "maxUnavailable": 2}}}));
+    let slots = views_of(&[0, 1, 7, 9], "old");
+    let part = partition_index(&s, &slots);
+    assert_eq!(part, 2);
+    let got = rolling_deletes(&slots, part, 2, false, "new", 0);
+    assert_eq!(
+        got,
+        [3, 2],
+        "slot 3 (ordinal 9) then slot 2 (ordinal 7); ordinals 0 and 1 are under the partition"
+    );
+}
+
+#[test]
+fn missing_ordinals_without_a_slot_still_spend_the_unavailable_budget() {
+    let s = set(json!({"replicas": 100_000}));
+    let pods: Vec<i32> = (0..10).collect();
+    let (slots, absent) = replica_ordinals(&s, &pods);
+    assert_eq!(slots.len(), 10 + MAX_CREATES_PER_SYNC);
+    assert_eq!(
+        absent,
+        100_000 - 10 - MAX_CREATES_PER_SYNC,
+        "every missing ordinal beyond the slot cap is counted"
+    );
+    let ready = views_of(&pods, "old");
+    assert!(
+        rolling_deletes(&ready, 0, 1, true, "new", absent).is_empty(),
+        "thousands of pods are missing: nothing healthy may be taken down on top of them"
+    );
+    assert_eq!(
+        rolling_deletes(&ready, 0, 1, true, "new", 0),
+        [9],
+        "without the absent pods the same set would lose a pod"
+    );
 }
 
 fn pod_ref_json() -> Value {

@@ -157,6 +157,8 @@ struct Run {
     revs: Revs,
     monotonic: bool,
     first_unavailable: Option<i32>,
+    /// Missing ordinals this sync left without a slot.
+    absent: usize,
 }
 
 impl Controller {
@@ -364,10 +366,15 @@ impl Controller {
         let view_of = |ordinal, pod: Option<&Pod>, revision: &str| {
             logic::view(ordinal, pod, revision, set.min_ready_seconds, now)
         };
-        let start = set.start_ordinal;
-        let mut replicas: Vec<Slot> = (0..set.replicas.max(0))
-            .map(|i| {
-                let ordinal = start + i;
+        let pod_ordinals: Vec<i32> = pods
+            .iter()
+            .map(|p| logic::ordinal(&p.metadata.name))
+            .collect();
+        let (slot_ordinals, absent) = logic::replica_ordinals(set, &pod_ordinals);
+        let mut replicas: Vec<Slot> = slot_ordinals
+            .iter()
+            .copied()
+            .map(|ordinal| {
                 let at = if logic::created_at_current(set, ordinal) {
                     &revs.current
                 } else {
@@ -391,7 +398,9 @@ impl Controller {
                 view: view_of(ordinal, Some(p), ""),
             };
             if logic::in_range(set, ordinal) {
-                replicas[(ordinal - start) as usize] = slot;
+                if let Some(i) = logic::slot_index(&slot_ordinals, ordinal) {
+                    replicas[i] = slot;
+                }
             } else if ordinal >= 0 {
                 condemned.push(slot);
             }
@@ -425,6 +434,7 @@ impl Controller {
             template,
             first_unavailable: logic::first_unavailable(&views(&replicas), &views(&condemned)),
             monotonic: !set.parallel,
+            absent,
             revs,
         });
         let errors = self
@@ -469,17 +479,15 @@ impl Controller {
             Ok(m) => m,
             Err(e) => return Some(e),
         };
-        let partition = set
-            .rolling
-            .as_ref()
-            .map_or(0, |r| r.partition.max(0) as usize);
         let views: Vec<PodView> = replicas.iter().map(|s| s.view.clone()).collect();
+        let partition = logic::partition_index(set, &views);
         let deletes = logic::rolling_deletes(
             &views,
-            partition.min(views.len()),
+            partition,
             max_unavailable,
             set.parallel,
             &run.revs.update,
+            run.absent,
         );
         for i in deletes {
             tracing::debug!("{}: deleting {} for update", set.key(), replicas[i].name);
