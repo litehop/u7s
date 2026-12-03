@@ -16,7 +16,7 @@ use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub const NAME: &str = "pod-garbage-collector-controller";
@@ -220,12 +220,7 @@ impl Quarantine {
 }
 
 pub(crate) fn rfc3339_now() -> String {
-    rfc3339(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64,
-    )
+    rfc3339(crate::time::now_secs())
 }
 
 pub(crate) fn rfc3339(secs: i64) -> String {
@@ -297,7 +292,7 @@ async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String>
                 Method::PATCH,
                 &format!("{path}/status"),
                 Some(patch.to_string()),
-                "application/strategic-merge-patch+json",
+                crate::api::STRATEGIC_PATCH,
             )
             .await
             .map_err(|e| format!("patch status: {e:#}"))?;

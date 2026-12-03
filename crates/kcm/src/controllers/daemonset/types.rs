@@ -3,12 +3,10 @@
 //! ControllerRevision keeps only its template, canonicalised, since that is all that is compared.
 
 use crate::{
-    controllers::{
-        deployment::{template::normalize, types::IntOrStr},
-        replicaset::types::{IntoSelector, LabelSelector, Selector},
-    },
+    controllers::deployment::{template::normalize, types::IntOrStr},
     informer::Object,
     narrow::PackedLabels,
+    selector::{IntoSelector, LabelSelector, Selector},
 };
 use serde::Deserialize;
 use serde_json::Value;

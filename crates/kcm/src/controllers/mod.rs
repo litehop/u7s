@@ -1,25 +1,9 @@
 //! One module per ported controller. To add one: write `<name>.rs` exposing
-//! `NAME` and `run(Ctx)`, then add it to `NAMES` and the match in `run`.
+//! `NAME` and `run(Ctx)`, then list it in the `controllers!` invocation below.
 
 use crate::registry::Registry;
 use politeia::HyperApiClient;
 use std::sync::Arc;
-
-pub mod cronjob;
-pub mod daemonset;
-pub mod deployment;
-pub mod endpoint;
-pub mod endpointslice;
-pub mod endpointslice_mirroring;
-pub mod job;
-pub mod node_ipam;
-pub mod pod_gc;
-pub mod replicaset;
-pub mod replicationcontroller;
-pub mod root_ca_cert_publisher;
-pub mod serviceaccount;
-pub mod statefulset;
-pub mod ttl_after_finished;
 
 #[derive(Clone)]
 pub struct Ctx {
@@ -31,47 +15,40 @@ pub struct Ctx {
     pub node_ipam: Arc<node_ipam::Flags>,
 }
 
-/// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
-pub const NAMES: &[&str] = &[
-    cronjob::NAME,
-    daemonset::NAME,
-    deployment::NAME,
-    endpoint::NAME,
-    endpointslice::NAME,
-    endpointslice_mirroring::NAME,
-    job::NAME,
-    node_ipam::NAME,
-    pod_gc::NAME,
-    replicaset::NAME,
-    replicationcontroller::NAME,
-    root_ca_cert_publisher::NAME,
-    serviceaccount::NAME,
-    statefulset::NAME,
-    ttl_after_finished::NAME,
-];
+macro_rules! controllers {
+    ($($m:ident),* $(,)?) => {
+        $(pub mod $m;)*
 
-/// Runs the named controller until it fails; a healthy controller never returns.
-pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
-    match name {
-        cronjob::NAME => cronjob::run(ctx).await,
-        daemonset::NAME => daemonset::run(ctx).await,
-        deployment::NAME => deployment::run(ctx).await,
-        endpoint::NAME => endpoint::run(ctx).await,
-        endpointslice::NAME => endpointslice::run(ctx).await,
-        endpointslice_mirroring::NAME => endpointslice_mirroring::run(ctx).await,
-        job::NAME => job::run(ctx).await,
-        node_ipam::NAME => node_ipam::run(ctx).await,
-        pod_gc::NAME => pod_gc::run(ctx).await,
-        replicaset::NAME => replicaset::run(ctx).await,
-        replicationcontroller::NAME => replicationcontroller::run(ctx).await,
-        root_ca_cert_publisher::NAME => root_ca_cert_publisher::run(ctx).await,
-        serviceaccount::NAME => serviceaccount::run(ctx).await,
-        statefulset::NAME => statefulset::run(ctx).await,
-        ttl_after_finished::NAME => ttl_after_finished::run(ctx).await,
-        _ => Err(format!("unknown controller {name:?}")),
-    }
+        /// Upstream KCM controller names, so `--controllers` is the same vocabulary as Go's.
+        pub const NAMES: &[&str] = &[$($m::NAME),*];
+
+        /// Runs the named controller until it fails; a healthy controller never returns.
+        pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
+            match name {
+                $($m::NAME => $m::run(ctx).await,)*
+                _ => Err(format!("unknown controller {name:?}")),
+            }
+        }
+    };
 }
 
+controllers![
+    cronjob,
+    daemonset,
+    deployment,
+    endpoint,
+    endpointslice,
+    endpointslice_mirroring,
+    job,
+    node_ipam,
+    pod_gc,
+    replicaset,
+    replicationcontroller,
+    root_ca_cert_publisher,
+    serviceaccount,
+    statefulset,
+    ttl_after_finished,
+];
 #[cfg(test)]
 mod tests {
     use super::*;
