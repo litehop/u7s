@@ -513,20 +513,20 @@ async fn a_cronjob_runs_its_job_to_completion_through_the_job_controller() {
         &format!("/apis/batch/v1/namespaces/{NS}/cronjobs"),
         Some(json!({"apiVersion": "batch/v1", "kind": "CronJob",
             "metadata": {"name": "tick"},
-            "spec": {"schedule": "* * * * *", "jobTemplate": {"spec": {"template": {"spec": {
+            "spec": {"schedule": "@every 1h", "jobTemplate": {"spec": {"template": {"spec": {
                 "restartPolicy": "Never",
                 "containers": [{"name": "c", "image": "pause:1"}]}}}}}})),
         JSON,
     )
     .await;
-    let three_minutes_ago = Timestamp::from_second(Timestamp::now().as_second() - 180)
+    let ninety_minutes_ago = Timestamp::from_second(Timestamp::now().as_second() - 90 * 60)
         .unwrap()
         .to_string();
     must(
         &admin,
         Method::PATCH,
         &format!("/apis/batch/v1/namespaces/{NS}/cronjobs/tick/status"),
-        Some(json!({"status": {"lastScheduleTime": three_minutes_ago}})),
+        Some(json!({"status": {"lastScheduleTime": ninety_minutes_ago}})),
         MERGE,
     )
     .await;
