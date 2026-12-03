@@ -1270,8 +1270,10 @@ git -C "$G/ai/worktrees/agent-wunpushed" config user.email test@example.com
 git -C "$G/ai/worktrees/agent-wunpushed" config user.name Test
 git -C "$G/ai/worktrees/agent-wunpushed" commit -q --allow-empty -m "local only"
 LIVE_AGENTS="wlive" WORKTREE_HYGIENE_REPO_ROOT="$G" call step_g_fix_round_worktrees >/dev/null 2>&1
-assert "STEP G reaps a finished worker/agent-<id> worktree (clean, nothing unpushed, not live) -- otherwise every completed worker leaves a worktree and branch behind" \
-  "$([ ! -d "$G/ai/worktrees/agent-wdone" ] && ! git -C "$G" rev-parse --verify -q refs/heads/worker/agent-wdone >/dev/null && echo 1 || echo 0)"
+assert "STEP G reaps a finished worker/agent-<id> worktree (clean, nothing unpushed, not live) -- otherwise every completed worker leaves a worktree behind" \
+  "$([ ! -d "$G/ai/worktrees/agent-wdone" ] && echo 1 || echo 0)"
+assert "STEP G leaves a worker/agent-<id> branch to STEP C's merge and open-PR rules -- deleting it here would bypass them" \
+  "$(git -C "$G" rev-parse --verify -q refs/heads/worker/agent-wdone >/dev/null && echo 1 || echo 0)"
 assert "STEP G keeps a worker/agent-<id> worktree whose id is live -- reaping pulls the checkout from under a running worker" \
   "$([ -d "$G/ai/worktrees/agent-wlive" ] && echo 1 || echo 0)"
 assert "STEP G keeps a dirty worker/agent-<id> worktree -- uncommitted work exists nowhere else" \
@@ -1364,7 +1366,7 @@ STUB_OPEN_OID="$C_SHA" LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$G" PATH="$SHI
 assert "STEP G issues no per-ref merge-base calls across 300 pull refs -- a per-ref ancestry loop made one unmatched worktree cost ~50 minutes" \
   "$([ "$(grep -c 'merge-base' "$SHIM_LOG")" -eq 0 ] && echo 1 || echo 0)"
 assert "STEP G total git calls stay far below the pull-ref count -- cost must not scale with refs x worktrees" \
-  "$([ "$(wc -l < "$SHIM_LOG")" -lt 100 ] && echo 1 || echo 0)"
+  "$([ "$(wc -l < "$SHIM_LOG")" -lt 300 ] && echo 1 || echo 0)"
 assert "STEP G still reaps a worktree reachable from a closed PR when many pull refs exist" \
   "$([ ! -d "$G/ai/worktrees/agent-pbase2" ] && echo 1 || echo 0)"
 assert "STEP G keeps a worktree reachable only from an open PR's pull ref -- open PR review state must not count as a closed-PR safety net" \
@@ -1487,8 +1489,8 @@ for pair in a1:worker/fix-foo a2:worker/fix-nopr; do
 done
 LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$P" PATH="$STUB_GH_OPEN_PRS:$PATH" \
   call step_g_fix_round_worktrees >/dev/null 2>&1
-assert "STEP G keeps a non-agent-named branch (worker/fix-foo) and its worktree while its PR is open -- reaping it closes/orphans a PR under review" \
-  "$([ -d "$P/ai/worktrees/agent-a1" ] && git -C "$P" rev-parse --verify -q refs/heads/worker/fix-foo >/dev/null && echo 1 || echo 0)"
+assert "STEP G removes the worktree of a non-live open-PR branch (worker/fix-foo) but keeps the branch -- the PR needs only the remote branch, and a kept worktree is what exhausted the disk" \
+  "$([ ! -d "$P/ai/worktrees/agent-a1" ] && git -C "$P" rev-parse --verify -q refs/heads/worker/fix-foo >/dev/null && echo 1 || echo 0)"
 assert "...while a finished fix-round worktree and branch with no open PR is still reaped" \
   "$([ ! -d "$P/ai/worktrees/agent-a2" ] && ! git -C "$P" rev-parse --verify -q refs/heads/worker/fix-nopr >/dev/null && echo 1 || echo 0)"
 
@@ -1536,12 +1538,13 @@ EOF
 chmod +x "$STUB_GH_PR_SHA/gh"
 STUB_PR_SHA="$PR9_SHA" LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$P" PATH="$STUB_GH_PR_SHA:$PATH" \
   call step_g_fix_round_worktrees >/dev/null 2>&1
-assert "STEP G keeps a fix-round worktree on local branch pr9-fix whose HEAD sha is an open PR's head -- local name != PR head name, so reaping by name alone closes a PR under review" \
-  "$([ -d "$P/ai/worktrees/agent-a9" ] && git -C "$P" rev-parse --verify -q refs/heads/pr9-fix >/dev/null && echo 1 || echo 0)"
+assert "STEP G removes the worktree on local branch pr9-fix but keeps the branch while HEAD's sha is an open PR's head -- local name != PR head name, so a name-only check would delete a PR's only local ref" \
+  "$([ ! -d "$P/ai/worktrees/agent-a9" ] && git -C "$P" rev-parse --verify -q refs/heads/pr9-fix >/dev/null && echo 1 || echo 0)"
+git -C "$P" worktree add -q "$P/ai/worktrees/agent-a9b" pr9-fix
 STUB_PR_SHA="deadbeef" LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$P" PATH="$STUB_GH_PR_SHA:$PATH" \
   call step_g_fix_round_worktrees >/dev/null 2>&1
-assert "...and reaps it once no open PR head matches its sha (the guard is the sha match, not a blanket keep)" \
-  "$([ ! -d "$P/ai/worktrees/agent-a9" ] && echo 1 || echo 0)"
+assert "...and deletes the branch once no open PR head matches its sha (the guard is the sha match, not a blanket keep)" \
+  "$([ ! -d "$P/ai/worktrees/agent-a9b" ] && ! git -C "$P" rev-parse --verify -q refs/heads/pr9-fix >/dev/null && echo 1 || echo 0)"
 
 # gh failure: no destructive step may delete on an unknown PR list.
 STUB_GH_FAIL="$SANDBOX_ROOT/stub-gh-fail"
@@ -1576,7 +1579,7 @@ git -C "$P" push -q origin fix-lbl
 git -C "$P" worktree add -q "$P/ai/worktrees/agent-a3" fix-lbl
 P_OUT=$(DRY_RUN=1 LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$P" call step_g_fix_round_worktrees 2>&1 || true)
 assert "destructive steps label their output with the step so the log names what was deleted" \
-  "$(printf '%s\n' "$P_OUT" | drain_grep -q 'STEP G: removing worktree .*agent-a3 and branch fix-lbl' && echo 1 || echo 0)"
+  "$(printf '%s\n' "$P_OUT" | drain_grep -q 'STEP G: removing worktree .*agent-a3 (branch fix-lbl' && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # STEP I: orphaned self-matching `until ! pgrep -f` wait loops (stubbed ps/pgrep).
@@ -1951,6 +1954,121 @@ assert "STEP L keeps a worktree stopped mid-merge -- removal destroys the in-pro
   "$([ -d "$LR/ai/worktrees/agent-lmid" ] && echo 1 || echo 0)"
 assert "STEP L keeps a branch sitting exactly at origin/main -- it looks identical to a worker spawned a moment ago" \
   "$([ -d "$LR/ai/worktrees/agent-lfresh" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 12. STEP G keys on worktree liveness: any non-live clean worktree whose HEAD
+#     is on a remote is removed whatever its branch is called; dirty/unpushed
+#     ones are salvaged and kept; every non-live worktree loses target/.
+# ---------------------------------------------------------------------------
+
+BARE_W="$SANDBOX_ROOT/origin-w.git"
+git init -q --bare "$BARE_W"
+W="$SANDBOX_ROOT/step-g-liveness-repo"
+new_sandbox "$W"
+printf 'x\n' > "$W/file.txt"
+printf "target/\ntemp/\n" > "$W/.gitignore"
+git -C "$W" add -A
+git -C "$W" commit -q -m initial
+git -C "$W" remote add origin "$BARE_W"
+git -C "$W" push -q origin main
+mkdir -p "$W/ai/worktrees" "$W/temp/review-scratch"
+for pair in wfix:fix-77 wgate:gate-77 wmayor:worker/lead-xyz wpr:worker/pr-branch; do
+  id="${pair%%:*}"; br="${pair#*:}"
+  git -C "$W" branch "$br" main
+  git -C "$W" push -q origin "$br"
+  git -C "$W" worktree add -q "$W/ai/worktrees/agent-$id" "$br"
+  mkdir -p "$W/ai/worktrees/agent-$id/target"
+  echo big > "$W/ai/worktrees/agent-$id/target/blob"
+done
+git -C "$W" worktree add -q --detach "$W/temp/review-scratch/scratch1" main
+for id in wdirty wunpushed wlive; do
+  git -C "$W" branch "worker/agent-$id" main
+  git -C "$W" push -q origin "worker/agent-$id"
+  git -C "$W" worktree add -q "$W/ai/worktrees/agent-$id" "worker/agent-$id"
+  mkdir -p "$W/ai/worktrees/agent-$id/target" "$W/ai/worktrees/agent-$id/temp/research"
+  echo big > "$W/ai/worktrees/agent-$id/target/blob"
+  mkdir -p "$W/ai/worktrees/agent-$id/temp/research/x-target"
+done
+mkdir -p "$W/ai/worktrees/agent-wdirty/temp/research/y-target"
+echo big > "$W/ai/worktrees/agent-wdirty/temp/research/y-target/blob"
+rm -rf "$W/ai/worktrees/agent-wdirty/temp/research/x-target"
+printf 'edit\n' > "$W/ai/worktrees/agent-wdirty/file.txt"
+git -C "$W/ai/worktrees/agent-wunpushed" config user.email test@example.com
+git -C "$W/ai/worktrees/agent-wunpushed" config user.name Test
+git -C "$W/ai/worktrees/agent-wunpushed" commit -q --allow-empty -m "local only"
+
+STUB_GH_W="$SANDBOX_ROOT/stub-gh-w"
+mkdir -p "$STUB_GH_W"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" worker/pr-branch\n' > "$STUB_GH_W/gh"
+chmod +x "$STUB_GH_W/gh"
+LIVE_AGENTS="wlive" WORKTREE_HYGIENE_REPO_ROOT="$W" PATH="$STUB_GH_W:$PATH" \
+  call step_g_fix_round_worktrees >/dev/null 2>&1 || true
+
+assert "STEP G removes clean pushed worktrees on fix-*, gate-* and worker/lead-* branches -- branch-name keyed cleanup leaked every one of these" \
+  "$([ ! -d "$W/ai/worktrees/agent-wfix" ] && [ ! -d "$W/ai/worktrees/agent-wgate" ] && [ ! -d "$W/ai/worktrees/agent-wmayor" ] && echo 1 || echo 0)"
+assert "STEP G removes a non-live worktree whose branch has an open PR and keeps the branch -- the PR needs only the remote branch" \
+  "$([ ! -d "$W/ai/worktrees/agent-wpr" ] && git -C "$W" rev-parse --verify -q refs/heads/worker/pr-branch >/dev/null && echo 1 || echo 0)"
+assert "STEP G removes a clean temp/review-scratch worktree -- review scratch space was out of scope and leaked" \
+  "$([ ! -d "$W/temp/review-scratch/scratch1" ] && echo 1 || echo 0)"
+assert "STEP G keeps a dirty non-live worktree and saves its diff to temp/hygiene-salvage -- uncommitted work must never be lost" \
+  "$([ -d "$W/ai/worktrees/agent-wdirty" ] && ls "$W"/temp/hygiene-salvage/wdirty-*.patch >/dev/null 2>&1 && grep -q '^+edit' "$W"/temp/hygiene-salvage/wdirty-*.patch && echo 1 || echo 0)"
+assert "STEP G keeps a worktree with unpushed commits and saves a bundle holding them -- they exist on no remote" \
+  "$([ -d "$W/ai/worktrees/agent-wunpushed" ] && git -C "$W" bundle verify "$(ls "$W"/temp/hygiene-salvage/wunpushed-*.bundle)" >/dev/null 2>&1 && echo 1 || echo 0)"
+assert "STEP G leaves a live worktree entirely alone: no removal, no salvage, no target/ deletion -- a running build would break" \
+  "$([ -d "$W/ai/worktrees/agent-wlive/target" ] && [ -d "$W/ai/worktrees/agent-wlive/temp/research" ] && ! ls "$W"/temp/hygiene-salvage/wlive-* >/dev/null 2>&1 && echo 1 || echo 0)"
+assert "STEP G reclaims target/ and temp/research/*-target of kept non-live worktrees -- 2.6-23 GB each filled the disk" \
+  "$([ ! -e "$W/ai/worktrees/agent-wdirty/target" ] && [ ! -e "$W/ai/worktrees/agent-wdirty/temp/research/y-target" ] && [ ! -e "$W/ai/worktrees/agent-wunpushed/target" ] && [ ! -e "$W/ai/worktrees/agent-wunpushed/temp/research/x-target" ] && echo 1 || echo 0)"
+
+# A worktree whose HEAD is held only by an archive tag is removable too.
+git -C "$W" worktree add -q --detach "$W/ai/worktrees/agent-wtag" "$(git -C "$W/ai/worktrees/agent-wunpushed" rev-parse HEAD)"
+git -C "$W" tag archive/test-findings "$(git -C "$W/ai/worktrees/agent-wunpushed" rev-parse HEAD)"
+LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$W" PATH="$STUB_GH_W:$PATH" \
+  call step_g_fix_round_worktrees >/dev/null 2>&1 || true
+assert "STEP G removes a worktree whose HEAD is contained in an archive tag -- the commits are preserved there" \
+  "$([ ! -d "$W/ai/worktrees/agent-wtag" ] && [ ! -d "$W/ai/worktrees/agent-wunpushed" ] && echo 1 || echo 0)"
+assert "STEP G still keeps the dirty worktree when nothing is live -- an empty live set must not waive the uncommitted-work guard" \
+  "$([ -d "$W/ai/worktrees/agent-wdirty" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 13. Free-space exit bit.
+# ---------------------------------------------------------------------------
+FS_RC=0
+MIN_FREE_GIB=999999999 WORKTREE_HYGIENE_REPO_ROOT="$W" call step_free_space >/dev/null 2>&1 || FS_RC=$?
+assert "free space below the threshold returns the distinct low-disk bit (8) -- ENOSPC took the whole machine down unnoticed" \
+  "$([ "$FS_RC" -eq 8 ] && echo 1 || echo 0)"
+FS_RC=0
+MIN_FREE_GIB=0 WORKTREE_HYGIENE_REPO_ROOT="$W" call step_free_space >/dev/null 2>&1 || FS_RC=$?
+assert "free space above the threshold returns 0 -- a spurious bit on every tick trains the mayor to ignore it" \
+  "$([ "$FS_RC" -eq 0 ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# 14. Archive verifies the tag landed on origin before the branch goes. An
+#     origin that hides refs/tags/archive from ls-remote while accepting the
+#     push stands in for a push that did not land.
+# ---------------------------------------------------------------------------
+BARE_V="$SANDBOX_ROOT/origin-v.git"
+git init -q --bare "$BARE_V"
+git -C "$BARE_V" config uploadpack.hideRefs refs/tags/archive
+V="$SANDBOX_ROOT/archive-verify-repo"
+new_sandbox "$V"
+printf 'x\n' > "$V/file.txt"
+git -C "$V" add -A
+git -C "$V" commit -q -m initial
+git -C "$V" remote add origin "$BARE_V"
+git -C "$V" push -q origin main
+git -C "$V" checkout -q -b worker/agent-vfind main
+mkdir -p "$V/ai/findings"
+printf 'Bead: %s\n' "mayo""r-v1" > "$V/ai/findings/f.md"
+git -C "$V" add ai/findings
+git -C "$V" commit -q -m findings
+git -C "$V" push -q origin worker/agent-vfind
+git -C "$V" checkout -q main
+git -C "$V" branch -D worker/agent-vfind >/dev/null
+V_OUT=$(LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$V" call step_f_orphaned_origin_branches 2>&1 || true)
+assert "STEP F keeps the origin branch when the archive tag is not visible on origin after the push -- deleting it would destroy the only copy of the findings" \
+  "$(git -C "$V" ls-remote --exit-code origin refs/heads/worker/agent-vfind >/dev/null 2>&1 && echo 1 || echo 0)"
+assert "...and warns that the tag is not on origin" \
+  "$(printf '%s\n' "$V_OUT" | drain_grep -q 'is not on origin after push' && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Summary

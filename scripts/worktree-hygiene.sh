@@ -94,9 +94,13 @@
 #   exactly like STEP C/D: an in-flight worker's branch (its agent-id is in
 #   --live-agents) and any branch with an open PR are never touched. A
 #   branch whose unmerged commits touch ai/findings/ is first archived as
-#   tag archive/<bead>-findings (pushed to origin); if that fails the branch
-#   is kept.
-# STEP G: reap fix-round worktrees on non-worker branch names (see below).
+#   tag archive/<bead>-findings (pushed to origin; tag-only pushes skip the
+#   pre-push test gate) and the tag is confirmed with `git ls-remote`; if
+#   either fails the branch is kept.
+# STEP G: reap every non-live ai/worktrees/agent-<id> and temp/review-scratch/*
+#   worktree that is clean with HEAD on a remote or archive tag, whatever its
+#   branch name; salvage-and-keep dirty/unpushed ones; reclaim target/ of kept
+#   ones (see below). Runs before STEP C so C can delete the freed branches.
 # STEP K: reap clean detached-HEAD verifier worktrees whose HEAD is on
 #   origin/main or an open PR's head and whose agent-id is not live (see below).
 # STEP L: reap clean worker/agent-<id> worktrees (fix-round workers) whose branch
@@ -128,6 +132,9 @@
 #       reported as a warning and does NOT set this bit: the check could not decide, and
 #       a spurious "audit failing" on every offline tick would train the
 #       mayor to ignore the code.
+#   8 = free space on the worktree volume is below --min-free-gib N (default
+#       50 GiB). Combines with the others (9, 10, 12, ...). An unreadable `df`
+#       warns only.
 # Details on code 1 -- STEP A's kill-verify failure (a process
 # that survives its kill signal may be zombied/reparented and needs manual
 # investigation, not an automatic retry); STEP B-D and F failures surface
@@ -832,6 +839,11 @@ archive_findings_branch() {
   echo "worktree-hygiene: archiving $branch as tag $name before delete" >&2
   run_cmd git -C "$REPO_ROOT" tag -f "$name" "$tip" || return 1
   run_cmd git -C "$REPO_ROOT" push -q origin "refs/tags/$name" || return 1
+  if [ "${DRY_RUN:-0}" != "1" ] &&
+    [ "$(git -C "$REPO_ROOT" ls-remote origin "refs/tags/$name" | awk '{print $1}')" != "$(git -C "$REPO_ROOT" rev-parse "refs/tags/$name")" ]; then
+    echo "worktree-hygiene: tag $name is not on origin after push; keeping $branch" >&2
+    return 1
+  fi
   reap_archived_local_branch "$branch" "$tip"
 }
 
@@ -875,16 +887,17 @@ step_f_orphaned_origin_branches() {
 }
 
 # ---------------------------------------------------------------------------
-# STEP G -- finished worktrees, whatever their branch name.
+# STEP G -- finished worktrees, keyed on worktree liveness, not branch name.
 #
-# A fix-round worker checks out an existing PR branch as a local branch such
-# as fix-<PR>, and STEP C/D skip any branch that is checked out or has a
-# worktree dir -- which includes every worker/agent-<id> branch whose
-# worktree was never removed. Reaped here once the
-# worker is gone: agent-id not live, worktree clean, HEAD already reachable
-# from a remote ref (nothing unpushed to lose), and no open PR matching the
-# local branch name, the upstream branch, or HEAD's sha (the local name of a
-# fix-round checkout need not equal the PR head).
+# Scope: every ai/worktrees/agent-<id> and temp/review-scratch/<name> whose id
+# is not live. STEP C/D skip any branch that is checked out or has a worktree
+# dir, so a worktree must go first. Tracked-clean with HEAD on a remote ref or
+# archive/* tag: `git worktree remove`, whatever the branch is named and even
+# with an open PR (the PR needs only the remote branch). Dirty or with commits
+# on no remote: a patch/bundle goes to temp/hygiene-salvage/ and the worktree
+# is kept. A kept worktree still loses its target/ and temp/research/*-target.
+# After removal a non-worker branch is deleted unless an open PR matches its
+# name, upstream, or HEAD's sha; worker/agent-* branches are left to STEP C.
 # ---------------------------------------------------------------------------
 #
 # STEP F deletes a closed-unmerged PR's origin branch, after which HEAD is on
@@ -921,38 +934,97 @@ reachable_from_closed_pr() {
   [ -z "$outside" ]
 }
 
-step_g_fix_round_worktrees() {
-  local path branch upstream agent_id rc=0
-  load_open_prs || return 1
-  load_pull_ref_tips
+# Worktrees in STEP G's scope: every registered ai/worktrees/agent-<id> plus
+# temp/review-scratch/<name>, as "<path><TAB><id>" lines.
+reapable_worktree_scope() {
+  local path id
   while IFS= read -r path; do
     [ -n "$path" ] || continue
-    agent_id=$(agent_id_from_worktree_path "$path" || true)
-    [ -n "$agent_id" ] || continue
-    agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
-    branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
-    case "$branch" in
-      ""|HEAD) continue ;;
+    id=$(agent_id_from_worktree_path "$path" || true)
+    case "$path" in
+      */temp/review-scratch/*) id="${path##*/}" ;;
     esac
-    has_open_pr "$branch" "$OPEN_PR_BRANCHES" && continue
-    has_open_pr "$(git -C "$path" rev-parse HEAD 2>/dev/null)" "$OPEN_PR_OIDS" && continue
-    upstream=$(git -C "$path" rev-parse --abbrev-ref "@{upstream}" 2>/dev/null || true)
-    [ -n "$upstream" ] && has_open_pr "${upstream#*/}" "$OPEN_PR_BRANCHES" && continue
-    [ -z "$(git -C "$path" status --porcelain 2>/dev/null)" ] || continue
-    if [ -n "$(git -C "$path" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
-      reachable_from_closed_pr "$(git -C "$path" rev-parse HEAD)" || continue
+    [ -n "$id" ] || continue
+    printf '%s\t%s\n' "$path" "$id"
+  done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree / {print substr($0, 10)}')
+}
+
+# Saves what exists only in `path` (tracked changes as a patch, commits on no
+# remote as a bundle) under temp/hygiene-salvage/ so it survives even if the
+# kept worktree is later deleted by hand.
+salvage_worktree() {
+  local path="$1" id="$2" dir stamp out
+  dir="$REPO_ROOT/temp/hygiene-salvage"
+  stamp=$(date -u +%Y-%m-%d)
+  mkdir -p "$dir"
+  if [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    out="$dir/$id-$stamp.patch"
+    git -C "$path" diff --binary HEAD >"$out" 2>/dev/null || true
+    echo "worktree-hygiene: STEP G SALVAGE: $path has uncommitted changes; patch saved to $out; worktree kept" >&2
+  fi
+  if [ -n "$(git -C "$path" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
+    out="$dir/$id-$stamp.bundle"
+    git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1 || true
+    echo "worktree-hygiene: STEP G SALVAGE: $path has commits on no remote; bundle saved to $out; worktree kept" >&2
+  fi
+}
+
+reclaim_build_output() {
+  local path="$1" dir
+  for dir in "$path/target" "$path"/temp/research/*-target; do
+    [ -d "$dir" ] || continue
+    echo "worktree-hygiene: STEP G: reclaiming build output $dir"
+    run_cmd rm -rf "$dir"
+  done
+}
+
+# True iff `sha` is contained in a remote-tracking ref or an archive/* tag.
+worktree_head_preserved() {
+  [ -z "$(git -C "$REPO_ROOT" rev-list "$1" --not --remotes --tags='archive/*' 2>/dev/null)" ]
+}
+
+step_g_fix_round_worktrees() {
+  local path agent_id branch upstream rc=0 sha removed
+  load_open_prs || return 1
+  load_pull_ref_tips
+  while IFS=$'\t' read -r path agent_id; do
+    [ -n "$path" ] || continue
+    agent_id_is_live "$agent_id" "$LIVE_AGENTS" && continue
+    removed=0
+    branch=$(git -C "$path" rev-parse --abbrev-ref HEAD 2>/dev/null || true)
+    sha=$(git -C "$path" rev-parse HEAD 2>/dev/null || true)
+    if [ -z "$sha" ]; then
+      echo "worktree-hygiene: STEP G: cannot read HEAD of $path; keeping it" >&2
+    elif worktree_op_in_progress "$path"; then
+      echo "worktree-hygiene: STEP G: $path is mid rebase/merge/cherry-pick; keeping it" >&2
+    elif [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ] ||
+      { ! worktree_head_preserved "$sha" && ! reachable_from_closed_pr "$sha"; }; then
+      salvage_worktree "$path" "$agent_id"
+    else
+      echo "worktree-hygiene: STEP G: removing worktree $path (branch ${branch:-detached}, HEAD $sha is on a remote or archive tag)"
+      if run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
+        removed=1
+        # worker/agent-* branches are left to STEP C's merge and open-PR rules.
+        case "$branch" in
+          ""|HEAD|worker/agent-*) ;;
+          *)
+            upstream=$(git -C "$REPO_ROOT" rev-parse --abbrev-ref "$branch@{upstream}" 2>/dev/null || true)
+            if has_open_pr "$branch" "$OPEN_PR_BRANCHES" || has_open_pr "$sha" "$OPEN_PR_OIDS" ||
+              { [ -n "$upstream" ] && has_open_pr "${upstream#*/}" "$OPEN_PR_BRANCHES"; }; then
+              echo "worktree-hygiene: STEP G: keeping branch $branch (open PR)"
+            elif ! run_cmd git -C "$REPO_ROOT" branch -D "$branch"; then
+              echo "worktree-hygiene: STEP G removed $path but could not delete branch $branch" >&2
+              rc=1
+            fi
+            ;;
+        esac
+      else
+        echo "worktree-hygiene: STEP G could not remove $path (locked or untracked files?); keeping it" >&2
+        rc=1
+      fi
     fi
-    echo "worktree-hygiene: STEP G: removing worktree $path and branch $branch"
-    if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
-      echo "worktree-hygiene: STEP G could not remove $path (locked?); keeping branch $branch" >&2
-      rc=1
-      continue
-    fi
-    if ! run_cmd git -C "$REPO_ROOT" branch -D "$branch"; then
-      echo "worktree-hygiene: STEP G removed $path but could not delete branch $branch" >&2
-      rc=1
-    fi
-  done < <(git -C "$REPO_ROOT" worktree list --porcelain | awk '/^worktree / {print $2}')
+    [ "$removed" = 1 ] || reclaim_build_output "$path"
+  done < <(reapable_worktree_scope)
   return "$rc"
 }
 
@@ -1317,10 +1389,34 @@ step_l_merged_fix_round_worktrees() {
   return "$rc"
 }
 
+# ---------------------------------------------------------------------------
+# Free-space check on the volume holding the worktrees.
+# ---------------------------------------------------------------------------
+LOW_DISK_RC=8
+MIN_FREE_GIB="${MIN_FREE_GIB:-50}"
+
+step_free_space() {
+  local avail_kib
+  avail_kib=$(df -Pk "$REPO_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')
+  if ! [[ "$avail_kib" =~ ^[0-9]+$ ]]; then
+    echo "worktree-hygiene: free-space WARNING: could not read free space of $REPO_ROOT" >&2
+    return 0
+  fi
+  if [ $(( avail_kib / 1048576 )) -lt "$MIN_FREE_GIB" ]; then
+    echo "worktree-hygiene: LOW DISK ALERT: $(( avail_kib / 1048576 )) GiB free on the volume of $REPO_ROOT, below the ${MIN_FREE_GIB} GiB threshold" >&2
+    return "$LOW_DISK_RC"
+  fi
+  return 0
+}
+
 main() {
   local live_agents_provided=0 no_live_workers=0
   while [ "$#" -gt 0 ]; do
     case "$1" in
+      --min-free-gib)
+        MIN_FREE_GIB="${2:-}"
+        shift 2
+        ;;
       --live-agents)
         LIVE_AGENTS="${2:-}"
         live_agents_provided=1
@@ -1375,17 +1471,19 @@ main() {
   step_a_orphaned_processes || rc=1
   step_b_prune_worktrees
   step_l_merged_fix_round_worktrees || rc=1
+  step_g_fix_round_worktrees || rc=1
   step_c_stale_worker_branches
   step_d_gone_upstream_branches || rc=1
   step_e_stale_findings
   step_f_orphaned_origin_branches
-  step_g_fix_round_worktrees || rc=1
   step_k_detached_verifier_worktrees || rc=1
   step_i_orphaned_wait_loops
   step_j_bd_gc || rc=1
   local audit_rc=0
   step_h_main_audit || audit_rc=$?
-  exit $(( rc | audit_rc ))
+  local disk_rc=0
+  step_free_space || disk_rc=$?
+  exit $(( rc | audit_rc | disk_rc ))
 }
 
 if [[ "${BASH_SOURCE[0]:-$0}" == "${0}" ]]; then
