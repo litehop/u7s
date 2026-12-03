@@ -19,7 +19,6 @@ use std::task::{Context, Poll};
 use axum::body::Body;
 use axum::http::{Request, Response};
 use bytes::Bytes;
-use futures_util::StreamExt as _;
 use hyper::body::{Body as _, Frame, SizeHint};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Layer;
@@ -151,6 +150,7 @@ mod tests {
     use axum::http::StatusCode;
     use axum::routing::{get, post};
     use axum::Router;
+    use futures_util::StreamExt as _;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
