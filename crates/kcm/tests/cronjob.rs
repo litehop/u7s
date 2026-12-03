@@ -245,12 +245,17 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
     let api = Apiserver::start("cj-forbid").await;
     let admin = api.admin();
     let _kcm = Kcm::start(&api);
-    let forbid = create_cron_job(&admin, "forbid", json!({"concurrencyPolicy": "Forbid"})).await;
+    let forbid = create_cron_job(
+        &admin,
+        "forbid",
+        json!({"concurrencyPolicy": "Forbid", "schedule": "@every 1h"}),
+    )
+    .await;
     let running = create_owned_job(&admin, "forbid-running", &forbid).await;
     patch_status(
         &admin,
         "forbid",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "forbid-running", "uid": running["metadata"]["uid"]}]}),
     )
     .await;
@@ -261,12 +266,17 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
         "Forbid started a second Job while the first was still running"
     );
 
-    let allow = create_cron_job(&admin, "allow", json!({"concurrencyPolicy": "Allow"})).await;
+    let allow = create_cron_job(
+        &admin,
+        "allow",
+        json!({"concurrencyPolicy": "Allow", "schedule": "@every 1h"}),
+    )
+    .await;
     let busy = create_owned_job(&admin, "allow-running", &allow).await;
     patch_status(
         &admin,
         "allow",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "allow-running", "uid": busy["metadata"]["uid"]}]}),
     )
     .await;
