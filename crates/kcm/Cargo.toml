@@ -10,7 +10,7 @@ path    = "src/lib.rs"
 doctest = false
 
 [dependencies]
-politeia   = { git = "https://github.com/litehop/politeia", rev = "6e01b2d320f23bb2cf6b3e58ba53895f5043355e" }
+politeia   = { git = "https://github.com/litehop/politeia", rev = "90c7abf0d87113ddcf974a39f499a34752e64b8e" }
 tokio      = { version = "1", features = ["full"] }
 hyper      = { version = "1", features = ["http1", "client"] }
 serde      = { version = "1", features = ["derive"] }
