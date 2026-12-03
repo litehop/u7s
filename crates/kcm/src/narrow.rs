@@ -240,7 +240,8 @@ impl<'de> Deserialize<'de> for PackedLabels {
     }
 }
 
-/// The owner reference with `controller: true`, packed as `apiVersion\0kind\0name\0uid`.
+/// The owner reference with `controller: true`, packed as `apiVersion\0kind\0name\0uid`. A
+/// reference with NUL in any field would shift the split, so decode drops it (no controller).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControllerRef(Arc<str>);
 
@@ -268,6 +269,11 @@ fn controller_ref<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ControllerRe
         .into_iter()
         .flatten()
         .find(|r| r.controller == Some(true))
+        .filter(|r| {
+            ![&r.api_version, &r.kind, &r.name, &r.uid]
+                .iter()
+                .any(|f| f.contains('\0'))
+        })
         .map(|r| {
             ControllerRef(intern(&format!(
                 "{}\0{}\0{}\0{}",
@@ -1119,6 +1125,21 @@ mod tests {
         let orphan = pod(json!({"metadata": {"name": "p", "ownerReferences": [
             {"apiVersion": "v1", "kind": "Service", "name": "svc", "uid": "u0"}]}}));
         assert!(orphan.metadata.controller.is_none());
+    }
+
+    #[test]
+    fn nul_in_owner_ref_cannot_forge_a_controller_uid() {
+        for field in ["apiVersion", "kind", "name", "uid"] {
+            let mut r = json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs",
+                "uid": "u1", "controller": true});
+            r[field] = json!("a\u{0}VICTIM");
+            let p = pod(json!({"metadata": {"name": "p", "ownerReferences": [r]}}));
+            assert!(
+                p.metadata.controller.is_none(),
+                "a tenant must not be able to make a controller believe it owns a pod it \
+                 doesn't: NUL in {field} shifts the packed split"
+            );
+        }
     }
 
     #[test]
