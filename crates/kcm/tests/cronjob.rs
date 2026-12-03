@@ -95,7 +95,7 @@ fn job_template() -> Value {
 async fn create_cron_job(admin: &Admin, name: &str, spec: Value) -> Value {
     let mut body = json!({"apiVersion": "batch/v1", "kind": "CronJob",
         "metadata": {"name": name},
-        "spec": {"schedule": "* * * * *", "jobTemplate": job_template()}});
+        "spec": {"schedule": "@every 1h", "jobTemplate": job_template()}});
     for (k, v) in spec.as_object().unwrap() {
         body["spec"][k] = v.clone();
     }
@@ -201,7 +201,12 @@ async fn a_due_schedule_time_starts_one_job_named_from_it_and_recorded_in_status
     let admin = api.admin();
     let _kcm = Kcm::start(&api);
     let cj = create_cron_job(&admin, "tick", json!({})).await;
-    patch_status(&admin, "tick", json!({"lastScheduleTime": minutes_ago(3)})).await;
+    patch_status(
+        &admin,
+        "tick",
+        json!({"lastScheduleTime": minutes_ago(150)}),
+    )
+    .await;
 
     let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
     let job = &js[0];
@@ -209,7 +214,7 @@ async fn a_due_schedule_time_starts_one_job_named_from_it_and_recorded_in_status
     let minutes: i64 = name.strip_prefix("tick-").unwrap().parse().unwrap();
     let now_minutes = Timestamp::now().as_second() / 60;
     assert!(
-        (now_minutes - 1..=now_minutes).contains(&minutes),
+        (now_minutes - 31..=now_minutes - 30).contains(&minutes),
         "the name must be the latest schedule time in minutes since the epoch, not the missed ones: {name}"
     );
     let owner = &job["metadata"]["ownerReferences"][0];
@@ -245,12 +250,7 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
     let api = Apiserver::start("cj-forbid").await;
     let admin = api.admin();
     let _kcm = Kcm::start(&api);
-    let forbid = create_cron_job(
-        &admin,
-        "forbid",
-        json!({"concurrencyPolicy": "Forbid", "schedule": "@every 1h"}),
-    )
-    .await;
+    let forbid = create_cron_job(&admin, "forbid", json!({"concurrencyPolicy": "Forbid"})).await;
     let running = create_owned_job(&admin, "forbid-running", &forbid).await;
     patch_status(
         &admin,
@@ -266,12 +266,7 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
         "Forbid started a second Job while the first was still running"
     );
 
-    let allow = create_cron_job(
-        &admin,
-        "allow",
-        json!({"concurrencyPolicy": "Allow", "schedule": "@every 1h"}),
-    )
-    .await;
+    let allow = create_cron_job(&admin, "allow", json!({"concurrencyPolicy": "Allow"})).await;
     let busy = create_owned_job(&admin, "allow-running", &allow).await;
     patch_status(
         &admin,
@@ -306,7 +301,7 @@ async fn replace_deletes_the_running_job_and_starts_the_due_one() {
     patch_status(
         &admin,
         "swap",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "swap-running", "uid": running["metadata"]["uid"]}]}),
     )
     .await;
@@ -334,7 +329,7 @@ async fn a_suspended_cron_job_starts_nothing_until_resumed() {
     patch_status(
         &admin,
         "paused",
-        json!({"lastScheduleTime": minutes_ago(3)}),
+        json!({"lastScheduleTime": minutes_ago(90)}),
     )
     .await;
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -428,13 +423,8 @@ async fn spec_time_zone_decides_the_schedule_and_is_recorded_on_the_job() {
     let api = Apiserver::start("cj-tz").await;
     let admin = api.admin();
     let _kcm = Kcm::start(&api);
-    create_cron_job(
-        &admin,
-        "ny",
-        json!({"schedule": "* * * * *", "timeZone": "America/New_York"}),
-    )
-    .await;
-    patch_status(&admin, "ny", json!({"lastScheduleTime": minutes_ago(3)})).await;
+    create_cron_job(&admin, "ny", json!({"timeZone": "America/New_York"})).await;
+    patch_status(&admin, "ny", json!({"lastScheduleTime": minutes_ago(90)})).await;
     let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
     let stamp = js[0]["metadata"]["annotations"]["batch.kubernetes.io/cronjob-scheduled-timestamp"]
         .as_str()
@@ -506,7 +496,7 @@ async fn starting_a_job_leaves_a_successful_create_event_naming_it() {
     let _kcm = Kcm::start(&api);
     let cj = create_cron_job(&admin, "evt", json!({})).await;
     let uid = cj["metadata"]["uid"].as_str().unwrap().to_owned();
-    patch_status(&admin, "evt", json!({"lastScheduleTime": minutes_ago(3)})).await;
+    patch_status(&admin, "evt", json!({"lastScheduleTime": minutes_ago(90)})).await;
     let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
     let name = js[0]["metadata"]["name"].as_str().unwrap();
     eventually(
