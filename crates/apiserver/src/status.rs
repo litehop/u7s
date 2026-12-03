@@ -144,6 +144,31 @@ impl FieldError {
         }
     }
 
+    pub fn forbidden(field: &str, detail: &str) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueForbidden",
+            message: format!("Forbidden: {detail}"),
+        }
+    }
+
+    /// `field.TooLong(path, _, max)`: the value is never echoed.
+    pub fn too_long(field: &str, max_bytes: usize) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueTooLong",
+            message: format!("Too long: may not be more than {max_bytes} bytes"),
+        }
+    }
+
+    pub fn too_many(field: &str, actual: usize, max: usize) -> Self {
+        Self {
+            field: field.to_owned(),
+            reason: "FieldValueTooMany",
+            message: format!("Too many: {actual}: must have at most {max} items"),
+        }
+    }
+
     pub fn duplicate(field: &str, value: impl std::fmt::Display) -> Self {
         Self {
             field: field.to_owned(),

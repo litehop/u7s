@@ -8,48 +8,15 @@ use common::*;
 use hyper::Method;
 use jiff::Timestamp;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::{cronjob, ttl_after_finished};
+
+const CONTROLLERS: &[&str] = &[cronjob::NAME, ttl_after_finished::NAME];
 
 const WITHIN: Duration = Duration::from_secs(40);
 const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        // Both controllers read Jobs: they must agree on one cached Job shape or the process
-        // panics at startup.
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args([
-                "--controllers",
-                &[cronjob::NAME, ttl_after_finished::NAME].join(","),
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> Value {
     let (st, b) = admin
@@ -59,22 +26,6 @@ async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &st
         .unwrap_or_else(|e| panic!("{path}: {e:#}"));
     assert!((200..300).contains(&st.as_u16()), "{path}: HTTP {st}: {b}");
     serde_json::from_str(&b).unwrap_or(Value::Null)
-}
-
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let deadline = Instant::now() + WITHIN;
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 fn minutes_ago(n: i64) -> String {
@@ -95,7 +46,7 @@ fn job_template() -> Value {
 async fn create_cron_job(admin: &Admin, name: &str, spec: Value) -> Value {
     let mut body = json!({"apiVersion": "batch/v1", "kind": "CronJob",
         "metadata": {"name": name},
-        "spec": {"schedule": "* * * * *", "jobTemplate": job_template()}});
+        "spec": {"schedule": "@every 1h", "jobTemplate": job_template()}});
     for (k, v) in spec.as_object().unwrap() {
         body["spec"][k] = v.clone();
     }
@@ -199,17 +150,28 @@ fn active_uids(cj: &Value) -> Vec<String> {
 async fn a_due_schedule_time_starts_one_job_named_from_it_and_recorded_in_status() {
     let api = Apiserver::start("cj-start").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let cj = create_cron_job(&admin, "tick", json!({})).await;
-    patch_status(&admin, "tick", json!({"lastScheduleTime": minutes_ago(3)})).await;
+    patch_status(
+        &admin,
+        "tick",
+        json!({"lastScheduleTime": minutes_ago(150)}),
+    )
+    .await;
 
-    let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
+    let js = eventually(
+        "no Job was started",
+        WITHIN,
+        || jobs(&admin),
+        |j| j.len() == 1,
+    )
+    .await;
     let job = &js[0];
     let name = job["metadata"]["name"].as_str().unwrap();
     let minutes: i64 = name.strip_prefix("tick-").unwrap().parse().unwrap();
     let now_minutes = Timestamp::now().as_second() / 60;
     assert!(
-        (now_minutes - 1..=now_minutes).contains(&minutes),
+        (now_minutes - 31..=now_minutes - 30).contains(&minutes),
         "the name must be the latest schedule time in minutes since the epoch, not the missed ones: {name}"
     );
     let owner = &job["metadata"]["ownerReferences"][0];
@@ -223,6 +185,7 @@ async fn a_due_schedule_time_starts_one_job_named_from_it_and_recorded_in_status
 
     let cj = eventually(
         "status never listed the Job",
+        WITHIN,
         || get_cron_job(&admin, "tick"),
         |c| active_uids(c) == [job["metadata"]["uid"].as_str().unwrap()],
     )
@@ -244,13 +207,13 @@ async fn a_due_schedule_time_starts_one_job_named_from_it_and_recorded_in_status
 async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
     let api = Apiserver::start("cj-forbid").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let forbid = create_cron_job(&admin, "forbid", json!({"concurrencyPolicy": "Forbid"})).await;
     let running = create_owned_job(&admin, "forbid-running", &forbid).await;
     patch_status(
         &admin,
         "forbid",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "forbid-running", "uid": running["metadata"]["uid"]}]}),
     )
     .await;
@@ -266,12 +229,13 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
     patch_status(
         &admin,
         "allow",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "allow-running", "uid": busy["metadata"]["uid"]}]}),
     )
     .await;
     eventually(
         "Allow must start the due run next to the running Job",
+        WITHIN,
         || jobs(&admin),
         |j| {
             j.iter().any(|j| {
@@ -290,18 +254,19 @@ async fn forbid_skips_the_run_while_a_job_is_still_active_but_allow_does_not() {
 async fn replace_deletes_the_running_job_and_starts_the_due_one() {
     let api = Apiserver::start("cj-replace").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let cj = create_cron_job(&admin, "swap", json!({"concurrencyPolicy": "Replace"})).await;
     let running = create_owned_job(&admin, "swap-running", &cj).await;
     patch_status(
         &admin,
         "swap",
-        json!({"lastScheduleTime": minutes_ago(3), "active": [{
+        json!({"lastScheduleTime": minutes_ago(90), "active": [{
             "kind": "Job", "namespace": NS, "name": "swap-running", "uid": running["metadata"]["uid"]}]}),
     )
     .await;
     let js = eventually(
         "the running Job was not replaced",
+        WITHIN,
         || jobs(&admin),
         |j| j.len() == 1 && j[0]["metadata"]["name"] != "swap-running",
     )
@@ -309,6 +274,7 @@ async fn replace_deletes_the_running_job_and_starts_the_due_one() {
     let new_uid = js[0]["metadata"]["uid"].as_str().unwrap().to_owned();
     eventually(
         "status still lists the deleted Job",
+        WITHIN,
         || get_cron_job(&admin, "swap"),
         |c| active_uids(c) == [new_uid.as_str()],
     )
@@ -319,12 +285,12 @@ async fn replace_deletes_the_running_job_and_starts_the_due_one() {
 async fn a_suspended_cron_job_starts_nothing_until_resumed() {
     let api = Apiserver::start("cj-suspend").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_cron_job(&admin, "paused", json!({"suspend": true})).await;
     patch_status(
         &admin,
         "paused",
-        json!({"lastScheduleTime": minutes_ago(3)}),
+        json!({"lastScheduleTime": minutes_ago(90)}),
     )
     .await;
     tokio::time::sleep(Duration::from_secs(4)).await;
@@ -343,6 +309,7 @@ async fn a_suspended_cron_job_starts_nothing_until_resumed() {
     .await;
     eventually(
         "resume did not start the due run",
+        WITHIN,
         || jobs(&admin),
         |j| j.len() == 1,
     )
@@ -353,7 +320,7 @@ async fn a_suspended_cron_job_starts_nothing_until_resumed() {
 async fn history_limits_keep_the_newest_finished_jobs_and_failed_are_counted_apart() {
     let api = Apiserver::start("cj-history").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let cj = create_cron_job(
         &admin,
         "hist",
@@ -372,6 +339,7 @@ async fn history_limits_keep_the_newest_finished_jobs_and_failed_are_counted_apa
     }
     let left = eventually(
         "old finished Jobs were not pruned",
+        WITHIN,
         || jobs(&admin),
         |j| j.len() == 2,
     )
@@ -387,7 +355,7 @@ async fn history_limits_keep_the_newest_finished_jobs_and_failed_are_counted_apa
 async fn a_finished_job_leaves_active_and_sets_last_successful_time() {
     let api = Apiserver::start("cj-finish").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let cj = create_cron_job(&admin, "fin", json!({"suspend": true})).await;
     let j = create_owned_job(&admin, "fin-1", &cj).await;
     patch_status(
@@ -406,6 +374,7 @@ async fn a_finished_job_leaves_active_and_sets_last_successful_time() {
     .await;
     let cj = eventually(
         "status still lists the finished Job",
+        WITHIN,
         || get_cron_job(&admin, "fin"),
         |c| active_uids(c).is_empty() && c["status"]["lastSuccessfulTime"].is_string(),
     )
@@ -417,15 +386,16 @@ async fn a_finished_job_leaves_active_and_sets_last_successful_time() {
 async fn spec_time_zone_decides_the_schedule_and_is_recorded_on_the_job() {
     let api = Apiserver::start("cj-tz").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
-    create_cron_job(
-        &admin,
-        "ny",
-        json!({"schedule": "* * * * *", "timeZone": "America/New_York"}),
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    create_cron_job(&admin, "ny", json!({"timeZone": "America/New_York"})).await;
+    patch_status(&admin, "ny", json!({"lastScheduleTime": minutes_ago(90)})).await;
+    let js = eventually(
+        "no Job was started",
+        WITHIN,
+        || jobs(&admin),
+        |j| j.len() == 1,
     )
     .await;
-    patch_status(&admin, "ny", json!({"lastScheduleTime": minutes_ago(3)})).await;
-    let js = eventually("no Job was started", || jobs(&admin), |j| j.len() == 1).await;
     let stamp = js[0]["metadata"]["annotations"]["batch.kubernetes.io/cronjob-scheduled-timestamp"]
         .as_str()
         .unwrap();
@@ -433,4 +403,90 @@ async fn spec_time_zone_decides_the_schedule_and_is_recorded_on_the_job() {
         stamp.ends_with("-04:00") || stamp.ends_with("-05:00"),
         "the scheduled-timestamp annotation must be in the CronJob's zone, got {stamp}"
     );
+}
+
+async fn events_for(admin: &Admin, cj_uid: &str) -> Vec<(String, String, String)> {
+    let v = must(
+        admin,
+        Method::GET,
+        &format!("/api/v1/namespaces/{NS}/events"),
+        None,
+        JSON,
+    )
+    .await;
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["involvedObject"]["uid"] == cj_uid)
+        .map(|e| {
+            (
+                e["type"].as_str().unwrap().to_owned(),
+                e["reason"].as_str().unwrap().to_owned(),
+                e["message"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_active_job_deleted_behind_the_controller_is_reported_as_a_missing_job_event() {
+    let api = Apiserver::start("cj-missing").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    let cj = create_cron_job(&admin, "ghosty", json!({"suspend": true})).await;
+    let uid = cj["metadata"]["uid"].as_str().unwrap().to_owned();
+    patch_status(
+        &admin,
+        "ghosty",
+        json!({"active": [{"kind": "Job", "namespace": NS, "name": "ghosty-gone",
+            "uid": "00000000-0000-0000-0000-000000000001"}]}),
+    )
+    .await;
+    let evs = eventually(
+        "no MissingJob Event: kubectl describe would not say why the active list shrank",
+        WITHIN,
+        || events_for(&admin, &uid),
+        |e| !e.is_empty(),
+    )
+    .await;
+    assert_eq!(
+        evs,
+        [(
+            "Normal".to_owned(),
+            "MissingJob".to_owned(),
+            "Active job went missing: ghosty-gone".to_owned()
+        )]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn starting_a_job_leaves_a_successful_create_event_naming_it() {
+    let api = Apiserver::start("cj-create-event").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    let cj = create_cron_job(&admin, "evt", json!({})).await;
+    let uid = cj["metadata"]["uid"].as_str().unwrap().to_owned();
+    patch_status(&admin, "evt", json!({"lastScheduleTime": minutes_ago(90)})).await;
+    let js = eventually(
+        "no Job was started",
+        WITHIN,
+        || jobs(&admin),
+        |j| j.len() == 1,
+    )
+    .await;
+    let name = js[0]["metadata"]["name"].as_str().unwrap();
+    eventually(
+        "no SuccessfulCreate Event for the started Job",
+        WITHIN,
+        || events_for(&admin, &uid),
+        |e| {
+            e.contains(&(
+                "Normal".into(),
+                "SuccessfulCreate".into(),
+                format!("Created job {name}"),
+            ))
+        },
+    )
+    .await;
 }

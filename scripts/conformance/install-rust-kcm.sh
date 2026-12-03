@@ -28,7 +28,13 @@ exclude_ported_from_go_unit() {
   sed -E "s|(--controllers=[^ ]+)|\\1$excl|" <<<"$unit"
 }
 
-# $1 binary path, $2 ported names. stdout: the Rust KCM unit.
+# stdin: the Go unit. stdout: its node-ipam flags, space-joined (--allocate-node-cidrs, --cluster-cidr,
+# --service-cluster-ip-range, --node-cidr-mask-size[-ipv4|-ipv6]), for the Rust unit to share.
+node_ipam_flags() {
+  grep -oE -- '--(allocate-node-cidrs|cluster-cidr|service-cluster-ip-range|node-cidr-mask-size(-ipv4|-ipv6)?)=[^ ]+' | paste -sd' ' -
+}
+
+# $1 binary path, $2 ported names, $3 extra flags (node-ipam). stdout: the Rust KCM unit.
 rust_unit() {
   cat <<EOF
 [Unit]
@@ -40,7 +46,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
-ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2
+ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2 ${3:-}
 Restart=always
 RestartSec=2
 
@@ -140,9 +146,12 @@ main() {
 
   # Stop the Go KCM first so the two never reconcile the same controller.
   systemctl stop u7s-kcm.service
+  local ipam_flags
+  ipam_flags="$(node_ipam_flags < "$GO_UNIT")"
+  [ -n "$ipam_flags" ] || { echo "error: Go KCM unit has no node-ipam flags to hand to the Rust KCM" >&2; exit 1; }
   exclude_ported_from_go_unit "$ported" < "$GO_UNIT" > "$GO_UNIT.new"
   mv "$GO_UNIT.new" "$GO_UNIT"
-  rust_unit /usr/local/bin/u7s-kcm "$ported" > "$RUST_UNIT"
+  rust_unit /usr/local/bin/u7s-kcm "$ported" "$ipam_flags" > "$RUST_UNIT"
   systemctl daemon-reload
   systemctl enable u7s-kcm-rust.service
   systemctl restart u7s-kcm.service u7s-kcm-rust.service

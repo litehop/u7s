@@ -12,15 +12,15 @@ pub(crate) mod logic;
 pub mod types;
 
 use super::{
-    replicaset::{
-        api_error, create_pod, delete_pod, get_json,
-        logic::{claim_by, is_ready, Claim},
-        patch_outcome, settle_creates, settle_delete, slow_start_batch,
-    },
+    replicaset::logic::{claim_by, is_ready, Claim},
     Ctx,
 };
 use crate::{
-    controllers::replicaset::types::Selector,
+    api::{
+        api_error, create_pod, delete_pod, get_json, patch_outcome, settle_creates, settle_delete,
+        slow_start_batch, STRATEGIC_PATCH,
+    },
+    selector::Selector,
     expectations::Expectations,
     informer::{Config, Event, Informer},
     narrow::{Job, Pod},
@@ -33,10 +33,11 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{Condition, Live, SUCCESS_CRITERIA_MET, SUSPENDED};
 
+use crate::time::now_ms;
 pub const NAME: &str = "job-controller";
 /// Upstream default of `--concurrent-job-syncs`.
 const WORKERS: usize = 5;
@@ -50,7 +51,6 @@ const RETRY: Retry = Retry {
     burst: 1e9,
 };
 const SLOW_START_INITIAL_BATCH: usize = 1;
-const STRATEGIC_MERGE: &str = "application/strategic-merge-patch+json";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let jobs = ctx
@@ -69,8 +69,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         backoffs: Mutex::default(),
     });
     c.subscribe();
-    c.jobs.wait_synced().await;
-    c.pods.wait_synced().await;
+    c.jobs.wait_synced().await?;
+    c.pods.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (a, b) = (c.clone(), c.clone());
@@ -82,15 +82,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let c = b.clone();
         async move { c.sync_orphan(&key).await }
     });
-    tokio::select! { _ = syncs => {}, _ = orphans => {} }
-    Err("work queue closed".into())
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    tokio::select! {
+        never = syncs => match never {},
+        never = orphans => match never {},
+    }
 }
 
 fn job_key(j: &Job) -> String {
@@ -612,7 +607,7 @@ impl Controller {
                 Method::PATCH,
                 path,
                 Some(patch.to_string()),
-                STRATEGIC_MERGE,
+                STRATEGIC_PATCH,
             )
             .await
             .map_err(|e| format!("PATCH {path}: {e:#}"))?;
@@ -870,7 +865,7 @@ async fn patch_finalizer(client: &HyperApiClient, ns: &str, name: &str) -> Resul
             Method::PATCH,
             &path,
             Some(logic::remove_finalizer_patch().to_string()),
-            STRATEGIC_MERGE,
+            STRATEGIC_PATCH,
         )
         .await
         .map_err(|e| format!("PATCH {path}: {e:#}"))?;

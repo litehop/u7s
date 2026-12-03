@@ -11,6 +11,7 @@ pub mod types;
 
 use super::Ctx;
 use crate::{
+    api::{self, create_pod, delete_pod, get_json, patch_outcome, settle_creates, settle_delete, slow_start_batch},
     expectations::Expectations,
     informer::{Config, Event, Informer, Object},
     narrow::Pod,
@@ -24,13 +25,12 @@ use std::{
     collections::HashSet,
     future::Future,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{Owner, ReplicaSet, ReplicationController};
 
+use crate::time::now_ns;
 pub const NAME: &str = "replicaset-controller";
-/// Upstream `statusUpdateRetries`: re-GET and re-PUT on a conflicting status write.
-const STATUS_UPDATE_RETRIES: usize = 1;
 /// Upstream defaults of `--concurrent-replicaset-syncs` and `--concurrent-rc-syncs`.
 const WORKERS: usize = 5;
 /// Most pods one sync creates or deletes; the rest follow once the watch events arrive.
@@ -108,24 +108,14 @@ pub async fn run_kind<T: Workload>(ctx: Ctx, name: &str) -> Result<(), String> {
         expect: Expectations::default(),
     });
     c.subscribe();
-    c.owners.wait_synced().await;
-    c.pods.wait_synced().await;
-    tracing::info!("{name} started");
-
+    c.owners.wait_synced().await?;
+    c.pods.wait_synced().await?;
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(name, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
+    .await
 }
 
 fn pod_key(p: &Pod) -> String {
@@ -346,7 +336,7 @@ impl<T: Workload> Controller<T> {
     async fn claim_pods(
         &self,
         owner: &Owner,
-        selector: &types::Selector,
+        selector: &crate::selector::Selector,
         pods: Vec<Arc<Pod>>,
     ) -> Result<Vec<Arc<Pod>>, String> {
         let mut claimed = Vec::new();
@@ -429,7 +419,7 @@ impl<T: Workload> Controller<T> {
                 Method::PATCH,
                 path,
                 Some(patch.to_string()),
-                "application/strategic-merge-patch+json",
+                crate::api::STRATEGIC_PATCH,
             )
             .await
             .map_err(|e| format!("PATCH {path}: {e:#}"))?;
@@ -539,7 +529,8 @@ impl<T: Workload> Controller<T> {
     }
 }
 
-/// GETs the live object and PUTs `status` onto it, repeating the pair once on a conflict.
+/// Replaces `status` wholesale: the computed status is the whole truth, so a condition it no
+/// longer carries must disappear.
 async fn put_status<G, GF, P, PF>(
     url: &str,
     owner: &Owner,
@@ -553,189 +544,14 @@ where
     P: Fn(Value) -> PF,
     PF: Future<Output = Result<(StatusCode, String), String>>,
 {
-    let mut attempt = 0;
-    loop {
-        let Some(mut live) = get().await? else {
-            return Ok(());
-        };
-        if live["metadata"]["uid"].as_str().unwrap_or("") != owner.uid {
-            return Ok(());
-        }
+    api::put_status(url, &owner.uid, api::STATUS_ATTEMPTS_RETRY_ONCE, get, put, |live| {
         live["status"] = logic::status_json(status, owner.generation);
-        let (st, body) = put(live).await?;
-        if st.is_success() || st == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        attempt += 1;
-        if st != StatusCode::CONFLICT || attempt > STATUS_UPDATE_RETRIES {
-            return Err(api_error(&format!("PUT {url}"), st, &body));
-        }
-    }
+    })
+    .await
 }
 
 fn pod_from_template(owner: &Owner, kind: &Kind) -> Result<String, String> {
     logic::pod_from_template(owner, kind.api_version, kind.kind).map(|v| v.to_string())
-}
-
-/// Runs `f` `count` times in batches of 1, 2, 4, ... and stops after the first batch with a
-/// failure, so a systematic error (quota, admission) costs one request instead of hundreds.
-/// Returns how many calls succeeded and the first error.
-pub(crate) async fn slow_start_batch<F, Fut>(
-    count: usize,
-    initial: usize,
-    f: F,
-) -> (usize, Option<String>)
-where
-    F: Fn() -> Fut,
-    Fut: Future<Output = Result<(), String>> + Send + 'static,
-{
-    let (mut remaining, mut successes) = (count, 0);
-    let mut batch = remaining.min(initial);
-    while batch > 0 {
-        let mut set = tokio::task::JoinSet::new();
-        for _ in 0..batch {
-            set.spawn(f());
-        }
-        let mut first_error = None;
-        while let Some(done) = set.join_next().await {
-            match done {
-                Ok(Ok(())) => successes += 1,
-                Ok(Err(e)) => {
-                    first_error.get_or_insert(e);
-                }
-                Err(e) => {
-                    first_error.get_or_insert(format!("create task: {e}"));
-                }
-            }
-        }
-        if first_error.is_some() {
-            return (successes, first_error);
-        }
-        remaining -= batch;
-        batch = remaining.min(2 * batch);
-    }
-    (successes, None)
-}
-
-/// A namespace that is being deleted rejects every pod, so that is not a failure to report.
-pub(crate) fn namespace_terminating(body: &str) -> bool {
-    serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| {
-            v["details"]["causes"]
-                .as_array()
-                .map(|c| c.iter().any(|c| c["reason"] == "NamespaceTerminating"))
-        })
-        .unwrap_or(false)
-}
-
-/// The apiserver's own message where there is one, as upstream surfaces it in the owner's
-/// `ReplicaFailure` condition.
-pub(crate) fn api_error(what: &str, st: StatusCode, body: &str) -> String {
-    match serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_owned))
-    {
-        Some(m) => m,
-        None => format!("{what}: HTTP {st}: {body}"),
-    }
-}
-
-pub(crate) fn patch_outcome(
-    path: &str,
-    st: StatusCode,
-    body: &str,
-    release: bool,
-) -> Result<(), String> {
-    let gone = st == StatusCode::NOT_FOUND || st == StatusCode::UNPROCESSABLE_ENTITY;
-    if st.is_success() || (release && gone) {
-        Ok(())
-    } else {
-        Err(api_error(&format!("PATCH {path}"), st, body))
-    }
-}
-
-/// Creates never attempted will not show up on the watch, so nothing is waiting for them.
-pub(crate) fn settle_creates(expect: &Expectations, key: &str, wanted: usize, created: usize) {
-    for _ in created..wanted {
-        expect.creation_observed(key);
-    }
-}
-
-/// A delete that was already a 404 or failed will never be reported by the watch; returns the
-/// failure, if any.
-pub(crate) fn settle_delete(
-    expect: &Expectations,
-    key: &str,
-    pod: &str,
-    result: Result<bool, String>,
-) -> Option<String> {
-    match result {
-        Ok(true) => None,
-        Ok(false) => {
-            expect.deletion_observed(key, pod);
-            None
-        }
-        Err(e) => {
-            expect.deletion_observed(key, pod);
-            Some(e)
-        }
-    }
-}
-
-pub(crate) async fn create_pod(
-    client: &HyperApiClient,
-    path: &str,
-    body: String,
-) -> Result<(), String> {
-    let (st, resp) = client
-        .request(Method::POST, path, Some(body))
-        .await
-        .map_err(|e| format!("POST {path}: {e:#}"))?;
-    if st.is_success() || namespace_terminating(&resp) {
-        Ok(())
-    } else {
-        Err(api_error(&format!("POST {path}"), st, &resp))
-    }
-}
-
-/// Whether the pod was deleted; `false` if it was already gone.
-pub(crate) async fn delete_pod(
-    client: &HyperApiClient,
-    ns: &str,
-    name: &str,
-) -> Result<bool, String> {
-    let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
-    let (st, body) = client
-        .request(Method::DELETE, &path, None)
-        .await
-        .map_err(|e| format!("DELETE {path}: {e:#}"))?;
-    if st.is_success() {
-        Ok(true)
-    } else if st == StatusCode::NOT_FOUND {
-        Ok(false)
-    } else {
-        Err(format!(
-            "unable to delete pods: {}",
-            api_error(&format!("DELETE {path}"), st, &body)
-        ))
-    }
-}
-
-pub(crate) async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<Value>, String> {
-    let (st, body) = client
-        .request(Method::GET, path, None)
-        .await
-        .map_err(|e| format!("GET {path}: {e:#}"))?;
-    if st == StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    if !st.is_success() {
-        return Err(format!("GET {path}: HTTP {st}: {body}"));
-    }
-    serde_json::from_str(&body)
-        .map(Some)
-        .map_err(|e| format!("GET {path}: {e}"))
 }
 
 #[cfg(test)]

@@ -8,10 +8,7 @@ use common::*;
 use hyper::Method;
 use jiff::Timestamp;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::{cronjob, job, serviceaccount};
 
 const HANG_GUARD: Duration = Duration::from_secs(180);
@@ -19,33 +16,6 @@ const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
 const TRACKING: &str = "batch.kubernetes.io/job-tracking";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver, controllers: &[&str]) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &controllers.join(",")])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> Value {
     let (st, b) = admin
@@ -55,22 +25,6 @@ async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &st
         .unwrap_or_else(|e| panic!("{path}: {e:#}"));
     assert!((200..300).contains(&st.as_u16()), "{path}: HTTP {st}: {b}");
     serde_json::from_str(&b).unwrap_or(Value::Null)
-}
-
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let deadline = Instant::now() + HANG_GUARD;
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 fn job_path(name: &str) -> String {
@@ -195,8 +149,9 @@ async fn every_pod_is_counted_once_and_released_once_when_a_job_completes() {
     let _kcm = Kcm::start(&api, &[job::NAME, serviceaccount::NAME]);
     create_job(&admin, "pi", json!({"completions": 3, "parallelism": 2})).await;
 
-    let done = eventually(
+    let done = eventually_hang_guard(
         "the Job never completed",
+        HANG_GUARD,
         || async {
             finish_pods(&admin, "pi", &succeeded()).await;
             get_job(&admin, "pi").await
@@ -247,16 +202,18 @@ async fn a_failed_pod_beyond_backoff_limit_fails_the_job_and_stops_the_others() 
         json!({"parallelism": 2, "completions": 2, "backoffLimit": 0}),
     )
     .await;
-    let pods = eventually(
+    let pods = eventually_hang_guard(
         "two pods should start",
+        HANG_GUARD,
         || pods_of(&admin, "doomed"),
         |p| p.len() == 2,
     )
     .await;
     set_phase(&admin, pod_name(&pods[0]), failed(1)).await;
 
-    let done = eventually(
+    let done = eventually_hang_guard(
         "the Job never failed",
+        HANG_GUARD,
         || async {
             // Playing the kubelet: a pod deleted while Running ends up gone once finalizers go.
             get_job(&admin, "doomed").await
@@ -291,8 +248,9 @@ async fn an_indexed_job_gives_each_pod_its_index_and_completes_by_index() {
         json!({"completionMode": "Indexed", "completions": 3, "parallelism": 3}),
     )
     .await;
-    let pods = eventually(
+    let pods = eventually_hang_guard(
         "three pods should start",
+        HANG_GUARD,
         || pods_of(&admin, "shards"),
         |p| p.len() == 3,
     )
@@ -319,8 +277,9 @@ async fn an_indexed_job_gives_each_pod_its_index_and_completes_by_index() {
             "a worker learns its shard from this variable"
         );
     }
-    let done = eventually(
+    let done = eventually_hang_guard(
         "the Job never completed",
+        HANG_GUARD,
         || async {
             finish_pods(&admin, "shards", &succeeded()).await;
             get_job(&admin, "shards").await
@@ -344,8 +303,9 @@ async fn a_suspended_job_runs_no_pods_until_resumed() {
         json!({"suspend": true, "parallelism": 2, "completions": 2}),
     )
     .await;
-    let j = eventually(
+    let j = eventually_hang_guard(
         "the Job should record that it is suspended",
+        HANG_GUARD,
         || get_job(&admin, "paused"),
         |j| has_condition(j, "Suspended"),
     )
@@ -364,8 +324,9 @@ async fn a_suspended_job_runs_no_pods_until_resumed() {
         MERGE,
     )
     .await;
-    let j = eventually(
+    let j = eventually_hang_guard(
         "resuming should start the pods",
+        HANG_GUARD,
         || async {
             (
                 get_job(&admin, "paused").await,
@@ -387,8 +348,9 @@ async fn a_suspended_job_runs_no_pods_until_resumed() {
         MERGE,
     )
     .await;
-    eventually(
+    eventually_hang_guard(
         "suspending again should remove the pods without counting them failed",
+        HANG_GUARD,
         || async {
             (
                 get_job(&admin, "paused").await,
@@ -410,8 +372,9 @@ async fn a_pod_that_stops_matching_is_released_without_its_finalizer_and_replace
     let admin = api.admin();
     let _kcm = Kcm::start(&api, &[job::NAME, serviceaccount::NAME]);
     create_job(&admin, "keep", json!({"parallelism": 1, "completions": 1})).await;
-    let first = eventually(
+    let first = eventually_hang_guard(
         "a pod should start",
+        HANG_GUARD,
         || pods_of(&admin, "keep"),
         |p| p.len() == 1,
     )
@@ -430,8 +393,9 @@ async fn a_pod_that_stops_matching_is_released_without_its_finalizer_and_replace
         MERGE,
     )
     .await;
-    let released = eventually(
+    let released = eventually_hang_guard(
         "the pod should be released",
+        HANG_GUARD,
         || async {
             must(
                 &admin,
@@ -453,8 +417,9 @@ async fn a_pod_that_stops_matching_is_released_without_its_finalizer_and_replace
         !has_finalizer(&released),
         "a released pod is no longer the Job's to count; keeping the finalizer would block its deletion forever"
     );
-    eventually(
+    eventually_hang_guard(
         "a replacement should start",
+        HANG_GUARD,
         || pods_of(&admin, "keep"),
         |p| p.iter().any(|q| pod_name(q) != name && has_finalizer(q)),
     )
@@ -473,8 +438,9 @@ async fn pods_of_a_deleted_job_lose_their_finalizer() {
     let admin = api.admin();
     let _kcm = Kcm::start(&api, &[job::NAME, serviceaccount::NAME]);
     create_job(&admin, "gone", json!({"parallelism": 2, "completions": 2})).await;
-    eventually(
+    eventually_hang_guard(
         "two pods should start",
+        HANG_GUARD,
         || pods_of(&admin, "gone"),
         |p| p.len() == 2,
     )
@@ -487,8 +453,9 @@ async fn pods_of_a_deleted_job_lose_their_finalizer() {
         JSON,
     )
     .await;
-    let pods = eventually(
+    let pods = eventually_hang_guard(
         "the orphaned pods should be freed",
+        HANG_GUARD,
         || pods_of(&admin, "gone"),
         |p| p.len() == 2 && p.iter().all(|q| !has_finalizer(q)),
     )
@@ -513,26 +480,27 @@ async fn a_cronjob_runs_its_job_to_completion_through_the_job_controller() {
         &format!("/apis/batch/v1/namespaces/{NS}/cronjobs"),
         Some(json!({"apiVersion": "batch/v1", "kind": "CronJob",
             "metadata": {"name": "tick"},
-            "spec": {"schedule": "* * * * *", "jobTemplate": {"spec": {"template": {"spec": {
+            "spec": {"schedule": "@every 1h", "jobTemplate": {"spec": {"template": {"spec": {
                 "restartPolicy": "Never",
                 "containers": [{"name": "c", "image": "pause:1"}]}}}}}})),
         JSON,
     )
     .await;
-    let three_minutes_ago = Timestamp::from_second(Timestamp::now().as_second() - 180)
+    let ninety_minutes_ago = Timestamp::from_second(Timestamp::now().as_second() - 90 * 60)
         .unwrap()
         .to_string();
     must(
         &admin,
         Method::PATCH,
         &format!("/apis/batch/v1/namespaces/{NS}/cronjobs/tick/status"),
-        Some(json!({"status": {"lastScheduleTime": three_minutes_ago}})),
+        Some(json!({"status": {"lastScheduleTime": ninety_minutes_ago}})),
         MERGE,
     )
     .await;
 
-    let cj = eventually(
+    let cj = eventually_hang_guard(
         "the CronJob should see its Job complete",
+        HANG_GUARD,
         || async {
             let jobs = must(
                 &admin,

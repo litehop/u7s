@@ -13,16 +13,18 @@ pub(crate) mod logic;
 pub mod types;
 
 use super::{
-    deployment::logic::{classify_create, pod_template_hash, CreateOutcome},
+    deployment::logic::pod_template_hash,
     replicaset::{
-        api_error, create_pod, delete_pod, get_json,
         logic::{claim_by, Claim},
-        patch_outcome, settle_creates, settle_delete, slow_start_batch,
-        types::Selector,
     },
     Ctx,
 };
 use crate::{
+    selector::Selector,
+    api::{
+        self, api_error, classify_create, create_pod, delete_pod, get_json, patch_outcome, settle_creates,
+        settle_delete, slow_start_batch, CreateOutcome, MERGE_PATCH, STRATEGIC_PATCH,
+    },
     expectations::Expectations,
     informer::{Config, Event, Informer},
     narrow::{Node, Pod},
@@ -40,21 +42,18 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc, Mutex,
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use types::{ControllerRevision, DaemonSet, StrategyType, HASH_LABEL};
 
+use crate::time::now_ns;
 pub const NAME: &str = "daemonset-controller";
 /// Upstream default of `--concurrent-daemonset-syncs`.
 const WORKERS: usize = 2;
 const SLOW_START_INITIAL_BATCH: usize = 1;
-/// Upstream `StatusUpdateRetries`: re-GET and re-PUT on a conflicting status write.
-const STATUS_UPDATE_RETRIES: usize = 1;
 const FAILED_POD_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
 const FAILED_POD_BACKOFF_MAX: Duration = Duration::from_secs(15 * 60);
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
-const STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
-const MERGE_PATCH: &str = "application/merge-patch+json";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = Arc::new(Controller {
@@ -76,10 +75,10 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         )),
     });
     c.subscribe();
-    c.sets.wait_synced().await;
-    c.revisions.wait_synced().await;
-    c.pods.wait_synced().await;
-    c.nodes.wait_synced().await;
+    c.sets.wait_synced().await?;
+    c.revisions.wait_synced().await?;
+    c.pods.wait_synced().await?;
+    c.nodes.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     let (q, nq) = (c.queue.clone(), c.node_queue.clone());
@@ -93,17 +92,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         async move { c.sync_node_update(&node) }
     });
     tokio::select! {
-        _ = sets => {}
-        _ = nodes => {}
+        never = sets => match never {},
+        never = nodes => match never {},
     }
-    Err("work queue closed".into())
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
 }
 
 fn clock() -> Clock {
@@ -965,8 +956,8 @@ impl Controller {
     }
 }
 
-/// GETs the live object and PUTs the counts onto it, repeating the pair once on a conflict. A
-/// live object that is gone or was replaced needs no status.
+/// Merges the counts into the live status so fields the cache lags on (`collisionCount`)
+/// survive.
 async fn put_status<G, GF, P, PF>(
     ds: &DaemonSet,
     status: &types::Status,
@@ -979,29 +970,17 @@ where
     P: Fn(Value) -> PF,
     PF: Future<Output = Result<(StatusCode, String), String>>,
 {
-    let mut attempt = 0;
-    loop {
-        let Some(mut live) = get().await? else {
-            return Ok(());
-        };
-        if live["metadata"]["uid"].as_str().unwrap_or("") != ds.uid {
-            return Ok(());
-        }
-        if !live["status"].is_object() {
-            live["status"] = json!({});
-        }
-        for (k, v) in logic::status_json(status).as_object().into_iter().flatten() {
-            live["status"][k] = v.clone();
-        }
-        let (st, body) = put(live).await?;
-        if st.is_success() || st == StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        attempt += 1;
-        if st != StatusCode::CONFLICT || attempt > STATUS_UPDATE_RETRIES {
-            return Err(api_error("PUT status", st, &body));
-        }
-    }
+    let url = format!("{}/status", ds_path(ds));
+    let computed = logic::status_json(status);
+    api::put_status(
+        &url,
+        &ds.uid,
+        api::STATUS_ATTEMPTS_RETRY_ONCE,
+        get,
+        put,
+        |live| api::merge_status(live, &computed),
+    )
+    .await
 }
 
 #[cfg(test)]

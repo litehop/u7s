@@ -177,12 +177,6 @@ pub(crate) async fn admit_status_write<S: Store>(
     new: serde_json::Value,
     kind: &str,
 ) -> Result<serde_json::Value, crate::status::StatusError> {
-    if target.group == "batch" && kind == "Job" {
-        let errs = super::job_validation::validate_job_status_update(old, &new);
-        if !errs.is_empty() {
-            return Err(Status::invalid_fields("batch", "Job", target.name, &errs));
-        }
-    }
     let api_version = if target.group.is_empty() {
         target.version.to_owned()
     } else {
@@ -191,11 +185,20 @@ pub(crate) async fn admit_status_write<S: Store>(
     // Nothing to re-project when no mutator exists: the handler already validated `new`.
     let may_mutate = mutating_admission_configured(state).await;
     admit_write(state, target, "UPDATE", Some(old), new, |mutated| {
-        if may_mutate {
-            status_write_strategy(old, mutated, &api_version, kind)
+        let admitted = if may_mutate {
+            status_write_strategy(old, mutated, &api_version, kind)?
         } else {
-            Ok(mutated)
+            mutated
+        };
+        // Upstream validates the status after mutating admission, so a webhook cannot
+        // persist a status the validation would have refused.
+        if target.group == "batch" && kind == "Job" {
+            let errs = super::job_validation::validate_job_status_update(old, &admitted);
+            if !errs.is_empty() {
+                return Err(Status::invalid_fields("batch", "Job", target.name, &errs));
+            }
         }
+        Ok(admitted)
     })
     .await
 }
@@ -338,7 +341,11 @@ pub async fn put_resource_status<S: Store>(
         Object::from_bytes(&body).map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
 
     let key = group_object_key(&group, &plural, None, &name);
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -485,7 +492,11 @@ pub async fn patch_resource_status<S: Store>(
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
     reject_patch_identity_mismatch(&patch, &name, None)?;
-    let client_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -746,7 +757,11 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
         }
     };
 
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -927,7 +942,11 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
     reject_patch_identity_mismatch(&patch, &name, Some(&ns))?;
-    let client_rv = parse_resource_version(patch["metadata"]["resourceVersion"].as_str())?;
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let dry_run = is_dry_run_header(&headers);
 
     let mut gu = GuaranteedUpdate::new(
@@ -7279,6 +7298,89 @@ mod tests {
         assert!(
             !calls_store_write_entry_point("state.store.get(&key).await"),
             "a handler that only reads from the store must not be flagged as a write handler"
+        );
+    }
+
+    /// Upstream validates a status write after mutating admission, so a webhook that rewrites
+    /// the status into something invalid must be refused rather than persisted; validating
+    /// only the pre-mutation body would let the Job carry a negative count.
+    #[tokio::test]
+    async fn job_status_write_is_validated_after_mutating_webhooks() {
+        use base64::Engine as _;
+        let router = axum::Router::new().route(
+            "/webhook",
+            axum::routing::post(|| async {
+                let patch = serde_json::json!([
+                    {"op": "add", "path": "/status/active", "value": -1}
+                ]);
+                let patch_b64 = base64::engine::general_purpose::STANDARD
+                    .encode(serde_json::to_string(&patch).unwrap());
+                axum::Json(serde_json::json!({
+                    "apiVersion": "admission.k8s.io/v1",
+                    "kind": "AdmissionReview",
+                    "response": {"uid": "u", "allowed": true,
+                                 "patch": patch_b64, "patchType": "JSONPatch"}
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = crate::handlers::test_support::make_state_with_store(store.clone());
+        let mwc = serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": {"name": "bad-status"},
+            "webhooks": [{
+                "name": "bad-status.example.com",
+                "clientConfig": {"url": format!("http://{addr}/webhook")},
+                "rules": [{"apiGroups": ["batch"], "apiVersions": ["v1"],
+                           "resources": ["jobs/status"], "operations": ["UPDATE"]}],
+                "failurePolicy": "Fail",
+                "sideEffects": "None",
+                "admissionReviewVersions": ["v1"]
+            }]
+        });
+        store
+            .put(
+                "/registry/admissionregistration.k8s.io/mutatingwebhookconfigurations/bad-status",
+                bytes::Bytes::from(serde_json::to_vec(&mwc).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let old = serde_json::json!({
+            "apiVersion": "batch/v1", "kind": "Job",
+            "metadata": {"name": "j", "namespace": "default"},
+            "spec": {"completions": 1, "parallelism": 1, "completionMode": "NonIndexed"},
+            "status": {}
+        });
+        let mut new = old.clone();
+        new["status"] = serde_json::json!({"active": 1});
+        let err = admit_status_write(
+            &state,
+            &AdmissionTarget {
+                group: "batch",
+                version: "v1",
+                resource: "jobs/status",
+                name: "j",
+                namespace: Some("default"),
+                user: None,
+                dry_run: false,
+            },
+            &old,
+            new,
+            "Job",
+        )
+        .await
+        .expect_err("a webhook-produced negative status.active must be rejected");
+        assert!(
+            err.1.message.contains("status.active"),
+            "wrong error: {}",
+            err.1.message
         );
     }
 }

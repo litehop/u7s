@@ -67,8 +67,8 @@ async fn controllers_on_one_resource_share_one_list_and_one_watch() {
             }
         });
     }
-    a.wait_synced().await;
-    b.wait_synced().await;
+    a.wait_synced().await.unwrap();
+    b.wait_synced().await.unwrap();
     admin.create_cm("late", 10).await;
 
     eventually("both controllers to see both objects", || {
@@ -122,4 +122,70 @@ async fn a_second_projection_of_a_cached_resource_is_refused() {
         "two shapes of one resource would silently run two watches and defeat the sharing"
     );
     assert_eq!(reg.len(), 1);
+}
+
+/// A metadata-only consumer deserializes `PartialObjectMetadata`, a different shape from the
+/// full object. If the registry keyed both by path alone, whichever came second would panic
+/// or be handed the other's cache, so the controller manager would crash at start-up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_and_metadata_only_consumers_of_one_resource_get_distinct_informers() {
+    let api = Apiserver::start("meta-key").await;
+    api.admin().create_cm("seed", 10).await;
+    let reg = Registry::new(api.client_via(api.port));
+    let full = reg.informer::<Cm>(Config::new(CM_PATH));
+    let meta = reg.informer::<OtherShape>(Config {
+        metadata_only: true,
+        ..Config::new(CM_PATH)
+    });
+    assert_eq!(reg.len(), 2, "one informer per representation");
+    full.wait_synced().await.unwrap();
+    meta.wait_synced().await.unwrap();
+    assert_eq!(
+        meta.len(),
+        full.len(),
+        "the metadata informer lists the same objects on its own"
+    );
+}
+
+/// A handler panicking while the first list is applied kills the informer before it syncs;
+/// `wait_synced` must report that, or every controller would start on an empty cache and act
+/// on a cluster it believes has no objects.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn informer_dying_before_sync_fails_wait_synced_instead_of_starting_on_empty_cache() {
+    let api = Apiserver::start("die-presync").await;
+    api.admin().create_cm("boom", 10).await;
+    let reg = Registry::new(api.client_via(api.port));
+    let inf = reg.informer::<Cm>(Config::new(CM_PATH));
+    inf.subscribe(|_| panic!("handler bug"));
+
+    let res = tokio::time::timeout(Duration::from_secs(30), inf.wait_synced())
+        .await
+        .expect("wait_synced hung on a dead informer");
+    assert!(
+        res.is_err(),
+        "wait_synced reported success for a dead informer"
+    );
+}
+
+/// A handler panicking after sync freezes the cache while controllers keep running; the
+/// registry must surface it so main exits and systemd restarts the process, rather than
+/// the operator running on stale state indefinitely.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn informer_dying_after_sync_is_reported_so_the_process_can_exit() {
+    let api = Apiserver::start("die-postsync").await;
+    let admin = api.admin();
+    let reg = Registry::new(api.client_via(api.port));
+    let inf = reg.informer::<Cm>(Config::new(CM_PATH));
+    inf.subscribe(|ev| {
+        if ev.object().name() == "boom" {
+            panic!("handler bug");
+        }
+    });
+    inf.wait_synced().await.unwrap();
+    admin.create_cm("boom", 10).await;
+
+    let why = tokio::time::timeout(Duration::from_secs(30), reg.wait_informer_death())
+        .await
+        .expect("registry never reported the dead informer");
+    assert!(why.contains("panicked"), "{why}");
 }

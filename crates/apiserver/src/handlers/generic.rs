@@ -518,8 +518,7 @@ pub(crate) fn resolve_name(obj: &mut Object) -> Result<String, crate::status::St
     match obj.name().filter(|n| !n.is_empty()) {
         Some(n) => Ok(n.to_string()),
         None => {
-            let meta: ObjectMeta =
-                ObjectMeta::deserialize(&obj.body["metadata"]).unwrap_or_default();
+            let meta = crate::object_meta::decode_request_meta(&obj.body["metadata"])?;
             let gen = meta.generate_name.as_deref().unwrap_or("");
             if gen.is_empty() {
                 return Err(Status::bad_request(
@@ -3300,13 +3299,13 @@ mod tests {
         assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
 
-    /// apply_json_patch returns 422 when patch is not an array.
+    /// A non-array patch fails to decode: 400, as upstream (422 is for apply failures).
     #[test]
-    fn apply_json_patch_non_array_patch_returns_422() {
+    fn apply_json_patch_non_array_patch_returns_400() {
         let mut obj = serde_json::json!({"a": 1});
         let patch = serde_json::json!({"op": "add", "path": "/b", "value": 2});
         let err = apply_json_patch(&mut obj, &patch).unwrap_err();
-        assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(err.0, axum::http::StatusCode::BAD_REQUEST);
     }
 
     /// apply_json_patch 'add' returns 422 when the 'value' field is missing.

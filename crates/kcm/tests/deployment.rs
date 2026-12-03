@@ -6,44 +6,15 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use u7s_kcm::controllers::{deployment, replicaset, serviceaccount};
+
+const CONTROLLERS: &[&str] = &[deployment::NAME, replicaset::NAME, serviceaccount::NAME];
 
 const WITHIN: Duration = Duration::from_secs(40);
 const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        let names = [deployment::NAME, replicaset::NAME, serviceaccount::NAME].join(",");
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &names])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> Value {
     let (st, b) = admin
@@ -53,22 +24,6 @@ async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &st
         .unwrap_or_else(|e| panic!("{path}: {e:#}"));
     assert!((200..300).contains(&st.as_u16()), "{path}: HTTP {st}: {b}");
     serde_json::from_str(&b).unwrap_or(Value::Null)
-}
-
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let deadline = Instant::now() + WITHIN;
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 fn deployment_body(name: &str, replicas: i32, image: &str, spec: Value) -> Value {
@@ -189,7 +144,7 @@ async fn ready_all_pods(admin: &Admin) {
 /// Plays the kubelet until the Deployment reports `want` available replicas, returning the most
 /// pods any step of the rollout had at once.
 async fn run_to_available(admin: &Admin, name: &str, app: &str, want: i64) -> i64 {
-    let deadline = Instant::now() + WITHIN;
+    let mut stall = Stall::new(WITHIN);
     let mut peak = 0;
     loop {
         ready_all_pods(admin).await;
@@ -211,7 +166,15 @@ async fn run_to_available(admin: &Admin, name: &str, app: &str, want: i64) -> i6
         {
             return peak;
         }
-        assert!(Instant::now() < deadline, "rollout never finished: {d}");
+        let marker = format!(
+            "{}|{}",
+            d["metadata"]["resourceVersion"],
+            rss.iter()
+                .map(|r| r["metadata"]["resourceVersion"].to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        stall.check(marker, "rollout never finished", &d);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -220,11 +183,12 @@ async fn run_to_available(admin: &Admin, name: &str, app: &str, want: i64) -> i6
 async fn a_deployment_gets_a_hash_named_replica_set_with_revision_one() {
     let api = Apiserver::start("dep-create").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(&admin, deployment_body("web", 3, "pause:1", json!({}))).await;
 
     let rss = eventually(
         "no ReplicaSet was created for the Deployment",
+        WITHIN,
         || replica_sets(&admin, "web"),
         |r| r.len() == 1 && spec_replicas(&r[0]) == 3,
     )
@@ -254,6 +218,7 @@ async fn a_deployment_gets_a_hash_named_replica_set_with_revision_one() {
 
     let d = eventually(
         "status never reported the new ReplicaSet",
+        WITHIN,
         || get_deployment(&admin, "web"),
         |d| {
             d["status"]["replicas"] == 3
@@ -277,7 +242,7 @@ async fn a_deployment_gets_a_hash_named_replica_set_with_revision_one() {
 async fn an_image_change_rolls_out_within_max_surge_and_keeps_the_old_set_for_rollback() {
     let api = Apiserver::start("dep-rolling").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     let rolling = json!({"strategy": {"type": "RollingUpdate",
         "rollingUpdate": {"maxSurge": 1, "maxUnavailable": 1}}});
     create(&admin, deployment_body("web", 4, "pause:1", rolling)).await;
@@ -306,7 +271,7 @@ async fn an_image_change_rolls_out_within_max_surge_and_keeps_the_old_set_for_ro
 async fn old_replica_sets_beyond_the_history_limit_are_deleted() {
     let api = Apiserver::start("dep-history").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(
         &admin,
         deployment_body("web", 1, "pause:1", json!({"revisionHistoryLimit": 1})),
@@ -319,6 +284,7 @@ async fn old_replica_sets_beyond_the_history_limit_are_deleted() {
     }
     let rss = eventually(
         "old ReplicaSets were never cleaned up",
+        WITHIN,
         || replica_sets(&admin, "web"),
         |r| r.len() == 2,
     )
@@ -334,7 +300,7 @@ async fn old_replica_sets_beyond_the_history_limit_are_deleted() {
 async fn rollback_to_a_revision_restores_its_template_as_a_new_revision() {
     let api = Apiserver::start("dep-rollback").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(&admin, deployment_body("web", 2, "pause:1", json!({}))).await;
     run_to_available(&admin, "web", "web", 2).await;
     set_image(&admin, "web", "pause:2").await;
@@ -348,6 +314,7 @@ async fn rollback_to_a_revision_restores_its_template_as_a_new_revision() {
     .await;
     let d = eventually(
         "the Deployment template never went back",
+        WITHIN,
         || get_deployment(&admin, "web"),
         |d| {
             d["spec"]["template"]["spec"]["containers"][0]["image"] == "pause:1"
@@ -373,13 +340,14 @@ async fn rollback_to_a_revision_restores_its_template_as_a_new_revision() {
 async fn a_paused_deployment_does_not_roll_out_until_resumed() {
     let api = Apiserver::start("dep-pause").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(&admin, deployment_body("web", 2, "pause:1", json!({}))).await;
     run_to_available(&admin, "web", "web", 2).await;
 
     patch_deployment(&admin, "web", json!({"spec": {"paused": true}})).await;
     eventually(
         "no DeploymentPaused condition",
+        WITHIN,
         || get_deployment(&admin, "web"),
         |d| {
             d["status"]["conditions"]
@@ -391,6 +359,7 @@ async fn a_paused_deployment_does_not_roll_out_until_resumed() {
     set_image(&admin, "web", "pause:2").await;
     eventually(
         "status never observed the paused change",
+        WITHIN,
         || get_deployment(&admin, "web"),
         |d| d["status"]["observedGeneration"] == d["metadata"]["generation"],
     )
@@ -412,7 +381,7 @@ async fn a_paused_deployment_does_not_roll_out_until_resumed() {
 async fn recreate_never_runs_old_and_new_pods_together() {
     let api = Apiserver::start("dep-recreate").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(
         &admin,
         deployment_body(
@@ -438,12 +407,13 @@ async fn recreate_never_runs_old_and_new_pods_together() {
 async fn scaling_a_deployment_scales_its_replica_set_and_stamps_the_desired_size() {
     let api = Apiserver::start("dep-scale").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create(&admin, deployment_body("web", 2, "pause:1", json!({}))).await;
     run_to_available(&admin, "web", "web", 2).await;
     patch_deployment(&admin, "web", json!({"spec": {"replicas": 5}})).await;
     let rss = eventually(
         "the ReplicaSet never scaled",
+        WITHIN,
         || replica_sets(&admin, "web"),
         |r| r.len() == 1 && spec_replicas(&r[0]) == 5,
     )

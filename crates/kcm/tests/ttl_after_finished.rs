@@ -7,40 +7,12 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use u7s_kcm::controllers::ttl_after_finished::NAME;
 
+const CONTROLLERS: &[&str] = &[NAME];
+
 const WITHIN: Duration = Duration::from_secs(30);
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn rfc3339(epoch: u64) -> String {
     let (days, rem) = ((epoch / 86400) as i64, epoch % 86400);
@@ -133,22 +105,40 @@ async fn exists(admin: &Admin, name: &str) -> bool {
         && serde_json::from_str::<Value>(&b).unwrap()["metadata"]["deletionTimestamp"].is_null()
 }
 
+async fn job_version(admin: &Admin, name: &str) -> Option<String> {
+    let (st, b) = admin
+        .0
+        .request(Method::GET, &format!("{NS_PATH}/{name}"), None)
+        .await
+        .unwrap();
+    if !st.is_success() {
+        return None;
+    }
+    let job: Value = serde_json::from_str(&b).unwrap();
+    job["metadata"]["deletionTimestamp"]
+        .is_null()
+        .then(|| job["metadata"]["resourceVersion"].to_string())
+}
+
+/// Waits for the TTL controller to delete `name`; fails when the Job stops changing for `limit`.
 async fn gone_within(admin: &Admin, name: &str, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    while Instant::now() < deadline {
-        if !exists(admin, name).await {
+    let mut stall = Stall::new(limit);
+    loop {
+        let Some(rv) = job_version(admin, name).await else {
             return true;
+        };
+        if !stall.alive(rv) {
+            return false;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    false
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn finished_job_with_ttl_zero_is_deleted_so_finished_jobs_do_not_pile_up() {
     let api = Apiserver::start("ttl-zero").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "done", Some(0)).await;
     finish_job(&admin, "done", "Complete", now_secs()).await;
     assert!(
@@ -172,7 +162,7 @@ async fn finished_job_with_ttl_zero_is_deleted_so_finished_jobs_do_not_pile_up()
 async fn failed_job_is_deleted_too_because_failed_counts_as_finished() {
     let api = Apiserver::start("ttl-failed").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "broken", Some(0)).await;
     finish_job(&admin, "broken", "Failed", now_secs()).await;
     assert!(
@@ -185,7 +175,7 @@ async fn failed_job_is_deleted_too_because_failed_counts_as_finished() {
 async fn job_survives_its_ttl_then_is_deleted_when_it_expires() {
     let api = Apiserver::start("ttl-wait").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "later", Some(6)).await;
     let finished = Instant::now();
     finish_job(&admin, "later", "Complete", now_secs()).await;
@@ -210,7 +200,7 @@ async fn job_survives_its_ttl_then_is_deleted_when_it_expires() {
 async fn unfinished_job_and_job_without_ttl_are_kept() {
     let api = Apiserver::start("ttl-keep").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "running", Some(0)).await;
     create_job(&admin, "no-ttl", None).await;
     finish_job(&admin, "no-ttl", "Complete", now_secs() - 100_000).await;
@@ -234,7 +224,7 @@ async fn unfinished_job_and_job_without_ttl_are_kept() {
 async fn ttl_raised_before_expiry_is_re_evaluated_so_the_job_survives() {
     let api = Apiserver::start("ttl-raised").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "extended", Some(4)).await;
     finish_job(&admin, "extended", "Complete", now_secs()).await;
     call(
@@ -256,7 +246,7 @@ async fn ttl_raised_before_expiry_is_re_evaluated_so_the_job_survives() {
 async fn job_edited_to_ttl_zero_after_finishing_is_deleted_without_waiting() {
     let api = Apiserver::start("ttl-lowered").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_job(&admin, "shortened", Some(3600)).await;
     finish_job(&admin, "shortened", "Complete", now_secs()).await;
     tokio::time::sleep(Duration::from_secs(1)).await;

@@ -9,10 +9,11 @@ use hyper::Method;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeSet,
-    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use u7s_kcm::controllers::{daemonset, serviceaccount};
+
+const CONTROLLERS: &[&str] = &[daemonset::NAME, serviceaccount::NAME];
 
 const WITHIN: Duration = Duration::from_secs(40);
 /// Ceiling on one rollout however steadily it progresses.
@@ -20,34 +21,6 @@ const ROLLOUT_CAP: Duration = Duration::from_secs(150);
 const NS: &str = "default";
 const JSON: &str = "application/json";
 const MERGE: &str = "application/merge-patch+json";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        let names = [daemonset::NAME, serviceaccount::NAME].join(",");
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", &names])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &str) -> Value {
     let (st, b) = admin
@@ -57,22 +30,6 @@ async fn must(admin: &Admin, m: Method, path: &str, body: Option<Value>, ct: &st
         .unwrap_or_else(|e| panic!("{path}: {e:#}"));
     assert!((200..300).contains(&st.as_u16()), "{path}: HTTP {st}: {b}");
     serde_json::from_str(&b).unwrap_or(Value::Null)
-}
-
-async fn eventually<F, Fut, T: std::fmt::Debug>(what: &str, get: F, ok: impl Fn(&T) -> bool) -> T
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let deadline = Instant::now() + WITHIN;
-    loop {
-        let v = get().await;
-        if ok(&v) {
-            return v;
-        }
-        assert!(Instant::now() < deadline, "{what}: last state {v:?}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
 }
 
 async fn add_node(admin: &Admin, name: &str, labels: Value, taints: Value) {
@@ -324,7 +281,7 @@ const STRATEGIES: [&str; 2] = ["RollingUpdate", "OnDelete"];
 async fn placement_follows_node_labels_and_taints(strategy: &str) {
     let api = Apiserver::start(&format!("ds-place-{}", strategy.to_lowercase())).await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     add_node(&admin, "w1", json!({"role": "w"}), json!([])).await;
     add_node(&admin, "w2", json!({"role": "w"}), json!([])).await;
     add_node(&admin, "x1", json!({}), json!([])).await;
@@ -355,6 +312,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
 
     eventually(
         "pods should be pinned to the selected, tolerable nodes only",
+        WITHIN,
         || nodes_with_pods(&admin, "agent"),
         |n| *n == set(&["cordoned", "w1", "w2"]),
     )
@@ -366,6 +324,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
     );
     let d = eventually(
         "status never counted the pods",
+        WITHIN,
         || get_ds(&admin, "agent"),
         |d| d["status"]["currentNumberScheduled"] == 3 && d["status"]["observedGeneration"] == 1,
     )
@@ -377,6 +336,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
     patch_node(&admin, "x1", json!({"metadata": {"labels": {"role": "w"}}})).await;
     eventually(
         "a newly labelled node must get a pod",
+        WITHIN,
         || nodes_with_pods(&admin, "agent"),
         |n| *n == set(&["cordoned", "w1", "w2", "x1"]),
     )
@@ -391,6 +351,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
     .await;
     eventually(
         "a node that stops matching must lose its pod",
+        WITHIN,
         || nodes_with_pods(&admin, "agent"),
         |n| *n == set(&["cordoned", "w2", "x1"]),
     )
@@ -413,6 +374,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
     .await;
     eventually(
         "an untolerated NoExecute taint must evict the daemon pod",
+        WITHIN,
         || nodes_with_pods(&admin, "agent"),
         |n| *n == set(&["cordoned", "x1"]),
     )
@@ -430,6 +392,7 @@ async fn placement_follows_node_labels_and_taints(strategy: &str) {
     .await;
     eventually(
         "a tolerated NoSchedule node must get a pod",
+        WITHIN,
         || nodes_with_pods(&admin, "agent"),
         |n| n.contains("dedicated"),
     )
@@ -450,7 +413,7 @@ async fn placement_follows_node_labels_and_taints_under_on_delete() {
 async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history() {
     let api = Apiserver::start("ds-rolling").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     for n in ["n1", "n2", "n3"] {
         add_node(&admin, n, json!({}), json!([])).await;
     }
@@ -490,6 +453,7 @@ async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history()
 
     let revs = eventually(
         "history was not trimmed to revisionHistoryLimit",
+        WITHIN,
         || revisions(&admin, "agent"),
         |r| r.len() == 2,
     )
@@ -512,7 +476,7 @@ async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history()
 async fn max_surge_starts_the_new_pod_beside_the_old_one_and_never_exceeds_the_budget() {
     let api = Apiserver::start("ds-surge").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     for n in ["n1", "n2"] {
         add_node(&admin, n, json!({}), json!([])).await;
     }
@@ -544,7 +508,7 @@ async fn max_surge_starts_the_new_pod_beside_the_old_one_and_never_exceeds_the_b
 async fn on_delete_leaves_old_pods_until_they_are_deleted_then_recreates_from_the_new_revision() {
     let api = Apiserver::start("ds-ondelete").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     for n in ["n1", "n2"] {
         add_node(&admin, n, json!({}), json!([])).await;
     }
@@ -564,6 +528,7 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_then_recreates_from_th
     set_image(&admin, "agent", "pause:2").await;
     let revs = eventually(
         "the template change was not recorded as a revision",
+        WITHIN,
         || revisions(&admin, "agent"),
         |r| r.len() == 2,
     )
@@ -594,6 +559,7 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_then_recreates_from_th
     .await;
     let after = eventually(
         "a deleted pod must be recreated from the new revision",
+        WITHIN,
         || async {
             ready_all_pods(&admin).await;
             pods(&admin, "agent").await
@@ -612,7 +578,7 @@ async fn on_delete_leaves_old_pods_until_they_are_deleted_then_recreates_from_th
 async fn a_matching_orphan_pod_is_adopted_instead_of_duplicated() {
     let api = Apiserver::start("ds-adopt").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     add_node(&admin, "n1", json!({}), json!([])).await;
     must(
         &admin,
@@ -627,6 +593,7 @@ async fn a_matching_orphan_pod_is_adopted_instead_of_duplicated() {
     create(&admin, daemon_set_body("agent", "pause:1", json!({}))).await;
     let ps = eventually(
         "the orphan was not adopted",
+        WITHIN,
         || pods(&admin, "agent"),
         |p| {
             p.len() == 1

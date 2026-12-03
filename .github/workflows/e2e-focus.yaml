@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ci-profile
       - name: OS version
         id: os-version
         run: |
@@ -44,23 +45,23 @@ jobs:
       - name: rustc version
         id: rustc-version
         run: echo "v=$(rustc -V)" >> "$GITHUB_OUTPUT"
-      - name: Restore release binary cache
-        id: release-bin-cache
+      - name: Restore CI binary cache
+        id: ci-bin-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            target/release/u7s-apiserver
-            target/release/u7s-scheduler
-            target/release/u7s-kcm
-          key: release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/e2e-focus.yaml') }}
-      - name: Build release binaries
-        if: steps.release-bin-cache.outputs.cache-hit != 'true'
-        run: cargo build --locked --release --timings -p u7s-apiserver -p u7s-scheduler -p u7s-kcm
+            target/ci/u7s-apiserver
+            target/ci/u7s-scheduler
+            target/ci/u7s-kcm
+          key: ci-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/e2e-focus.yaml') }}
+      - name: Build CI-profile binaries
+        if: steps.ci-bin-cache.outputs.cache-hit != 'true'
+        run: cargo build --locked --profile ci --timings -p u7s-apiserver -p u7s-scheduler -p u7s-kcm
       # --timings writes target/cargo-timings/cargo-timing.html; upload it even on
       # build failure (a timeout still yields a partial report) but only when the
       # build actually ran -- a cache hit produces no report.
       - name: Upload build timings report
-        if: always() && steps.release-bin-cache.outputs.cache-hit != 'true'
+        if: always() && steps.ci-bin-cache.outputs.cache-hit != 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: u7s-e2e-focus-build-timings
@@ -72,23 +73,23 @@ jobs:
       # save on build success so a partially-failed build is never cached as valid.
       # Main and PR refs save, so a re-push with unchanged crates hits. Merge-queue runs read but
       # never save (their ref's caches are readable by nothing but itself). Cache GC bounds quota.
-      - name: Save release binary cache
-        if: steps.release-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
+      - name: Save CI binary cache
+        if: steps.ci-bin-cache.outputs.cache-hit != 'true' && success() && github.event_name != 'merge_group'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
-            target/release/u7s-apiserver
-            target/release/u7s-scheduler
-            target/release/u7s-kcm
-          key: release-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/e2e-focus.yaml') }}
+            target/ci/u7s-apiserver
+            target/ci/u7s-scheduler
+            target/ci/u7s-kcm
+          key: ci-bin-${{ runner.os }}-${{ steps.os-version.outputs.v }}-${{ runner.arch }}-${{ steps.rustc-version.outputs.v }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', 'crates/**', 'scripts/conformance/kcm-ported-controllers.txt', '.github/workflows/e2e-focus.yaml') }}
       - name: Upload binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: u7s-e2e-focus-binaries
           path: |
-            target/release/u7s-apiserver
-            target/release/u7s-scheduler
-            target/release/u7s-kcm
+            target/ci/u7s-apiserver
+            target/ci/u7s-scheduler
+            target/ci/u7s-kcm
           retention-days: 1
 
   e2e-focus:

@@ -13,6 +13,7 @@ use super::{
     Ctx,
 };
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Event, Informer},
     workqueue::{self, Retry},
 };
@@ -174,17 +175,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
 
-    state.services.wait_synced().await;
-    state.endpoints.wait_synced().await;
-    state.slices.wait_synced().await;
-    tracing::info!("{NAME} started");
-
+    state.services.wait_synced().await?;
+    state.endpoints.wait_synced().await?;
+    state.slices.wait_synced().await?;
     let (client, state) = (&ctx.client, &state);
-    workqueue::run(q, WORKERS, RETRY, |key| async move {
+    workqueue::serve(NAME, q, WORKERS, RETRY, |key| async move {
         sync_endpoints(client, state, &key).await
     })
-    .await;
-    Err("work queue closed".into())
+    .await
 }
 
 /// The service's mirrored slices in a stable order, whose first is the one kept per key.
@@ -339,7 +337,7 @@ async fn apply(
                 .request(Method::POST, &base, Some(s.body()))
                 .await
                 .map_err(|e| format!("create {base}: {e:#}"))?;
-            if st == StatusCode::FORBIDDEN && body.contains("NamespaceTerminating") {
+            if namespace_terminating(&body) {
                 return Ok(());
             }
             if !st.is_success() {

@@ -1,25 +1,50 @@
 //! u7s-kcm --kubeconfig <path> --root-ca-file <path> --controllers <name>[,<name>...]
 //!         [--terminated-pod-gc-threshold <n>]
+//!         [--allocate-node-cidrs[=<bool>] --cluster-cidr <cidr>[,<cidr>]
+//!          --service-cluster-ip-range <cidr>[,<cidr>] --node-cidr-mask-size <n>
+//!          --node-cidr-mask-size-ipv4 <n> --node-cidr-mask-size-ipv6 <n>]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
 
 use std::sync::Arc;
 use u7s_kcm::{
-    controllers::{self, Ctx},
+    controllers::{self, node_ipam, Ctx},
     registry::Registry,
 };
 
-fn flags() -> Result<(String, String, Vec<String>, i32), String> {
+struct Args {
+    kubeconfig: String,
+    root_ca_file: String,
+    names: Vec<String>,
+    terminated_pod_gc_threshold: i32,
+    node_ipam: node_ipam::Flags,
+}
+
+fn mask_size(k: &str, v: &str) -> Result<Option<u8>, String> {
+    v.parse().map(Some).map_err(|e| format!("{k}: {e}"))
+}
+
+fn flags() -> Result<Args, String> {
     let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
     let mut threshold = controllers::pod_gc::DEFAULT_THRESHOLD;
+    let mut ipam = node_ipam::Flags::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
             Some((k, v)) => (k.to_owned(), v.to_owned()),
+            None if a == "--allocate-node-cidrs" => (a, "true".to_owned()),
             None => (a.clone(), args.next().ok_or(format!("{a} needs a value"))?),
         };
         match k.as_str() {
+            "--allocate-node-cidrs" => {
+                ipam.allocate_node_cidrs = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--cluster-cidr" => ipam.cluster_cidr = v,
+            "--service-cluster-ip-range" => ipam.service_cluster_ip_range = v,
+            "--node-cidr-mask-size" => ipam.node_cidr_mask_size = mask_size(&k, &v)?,
+            "--node-cidr-mask-size-ipv4" => ipam.node_cidr_mask_size_ipv4 = mask_size(&k, &v)?,
+            "--node-cidr-mask-size-ipv6" => ipam.node_cidr_mask_size_ipv6 = mask_size(&k, &v)?,
             "--kubeconfig" => kubeconfig = Some(v),
             "--root-ca-file" => root_ca = Some(v),
             "--controllers" => {
@@ -41,12 +66,13 @@ fn flags() -> Result<(String, String, Vec<String>, i32), String> {
             controllers::NAMES.join(",")
         ));
     }
-    Ok((
-        kubeconfig.ok_or("--kubeconfig is required")?,
-        root_ca.ok_or("--root-ca-file is required")?,
+    Ok(Args {
+        kubeconfig: kubeconfig.ok_or("--kubeconfig is required")?,
+        root_ca_file: root_ca.ok_or("--root-ca-file is required")?,
         names,
-        threshold,
-    ))
+        terminated_pod_gc_threshold: threshold,
+        node_ipam: ipam,
+    })
 }
 
 // Single-threaded: controllers are I/O-bound, and every extra worker thread gets its own glibc
@@ -54,49 +80,61 @@ fn flags() -> Result<(String, String, Vec<String>, i32), String> {
 // pool (hostname lookups at informer start) is capped at one thread for the same reason: four
 // concurrent lookups left four arenas behind.
 fn main() {
+    let thp = u7s_version::thp::disable();
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .max_blocking_threads(1)
         .build()
         .expect("tokio runtime")
-        .block_on(run());
+        .block_on(run(thp));
 }
 
-async fn run() {
+async fn run(thp: Result<(), std::io::Error>) {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .init();
-    let (kubeconfig, root_ca_file, names, terminated_pod_gc_threshold) =
-        flags().unwrap_or_else(|e| {
-            eprintln!("u7s-kcm: {e}");
-            std::process::exit(2);
-        });
+    if let Err(e) = thp {
+        tracing::warn!("prctl(PR_SET_THP_DISABLE) failed, continuing with THP enabled: {e}");
+    }
+    let Args {
+        kubeconfig,
+        root_ca_file,
+        names,
+        terminated_pod_gc_threshold,
+        node_ipam,
+    } = flags().unwrap_or_else(|e| {
+        eprintln!("u7s-kcm: {e}");
+        std::process::exit(2);
+    });
     let client = Arc::new(
         politeia::kubeconfig_client(&kubeconfig).unwrap_or_else(|e| {
             eprintln!("u7s-kcm: kubeconfig {kubeconfig}: {e:#}");
             std::process::exit(1);
         }),
     );
+    let informers = Arc::new(Registry::new(client.clone()));
     let ctx = Ctx {
-        informers: Arc::new(Registry::new(client.clone())),
+        informers: informers.clone(),
         client,
         root_ca_file,
         terminated_pod_gc_threshold,
+        node_ipam: Arc::new(node_ipam),
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {
         let ctx = ctx.clone();
         set.spawn(async move { (name.clone(), controllers::run(&name, ctx).await) });
     }
-    if let Some(done) = set.join_next().await {
-        match done {
+    tokio::select! {
+        Some(done) = set.join_next() => match done {
             Ok((name, Err(e))) => tracing::error!("controller {name} stopped: {e}"),
             Ok((name, Ok(()))) => tracing::error!("controller {name} returned"),
             Err(e) => tracing::error!("controller task failed: {e}"),
-        }
+        },
+        why = informers.wait_informer_death() => tracing::error!("{why}"),
     }
     std::process::exit(1);
 }

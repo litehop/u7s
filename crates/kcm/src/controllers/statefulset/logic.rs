@@ -3,8 +3,8 @@
 //! the retention policy, which ControllerRevision is current and what the status reports.
 
 use super::types::{
-    Retention, RetentionPolicy, StatefulSet, StrategyType, POD_INDEX_LABEL, POD_NAME_LABEL,
-    REVISION_HASH_LABEL, REVISION_LABEL,
+    ClaimTemplate, Retention, RetentionPolicy, StatefulSet, StrategyType, POD_INDEX_LABEL,
+    POD_NAME_LABEL, REVISION_HASH_LABEL, REVISION_LABEL,
 };
 use crate::{
     controllers::{
@@ -48,6 +48,48 @@ pub fn in_range(set: &StatefulSet, ordinal: i32) -> bool {
     ordinal >= set.start_ordinal && ordinal <= set.end_ordinal()
 }
 
+/// Most pods one sync may create; `spec.replicas` is tenant-controlled, so work and memory per
+/// sync must not scale with it. Pod events requeue the set for the rest.
+pub const MAX_CREATES_PER_SYNC: usize = 500;
+
+/// The in-range ordinals a sync works on, ascending: those with a pod, plus the lowest
+/// `MAX_CREATES_PER_SYNC` that have none. Also returns how many missing ordinals were left out,
+/// which still count as unavailable.
+pub fn replica_ordinals(set: &StatefulSet, pod_ordinals: &[i32]) -> (Vec<i32>, usize) {
+    let have: HashSet<i32> = pod_ordinals
+        .iter()
+        .copied()
+        .filter(|&o| in_range(set, o))
+        .collect();
+    let mut out: Vec<i32> = have.iter().copied().collect();
+    let end = i64::from(set.end_ordinal());
+    let (mut o, mut missing) = (i64::from(set.start_ordinal), 0);
+    while missing < MAX_CREATES_PER_SYNC && o <= end {
+        if !have.contains(&(o as i32)) {
+            out.push(o as i32);
+            missing += 1;
+        }
+        o += 1;
+    }
+    out.sort_unstable();
+    let range = (end - i64::from(set.start_ordinal) + 1).max(0) as usize;
+    let absent = range - have.len() - missing;
+    (out, absent)
+}
+
+/// The slot holding `ordinal`; slots are sparse, so an ordinal is not its own index.
+pub fn slot_index(slot_ordinals: &[i32], ordinal: i32) -> Option<usize> {
+    slot_ordinals.binary_search(&ordinal).ok()
+}
+
+/// The index of the first slot the rolling-update partition does not protect.
+pub fn partition_index(set: &StatefulSet, replicas: &[PodView]) -> usize {
+    let ordinal = set
+        .start_ordinal
+        .saturating_add(set.rolling.as_ref().map_or(0, |r| r.partition.max(0)));
+    replicas.partition_point(|v| v.ordinal < ordinal)
+}
+
 pub fn pod_name(set: &StatefulSet, ordinal: i32) -> String {
     format!("{}-{ordinal}", set.name)
 }
@@ -56,8 +98,21 @@ pub fn claim_name(set: &StatefulSet, template: &str, ordinal: i32) -> String {
     format!("{template}-{}-{ordinal}", set.name)
 }
 
-pub fn template_name(vct: &Value) -> &str {
-    vct["metadata"]["name"].as_str().unwrap_or("")
+/// Whether `claim` is named like one of `set_name`'s claims (`<template>-<set>-<ordinal>`). A new
+/// claim carries no owner reference yet, so its name is the only link to the set.
+pub fn is_claim_of(claim: &str, set_name: &str) -> bool {
+    let Some((head, ordinal)) = claim.rsplit_once('-') else {
+        return false;
+    };
+    !ordinal.is_empty()
+        && ordinal.bytes().all(|b| b.is_ascii_digit())
+        && head
+            .strip_suffix(set_name)
+            .is_some_and(|t| t.len() > 1 && t.ends_with('-'))
+}
+
+pub fn template_name(vct: &ClaimTemplate) -> &str {
+    &vct.name
 }
 
 /// The pod carries this set's identity labels and name.
@@ -199,9 +254,12 @@ pub fn created_at_current(set: &StatefulSet, ordinal: i32) -> bool {
     match &set.rolling {
         None => {
             set.strategy == StrategyType::RollingUpdate
-                && ordinal < set.start_ordinal + set.status.current_replicas
+                && ordinal
+                    < set
+                        .start_ordinal
+                        .saturating_add(set.status.current_replicas)
         }
-        Some(r) => ordinal < set.start_ordinal + r.partition,
+        Some(r) => ordinal < set.start_ordinal.saturating_add(r.partition),
     }
 }
 
@@ -217,16 +275,19 @@ pub fn max_unavailable(set: &StatefulSet) -> Result<i32, String> {
 }
 
 /// The slice indexes (ordinal minus start) of the replicas a rolling update deletes now.
-/// `updated_below` is the partition: replicas under it are never touched.
+/// `partition` is an index into `replicas`: those below it are never touched. `absent` counts
+/// missing ordinals that have no slot; each is an unavailable pod.
 pub fn rolling_deletes(
     replicas: &[PodView],
     partition: usize,
     max_unavailable: i32,
     parallel: bool,
     update_revision: &str,
+    absent: usize,
 ) -> Vec<usize> {
     let stale = |v: &PodView| v.revision != update_revision;
     let unavailable = replicas.iter().filter(|v| v.unavailable()).count() as i32;
+    let unavailable = unavailable.saturating_add(i32::try_from(absent).unwrap_or(i32::MAX));
     let needing_update = if parallel {
         replicas
             .iter()
@@ -490,8 +551,8 @@ pub fn pod_body(
 }
 
 /// The PVC for claim template `vct` of the pod at `ordinal`.
-pub fn claim_body(set: &StatefulSet, vct: &Value, ordinal: i32) -> Value {
-    let mut c = vct.clone();
+pub fn claim_body(set: &StatefulSet, vct: &ClaimTemplate, ordinal: i32) -> Value {
+    let mut c: Value = serde_json::from_str(&vct.json).unwrap_or_default();
     c["apiVersion"] = json!("v1");
     c["kind"] = json!("PersistentVolumeClaim");
     if !c["metadata"].is_object() {

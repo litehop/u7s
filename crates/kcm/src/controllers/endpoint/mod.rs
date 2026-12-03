@@ -19,6 +19,7 @@ mod types;
 use super::endpointslice_mirroring::types::Endpoints;
 use super::{endpointslice::reconcile as slices, Ctx};
 use crate::{
+    api::namespace_terminating,
     informer::{Config, Event, Informer},
     narrow::Pod,
     workqueue::{self, RETRY},
@@ -83,9 +84,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     });
 
-    state.services.wait_synced().await;
-    state.pods.wait_synced().await;
-    state.endpoints.wait_synced().await;
+    state.services.wait_synced().await?;
+    state.pods.wait_synced().await?;
+    state.endpoints.wait_synced().await?;
     tracing::info!("{NAME} started");
 
     for key in state.endpoints.with(|eps| {
@@ -117,7 +118,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     tokio::select! {
         () = pod_worker => Err("pod queue closed".into()),
-        () = sync => Err("work queue closed".into()),
+        never = sync => match never {},
     }
 }
 
@@ -172,7 +173,7 @@ async fn sync_service(client: &HyperApiClient, st: &State, key: &str) -> Result<
             .request(Method::POST, &path, Some(body))
             .await
             .map_err(|e| format!("create {path}: {e:#}"))?;
-        if status == StatusCode::FORBIDDEN && resp.contains("NamespaceTerminating") {
+        if namespace_terminating(&resp) {
             return Ok(());
         }
         if !status.is_success() {

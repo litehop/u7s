@@ -1021,30 +1021,5 @@ pub fn status_json(s: &Status) -> Value {
     v
 }
 
-// ---- write outcomes -------------------------------------------------------------------------
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum CreateOutcome {
-    Created,
-    /// The deterministic name is taken: ours from a slow cache, or a hash collision.
-    AlreadyExists,
-    NamespaceTerminating,
-    Failed,
-}
-
-pub fn classify_create(status: u16, body: &str) -> CreateOutcome {
-    let reason = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["reason"].as_str().map(str::to_owned));
-    match status {
-        200..=299 => CreateOutcome::Created,
-        409 if reason.as_deref() == Some("AlreadyExists") => CreateOutcome::AlreadyExists,
-        _ if crate::controllers::replicaset::namespace_terminating(body) => {
-            CreateOutcome::NamespaceTerminating
-        }
-        _ => CreateOutcome::Failed,
-    }
-}
-
 #[cfg(test)]
 mod tests;

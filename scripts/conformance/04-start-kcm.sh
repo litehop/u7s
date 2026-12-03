@@ -243,6 +243,9 @@ if [ -n "$RUST_KCM_BINARY" ]; then
     --kubeconfig="\$KUBECONFIG_FILE" \\
     --root-ca-file="\$WORKDIR/ca-bundle.pem" \\
     --controllers='${KCM_PORTED}' \\
+    $KCM_CIDR_FLAGS \\
+    $KCM_SERVICE_CIDR_FLAG \\
+    --allocate-node-cidrs=true \\
     > /tmp/u7s-kcm-supervisor.log 2>&1 &
   echo "u7s-kcm supervisor running (PID \$!, log: /tmp/u7s-kcm.log) owning: ${KCM_PORTED}"
 fi

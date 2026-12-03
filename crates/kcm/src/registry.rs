@@ -16,6 +16,7 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
+use tokio::sync::mpsc;
 
 struct Entry {
     shape: &'static str,
@@ -25,23 +26,32 @@ struct Entry {
 pub struct Registry {
     client: Arc<HyperApiClient>,
     informers: Mutex<HashMap<String, Entry>>,
+    dead_tx: mpsc::UnboundedSender<String>,
+    dead_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
 }
 
 impl Registry {
     pub fn new(client: Arc<HyperApiClient>) -> Self {
+        let (dead_tx, dead_rx) = mpsc::unbounded_channel();
         Registry {
             client,
             informers: Mutex::default(),
+            dead_tx,
+            dead_rx: tokio::sync::Mutex::new(dead_rx),
         }
     }
 
     /// The shared informer for `cfg`'s resource, started on first use. Must run inside the
     /// runtime that will drive it.
     pub fn informer<T: Object>(&self, cfg: Config) -> Arc<Informer<T>> {
-        let key = cfg.url_base();
+        let key = cfg.key();
         let mut all = self.informers.lock().unwrap();
         let Some(e) = all.get(&key) else {
             let inf = Arc::new(Informer::<T>::spawn(self.client.clone(), cfg));
+            let (stopped, dead_tx) = (inf.stopped(), self.dead_tx.clone());
+            tokio::spawn(async move {
+                let _ = dead_tx.send(stopped.await);
+            });
             all.insert(
                 key,
                 Entry {
@@ -62,6 +72,17 @@ impl Registry {
                 type_name::<T>()
             )
         })
+    }
+
+    /// Resolves when any informer started through this registry has ended or panicked. Every
+    /// controller reading it is then on a frozen cache, so the process must exit.
+    pub async fn wait_informer_death(&self) -> String {
+        self.dead_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .expect("registry holds a sender")
     }
 
     pub fn namespaces(&self) -> Arc<Informer<NarrowNs>> {

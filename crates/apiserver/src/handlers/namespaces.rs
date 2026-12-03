@@ -197,7 +197,7 @@ pub(crate) async fn create_namespace<S: Store>(
 
     // Assign a UID if none provided — required for owner references and garbage collection.
     {
-        let meta: ObjectMeta = ObjectMeta::deserialize(&obj.body["metadata"]).unwrap_or_default();
+        let meta = crate::object_meta::decode_request_meta(&obj.body["metadata"])?;
         if meta.uid.as_deref().map(|s| s.is_empty()).unwrap_or(true) {
             obj.body["metadata"]["uid"] =
                 serde_json::Value::String(uuid::Uuid::new_v4().to_string());
@@ -349,7 +349,11 @@ pub(crate) async fn replace_namespace<S: Store>(
         )));
     }
 
-    let expected_revision = parse_resource_version(obj.resource_version())?;
+    let expected_revision = parse_resource_version(
+        crate::object_meta::decode_request_meta(&obj.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let key = cluster_object_key("namespaces", &name);
 
     // Namespace has a dedicated /status subresource (has_status_subresource=true, see
@@ -693,7 +697,7 @@ pub(crate) async fn finalize_namespace<S: Store>(
     // CAS on the INCOMING request's resourceVersion, not the stored object's: /finalize is
     // a replace subresource, so a client holding a stale snapshot must get 409 and retry
     // rather than clobber a concurrent write.
-    let incoming_meta: ObjectMeta = ObjectMeta::deserialize(&req["metadata"]).unwrap_or_default();
+    let incoming_meta = crate::object_meta::decode_request_meta(&req["metadata"])?;
     let expected_rv = parse_resource_version(incoming_meta.resource_version.as_deref())?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
@@ -841,7 +845,11 @@ pub(crate) async fn put_namespace_status<S: Store>(
         Object::from_bytes(&body).map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
 
     let key = cluster_object_key("namespaces", &name);
-    let expected_rv = parse_resource_version(incoming.resource_version())?;
+    let expected_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&incoming.body["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     let mut gu = GuaranteedUpdate::new(
         state.store.clone(),
         &key,
@@ -942,6 +950,11 @@ pub(crate) async fn patch_namespace_status<S: Store>(
         serde_json::from_slice(&body)
             .map_err(|e| Status::bad_request(format!("invalid patch JSON: {e}")))?
     };
+    let client_rv = parse_resource_version(
+        crate::object_meta::decode_request_meta(&patch["metadata"])?
+            .resource_version
+            .as_deref(),
+    )?;
     crate::handlers::status::reject_patch_identity_mismatch(&patch, &name, Some(&name))?;
     let ssa_plan = super::status::plan_status_apply(
         &headers,
@@ -1037,7 +1050,10 @@ pub(crate) async fn patch_namespace_status<S: Store>(
         return Ok(Json(current.body));
     }
 
-    let expected_rv = parse_resource_version(current.resource_version())?;
+    let expected_rv = match client_rv {
+        Some(rv) => Some(rv),
+        None => parse_resource_version(current.resource_version())?,
+    };
     let new_rv = state
         .store
         .put(&key, current.to_bytes(), expected_rv)
@@ -7811,18 +7827,24 @@ mod spec_finalizers_pin_tests {
         let state = make_state();
         create(&state, "jp-bad").await;
         let before = stored(&state, "jp-bad").await.unwrap();
-        for ops in [
-            serde_json::json!({"op": "add"}),
-            serde_json::json!([{"op": "bogus", "path": "/metadata/labels/x"}]),
-            serde_json::json!([{"op": "remove", "path": "/metadata/labels/nope/deeper"}]),
+        for (ops, want) in [
+            (serde_json::json!({"op": "add"}), StatusCode::BAD_REQUEST),
+            (serde_json::json!(["add"]), StatusCode::BAD_REQUEST),
+            (
+                serde_json::json!([{"op": "bogus", "path": "/metadata/labels/x"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                serde_json::json!([{"op": "remove", "path": "/metadata/labels/nope/deeper"}]),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
         ] {
             let err = json_patch(&state, "jp-bad", ops.clone())
                 .await
                 .expect_err("malformed json-patch must fail");
-            assert!(
-                err.0 == StatusCode::UNPROCESSABLE_ENTITY || err.0 == StatusCode::BAD_REQUEST,
-                "{ops}: got {}",
-                err.0
+            assert_eq!(
+                err.0, want,
+                "{ops}: upstream answers 400 for a patch that fails to decode and 422 for one that fails to apply"
             );
         }
         assert_eq!(stored(&state, "jp-bad").await.unwrap(), before);

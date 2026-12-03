@@ -17,26 +17,27 @@ mod tests;
 pub mod types;
 
 use super::{
-    deployment::logic::{classify_create, CreateOutcome},
-    replicaset::{api_error, get_json},
     Ctx,
 };
 use crate::{
+    api::{api_error, classify_create, get_json, CreateOutcome},
+    events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer},
     narrow::Job,
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
 use jiff::tz::TimeZone;
-use logic::{Decision, Delta, Idle, Work};
+use logic::{normal, warning, Decision, Delta, Idle, Work};
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{ActiveRef, CronJob};
 
+use crate::time::now_ms;
 pub const NAME: &str = "cronjob-controller";
 /// Upstream default of `--concurrent-cron-job-syncs`.
 const WORKERS: usize = 5;
@@ -53,26 +54,17 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             .informer::<Job>(Config::new("/apis/batch/v1/jobs")),
         queue: workqueue::queue(),
         local: TimeZone::system(),
+        recorder: Recorder::new(ctx.client.clone(), NAME),
     });
     c.subscribe();
-    c.cron_jobs.wait_synced().await;
-    c.jobs.wait_synced().await;
-    tracing::info!("{NAME} started");
-
+    c.cron_jobs.wait_synced().await?;
+    c.jobs.wait_synced().await?;
     let q = c.queue.clone();
-    workqueue::run(q, WORKERS, workqueue::RETRY, |key| {
+    workqueue::serve(NAME, q, WORKERS, workqueue::RETRY, |key| {
         let c = c.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
+    .await
 }
 
 fn cron_job_path(ns: &str, name: &str) -> String {
@@ -89,9 +81,21 @@ struct Controller {
     jobs: Arc<Informer<Job>>,
     queue: Queue,
     local: TimeZone,
+    recorder: Recorder,
 }
 
 impl Controller {
+    fn emit(&self, cj: &CronJob, kind: Kind, reason: &str, message: String) {
+        let subject = Subject {
+            api_version: "batch/v1",
+            kind: "CronJob",
+            namespace: &cj.namespace,
+            name: &cj.name,
+            uid: &cj.uid,
+        };
+        self.recorder.emit(&subject, kind, reason, message);
+    }
+
     fn subscribe(self: &Arc<Self>) {
         let c = self.clone();
         self.cron_jobs.subscribe(move |ev| match ev {
@@ -146,11 +150,19 @@ impl Controller {
             return self.queue.add(cur.key());
         }
         match schedule::parse(&logic::format_schedule(cur), &self.local) {
-            Err(e) => tracing::warn!(
-                "unparseable schedule {:?} for {}: {e}",
-                cur.schedule,
-                cur.key()
-            ),
+            Err(e) => {
+                tracing::warn!(
+                    "unparseable schedule {:?} for {}: {e}",
+                    cur.schedule,
+                    cur.key()
+                );
+                self.emit(
+                    cur,
+                    Kind::Warning,
+                    "UnParseableCronJobSchedule",
+                    format!("unparseable schedule for cronjob: {}", cur.schedule),
+                );
+            }
             Ok(s) => self.requeue_in(cur.key(), logic::next_schedule_delay_ms(cur, now_ms(), &s)),
         }
     }
@@ -189,6 +201,9 @@ impl Controller {
             Ok(r) => (r, None),
             Err(e) => (None, Some(e)),
         };
+        for n in std::mem::take(&mut work.notes) {
+            self.emit(&work.cj, n.kind, n.reason, n.message);
+        }
         if !work.delta.is_empty() {
             self.write_status(&work.cj, &work.delta).await?;
         }
@@ -206,7 +221,7 @@ impl Controller {
             work.cj.failed_jobs_history_limit,
         );
         for j in logic::jobs_to_prune(jobs, ok, failed) {
-            match self.delete_job(&j.namespace, &j.name).await {
+            match self.delete_job(&work.cj, &j.namespace, &j.name).await {
                 Ok(()) => work.remove_active(&j.uid),
                 Err(e) => tracing::warn!(
                     "deleting Job {}/{} of {}: {e}",
@@ -234,6 +249,10 @@ impl Controller {
                 .await?
                 .is_none()
             {
+                work.notes.push(normal(
+                    "MissingJob",
+                    format!("Active job went missing: {}", a.name),
+                ));
                 work.remove_active(&a.uid);
             }
         }
@@ -242,6 +261,7 @@ impl Controller {
         }
 
         let plan = logic::decide(&work.cj, now, &self.local);
+        work.notes.extend(plan.notes);
         if plan.too_many_missed {
             tracing::warn!(
                 "too many missed start times for {}: set or decrease startingDeadlineSeconds or check clock skew",
@@ -300,6 +320,13 @@ impl Controller {
                     work.cj.key(),
                     j.name
                 );
+                work.notes.push(warning(
+                    "UnexpectedJob",
+                    format!(
+                        "Saw a job that the controller did not create or forgot: {}",
+                        j.name
+                    ),
+                ));
             }
         }
         Ok(())
@@ -309,10 +336,19 @@ impl Controller {
     async fn delete_active(&self, work: &mut Work) -> Result<(), String> {
         for a in work.cj.status.active.clone() {
             let path = job_path(&a.namespace, &a.name);
-            get_json(&self.client, &path)
-                .await?
-                .ok_or_else(|| format!("GET {path}: not found"))?;
-            self.delete_job(&a.namespace, &a.name)
+            let got = get_json(&self.client, &path)
+                .await
+                .and_then(|j| j.ok_or_else(|| format!("GET {path}: not found")));
+            if let Err(e) = got {
+                self.emit(
+                    &work.cj,
+                    Kind::Warning,
+                    "FailedGet",
+                    format!("Get job: {e}"),
+                );
+                return Err(e);
+            }
+            self.delete_job(&work.cj, &a.namespace, &a.name)
                 .await
                 .map_err(|e| format!("could not replace job {}/{}: {e}", a.namespace, a.name))?;
             work.remove_active(&a.uid);
@@ -330,14 +366,40 @@ impl Controller {
         let cj = &work.cj;
         let body = logic::job_body(cj, scheduled_ms, &self.local)?;
         let path = format!("/apis/batch/v1/namespaces/{}/jobs", cj.namespace);
-        let (st, resp) = self
+        let failed_create = |e: &str| {
+            self.emit(
+                cj,
+                Kind::Warning,
+                "FailedCreate",
+                format!("Error creating job: {e}"),
+            )
+        };
+        let (st, resp) = match self
             .client
             .request(Method::POST, &path, Some(body.to_string()))
             .await
-            .map_err(|e| format!("POST {path}: {e:#}"))?;
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let e = format!("POST {path}: {e:#}");
+                failed_create(&e);
+                return Err(e);
+            }
+        };
         let job: Value = match classify_create(st.as_u16(), &resp) {
             CreateOutcome::Created => {
-                serde_json::from_str(&resp).map_err(|e| format!("POST {path}: {e}"))?
+                let job: Value =
+                    serde_json::from_str(&resp).map_err(|e| format!("POST {path}: {e}"))?;
+                self.emit(
+                    cj,
+                    Kind::Normal,
+                    "SuccessfulCreate",
+                    format!(
+                        "Created job {}",
+                        job["metadata"]["name"].as_str().unwrap_or_default()
+                    ),
+                );
+                job
             }
             CreateOutcome::NamespaceTerminating => return Err(NAMESPACE_TERMINATING.into()),
             CreateOutcome::AlreadyExists => {
@@ -354,7 +416,11 @@ impl Controller {
                 }
                 existing
             }
-            CreateOutcome::Failed => return Err(api_error(&format!("POST {path}"), st, &resp)),
+            CreateOutcome::Failed => {
+                let e = api_error(&format!("POST {path}"), st, &resp);
+                failed_create(&e);
+                return Err(e);
+            }
         };
         let m = &job["metadata"];
         Ok(Some((
@@ -367,20 +433,34 @@ impl Controller {
         )))
     }
 
-    async fn delete_job(&self, ns: &str, name: &str) -> Result<(), String> {
+    async fn delete_job(&self, cj: &CronJob, ns: &str, name: &str) -> Result<(), String> {
         let path = job_path(ns, name);
         let opts =
             json!({"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Background"});
-        let (st, body) = self
+        let deleted = match self
             .client
             .request(Method::DELETE, &path, Some(opts.to_string()))
             .await
-            .map_err(|e| format!("DELETE {path}: {e:#}"))?;
-        if st.is_success() {
-            Ok(())
-        } else {
-            Err(api_error(&format!("DELETE {path}"), st, &body))
+        {
+            Err(e) => Err(format!("DELETE {path}: {e:#}")),
+            Ok((st, _)) if st.is_success() => Ok(()),
+            Ok((st, body)) => Err(api_error(&format!("DELETE {path}"), st, &body)),
+        };
+        match &deleted {
+            Ok(()) => self.emit(
+                cj,
+                Kind::Normal,
+                "SuccessfulDelete",
+                format!("Deleted job {name}"),
+            ),
+            Err(e) => self.emit(
+                cj,
+                Kind::Warning,
+                "FailedDelete",
+                format!("Deleted job: {e}"),
+            ),
         }
+        deleted
     }
 
     /// Applies `delta` to the live CronJob's status; a conflict is retried once on a fresh read.

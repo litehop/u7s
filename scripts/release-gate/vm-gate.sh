@@ -236,11 +236,12 @@ fi
 phase install
 CPU_RUN0="$(head -1 /proc/stat)"
 calibrate_boundary
-WATCH_PID=""; CAPTURE_PID=""; MONITOR_PID=""
+WATCH_PID=""; CAPTURE_PID=""; MONITOR_PID=""; INSTALL_PID=""
 stop_bg() {
   touch "$OUT/watch-stop"
   [ -n "$WATCH_PID" ] && pkill -P "$WATCH_PID" 2>/dev/null
   kill $WATCH_PID $SAMPLER_PID $CAPTURE_PID $MONITOR_PID 2>/dev/null
+  [ -z "$INSTALL_PID" ] || rg_kill_tree "$INSTALL_PID"
 }
 trap stop_bg EXIT
 bash "$RG/vm-sampler.sh" "$OUT" 5 </dev/null >> "$OUT/sampler.log" 2>&1 &
@@ -249,16 +250,18 @@ install_args=()
 if [ -n "$INSTALL_TARBALL" ]; then log "install.sh --tarball $INSTALL_TARBALL (experiment)"; install_args=(--tarball "$INSTALL_TARBALL"); else log "zero-arg install.sh"; fi
 install_t0=$SECONDS
 status "install start"
-if ! bash "$RG/install.sh" ${install_args[@]+"${install_args[@]}"} > "$OUT/install.log" 2>&1; then
-  log "install.sh failed (tail of $OUT/install.log):"; tail -20 "$OUT/install.log" | tee -a "$OUT/run.log"
+rm -f "$OUT/install.rc"
+( bash "$RG/install.sh" ${install_args[@]+"${install_args[@]}"} > "$OUT/install.log" 2>&1; echo $? > "$OUT/install.rc" ) &
+INSTALL_PID=$!
+install_rc=0
+rg_wait_install "$OUT/install.log" "$OUT/install.rc" "$INSTALL_PID" || install_rc=$?
+if [ "$install_rc" != 0 ]; then
+  rg_kill_tree "$INSTALL_PID"
+  log "install failed: $RG_WAIT_REASON (tail of $OUT/install.log):"; tail -20 "$OUT/install.log" | tee -a "$OUT/run.log"
+  status "$(rg_wait_outcome_key "$install_rc") $RG_WAIT_REASON"
+  res "$(rg_wait_outcome_key "$install_rc")" "$RG_WAIT_REASON"
   res install_ok 0; exit 1
 fi
-ready_wait_ok=0
-for _ in $(seq 1 120); do
-  [ "$(k get nodes -o jsonpath='{.items[0].status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ] && { ready_wait_ok=1; break; }
-  sleep 2
-done
-if [ "$ready_wait_ok" != 1 ]; then log "node never Ready after install"; res install_ok 0; exit 1; fi
 res install_ok 1
 res install_secs "$((SECONDS - install_t0))"
 res phase_secs_install "$((SECONDS - install_t0))"

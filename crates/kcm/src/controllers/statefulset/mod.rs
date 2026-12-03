@@ -7,8 +7,8 @@
 //! recorded as ControllerRevisions.
 //!
 //! Matches upstream's `statefulset` controller (release-1.37) with `MaxUnavailableStatefulSet`
-//! on. The StatefulSet, ControllerRevision and Pod caches are the
-//! shared ones; claims are read live. Revision hashes are this port's own (see
+//! on. The StatefulSet, ControllerRevision, Pod and PersistentVolumeClaim
+//! caches are the shared ones. Revision hashes are this port's own (see
 //! `deployment::logic::pod_template_hash`), not Go's.
 
 pub(crate) mod logic;
@@ -16,18 +16,20 @@ pub mod types;
 
 use super::{
     daemonset::types::ControllerRevision,
-    deployment::logic::{classify_create, pod_template_hash, CreateOutcome},
+    deployment::logic::pod_template_hash,
     replicaset::{
-        api_error, create_pod, delete_pod, get_json,
         logic::{claim_by, next_availability_check, Claim, NANOS},
-        patch_outcome, slow_start_batch,
-        types::Selector,
     },
     Ctx,
 };
 use crate::{
+    selector::Selector,
+    api::{
+        self, api_error, classify_create, create_pod, delete_pod, get_json, patch_outcome,
+        slow_start_batch, CreateOutcome, MERGE_PATCH, STRATEGIC_PATCH,
+    },
     informer::{Config, Event, Informer},
-    narrow::{PackedLabels, Pod},
+    narrow::{OwnerRef, PackedLabels, Pod, Pvc},
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
@@ -41,18 +43,15 @@ use std::{
         atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use types::{Retention, StatefulSet, StrategyType, REVISION_LABEL};
 
+use crate::time::now_ns;
 pub const NAME: &str = "statefulset-controller";
 /// Upstream default of `--concurrent-statefulset-syncs`.
 const WORKERS: usize = 5;
-/// Upstream `retry.DefaultRetry`: how often a conflicting status write is repeated.
-const STATUS_UPDATE_ATTEMPTS: usize = 5;
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
-const STRATEGIC_PATCH: &str = "application/strategic-merge-patch+json";
-const MERGE_PATCH: &str = "application/merge-patch+json";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = Arc::new(Controller {
@@ -64,28 +63,22 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             .informers
             .informer::<ControllerRevision>(Config::new("/apis/apps/v1/controllerrevisions")),
         pods: ctx.informers.informer::<Pod>(Config::new("/api/v1/pods")),
+        claims: ctx
+            .informers
+            .informer::<Pvc>(Config::new("/api/v1/persistentvolumeclaims")),
         queue: workqueue::queue(),
     });
     c.subscribe();
-    c.sets.wait_synced().await;
-    c.revisions.wait_synced().await;
-    c.pods.wait_synced().await;
-    tracing::info!("{NAME} started");
-
+    c.sets.wait_synced().await?;
+    c.revisions.wait_synced().await?;
+    c.pods.wait_synced().await?;
+    c.claims.wait_synced().await?;
     let c1 = c.clone();
-    workqueue::run(c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
+    workqueue::serve(NAME, c.queue.clone(), WORKERS, workqueue::RETRY, move |key| {
         let c = c1.clone();
         async move { c.sync(&key).await }
     })
-    .await;
-    Err("work queue closed".into())
-}
-
-fn now_ns() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as i64
+    .await
 }
 
 fn set_path(set: &StatefulSet) -> String {
@@ -118,6 +111,7 @@ struct Controller {
     sets: Arc<Informer<StatefulSet>>,
     revisions: Arc<Informer<ControllerRevision>>,
     pods: Arc<Informer<Pod>>,
+    claims: Arc<Informer<Pvc>>,
     queue: Queue,
 }
 
@@ -152,6 +146,8 @@ struct Run {
     revs: Revs,
     monotonic: bool,
     first_unavailable: Option<i32>,
+    /// Missing ordinals this sync left without a slot.
+    absent: usize,
 }
 
 impl Controller {
@@ -167,6 +163,24 @@ impl Controller {
                 new,
             } => c.update_pod(old, new),
             Event::Deleted(p) => c.delete_pod(p),
+        });
+        let c = self.clone();
+        self.claims.subscribe(move |ev| {
+            if let Event::Applied { new, .. } = ev {
+                c.wake_claim_owner(new);
+            }
+        });
+    }
+
+    /// A claim seen after the sync that created it was cached too late to get its owner
+    /// references, and a set deleted before they are set would leak it.
+    fn wake_claim_owner(&self, claim: &Pvc) {
+        self.sets.with(|s| {
+            for d in s.in_namespace(claim.metadata.namespace.as_deref().unwrap_or("")) {
+                if logic::is_claim_of(&claim.metadata.name, &d.name) {
+                    self.queue.add(d.key());
+                }
+            }
         });
     }
 
@@ -341,10 +355,15 @@ impl Controller {
         let view_of = |ordinal, pod: Option<&Pod>, revision: &str| {
             logic::view(ordinal, pod, revision, set.min_ready_seconds, now)
         };
-        let start = set.start_ordinal;
-        let mut replicas: Vec<Slot> = (0..set.replicas.max(0))
-            .map(|i| {
-                let ordinal = start + i;
+        let pod_ordinals: Vec<i32> = pods
+            .iter()
+            .map(|p| logic::ordinal(&p.metadata.name))
+            .collect();
+        let (slot_ordinals, absent) = logic::replica_ordinals(set, &pod_ordinals);
+        let mut replicas: Vec<Slot> = slot_ordinals
+            .iter()
+            .copied()
+            .map(|ordinal| {
                 let at = if logic::created_at_current(set, ordinal) {
                     &revs.current
                 } else {
@@ -368,7 +387,9 @@ impl Controller {
                 view: view_of(ordinal, Some(p), ""),
             };
             if logic::in_range(set, ordinal) {
-                replicas[(ordinal - start) as usize] = slot;
+                if let Some(i) = logic::slot_index(&slot_ordinals, ordinal) {
+                    replicas[i] = slot;
+                }
             } else if ordinal >= 0 {
                 condemned.push(slot);
             }
@@ -402,6 +423,7 @@ impl Controller {
             template,
             first_unavailable: logic::first_unavailable(&views(&replicas), &views(&condemned)),
             monotonic: !set.parallel,
+            absent,
             revs,
         });
         let errors = self
@@ -446,17 +468,15 @@ impl Controller {
             Ok(m) => m,
             Err(e) => return Some(e),
         };
-        let partition = set
-            .rolling
-            .as_ref()
-            .map_or(0, |r| r.partition.max(0) as usize);
         let views: Vec<PodView> = replicas.iter().map(|s| s.view.clone()).collect();
+        let partition = logic::partition_index(set, &views);
         let deletes = logic::rolling_deletes(
             &views,
-            partition.min(views.len()),
+            partition,
             max_unavailable,
             set.parallel,
             &run.revs.update,
+            run.absent,
         );
         for i in deletes {
             tracing::debug!("{}: deleting {} for update", set.key(), replicas[i].name);
@@ -595,8 +615,8 @@ impl Controller {
         Err(format!("revision {} has no pod template", run.revs.current))
     }
 
-    async fn get_claim(&self, ns: &str, name: &str) -> Result<Option<Value>, String> {
-        get_json(&self.client, &claim_path(ns, name)).await
+    fn get_claim(&self, ns: &str, name: &str) -> Option<Arc<Pvc>> {
+        self.claims.get(ns, name)
     }
 
     /// Upstream `createPersistentVolumeClaims`: errors are collected, so every claim is tried.
@@ -604,14 +624,13 @@ impl Controller {
         let mut errors = Vec::new();
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), ordinal);
-            match self.get_claim(&set.namespace, &name).await {
-                Err(e) => errors.push(format!("failed to retrieve PVC {name}: {e}")),
-                Ok(Some(c)) => {
-                    if c["metadata"]["deletionTimestamp"].is_string() {
+            match self.get_claim(&set.namespace, &name) {
+                Some(c) => {
+                    if c.metadata.deletion_timestamp.is_some() {
                         errors.push(format!("pvc {name} is being deleted"));
                     }
                 }
-                Ok(None) => {
+                None => {
                     let path = format!(
                         "/api/v1/namespaces/{}/persistentvolumeclaims",
                         set.namespace
@@ -651,7 +670,7 @@ impl Controller {
         }
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), slot.ordinal);
-            if let Some(c) = self.get_claim(&set.namespace, &name).await? {
+            if let Some(c) = self.get_claim(&set.namespace, &name) {
                 if logic::claim_is_stale(&owner_refs(&c), set, &slot.name) {
                     return Ok(true);
                 }
@@ -667,13 +686,7 @@ impl Controller {
     ) -> Result<bool, String> {
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
-            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
-                format!(
-                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
-                    pod.name
-                )
-            })?;
-            if let Some(c) = claim {
+            if let Some(c) = self.get_claim(&set.namespace, &name) {
                 if !logic::claim_owner_up_to_date(&owner_refs(&c), set, pod) {
                     return Ok(false);
                 }
@@ -691,19 +704,15 @@ impl Controller {
     ) -> Result<(), String> {
         for vct in &set.volume_claim_templates {
             let name = logic::claim_name(set, logic::template_name(vct), pod.ordinal);
-            let claim = self.get_claim(&set.namespace, &name).await.map_err(|e| {
-                format!(
-                    "could not retrieve claim {name} for {} when checking PVC deletion policy: {e}",
-                    pod.name
-                )
-            })?;
-            let Some(c) = claim else { continue };
+            let Some(c) = self.get_claim(&set.namespace, &name) else {
+                continue;
+            };
             let refs = owner_refs(&c);
             if logic::claim_owner_up_to_date(&refs, set, pod) {
                 continue;
             }
             let patch = json!({"metadata": {
-                "resourceVersion": c["metadata"]["resourceVersion"],
+                "resourceVersion": c.metadata.resource_version,
                 "ownerReferences": logic::updated_claim_refs(&refs, set, pod),
             }});
             self.patch(&claim_path(&set.namespace, &name), &patch, MERGE_PATCH)
@@ -1013,34 +1022,22 @@ impl Controller {
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
         let path = set_path(set);
         let url = format!("{path}/status");
-        for _ in 0..STATUS_UPDATE_ATTEMPTS {
-            let Some(mut live) = get_json(&self.client, &path).await? else {
-                return Ok(());
-            };
-            if live["metadata"]["uid"].as_str().unwrap_or("") != set.uid {
-                return Ok(());
-            }
-            if !live["status"].is_object() {
-                live["status"] = json!({});
-            }
-            for (k, v) in status.json().as_object().into_iter().flatten() {
-                live["status"][k] = v.clone();
-            }
-            let (st, body) = self
-                .client
-                .request(Method::PUT, &url, Some(live.to_string()))
-                .await
-                .map_err(|e| format!("PUT {url}: {e:#}"))?;
-            if st.is_success() || st == StatusCode::NOT_FOUND {
-                return Ok(());
-            }
-            if st != StatusCode::CONFLICT {
-                return Err(api_error(&format!("PUT {url}"), st, &body));
-            }
-        }
-        Err(format!(
-            "PUT {url}: conflict after {STATUS_UPDATE_ATTEMPTS} attempts"
-        ))
+        let (client, url_ref) = (&self.client, &url);
+        let computed = status.json();
+        api::put_status(
+            &url,
+            &set.uid,
+            api::STATUS_ATTEMPTS_RETRY_ON_CONFLICT,
+            || get_json(client, &path),
+            |live| async move {
+                client
+                    .request(Method::PUT, url_ref, Some(live.to_string()))
+                    .await
+                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
+            },
+            |live| api::merge_status(live, &computed),
+        )
+        .await
     }
 }
 
@@ -1052,11 +1049,14 @@ fn pod_ref(p: &Pod) -> PodRef<'_> {
     }
 }
 
-fn owner_refs(claim: &Value) -> Vec<Value> {
-    claim["metadata"]["ownerReferences"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
+fn owner_refs(claim: &Pvc) -> Vec<Value> {
+    claim
+        .metadata
+        .owner_references
+        .iter()
+        .flatten()
+        .map(|r: &OwnerRef| json!(r))
+        .collect()
 }
 
 /// Upstream `runForAll`: OrderedReady goes through `0..len` in order and stops at the first

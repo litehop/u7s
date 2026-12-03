@@ -40,7 +40,7 @@ async fn dropped_watch_resumes_from_rv_without_relist() {
     admin.create_cm("keep", 10).await;
     admin.create_cm("doomed", 10).await;
     let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     converge(&inf, &admin, CONVERGE).await;
 
     proxy.block(true);
@@ -67,7 +67,7 @@ async fn expired_rv_410_relists_and_converges() {
     let (api, admin, proxy) = rig("gone").await;
     admin.create_cm("victim", 10).await;
     let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     admin.create_cm("probe", 10).await;
     converge(&inf, &admin, CONVERGE).await;
 
@@ -95,7 +95,7 @@ async fn apiserver_restart_converges() {
     let (mut api, admin, proxy) = rig("restart").await;
     admin.create_cm("before", 10).await;
     let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), cfg());
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     converge(&inf, &admin, CONVERGE).await;
 
     api.restart().await;
@@ -124,7 +124,7 @@ async fn unreachable_apiserver_is_retried_with_backoff() {
         "{attempts} connection attempts in 3s: retrying without exponential backoff (or not retrying)"
     );
     proxy.block(false);
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     admin.create_cm("probe", 10).await;
     converge(&inf, &admin, CONVERGE).await;
 
@@ -157,7 +157,7 @@ async fn slow_consumer_converges() {
             }
         });
     });
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     admin.create_cm("seed", 10).await;
     converge(&inf, &admin, CONVERGE).await;
 
@@ -189,7 +189,7 @@ async fn politeia_http_410_watch_error_is_recognised_as_gone() {
     admin.create_cm("first", 10).await;
     // The shard and its bounded history exist only once something watches it.
     let holder = Informer::<Cm>::spawn(api.client_via(api.port), cfg());
-    holder.wait_synced().await;
+    holder.wait_synced().await.unwrap();
     for i in 0..600 {
         admin.create_cm(&format!("fill-{i}"), 10).await;
     }
@@ -215,7 +215,7 @@ async fn outage_past_the_stuck_watch_bound_relists() {
     c.backoff_initial = Duration::from_millis(10);
     c.backoff_max = Duration::from_millis(20);
     let inf = Informer::<Cm>::spawn(api.client_via(proxy.port), c);
-    inf.wait_synced().await;
+    inf.wait_synced().await.unwrap();
     converge(&inf, &admin, CONVERGE).await;
     assert_eq!(inf.stats().lists.load(Relaxed), 1);
 
