@@ -3,9 +3,12 @@
 //! into "no precondition" and let a stale client overwrite a concurrent write.
 
 use axum::http::StatusCode;
+use bytes::Bytes;
 use serde_json::{json, Value};
+use u7s_store::Store;
 
 use super::subresource_admission_tests::cases::Cluster;
+use super::test_support::grant_signer_verb;
 
 const MERGE: &str = "application/merge-patch+json";
 const JSON: &str = "application/json";
@@ -75,7 +78,78 @@ const SITES: &[Site] = &[
         "deployment scale PATCH",
         "/apis/apps/v1/namespaces/default/deployments/d/scale",
     ),
+    put("configmap PUT", "/api/v1/namespaces/default/configmaps/cm"),
+    patch(
+        "configmap PATCH",
+        "/api/v1/namespaces/default/configmaps/cm",
+    ),
+    put(
+        "clusterrole PUT",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/cr1",
+    ),
+    patch(
+        "clusterrole PATCH",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles/cr1",
+    ),
+    put("node PUT", "/api/v1/nodes/n1"),
+    put(
+        "csr approval PUT",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests/c1/approval",
+    ),
+    patch(
+        "csr approval PATCH",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests/c1/approval",
+    ),
+    put(
+        "crd status PUT",
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.example.com/status",
+    ),
+    put(
+        "namespaced cr PUT",
+        "/apis/example.com/v1/namespaces/default/widgets/w",
+    ),
+    patch(
+        "namespaced cr PATCH",
+        "/apis/example.com/v1/namespaces/default/widgets/w",
+    ),
+    put(
+        "namespaced cr status PUT",
+        "/apis/example.com/v1/namespaces/default/widgets/w/status",
+    ),
+    patch(
+        "namespaced cr status PATCH",
+        "/apis/example.com/v1/namespaces/default/widgets/w/status",
+    ),
+    put("cluster cr PUT", "/apis/example.com/v1/gadgets/g"),
+    patch("cluster cr PATCH", "/apis/example.com/v1/gadgets/g"),
+    put(
+        "cluster cr status PUT",
+        "/apis/example.com/v1/gadgets/g/status",
+    ),
+    patch(
+        "cluster cr status PATCH",
+        "/apis/example.com/v1/gadgets/g/status",
+    ),
 ];
+
+fn crd(plural: &str, kind: &str, scope: &str) -> Value {
+    json!({
+        "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+        "metadata": {"name": format!("{plural}.example.com")},
+        "spec": {
+            "group": "example.com",
+            "names": {"plural": plural, "singular": plural, "kind": kind,
+                "listKind": format!("{kind}List")},
+            "scope": scope,
+            "versions": [{
+                "name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object",
+                    "x-kubernetes-preserve-unknown-fields": true}},
+                "subresources": {"status": {}}
+            }]
+        }
+    })
+}
 
 async fn seed(c: &Cluster) {
     let seeds = [
@@ -99,11 +173,54 @@ async fn seed(c: &Cluster) {
                     "template": {"metadata": {"labels": {"a": "b"}},
                         "spec": {"containers": [{"name": "app", "image": "nginx"}]}}}}),
         ),
+        (
+            "/api/v1/namespaces/default/configmaps",
+            json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm"},
+                "data": {"k": "v"}}),
+        ),
+        (
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles",
+            json!({"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "ClusterRole",
+                "metadata": {"name": "cr1"}, "rules": []}),
+        ),
+        (
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            crd("widgets", "Widget", "Namespaced"),
+        ),
+        (
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            crd("gadgets", "Gadget", "Cluster"),
+        ),
+        (
+            "/apis/example.com/v1/namespaces/default/widgets",
+            json!({"apiVersion": "example.com/v1", "kind": "Widget",
+                "metadata": {"name": "w"}, "spec": {"replicas": 1}}),
+        ),
+        (
+            "/apis/example.com/v1/gadgets",
+            json!({"apiVersion": "example.com/v1", "kind": "Gadget",
+                "metadata": {"name": "g"}, "spec": {"replicas": 1}}),
+        ),
     ];
     for (collection, body) in seeds {
         let (st, resp) = c.call("POST", collection, JSON, body).await;
         assert_eq!(st, StatusCode::CREATED, "seed {collection}: {resp}");
     }
+    grant_signer_verb(&c.state, "alice", "approve", "example.com/signer");
+    c.store
+        .put(
+            "/registry/certificates.k8s.io/certificatesigningrequests/c1",
+            Bytes::from(
+                json!({"apiVersion": "certificates.k8s.io/v1",
+                    "kind": "CertificateSigningRequest", "metadata": {"name": "c1"},
+                    "spec": {"request": "AAAA", "signerName": "example.com/signer",
+                        "usages": ["digital signature"]}})
+                .to_string(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
 }
 
 fn base_uri(uri: &str) -> &str {
@@ -112,6 +229,7 @@ fn base_uri(uri: &str) -> &str {
         "/finalize",
         "/ephemeralcontainers",
         "/resize",
+        "/approval",
         "/scale",
     ]
     .iter()
@@ -151,6 +269,33 @@ async fn wrong_typed_resource_version_is_400_and_leaves_stored_object_unchanged(
                 st,
                 StatusCode::BAD_REQUEST,
                 "{} with resourceVersion {bad}: an undecodable rv must not skip the CAS: {resp}",
+                s.label
+            );
+            let (_, after) = c.call("GET", base_uri(s.uri), JSON, Value::Null).await;
+            assert_eq!(
+                before, after,
+                "{}: a rejected write must not persist",
+                s.label
+            );
+        }
+    }
+}
+
+/// Wrong-typed `finalizers` are what the finalizer-drain and delete-policy
+/// decisions read; defaulting them away would store the object and strand or prematurely drain it.
+#[tokio::test]
+async fn wrong_typed_finalizers_are_400_and_leave_stored_object_unchanged() {
+    let c = Cluster::new().await;
+    seed(&c).await;
+    for s in SITES {
+        for meta in [json!({"finalizers": "x"}), json!({"finalizers": [5]})] {
+            let (_, before) = c.call("GET", base_uri(s.uri), JSON, Value::Null).await;
+            let body = request_body(&c, s, meta.clone()).await;
+            let (st, resp) = c.call(s.method, s.uri, s.ct, body).await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "{} with {meta}: undecodable metadata must be rejected: {resp}",
                 s.label
             );
             let (_, after) = c.call("GET", base_uri(s.uri), JSON, Value::Null).await;
