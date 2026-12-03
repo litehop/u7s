@@ -4,7 +4,7 @@
 #   - everything saved from merge-queue refs (readable only by the queue run that wrote it);
 #   - everything saved from the merge ref of a PR that is no longer open;
 #   - within one ref, every entry of a key class but the newest. A class is the key with its
-#     trailing lockfile hash stripped (v0-rust-*) or all release-bin-* keys together, so a
+#     trailing lockfile hash stripped (v0-rust-*) or all ci-bin-* keys together, so a
 #     superseded lockfile or source generation is dropped while distinct jobs coexist.
 #
 # Usage: scripts/ci-cache-gc.sh [--dry-run]   (needs gh auth with actions: write, GH_REPO or a repo checkout)
@@ -14,7 +14,7 @@ set -euo pipefail
 select_deletions() {
   jq -r --argjson open "$2" '
     def class:
-      if startswith("release-bin-") then "release-bin"
+      if startswith("ci-bin-") then "ci-bin"
       elif startswith("v0-rust-") then sub("-[0-9a-f]{8}$"; "")
       else . end;
     def pr_number: capture("^refs/pull/(?<n>[0-9]+)/merge$").n | tonumber;

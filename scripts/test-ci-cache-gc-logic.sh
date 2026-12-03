@@ -22,12 +22,12 @@ cat > "$tmp/caches.json" <<'EOF'
  {"id":2,"ref":"refs/heads/main","key":"v0-rust-lint-Linux-x64-30e4717d-bbbbbbbb","created_at":"2026-12-02T01:00:00Z"},
  {"id":3,"ref":"refs/heads/main","key":"v0-rust-build-Linux-x64-30e4717d-bbbbbbbb","created_at":"2026-12-01T01:00:00Z"},
  {"id":4,"ref":"refs/heads/main","key":"v0-rust-build-Linux-x64-55590f80-bbbbbbbb","created_at":"2026-12-02T01:00:00Z"},
- {"id":5,"ref":"refs/heads/main","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-111","created_at":"2026-12-01T01:00:00Z"},
- {"id":6,"ref":"refs/heads/main","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-222","created_at":"2026-12-02T01:00:00Z"},
- {"id":7,"ref":"refs/heads/gh-readonly-queue/main/pr-9-abc","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-222","created_at":"2026-12-02T01:00:00Z"},
- {"id":8,"ref":"refs/pull/10/merge","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-333","created_at":"2026-12-01T01:00:00Z"},
- {"id":9,"ref":"refs/pull/10/merge","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-444","created_at":"2026-12-02T01:00:00Z"},
- {"id":10,"ref":"refs/pull/11/merge","key":"release-bin-Linux-26.04-X64-rustc 1.100.1 (x)-555","created_at":"2026-12-02T01:00:00Z"},
+ {"id":5,"ref":"refs/heads/main","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-111","created_at":"2026-12-01T01:00:00Z"},
+ {"id":6,"ref":"refs/heads/main","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-222","created_at":"2026-12-02T01:00:00Z"},
+ {"id":7,"ref":"refs/heads/gh-readonly-queue/main/pr-9-abc","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-222","created_at":"2026-12-02T01:00:00Z"},
+ {"id":8,"ref":"refs/pull/10/merge","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-333","created_at":"2026-12-01T01:00:00Z"},
+ {"id":9,"ref":"refs/pull/10/merge","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-444","created_at":"2026-12-02T01:00:00Z"},
+ {"id":10,"ref":"refs/pull/11/merge","key":"ci-bin-Linux-26.04-X64-rustc 1.100.1 (x)-555","created_at":"2026-12-02T01:00:00Z"},
  {"id":11,"ref":"refs/heads/main","key":"k8s-bins-1.37.3-amd64","created_at":"2026-12-01T01:00:00Z"},
  {"id":12,"ref":"refs/heads/main","key":"k8s-bins-1.36.7-amd64","created_at":"2026-12-01T01:00:00Z"}
 ]
@@ -39,11 +39,11 @@ assert "superseded lockfile generation of a job is deleted, newest kept (1 gone,
   "$([[ " $got " == *" 1 "* && " $got " != *" 2 "* ]] && echo 1 || echo 0)"
 assert "jobs with different env hashes are distinct classes: neither build entry is deleted" \
   "$([[ " $got " != *" 3 "* && " $got " != *" 4 "* ]] && echo 1 || echo 0)"
-assert "older release-bin on main is deleted, newest kept (5 gone, 6 kept)" \
+assert "older ci-bin on main is deleted, newest kept (5 gone, 6 kept)" \
   "$([[ " $got " == *" 5 "* && " $got " != *" 6 "* ]] && echo 1 || echo 0)"
 assert "merge-queue entries are deleted even when newest in their class" \
   "$([[ " $got " == *" 7 "* ]] && echo 1 || echo 0)"
-assert "open PR keeps its newest release-bin and drops its older one (8 gone, 9 kept)" \
+assert "open PR keeps its newest ci-bin and drops its older one (8 gone, 9 kept)" \
   "$([[ " $got " == *" 8 "* && " $got " != *" 9 "* ]] && echo 1 || echo 0)"
 assert "entries of a PR that is no longer open (pull/11) are deleted" \
   "$([[ " $got " == *" 10 "* ]] && echo 1 || echo 0)"
