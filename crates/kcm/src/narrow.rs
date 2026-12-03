@@ -1,8 +1,8 @@
 //! Narrow object shapes: only the fields controllers read, so each cached
 //! object stays small. Unknown fields are dropped at decode time.
 
-use crate::controllers::replicaset::types::{IntoSelector, LabelSelector, Selector};
 use crate::informer::Object;
+use crate::selector::{IntoSelector, LabelSelector, Selector};
 use crate::time::parse_time;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::{

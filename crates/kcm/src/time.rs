@@ -1,4 +1,24 @@
-//! Timestamp parsing shared by the narrow projections and controllers.
+//! Wall clock and timestamp parsing shared by the narrow projections and controllers.
+
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub fn since_epoch() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+pub fn now_secs() -> i64 {
+    since_epoch().as_secs() as i64
+}
+
+pub fn now_ms() -> i64 {
+    since_epoch().as_millis() as i64
+}
+
+pub fn now_ns() -> i64 {
+    since_epoch().as_nanos() as i64
+}
 
 /// Seconds since the epoch of an RFC 3339 UTC timestamp as the apiserver writes them
 /// (`2026-01-02T03:04:05Z`).
