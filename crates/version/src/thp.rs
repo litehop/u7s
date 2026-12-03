@@ -1,10 +1,9 @@
 //! Transparent huge pages are off for this process.
 //!
 //! glibc backs a malloc arena heap with a 2 MiB huge page once it grows past a 2 MiB boundary, and
-//! `Pss_Anon` then counts the whole page although the arena holds a few hundred KiB. A
-//! single-threaded KCM ends up with the main heap plus the blocking-pool arena, so THP inflated
-//! the idle footprint by 2-4 MiB (`AnonHugePages` 4096 of 6076 kB measured) and made it bimodal.
-
+//! `Pss_Anon` then counts the whole page although the arena holds a few hundred KiB. Measured on
+//! a THP=madvise kernel: `AnonHugePages` 4096 of 6076 kB in KCM, ~10240 of ~17000 kB in the
+//! apiserver and ~16400 of ~18400 kB in the scheduler, all at idle.
 //!
 //! This is only a memory optimisation, so failure (EPERM under seccomp, EINVAL on old kernels) is
 //! returned for the caller to log once the tracing subscriber exists; it must never abort startup.

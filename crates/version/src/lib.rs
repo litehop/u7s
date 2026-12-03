@@ -1,5 +1,8 @@
 //! Build identity shared by every u7s binary: `--version` output and the
 //! apiserver's `/version` document come from the same values.
+//! `thp` lives here because this is the one crate every binary already depends on.
+
+pub mod thp;
 
 /// The Kubernetes release u7s claims conformance with and ships kubelet/KCM
 /// for. `scripts/test-k8s-version-pins-logic.sh` keeps this equal to the
