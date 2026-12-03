@@ -36,6 +36,7 @@ controllers![
     cronjob,
     daemonset,
     deployment,
+    disruption,
     endpoint,
     endpointslice,
     endpointslice_mirroring,
