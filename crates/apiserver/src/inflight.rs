@@ -48,7 +48,7 @@ use crate::auth::{is_long_running_request, is_proxy_request, PeerAddr, UserInfo}
 use crate::state::{watch_class, WatchClass};
 use crate::status::Status;
 
-const MAX_INFLIGHT: usize = 200;
+pub(crate) const MAX_INFLIGHT: usize = 200;
 const MAX_MUTATING: usize = 100;
 
 /// Seats only control-plane identities may take: 20% of each pool. Kubelet lease and
@@ -144,7 +144,7 @@ pub(crate) fn is_body_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
 /// cheap instant-429 for a slow memory-DoS. 512 clears the known 300-DELETE
 /// storm with headroom while staying small enough to bound worst-case
 /// memory use.
-const MAX_MUTATING_QUEUE_DEPTH: usize = 512;
+pub(crate) const MAX_MUTATING_QUEUE_DEPTH: usize = 512;
 
 // ---------------------------------------------------------------------------
 // Pool
@@ -402,7 +402,7 @@ fn with_body_deadline(req: Request<Body>) -> Request<Body> {
     })
 }
 
-fn too_many_requests_response(req: &Request<Body>, limit_kind: &str) -> Response<Body> {
+pub(crate) fn too_many_requests_response(req: &Request<Body>, limit_kind: &str) -> Response<Body> {
     let user_agent = req
         .headers()
         .get(header::USER_AGENT)

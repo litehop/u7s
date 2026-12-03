@@ -59,18 +59,17 @@ impl Default for ServeLimits {
 /// pulled by the handler, so these bound what an upload parks in the server regardless of
 /// its size (h2: one stream window per request in flight; h1: one read buffer per
 /// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
-/// pinned (not left to hyper's 1 MiB defaults, not adaptive) so those totals stay well
-/// under the memory target. h2 flow control is enforced per connection too, and hyper
-/// returns window only as a handler reads. Only streamed proxy uploads can stall a read
-/// (every other handler reads or drops its body at once), and at most
-/// `MAX_STREAMED_UPLOADS` run at once, so a connection window of one stream window per
-/// upload slot plus one leaves a sibling its own window however many uploads stall. The
-/// bytes parked scale with those slots, not with connections or streams.
+/// pinned (not left to hyper's 1 MiB defaults, not adaptive). h2 flow control is enforced
+/// per connection too, and hyper returns stream and connection window together only as a
+/// handler reads, so stalled streams hold connection window. The connection window is one
+/// stream window per concurrent stream plus one, so siblings on a connection never starve;
+/// it is not a memory term, because `UnreadBudgetLayer` caps the unread bytes parked
+/// across all connections.
 pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
 pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
 pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
 pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 =
-    H2_STREAM_WINDOW_BYTES * (crate::body_budget::MAX_STREAMED_UPLOADS as u32 + 1);
+    H2_STREAM_WINDOW_BYTES * (H2_MAX_CONCURRENT_STREAMS + 1);
 
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
@@ -1211,7 +1210,7 @@ pub(crate) mod tests {
 
     /// h2 enforces the connection window too and returns it only when a handler reads, so
     /// streams whose handlers never read (a stalled upstream, up to the 60 s body deadline)
-    /// hold their share of it. With a connection window equal to the upload slots' windows they
+    /// hold their share of it. With every other stream stalled, a connection window of only the streams' windows would
     /// would leave the siblings on the connection no credit at all and every request on it
     /// would hang; one extra stream window leaves a sibling its own.
     #[tokio::test]
@@ -1239,7 +1238,7 @@ pub(crate) mod tests {
         start(listener, app, &tls, limits).await;
 
         let (sender, _closed) = h2_connect(&tls, addr).await;
-        for _ in 0..crate::body_budget::MAX_STREAMED_UPLOADS {
+        for _ in 0..H2_MAX_CONCURRENT_STREAMS - 1 {
             let body = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
                 Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; 16 * 1024]))
             }));
@@ -1261,7 +1260,7 @@ pub(crate) mod tests {
             .await
             .expect(
                 "a sibling stream hung behind stalled uploads: the h2 connection window is \
-                 smaller than one stream window per upload slot plus one",
+                 smaller than one stream window per concurrent stream plus one",
             )
             .unwrap();
         assert_eq!(resp.status(), 200);

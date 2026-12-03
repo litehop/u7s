@@ -7,6 +7,7 @@ upstream kube-apiserver.
 |---|---|---|
 | Request body size | 3 MiB per request (same as upstream), except proxy subresources (pods, services, nodes), which are streamed with no cap | 413 `RequestEntityTooLarge` Status |
 | Shared in-flight body budget | 6 MiB across all concurrent requests | 429 with `Retry-After: 1` |
+| Unread request-body budget (divergence: upstream has none; closest is max-requests-inflight 429s) | 728 x 64 KiB = 45.5 MiB; each body-carrying request is charged min(Content-Length, 64 KiB), 64 KiB if unknown; bodyless requests are never charged | 429 with `Retry-After: 1` |
 | Body read deadline | 60 s for the body to finish arriving | 504 `Timeout` Status |
 | Concurrent streamed proxy uploads (divergence: upstream has no cap) | 16 across the apiserver; bodyless proxy requests take no slot | 429 with `Retry-After: 1` |
 | HTTP/2 stream receive window (divergence: upstream 256 KiB) | 64 KiB for every request | slower large writes over high-latency links: one window per round trip, so a 1 MiB body takes ~0.8 s at 50 ms RTT instead of ~0.2 s |
@@ -62,7 +63,7 @@ buffer on the path from client socket to upstream socket:
 | Buffer | Bound | Set by |
 |---|---|---|
 | h2 receive window, per request | 64 KiB | `H2_STREAM_WINDOW_BYTES` (adaptive window off) |
-| h2 receive window, per connection | 1088 KiB (stream window x (16 upload slots + 1)) | `H2_CONNECTION_WINDOW_BYTES` |
+| h2 receive window, per connection | 6.4 MiB (stream window x (100 streams + 1)); not a memory term | `H2_CONNECTION_WINDOW_BYTES` |
 | h2 frame / one body chunk | 16 KiB (h1: up to 64 KiB) | hyper default / `H1_MAX_BUF_BYTES` |
 | h1 read buffer, per connection | 64 KiB | `H1_MAX_BUF_BYTES` (hyper default ~400 KiB) |
 | body-budget meter, deadline and forwarding wrappers | one chunk each | no queue; the upstream's read pulls the client's |
@@ -74,14 +75,41 @@ One upload therefore holds about 552 KiB in the apiserver (64 KiB window +
 `MAX_STREAMED_UPLOADS` = 16 run at once; a 17th gets 429 with `Retry-After:
 1`. Bodyless proxy requests take no slot.
 
-h2 flow control returns window only as a handler reads. Only a streamed upload
-(at most 16 at once) can stall a read, for up to the 60 s body deadline;
-every other handler reads or drops its body at once. The connection window is
-one stream window per upload slot plus one (1088 KiB), so even 16 stalled
-uploads on one connection leave a sibling stream its own window. The bytes
-parked scale with the 16 upload slots, not with connections or streams: a
-stalled upload parks at most its 64 KiB stream window, which the 552 KiB
-per-upload figure already includes.
+h2 flow control returns window only as a handler reads, and hyper returns
+stream and connection window together, so a stream whose handler stalls (up to
+the 60 s body deadline) holds up to 64 KiB of the connection window. A small
+connection window would therefore starve siblings behind stalled streams. The
+connection window is instead one stream window per concurrent stream plus one
+(100 x 64 KiB + 64 KiB = 6.4 MiB), so a sibling always has its own window, and
+the unread bytes parked across all connections are bounded by the global
+unread-body budget below. The connection window is not a memory term.
+
+### Unread-body budget (divergence)
+
+`UnreadBudgetLayer` sits in front of the inflight pools (inside
+authentication). Every request that carries a body is charged
+`min(Content-Length, 64 KiB)`, or 64 KiB when the length is unknown or the
+body is chunked, from one global budget. The charge is released when the body
+ends, errors, or is dropped (an RAII guard, so a handler drop, client reset or
+body deadline cannot leak it). Requests without a body (GET, watches, DELETE
+without a body) and streamed exec/attach/portforward/log requests are never
+charged; a watch cannot hit this 429. Over budget the request is answered 429
+with `Retry-After: 1` and `retryAfterSeconds: 1`, the same shape the inflight
+pools use, counted as `INFLIGHT_REJECTED_TOTAL{kind="unread_body_bytes"}`.
+
+The budget is sized just above the requests the existing limits can already
+hold, so a new 429 appears only where the queue would already reject:
+
+| Term | Count |
+|---|---|
+| mutating queue (`MAX_MUTATING_QUEUE_DEPTH`) | 512 |
+| inflight seats (`MAX_INFLIGHT`, which include the 100 mutating seats) | 200 |
+| streamed proxy upload slots (outside the inflight pools) | 16 |
+| total | 728 |
+
+728 x 64 KiB = 45.5 MiB (`UNREAD_BODY_BUDGET_BYTES`). Upstream has no
+unread-byte budget; the closest upstream behaviour is `--max-requests-inflight`
+and `--max-mutating-requests-inflight`, which answer 429 with `Retry-After`.
 
 Worst case against the 128 MiB control-plane target, everything at once:
 
@@ -90,14 +118,16 @@ Worst case against the 128 MiB control-plane target, everything at once:
 | idle apiserver RSS | measured | ~34 MiB |
 | streamed upload pipelines (incl. their stream windows) | 16 x 552 KiB | ~8.6 MiB |
 | shared in-flight body budget | fixed | 6 MiB |
+| unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB |
 | h1 read buffers, adversarial | 1024 connections x 64 KiB, each filled with an unfinished request head | 64 MiB |
-| total | | ~113 MiB |
+| total, no overlap | | ~158 MiB |
 
-About 15 MiB of headroom under 128 MiB. The h1 term is reachable only by a
-client that fills every connection with a nearly-full request head (256 per
-source IP); a warm rig with real traffic sits near 49 MiB (idle plus the
-upload and budget terms). None of the terms grows with the number of
-requests in flight.
+An h1 connection's 64 KiB read buffer is the same memory its request is
+charged for, so the unread and h1 terms overlap on h1 connections; they add
+only where an attacker mixes h1 connections with h2 streams. The sum is above
+128 MiB only if every adversarial term is hit at once. A warm rig with real
+traffic sits near 49 MiB (idle plus the upload and body-budget terms). None of
+the terms grows with the number of requests in flight beyond the budget.
 
 The same 3 MiB cap stays on aggregated-API request bodies (they are not a
 `/proxy` subresource and are buffered before being forwarded).

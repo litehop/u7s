@@ -69,6 +69,7 @@ mod test_tls;
 mod test_utils;
 mod tls;
 mod types;
+mod unread_budget;
 mod util;
 mod warnings;
 
@@ -813,10 +814,13 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     //     pools, so its store reads and signature checks are bounded by a separate
     //     try-acquire guard (`MAX_PRE_AUTH_VERIFICATIONS`, 429 + Retry-After when busy).
     //     BodyBudgetLayer sits inside inflight so only admitted requests reserve body bytes.
+    //     UnreadBudgetLayer sits outside inflight so requests queued there with unread bodies
+    //     are charged too.
     let app = build_router(state.clone())
         .layer(ContentTypeLayer)
         .layer(BodyBudgetLayer::new())
         .layer(InflightLayer::new())
+        .layer(unread_budget::UnreadBudgetLayer::new())
         .layer(AuthLayer::new(
             Arc::clone(&state.rbac_index),
             (*state.token_map).clone(),

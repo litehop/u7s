@@ -1,0 +1,350 @@
+// unread_budget.rs — admission layer bounding request-body bytes the server holds unread.
+//
+// h2 flow control returns window to a client only as a handler reads the body, and hyper
+// offers no way to return connection window separately from stream window, so a small
+// connection window would starve sibling streams behind stalled ones. The connection
+// window is therefore sized for 100 full streams and this layer bounds what stalled
+// bodies can park instead: every body-carrying request is charged min(Content-Length,
+// CHARGE_CAP) bytes (CHARGE_CAP when the length is unknown or chunked) from one global
+// budget before it reaches the inflight pools, so requests queued there with unread
+// bodies are covered too. The charge returns when the body ends, errors, or is dropped.
+// Over budget the request is answered 429 + Retry-After like an inflight rejection.
+// Requests without a body (GET, watch, bodyless DELETE) are never charged.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use axum::body::Body;
+use axum::http::{Request, Response};
+use bytes::Bytes;
+use futures_util::StreamExt as _;
+use hyper::body::{Body as _, Frame, SizeHint};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tower::Layer;
+use tower_service::Service;
+
+use crate::body_budget::{declared_length, is_metered};
+use crate::inflight::{MAX_INFLIGHT, MAX_MUTATING_QUEUE_DEPTH};
+
+/// Most one request is charged: one h2 stream window / h1 read buffer, which is all a
+/// client can park per request before the handler reads.
+pub(crate) const CHARGE_CAP: usize = 64 * 1024;
+
+/// Requests that may each park a full charge: the mutating queue, the inflight seats
+/// (which include the mutating seats), and the streamed proxy upload slots, which sit
+/// outside the inflight pools.
+const BUDGET_REQUESTS: usize =
+    MAX_MUTATING_QUEUE_DEPTH + MAX_INFLIGHT + crate::body_budget::MAX_STREAMED_UPLOADS;
+
+/// Unread request-body bytes admitted across the server: 728 x 64 KiB = 45.5 MiB.
+pub(crate) const UNREAD_BODY_BUDGET_BYTES: usize = BUDGET_REQUESTS * CHARGE_CAP;
+
+#[derive(Clone)]
+pub struct UnreadBudgetLayer {
+    budget: Arc<Semaphore>,
+}
+
+impl UnreadBudgetLayer {
+    pub fn new() -> Self {
+        Self::with_budget(UNREAD_BODY_BUDGET_BYTES)
+    }
+
+    fn with_budget(bytes: usize) -> Self {
+        UnreadBudgetLayer {
+            budget: Arc::new(Semaphore::new(bytes)),
+        }
+    }
+}
+
+impl<S> Layer<S> for UnreadBudgetLayer {
+    type Service = UnreadBudgetService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        UnreadBudgetService {
+            inner,
+            budget: Arc::clone(&self.budget),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct UnreadBudgetService<S> {
+    inner: S,
+    budget: Arc<Semaphore>,
+}
+
+/// Holds the charge until the body ends, errors, or this value is dropped, whichever is
+/// first, so no path (handler drop, client reset, timeout) can leak it.
+struct Charged {
+    inner: Body,
+    charge: Option<OwnedSemaphorePermit>,
+}
+
+impl hyper::body::Body for Charged {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if matches!(polled, Poll::Ready(None) | Poll::Ready(Some(Err(_))))
+            || self.inner.is_end_stream()
+        {
+            self.charge = None;
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+impl<S> Service<Request<Body>> for UnreadBudgetService<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = BoxFuture<Result<Self::Response, Self::Error>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        let mut inner = self.inner.clone();
+        if req.body().is_end_stream() || !is_metered(&req) {
+            return Box::pin(async move { inner.call(req).await });
+        }
+        let bytes = declared_length(&req).map_or(CHARGE_CAP, |n| n.min(CHARGE_CAP));
+        let Ok(charge) = Arc::clone(&self.budget).try_acquire_many_owned(bytes as u32) else {
+            let resp = crate::inflight::too_many_requests_response(&req, "unread_body_bytes");
+            return Box::pin(async move { Ok(resp) });
+        };
+        let req = req.map(|inner| {
+            Body::new(Charged {
+                inner,
+                charge: Some(charge),
+            })
+        });
+        Box::pin(async move { inner.call(req).await })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::header::RETRY_AFTER;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::Router;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
+    use tower::ServiceExt as _;
+
+    const CM: &str = "/api/v1/namespaces/default/configmaps";
+
+    fn charged(layer: &UnreadBudgetLayer, budget: usize) -> usize {
+        budget - layer.budget.available_permits()
+    }
+
+    async fn settle_until(layer: &UnreadBudgetLayer, budget: usize, want: usize) {
+        for _ in 0..200 {
+            if charged(layer, budget) == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(charged(layer, budget), want, "charge did not settle");
+    }
+
+    /// A handler that holds its body and never reads it.
+    fn stalled_app(layer: &UnreadBudgetLayer) -> Router {
+        Router::new()
+            .route(
+                CM,
+                post(|body: Body| async move {
+                    let _held = body;
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .route("/api/v1/pods", get(|| async { "ok" }))
+            .layer(layer.clone())
+    }
+
+    fn post_with(body: Body, content_length: Option<usize>) -> Request<Body> {
+        let mut b = Request::post(CM);
+        if let Some(n) = content_length {
+            b = b.header("content-length", n);
+        }
+        b.body(body).unwrap()
+    }
+
+    fn open_stream_body() -> Body {
+        Body::from_stream(futures_util::stream::pending::<Result<Bytes, std::io::Error>>())
+    }
+
+    /// Charging the 64 KiB cap for every body would reject a burst of small writes
+    /// that the budget has room for; charging the declared length would let a chunked
+    /// body park unbounded bytes uncharged.
+    #[tokio::test]
+    async fn charge_is_declared_length_capped_and_full_cap_when_unknown() {
+        let budget = 10 * CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_budget(budget);
+        let app = stalled_app(&layer);
+        for (declared, want) in [
+            (Some(1024), 1024),
+            (Some(10 * CHARGE_CAP), CHARGE_CAP),
+            (None, CHARGE_CAP),
+        ] {
+            let req = post_with(open_stream_body(), declared);
+            let task = tokio::spawn(app.clone().oneshot(req));
+            settle_until(&layer, budget, want).await;
+            task.abort();
+            let _ = task.await;
+            settle_until(&layer, budget, 0).await;
+        }
+    }
+
+    /// The charge must return when the body ends even though the handler keeps running
+    /// (a proxy waiting on a slow upstream): otherwise finished uploads would hold budget
+    /// for the whole response and starve later writers.
+    #[tokio::test]
+    async fn charge_returns_when_the_body_ends_not_when_the_handler_finishes() {
+        let budget = 10 * CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_budget(budget);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
+        let app = Router::new()
+            .route(
+                CM,
+                post(move |body: Body| async move {
+                    let mut s = body.into_data_stream();
+                    while s.next().await.is_some() {}
+                    let _held = s;
+                    let _ = done_tx.lock().unwrap().take().unwrap().send(());
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .layer(layer.clone());
+        let req = post_with(Body::from(vec![0u8; 4096]), Some(4096));
+        let task = tokio::spawn(app.oneshot(req));
+        done_rx.await.unwrap();
+        assert_eq!(
+            charged(&layer, budget),
+            0,
+            "a fully read body kept its charge while the handler was still running"
+        );
+        assert!(!task.is_finished(), "the handler should still be running");
+        task.abort();
+    }
+
+    /// Bodyless requests are never charged, so a read or a watch still completes while
+    /// the budget is exhausted; a body-carrying request is the only thing refused.
+    #[tokio::test]
+    async fn bodyless_requests_pass_when_the_budget_is_exhausted() {
+        let layer = UnreadBudgetLayer::with_budget(CHARGE_CAP);
+        let app = stalled_app(&layer);
+        let held = tokio::spawn(app.clone().oneshot(post_with(open_stream_body(), None)));
+        settle_until(&layer, CHARGE_CAP, CHARGE_CAP).await;
+
+        for uri in ["/api/v1/pods", "/api/v1/pods?watch=true"] {
+            let resp = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{uri} must not be charged");
+        }
+        let refused = app
+            .oneshot(post_with(open_stream_body(), None))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        held.abort();
+    }
+
+    async fn open_partial_body(addr: std::net::SocketAddr) -> TcpStream {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!("POST {CM} HTTP/1.1\r\nhost: x\r\ncontent-length: 1000000\r\n\r\nabcdefgh")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        s
+    }
+
+    /// More connections than the budget admits, each with a body the handler never reads:
+    /// charged bytes stay at the budget, the excess is answered 429 + Retry-After, and
+    /// dropping the connections mid-body returns every byte.
+    #[tokio::test]
+    async fn saturating_connections_get_429_and_dropped_bodies_release_the_charge() {
+        let slots = 8;
+        let budget = slots * CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_budget(budget);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Waits for the client's body, which never completes: a client reset surfaces as a
+        // body error here, the path real handlers see.
+        let app = Router::new()
+            .route(
+                CM,
+                post(|body: Body| async move {
+                    let _ = axum::body::to_bytes(body, usize::MAX).await;
+                }),
+            )
+            .layer(layer.clone());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut admitted = Vec::new();
+        for _ in 0..slots {
+            admitted.push(open_partial_body(addr).await);
+        }
+        settle_until(&layer, budget, budget).await;
+
+        for _ in 0..4 {
+            let mut over = open_partial_body(addr).await;
+            let mut buf = vec![0u8; 1024];
+            let n = tokio::time::timeout(Duration::from_secs(5), over.read(&mut buf))
+                .await
+                .expect("over-budget request got no answer")
+                .unwrap();
+            let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(head.starts_with("http/1.1 429"), "got {head}");
+            assert!(
+                head.contains(&format!("{}: 1", RETRY_AFTER.as_str())),
+                "429 must carry Retry-After so clients back off: {head}"
+            );
+            assert!(
+                charged(&layer, budget) <= budget,
+                "charged bytes exceeded the budget"
+            );
+        }
+        assert_eq!(charged(&layer, budget), budget);
+
+        drop(admitted);
+        settle_until(&layer, budget, 0).await;
+    }
+
+    #[test]
+    fn budget_sits_just_above_the_queue_limits() {
+        assert_eq!(BUDGET_REQUESTS, 728);
+        assert_eq!(UNREAD_BODY_BUDGET_BYTES, 728 * 64 * 1024);
+        const { assert!(BUDGET_REQUESTS > MAX_MUTATING_QUEUE_DEPTH + MAX_INFLIGHT) };
+    }
+}

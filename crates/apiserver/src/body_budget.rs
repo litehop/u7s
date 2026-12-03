@@ -96,7 +96,7 @@ pub struct BodyBudgetService<S> {
     uploads: Arc<Semaphore>,
 }
 
-fn declared_length(req: &Request<Body>) -> Option<usize> {
+pub(crate) fn declared_length(req: &Request<Body>) -> Option<usize> {
     req.headers()
         .get(header::CONTENT_LENGTH)?
         .to_str()
@@ -105,7 +105,7 @@ fn declared_length(req: &Request<Body>) -> Option<usize> {
         .ok()
 }
 
-fn is_metered(req: &Request<Body>) -> bool {
+pub(crate) fn is_metered(req: &Request<Body>) -> bool {
     !is_long_running_request(req.method(), req.uri().path(), req.uri().query())
         || is_proxy_request(req.uri().path())
 }
