@@ -197,6 +197,133 @@ async fn overlong_label_value_is_rejected_on_every_write_path_and_kind() {
     assert_eq!(sites, 6 * 6, "every path x kind cell must have run");
 }
 
+/// Every write verb must reject malformed ownerReferences on every kind class: a uid-less ref
+/// can never match a live owner, and two controller refs make adoption/GC ambiguous.
+#[tokio::test]
+async fn invalid_owner_references_are_rejected_on_every_write_path_and_kind() {
+    let c = cluster().await;
+    let ok = json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs", "uid": "u1"});
+    let bad_cases = [
+        (
+            json!([{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs"}]),
+            "metadata.ownerReferences[0].uid: Required value: must not be empty",
+        ),
+        (
+            json!([
+                {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "a", "uid": "u1", "controller": true},
+                {"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "b", "uid": "u2", "controller": true},
+            ]),
+            "metadata.ownerReferences: Invalid value:",
+        ),
+    ];
+    let mut sites = 0;
+    for k in kinds() {
+        let item = format!("{}/t", k.collection);
+        let (st, resp) = c
+            .call(
+                "POST",
+                k.collection,
+                "application/json",
+                body(&k, "t", None),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{}: seed {resp}", k.label);
+        for (refs, needle) in &bad_cases {
+            let with_refs = |name: &str| {
+                let mut b = body(&k, name, None);
+                b["metadata"]["ownerReferences"] = refs.clone();
+                b
+            };
+            let check = |path: &str, st: StatusCode, resp: &Value| {
+                assert_eq!(
+                    st,
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "{} via {path}: invalid ownerReferences must be a 422: {resp}",
+                    k.label
+                );
+                let msg = resp["message"].as_str().unwrap_or_default();
+                assert!(
+                    msg.contains("is invalid: ") && msg.contains(needle),
+                    "{} via {path}: message must follow upstream wording: {msg}",
+                    k.label
+                );
+            };
+            let (st, resp) = c
+                .call("POST", k.collection, "application/json", with_refs("bad"))
+                .await;
+            check("POST", st, &resp);
+            let (_, cur) = c.call("GET", &item, "application/json", Value::Null).await;
+            let mut put = cur.clone();
+            put["metadata"]["ownerReferences"] = refs.clone();
+            let (st, resp) = c.call("PUT", &item, "application/json", put).await;
+            check("PUT", st, &resp);
+            let patch = json!({"metadata": {"ownerReferences": refs}});
+            for (path, ct, b) in [
+                ("merge-PATCH", MERGE, patch.clone()),
+                ("strategic-PATCH", STRATEGIC, patch.clone()),
+                (
+                    "json-PATCH",
+                    JSON_PATCH,
+                    json!([{"op": "add", "path": "/metadata/ownerReferences", "value": refs}]),
+                ),
+                ("apply-PATCH", APPLY, with_refs("t")),
+            ] {
+                if (k.label == "Namespace" && path == "json-PATCH")
+                    || (k.label == "custom resource" && path == "strategic-PATCH")
+                {
+                    continue;
+                }
+                let (st, resp) = c.call("PATCH", &item, ct, b).await;
+                check(path, st, &resp);
+                sites += 1;
+            }
+        }
+        let (_, after) = c.call("GET", &item, "application/json", Value::Null).await;
+        assert!(
+            after["metadata"]["ownerReferences"].is_null(),
+            "{}: a rejected write must leave the stored object untouched: {after}",
+            k.label
+        );
+        let (st, resp) = c
+            .call(
+                "PATCH",
+                &item,
+                MERGE,
+                json!({"metadata": {"ownerReferences": [ok]}}),
+            )
+            .await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "{}: a conforming ownerReference must still be accepted: {resp}",
+            k.label
+        );
+    }
+    assert_eq!(
+        sites,
+        2 * (6 * 4 - 2),
+        "every path x kind cell must have run"
+    );
+}
+
+/// Metadata that does not decode must be refused, not silently replaced by an empty one:
+/// the namespaced create path would otherwise store an object whose labels and ownerReferences
+/// were never validated.
+#[tokio::test]
+async fn namespaced_create_with_undecodable_metadata_is_rejected_not_blanked() {
+    let c = cluster().await;
+    let k = &kinds()[0];
+    let (st, resp) = c
+        .call(
+            "POST",
+            k.collection,
+            "application/json",
+            body(k, "bad", Some(json!({"k": 1}))),
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+}
+
 /// A label key that is not a qualified name is just as unstorable as a long value.
 #[tokio::test]
 async fn invalid_label_key_is_rejected_on_create_and_patch() {
