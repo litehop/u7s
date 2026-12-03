@@ -1818,104 +1818,153 @@ pub(crate) async fn evict_pod<S: Store>(
             crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
         }
     } else if !already_terminating {
-        // A pod that can ignore the PDB neither consults nor spends it. A Pending pod is
-        // still pinned to the revision it was judged at (upstream shouldEnforceResourceVersion),
-        // so one that turned Running and Ready meanwhile is not evicted past the budget; the
-        // empty name marks that no budget is involved.
-        let unhealthy_bypass = if can_ignore_pdb(&obj.body) {
-            (obj.body["status"]["phase"].as_str() == Some("Pending")).then(String::new)
-        } else {
-            check_pdb_allows_eviction(&state, ns.as_str(), &obj.body, dry_run).await?
-        };
+        let mut stored = stored;
+        let mut obj = obj;
+        let mut has_finalizers = has_finalizers;
+        let mut attempts = 1;
+        loop {
+            // A pod that can ignore the PDB neither consults nor spends it. A Pending pod is
+            // still pinned to the revision it was judged at (upstream shouldEnforceResourceVersion),
+            // so one that turned Running and Ready meanwhile is not evicted past the budget; the
+            // empty name marks that no budget is involved.
+            let unhealthy_bypass = if can_ignore_pdb(&obj.body) {
+                (obj.body["status"]["phase"].as_str() == Some("Pending")).then(String::new)
+            } else {
+                check_pdb_allows_eviction(&state, ns.as_str(), &obj.body, dry_run).await?
+            };
 
-        // Dry-run: validation passed and this is what a real eviction would soft-delete to
-        // (deletionTimestamp stamped); return without persisting.
-        if !dry_run {
-            // An unscheduled or finished pod has grace 0, so evicting it removes it outright
-            // (upstream's eviction deletes through the same pod strategy); a finalizer only
-            // leaves it Terminating with grace 0, stamped below.
-            if is_unbound_or_terminal(&obj.body) && !has_finalizers {
-                match delete_read(
-                    &*state.store,
+            // Dry-run: validation passed and this is what a real eviction would soft-delete to
+            // (deletionTimestamp stamped); return without persisting.
+            if !dry_run {
+                // An unscheduled or finished pod has grace 0, so evicting it removes it outright
+                // (upstream's eviction deletes through the same pod strategy); a finalizer only
+                // leaves it Terminating with grace 0, stamped below.
+                if is_unbound_or_terminal(&obj.body) && !has_finalizers {
+                    match delete_read(
+                        &*state.store,
+                        &key,
+                        &stored,
+                        |b| {
+                            crate::guaranteed_update::has_finalizers(b)
+                                || !is_unbound_or_terminal(b)
+                        },
+                        delete_opts.preconditions.as_ref(),
+                    )
+                    .await
+                    .map_err(|e| e.into_status("", "pods", &name, "Pod"))?
+                    {
+                        Deleted::Kept => {}
+                        Deleted::Gone => return Err(Status::not_found("", "pods", &name)),
+                        Deleted::Removed => {
+                            state.node_graph.remove_pod(ns.as_str(), &name);
+                            let _quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
+                            crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
+                            return Ok((StatusCode::CREATED, Json(eviction)));
+                        }
+                    }
+                }
+                // The budget is already spent, so a concurrent write (a kubelet status update) is
+                // retried on the fresh pod rather than re-running the check; a pinned
+                // resourceVersion fails its precondition on the first change, as upstream.
+                // An unhealthy pod evicted without spending the budget is pinned to the revision
+                // its health was judged at and not retried: a conflict there is a 429, as upstream,
+                // so the client retries and the budget is judged again against the pod's new state.
+                let bypassed_pdb = unhealthy_bypass.filter(|_| {
+                    delete_opts
+                        .preconditions
+                        .as_ref()
+                        .is_none_or(|p| p.resource_version.is_none())
+                });
+                let pin = bypassed_pdb.as_ref().map(|_| stored.revision);
+                let mut gu = GuaranteedUpdate::new(
+                    state.store.clone(),
                     &key,
-                    &stored,
-                    |b| crate::guaranteed_update::has_finalizers(b) || !is_unbound_or_terminal(b),
-                    delete_opts.preconditions.as_ref(),
+                    pin,
+                    ("", "pods", &name, "Pod"),
                 )
-                .await
-                .map_err(|e| e.into_status("", "pods", &name, "Pod"))?
-                {
-                    Deleted::Kept => {}
-                    Deleted::Gone => return Err(Status::not_found("", "pods", &name)),
-                    Deleted::Removed => {
-                        state.node_graph.remove_pod(ns.as_str(), &name);
-                        let _quota_lock = state.quota_admission_locks.lock(ns.as_str()).await;
-                        crate::quota::record_pod_removed(&state, ns.as_str(), &obj.body).await;
-                        return Ok((StatusCode::CREATED, Json(eviction)));
+                .with_preconditions(delete_opts.preconditions.clone());
+                let evicted: Result<(), crate::status::StatusError> = async {
+                    loop {
+                        let fresh = gu.read_existing().await?;
+                        let mut body: serde_json::Value = serde_json::from_slice(&fresh.value)
+                            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+                        if body["metadata"]["deletionTimestamp"].is_null() {
+                            body["metadata"]["deletionTimestamp"] =
+                                serde_json::Value::String(utc_now_rfc3339());
+                        }
+                        if is_unbound_or_terminal(&body) {
+                            body["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(0);
+                        }
+                        set_disruption_target_condition(
+                            &mut body,
+                            &utc_now_rfc3339(),
+                            "EvictionByEvictionAPI",
+                            "Eviction API: evicting pod",
+                        );
+                        if gu.commit(Object { body }.to_bytes()).await?.is_some() {
+                            return Ok(());
+                        }
                     }
                 }
-            }
-            // The budget is already spent, so a concurrent write (a kubelet status update) is
-            // retried on the fresh pod rather than re-running the check; a pinned
-            // resourceVersion fails its precondition on the first change, as upstream.
-            // An unhealthy pod evicted without spending the budget is pinned to the revision
-            // its health was judged at and not retried: a conflict there is a 429, as upstream,
-            // so the client retries and the budget is judged again against the pod's new state.
-            let bypassed_pdb = unhealthy_bypass.filter(|_| {
-                delete_opts
-                    .preconditions
-                    .as_ref()
-                    .is_none_or(|p| p.resource_version.is_none())
-            });
-            let pin = bypassed_pdb.as_ref().map(|_| stored.revision);
-            let mut gu =
-                GuaranteedUpdate::new(state.store.clone(), &key, pin, ("", "pods", &name, "Pod"))
-                    .with_preconditions(delete_opts.preconditions.clone());
-            let evicted: Result<(), crate::status::StatusError> = async {
-                loop {
-                    let fresh = gu.read_existing().await?;
-                    let mut body: serde_json::Value = serde_json::from_slice(&fresh.value)
-                        .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
-                    if body["metadata"]["deletionTimestamp"].is_null() {
-                        body["metadata"]["deletionTimestamp"] =
-                            serde_json::Value::String(utc_now_rfc3339());
-                    }
-                    if is_unbound_or_terminal(&body) {
-                        body["metadata"]["deletionGracePeriodSeconds"] = serde_json::json!(0);
-                    }
-                    set_disruption_target_condition(
-                        &mut body,
-                        &utc_now_rfc3339(),
-                        "EvictionByEvictionAPI",
-                        "Eviction API: evicting pod",
-                    );
-                    if gu.commit(Object { body }.to_bytes()).await?.is_some() {
-                        return Ok(());
-                    }
-                }
-            }
-            .await;
-            match (evicted, bypassed_pdb) {
-                (Err(e), Some(pdb)) if e.0 == StatusCode::CONFLICT => {
-                    return Err(Status::too_many_requests_with_cause(
-                        "Cannot evict pod as it would violate the pod's disruption budget."
-                            .to_string(),
-                        "DisruptionBudget",
-                        if pdb.is_empty() {
-                            "The pod changed while it was being evicted; retry.".to_string()
-                        } else {
+                .await;
+                match (evicted, bypassed_pdb) {
+                    (Err(e), Some(pdb)) if e.0 == StatusCode::CONFLICT => {
+                        if !pdb.is_empty() {
+                            return Err(Status::too_many_requests_with_cause(
+                            "Cannot evict pod as it would violate the pod's disruption budget."
+                                .to_string(),
+                            "DisruptionBudget",
                             format!(
                                 "The disruption budget {pdb} is still being processed by the server."
-                            )
-                        },
-                    ));
+                            ),
+                        ));
+                        }
+                        // No budget was consulted, so the conflict is not a PDB verdict: as
+                        // upstream's EvictionsRetry loop, re-read the pod and judge it afresh,
+                        // surfacing the conflict itself once the attempts run out.
+                        if attempts >= EVICTION_RETRY_STEPS {
+                            return Err(e);
+                        }
+                        attempts += 1;
+                        tokio::time::sleep(eviction_retry_delay()).await;
+                        stored = state
+                            .store
+                            .get(&key)
+                            .await
+                            .map_err(|e| Status::internal(e.to_string()))?
+                            .ok_or_else(|| Status::not_found("", "pods", &name))?;
+                        obj = Object::from_bytes(&stored.value)
+                            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+                        has_finalizers = ObjectMeta::deserialize(&obj.body["metadata"])
+                            .unwrap_or_default()
+                            .finalizers
+                            .is_some_and(|f| !f.is_empty());
+                        continue;
+                    }
+                    (other, _) => other?,
                 }
-                (other, _) => other?,
             }
+            break;
         }
     }
 
     Ok((StatusCode::CREATED, Json(eviction)))
+}
+
+/// Upstream `EvictionsRetry.Steps`: attempts at judging and evicting a pod that can ignore its
+/// PDB before the conflict is surfaced.
+const EVICTION_RETRY_STEPS: u32 = 20;
+
+/// Upstream `EvictionsRetry.Duration`; each retry waits this long, jittered by +-10%.
+const EVICTION_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn eviction_retry_delay() -> std::time::Duration {
+    use std::hash::{BuildHasher, Hasher};
+    let n = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    let unit = (n >> 11) as f64 / (1u64 << 53) as f64;
+    EVICTION_RETRY_INTERVAL.mul_f64(0.9 + 0.2 * unit)
 }
 
 /// Bounded retry count for the verify-and-decrement CAS loop below. Upstream's
@@ -14481,6 +14530,9 @@ mod handler_tests {
     struct WriteBeforeDeleteStore {
         inner: Arc<SqliteStore>,
         pending: std::sync::Mutex<Option<(String, Bytes)>>,
+        /// One entry is written over its key (a concurrent writer winning the race) just
+        /// before each `put` of that key, so the put's expected revision goes stale.
+        before_put: std::sync::Mutex<Vec<(String, Bytes)>>,
     }
 
     impl u7s_store::Store for WriteBeforeDeleteStore {
@@ -14513,7 +14565,19 @@ mod handler_tests {
         ) -> impl std::future::Future<Output = u7s_store::Result<u64>> + Send {
             let inner = self.inner.clone();
             let key: String = key.into();
-            async move { inner.put(&key, value, expected_revision).await }
+            let racing = {
+                let mut before_put = self.before_put.lock().unwrap();
+                before_put
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .map(|i| before_put.remove(i).1)
+            };
+            async move {
+                if let Some(racing) = racing {
+                    inner.put(&key, racing, None).await?;
+                }
+                inner.put(&key, value, expected_revision).await
+            }
         }
 
         fn delete(
@@ -14630,6 +14694,7 @@ mod handler_tests {
         });
         let store = Arc::new(WriteBeforeDeleteStore {
             inner: Arc::clone(&inner),
+            before_put: std::sync::Mutex::new(Vec::new()),
             pending: std::sync::Mutex::new(Some((
                 key.clone(),
                 Bytes::from(serde_json::to_vec(&running).unwrap()),
@@ -14677,6 +14742,152 @@ mod handler_tests {
             v["metadata"]["deletionTimestamp"].is_null(),
             "the stale-verdict eviction must not have terminated the pod"
         );
+    }
+
+    /// Evicts the bound Pending pod `web-0` under a PDB with `disruptionsAllowed: 0` while
+    /// each of `racing` is written over the pod just before one of the eviction's puts.
+    /// Returns the status, the eviction response body, the pod afterwards and how many
+    /// racing writes were never consumed.
+    async fn evict_pending_pod_with_racing_writes(
+        racing: Vec<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value, serde_json::Value, usize) {
+        let inner = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        seed_namespace(&inner, "default").await;
+        seed_pod(&inner, "default", "web-0", bound_pod("Pending")).await;
+        let pdb = serde_json::json!({
+            "apiVersion": "policy/v1",
+            "kind": "PodDisruptionBudget",
+            "metadata": { "name": "web-pdb", "namespace": "default" },
+            "spec": { "selector": { "matchLabels": { "app": "web" } } },
+            "status": { "disruptionsAllowed": 0 }
+        });
+        inner
+            .put(
+                "/registry/policy/poddisruptionbudgets/default/web-pdb",
+                Bytes::from(serde_json::to_vec(&pdb).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        let key = "/registry/pods/default/web-0".to_string();
+        let store = Arc::new(WriteBeforeDeleteStore {
+            inner: Arc::clone(&inner),
+            pending: std::sync::Mutex::new(None),
+            before_put: std::sync::Mutex::new(
+                racing
+                    .iter()
+                    .map(|p| (key.clone(), Bytes::from(serde_json::to_vec(p).unwrap())))
+                    .collect(),
+            ),
+        });
+        let state = AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/eviction",
+                post(evict_pod),
+            )
+            .layer(auth_layer())
+            .with_state(state);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/namespaces/default/pods/web-0/eviction")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(json_body(&serde_json::json!({
+                "apiVersion": "policy/v1",
+                "kind": "Eviction",
+                "metadata": { "name": "web-0", "namespace": "default" }
+            })))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = serde_json::from_slice(&bytes).unwrap_or_default();
+        let pod: serde_json::Value =
+            serde_json::from_slice(&inner.get(&key).await.unwrap().unwrap().value).unwrap();
+        let left = store.before_put.lock().unwrap().len();
+        (status, body, pod, left)
+    }
+
+    fn pending_pod_with_note(note: usize) -> serde_json::Value {
+        let mut pod = bound_pod("Pending");
+        pod["apiVersion"] = "v1".into();
+        pod["kind"] = "Pod".into();
+        pod["metadata"]["annotations"] = serde_json::json!({ "note": note.to_string() });
+        pod
+    }
+
+    /// Draining a node must not report a PDB violation when no PDB applies: a kubelet status
+    /// write between the handler's read and its delete is retried on the fresh pod, as
+    /// upstream's EvictionsRetry loop, and the eviction succeeds without a 429.
+    #[tokio::test(start_paused = true)]
+    async fn evict_pending_pod_retries_resource_version_conflict_instead_of_429() {
+        let (status, _, pod, left) =
+            evict_pending_pod_with_racing_writes(vec![pending_pod_with_note(1)]).await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "a conflict with no PDB consulted must be retried, not surfaced as a budget 429"
+        );
+        assert_eq!(left, 0);
+        assert!(
+            !pod["metadata"]["deletionTimestamp"].is_null(),
+            "the retried eviction must terminate the pod"
+        );
+    }
+
+    /// The retry re-judges the pod: one that became Running and Ready during the conflict is
+    /// what the budget protects, so it gets the real PDB refusal instead of an eviction.
+    #[tokio::test(start_paused = true)]
+    async fn evict_pending_pod_that_turns_ready_during_conflict_gets_real_pdb_429() {
+        let mut ready = bound_pod("Running");
+        ready["apiVersion"] = "v1".into();
+        ready["kind"] = "Pod".into();
+        ready["status"]["conditions"] = serde_json::json!([{"type": "Ready", "status": "True"}]);
+        let (status, body, pod, _) = evict_pending_pod_with_racing_writes(vec![ready]).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            body["details"]["causes"][0]["message"],
+            "Cannot evict pod as it would violate the pod's disruption budget.",
+            "the 429 must come from the budget check on the re-read pod"
+        );
+        assert!(
+            pod["metadata"]["deletionTimestamp"].is_null(),
+            "a Ready pod under an exhausted budget must survive"
+        );
+    }
+
+    /// A pod that keeps changing past upstream's 20 attempts surfaces the 409 conflict (what
+    /// upstream's retry.OnError returns), never a PDB verdict, so the client sees the real
+    /// cause.
+    #[tokio::test(start_paused = true)]
+    async fn evict_pending_pod_with_persistent_conflict_returns_409_after_retry_limit() {
+        let racing = (0..25).map(pending_pod_with_note).collect();
+        let started = tokio::time::Instant::now();
+        let (status, body, pod, left) = evict_pending_pod_with_racing_writes(racing).await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(19 * 450)
+                && elapsed <= std::time::Duration::from_millis(19 * 550),
+            "19 retries must each wait ~500ms +-10% as upstream, so a brief writer burst does not exhaust the attempts; waited {elapsed:?}"
+        );
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "an exhausted retry budget on a PDB-ignorable pod is a conflict, not a PDB 429"
+        );
+        assert_ne!(body["details"]["causes"][0]["reason"], "DisruptionBudget");
+        assert_eq!(
+            left, 5,
+            "exactly 20 attempts, as upstream EvictionsRetry.Steps"
+        );
+        assert!(pod["metadata"]["deletionTimestamp"].is_null());
     }
 
     /// Evicts `web-0` (given pod overrides) under a PDB with `disruptionsAllowed: 0` and
