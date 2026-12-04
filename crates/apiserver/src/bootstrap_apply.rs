@@ -905,6 +905,7 @@ mod tests {
             manifest_dir: dir.join("manifests").to_string_lossy().into_owned(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
 
         let tls = crate::tls::generate_tls(&args).expect("generate_tls must succeed");

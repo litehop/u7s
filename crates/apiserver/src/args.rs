@@ -182,6 +182,12 @@ pub struct Args {
     /// plugin entry is rejected at startup — none of u7s's other admission is configurable.
     #[arg(long)]
     pub(crate) admission_control_config_file: Option<String>,
+
+    /// Key algorithm for every certificate u7s issues (CAs and leaves): `ecdsa-p256` (default)
+    /// or `ml-dsa-65` (post-quantum). Applies to keys generated from now on; an existing
+    /// persisted CA or leaf keeps its own algorithm until it is deleted or reissued.
+    #[arg(long, value_enum, default_value_t)]
+    pub(crate) pki_key_algorithm: crate::pki::KeyAlgorithm,
 }
 
 impl Args {
@@ -207,6 +213,20 @@ mod tests {
             args.primary_listen(),
             "10.0.0.5:6443",
             "the first entry is the primary the advertised-address fallbacks derive from"
+        );
+    }
+
+    #[test]
+    fn pki_key_algorithm_flag_selects_ml_dsa_and_defaults_to_ecdsa() {
+        use crate::pki::KeyAlgorithm;
+        let default = Args::try_parse_from(["u7s-apiserver"]).unwrap();
+        assert_eq!(default.pki_key_algorithm, KeyAlgorithm::EcdsaP256);
+        let pq =
+            Args::try_parse_from(["u7s-apiserver", "--pki-key-algorithm", "ml-dsa-65"]).unwrap();
+        assert_eq!(pq.pki_key_algorithm, KeyAlgorithm::MlDsa65);
+        assert!(
+            Args::try_parse_from(["u7s-apiserver", "--pki-key-algorithm", "rsa"]).is_err(),
+            "an unknown algorithm must fail at startup, not fall back silently"
         );
     }
 
