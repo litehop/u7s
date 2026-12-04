@@ -73,12 +73,12 @@ kcm_burst_manifest() {
 }
 
 # $1 mode  $2 effective controllers flag  $3 restarts  $4 sha  $5 dirty 1|0  $6 date
-# $7 vm JSON  $8 host JSON  $9 stages JSON (object)
+# $7 vm JSON  $8 host JSON  $9 stages JSON (object)  ${10} ported controllers, comma-joined (optional)
 kcm_mem_json() {
   jq -n --argjson v "$KCM_MEM_SCHEMA_VERSION" --arg mode "$1" --arg flag "$2" --argjson restarts "$3" \
     --arg sha "$4" --argjson dirty "$([ "$5" = 1 ] && echo true || echo false)" --arg date "$6" \
-    --argjson vm "$7" --argjson host "$8" --argjson stages "$9" \
-    '{schema_version: $v, kcm_mode: $mode, ported_controllers: [], kcm_controllers: $flag, kcm_restarts: $restarts,
+    --argjson vm "$7" --argjson host "$8" --argjson stages "$9" --arg ported "${10:-}" \
+    '{schema_version: $v, kcm_mode: $mode, ported_controllers: ($ported | split(",") | map(select(. != ""))), kcm_controllers: $flag, kcm_restarts: $restarts,
       git_sha: $sha, git_dirty: $dirty, date: $date, vm: $vm, host: $host, stages: $stages}'
 }
 

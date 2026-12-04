@@ -100,6 +100,9 @@ check "kcm-mem.json carries the schema version" "1" "$(jq '.schema_version' <<<"
 check "run-meta fields are present: mode, ported list, sha, vm, host" \
   'true' "$(jq '(.kcm_mode == "R") and (.ported_controllers == []) and (.git_sha == "deadbeef") and has("vm") and has("host") and has("kcm_restarts")' <<<"$j")"
 
+jp="$(kcm_mem_json H "--controllers=x" 0 deadbeef 0 2026-11-25 '{"name":"vm"}' '{"os":"h"}' '{}' "endpoints-controller,job-controller")"
+check "mode H records the ported list, so a result can be tied to what u7s-kcm owned" "endpoints-controller job-controller" "$(jq -r '.ported_controllers | join(" ")' <<<"$jp")"
+
 golden="$(cat "$REPO/scripts/testdata/install-golden-ipv4/u7s-kcm.allow0.ExecStart")"
 check "R writes no drop-in, so the shipped unit is what runs" "" "$(printf '%s\n' "$golden" | kcm_mode_dropin R)"
 t_body="$(printf '%s\n' "$golden" | kcm_mode_dropin T)"
@@ -183,6 +186,36 @@ i=0; for v in "R 40 42 46" "R 44 45 47" "R 38 41 45" "H 48 50 54" "H 49 51 55" "
   set -- $v; i=$((i + 1)); run "$1" "$2" "$3" 28 30 "$4" > "$T/gate3/$i.json"
 done
 check "H above R by more than 3 on 3 runs fails" "FAIL" "$(jq -r .total_gate <<<"$(kcm_gate "$T"/gate3/*.json)")"
+
+# Threshold boundaries, one case per edge. gate_case builds n R runs at r MiB and n H runs at h MiB
+# (all stages), apiserver anon R_api / H_api, and optionally n T runs at t MiB; prints the gate JSON.
+gate_case() { # n r h r_api h_api [t]
+  local d k; d="$(mktemp -d "$T/gc.XXXXXX")"
+  mkdir -p "$d"
+  for k in $(seq "$1"); do
+    run R "$2" "$2" "$4" "$4" > "$d/r$k.json"
+    run H "$3" "$3" "$5" "$5" > "$d/h$k.json"
+    [ -n "${6:-}" ] && run T "$6" "$6" "$4" "$4" > "$d/t$k.json"
+  done
+  kcm_gate "$d"/*.json
+}
+tg() { jq -r .total_gate <<<"$1"; }
+check "5 runs, H-R exactly 0 passes: equal memory is not a regression" "PASS" "$(tg "$(gate_case 5 40 40 28 28)")"
+check "5 runs, H-R just above 0 fails: with 5 runs there is no inconclusive band" "FAIL" "$(tg "$(gate_case 5 40 40.5 28 28)")"
+check "5 runs, H-R of 3 fails (the 3-run INCONCLUSIVE band does not apply)" "FAIL" "$(tg "$(gate_case 5 40 43 28 28)")"
+check "5 runs, H below R passes" "PASS" "$(tg "$(gate_case 5 40 38 28 28)")"
+check "3 runs, H-R exactly 0 passes" "PASS" "$(tg "$(gate_case 3 40 40 28 28)")"
+check "3 runs, H-R just above 0 is INCONCLUSIVE: extend to 5 runs" "INCONCLUSIVE" "$(tg "$(gate_case 3 40 40.5 28 28)")"
+check "3 runs, H-R exactly 3 is still INCONCLUSIVE (FAIL is strictly above 3)" "INCONCLUSIVE" "$(tg "$(gate_case 3 40 43 28 28)")"
+check "3 runs, H-R just above 3 fails" "FAIL" "$(tg "$(gate_case 3 40 43.1 28 28)")"
+ag() { jq -r .apiserver_growth_ok <<<"$1"; }
+check "apiserver growth of exactly 2 MiB passes" "true" "$(ag "$(gate_case 3 40 40 28 30)")"
+check "apiserver growth above 2 MiB fails: u7s-kcm must not push cost onto the apiserver" "false" "$(ag "$(gate_case 3 40 40 28 30.01)")"
+check "apiserver shrinkage passes" "true" "$(ag "$(gate_case 3 40 40 28 20)")"
+cc() { jq -r .cumulative_cap <<<"$1"; }
+check "cumulative cap passes when H equals T" "PASS" "$(cc "$(gate_case 3 40 36 28 28 36)")"
+check "cumulative cap fails when H is just above T" "FAIL" "$(cc "$(gate_case 3 40 36.5 28 28 36)")"
+check "cumulative cap is absent without T runs" "null" "$(cc "$(gate_case 3 40 36 28 28)")"
 
 echo "kcm-mem logic:$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -6,8 +6,9 @@ kind: initiative-state
 # KCM Rust port state
 
 **AS OF 2026-12-04.** Decision record:
-`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phases 0-4 are
-done (gate below). Finished-phase measurements and per-controller deviations:
+`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 4 memory and
+conformance gates passed (gate below); projection P was not evaluated (no
+`kcm-memory-projection.sh`), so the gates doc's continue-condition is pending. Finished-phase measurements and per-controller deviations:
 `kcm-rust-port-history.md`. Decision table D1-D8, memory gate, verification
 protocol and trim validation: `kcm-rust-port-gates.md`.
 
@@ -81,11 +82,9 @@ log, and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`
 ## Phase 6 needs more than Phase 4
 
 Phase 4 does not remove Go: the Go KCM stays about 63 MiB Pss_Anon while Rust
-adds about 6, so the memory benefit arrives only at removal. Also needed:
-16 Go controllers no phase lists (default-on unverified): serviceaccount-token,
-csr-signing/approving/cleaner, pv-binder, attach-detach, expander,
-pvc/pv-protection, ephemeral-volume, resourceclaim, bootstrap-signer,
-token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after Phase 4: unmeasured guess, 20-40 MiB.
+adds about 6, so the memory benefit arrives only at removal. Phase 6 needs only
+the controllers u7s uses, per audit mayor-x65t2.23 (operator 2026-12-04). Go
+after Phase 4: unmeasured guess, 20-40 MiB.
 
 ## Memory traps (Phase 1)
 

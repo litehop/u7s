@@ -48,6 +48,13 @@ OUT="$(cd "$OUT" && pwd)"
 sha="$(git -C "$ROOT" rev-parse HEAD)"
 dirty=0; [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || dirty=1
 cap_write_run_meta "$OUT" "$sha" "$dirty" "$(date -u +%Y-%m-%d)" "$(git -C "$ROOT" describe --tags --always)"
+if [ "$dirty" = 1 ]; then
+  git -C "$ROOT" diff --stat HEAD > "$OUT/git-diff.stat"
+  printf 'git_diff_sha256=%s\n' "$(git -C "$ROOT" diff HEAD | shasum -a 256 | cut -d' ' -f1)" >> "$OUT/run-meta.env"
+fi
+ported=""
+[ "$MODE" != H ] || ported="$(grep -v '^[[:space:]]*\(#\|$\)' "$ROOT/scripts/conformance/kcm-ported-controllers.txt" | paste -sd, -)"
+printf 'ported_controllers=%s\n' "$ported" >> "$OUT/run-meta.env"
 
 echo "kcm-mem: mode $MODE on $VM"
 flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode "$([ "$MODE" = H ] && echo R || echo "$MODE")")"
@@ -108,7 +115,7 @@ vm_json="$(limactl shell "$VM" bash -c 'echo "$(uname -r) $(nproc) $(awk "/^MemT
 host_json="$(jq -n -c --arg os "$(uname -sr)" --argjson ncpu "$(sysctl -n hw.ncpu 2>/dev/null || nproc)" '{os: $os, ncpu: $ncpu}')"
 stages="$(jq -n -c --argjson i "$idle" --argjson w "$wordpress" --argjson b "$burst" '{idle: $i, wordpress: $w, burst: $b}')"
 
-kcm_mem_json "$MODE" "$flag" "${restarts:-0}" "$sha" "$dirty" "$(date -u +%Y-%m-%d)" "$vm_json" "$host_json" "$stages" \
+kcm_mem_json "$MODE" "$flag" "${restarts:-0}" "$sha" "$dirty" "$(date -u +%Y-%m-%d)" "$vm_json" "$host_json" "$stages" "$ported" \
   > "$OUT/kcm-mem.json"
 echo "kcm-mem: wrote $OUT/kcm-mem.json (mode $MODE, restarts ${restarts:-0})"
 jq -c '{kcm_mode, idle: .stages.idle.kcm_mib, wordpress: .stages.wordpress.kcm_mib, burst: .stages.burst.kcm_mib}' "$OUT/kcm-mem.json"
