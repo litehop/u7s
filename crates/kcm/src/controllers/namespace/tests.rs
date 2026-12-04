@@ -26,7 +26,9 @@ struct Coll {
 /// finalizers or `lingers` (a pod in its grace period), as on a real server.
 #[derive(Default)]
 struct Fake {
-    gets: Mutex<BTreeMap<String, (u16, Value)>>,
+    /// `(group, version, resources)` in the order the server lists the versions.
+    served: Mutex<Vec<(String, String, Vec<Value>)>>,
+    discovery_status: Mutex<Option<u16>>,
     colls: Mutex<BTreeMap<String, Coll>>,
     log: Mutex<Vec<String>>,
 }
@@ -42,36 +44,46 @@ fn pod(name: &str, phase: &str, grace: i64, lingers: bool) -> Value {
     p
 }
 
-fn list(gv: &str, resources: &[(&str, &[&str])]) -> Value {
-    json!({"groupVersion": gv, "resources": resources.iter().map(|(n, verbs)|
-        json!({"name": n, "namespaced": true, "verbs": verbs})).collect::<Vec<_>>()})
+fn entries(resources: &[(&str, &[&str])], scope: &str) -> Vec<Value> {
+    resources
+        .iter()
+        .map(|(n, verbs)| {
+            json!({"resource": n, "responseKind": {"kind": n}, "scope": scope, "verbs": verbs,
+                "subresources": [{"subresource": "status", "responseKind": {"kind": n}, "verbs": ["delete"]}]})
+        })
+        .collect()
+}
+
+fn aggregated(served: &[(String, String, Vec<Value>)], core: bool) -> Value {
+    let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
+    for (g, v, rs) in served.iter().filter(|(g, ..)| g.is_empty() == core) {
+        let version = json!({"version": v, "resources": rs});
+        match groups.iter_mut().find(|(name, _)| name == g) {
+            Some((_, versions)) => versions.push(version),
+            None => groups.push((g, vec![version])),
+        }
+    }
+    json!({"kind": "APIGroupDiscoveryList", "items": groups.iter().map(|(g, vs)|
+        json!({"metadata": {"name": g}, "versions": vs})).collect::<Vec<_>>()})
 }
 
 const ALL: &[&str] = &["list", "delete", "deletecollection"];
 
 impl Fake {
-    fn discovery(&self, groups: &[&str]) {
-        let g: Vec<_> = groups
-            .iter()
-            .map(|gv| {
-                json!({"preferredVersion": {"groupVersion": gv}, "versions": [{"groupVersion": gv}]})
-            })
-            .collect();
-        self.gets
-            .lock()
-            .unwrap()
-            .insert("/apis".into(), (200, json!({"groups": g})));
+    fn serve(&self, gv: &str, resources: &[(&str, &[&str])]) {
+        self.serve_entries(gv, entries(resources, "Namespaced"));
     }
 
-    fn serve(&self, gv: &str, resources: &[(&str, &[&str])]) {
-        let path = match gv.contains('/') {
-            true => format!("/apis/{gv}"),
-            false => format!("/api/{gv}"),
-        };
-        self.gets
+    fn serve_cluster(&self, gv: &str, resources: &[(&str, &[&str])]) {
+        self.serve_entries(gv, entries(resources, "Cluster"));
+    }
+
+    fn serve_entries(&self, gv: &str, rs: Vec<Value>) {
+        let (g, v) = gv.split_once('/').unwrap_or(("", gv));
+        self.served
             .lock()
             .unwrap()
-            .insert(path, (200, list(gv, resources)));
+            .push((g.to_owned(), v.to_owned(), rs));
     }
 
     fn collection(&self, gv: &str, resource: &str, items: Vec<Value>, dc: Collection) {
@@ -121,10 +133,14 @@ impl Backend for &Fake {
             if let Some(c) = colls.get(bare) {
                 return ok(json!({"items": c.items}));
             }
-            return match self.gets.lock().unwrap().get(bare) {
-                Some((200, v)) => ok(v.clone()),
-                Some((code, _)) => status(*code),
-                None => status(404),
+            if let Some(code) = *self.discovery_status.lock().unwrap() {
+                return status(code);
+            }
+            let served = self.served.lock().unwrap();
+            return match bare {
+                "/api" => ok(aggregated(&served, true)),
+                "/apis" => ok(aggregated(&served, false)),
+                _ => status(404),
             };
         }
         if let Some(c) = colls.get_mut(bare) {
@@ -157,9 +173,15 @@ fn failing<'a>(d: &'a super::content::Drained, type_: &str) -> Option<&'a Cond> 
 
 fn core(resources: &[(&str, &[&str])]) -> Fake {
     let f = Fake::default();
-    f.discovery(&[]);
     f.serve("v1", resources);
     f
+}
+
+fn deletes(f: &Fake) -> Vec<String> {
+    f.requests()
+        .into_iter()
+        .filter(|r| r.starts_with("DELETE"))
+        .collect()
 }
 
 #[tokio::test]
@@ -176,51 +198,19 @@ async fn namespace_is_drained_clean_when_every_resource_deletes() {
 }
 
 #[tokio::test]
-async fn one_unreachable_group_does_not_stop_the_others_but_blocks_release() {
-    let f = Fake::default();
-    f.discovery(&["good.io/v1", "metrics.k8s.io/v1beta1"]);
-    f.serve("v1", &[("configmaps", ALL)]);
-    f.serve("good.io/v1", &[("widgets", ALL)]);
-    f.gets.lock().unwrap().insert(
-        "/apis/metrics.k8s.io/v1beta1".into(),
-        (503, Value::Null),
-    );
+async fn unreadable_discovery_is_reported_and_blocks_release() {
+    let f = core(&[("configmaps", ALL)]);
     f.collection("v1", "configmaps", vec![obj("c", &[], false)], Collection::Works);
-    f.collection("good.io/v1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    *f.discovery_status.lock().unwrap() = Some(503);
     let d = drain(&f, 60).await;
-    assert_eq!(f.left(&format!("/api/v1/namespaces/{NS}/configmaps")), 0);
-    assert_eq!(
-        f.left(&format!("/apis/good.io/v1/namespaces/{NS}/widgets")),
-        0,
-        "content of the groups that did answer must still be removed"
-    );
     let c = failing(&d, DISCOVERY_FAILURE).expect("discovery failure condition");
     assert_eq!(c.reason, "DiscoveryFailed");
-    assert_eq!(
-        c.message,
-        "Discovery failed for some groups, 1 failing: unable to retrieve the complete list of \
-         server APIs: metrics.k8s.io/v1beta1: http 503"
+    assert_eq!(c.message, "GET /api: HTTP 503 Service Unavailable");
+    assert!(
+        matches!(next(&d.errors, d.estimate), Next::Retry(_)),
+        "content of kinds that could not be discovered may remain, so the namespace must not be released"
     );
-    assert_eq!(
-        next(&d.errors, d.estimate),
-        Next::Retry(d.errors.join(", ")),
-        "content of a group that could not be listed may remain, so the namespace must not be released"
-    );
-}
-
-#[tokio::test]
-async fn group_version_that_cannot_be_parsed_is_reported_and_blocks_release() {
-    let f = Fake::default();
-    f.discovery(&["a/b/c"]);
-    f.serve("v1", &[("configmaps", ALL)]);
-    f.serve("a/b/c", &[]);
-    f.collection("v1", "configmaps", vec![obj("c", &[], false)], Collection::Works);
-    let d = drain(&f, 60).await;
-    let c = failing(&d, GV_PARSING_FAILURE).expect("parsing failure condition");
-    assert_eq!(c.reason, "GroupVersionParsingFailed");
-    assert_eq!(c.message, "unexpected GroupVersion string: a/b/c");
-    assert_eq!(f.left(&format!("/api/v1/namespaces/{NS}/configmaps")), 0);
-    assert!(matches!(next(&d.errors, d.estimate), Next::Retry(_)));
+    assert!(deletes(&f).is_empty());
 }
 
 #[tokio::test]
@@ -361,34 +351,6 @@ async fn forbidden_delete_is_reported_and_other_resources_are_still_drained() {
 }
 
 #[test]
-fn only_namespaced_deletable_resources_count_as_content() {
-    let list = json!({"resources": [
-        {"name": "pods", "namespaced": true, "verbs": ["list", "delete", "deletecollection"]},
-        {"name": "pods/log", "namespaced": true, "verbs": ["get", "delete"]},
-        {"name": "bindings", "namespaced": true, "verbs": ["create"]},
-        {"name": "nodes", "namespaced": false, "verbs": ["list", "delete"]},
-        {"name": "leases", "namespaced": true, "verbs": ["delete"]},
-    ]});
-    let got = deletable("v1", &list).unwrap();
-    let names: Vec<_> = got.iter().map(|r| r.gvr.resource.as_str()).collect();
-    assert_eq!(
-        names,
-        ["pods", "leases"],
-        "subresources, cluster-scoped and undeletable kinds are not the namespace's content"
-    );
-    assert!(got[0].list && got[0].delete_collection && !got[1].list);
-    let apps = deletable("apps/v1", &json!({"resources": [{"name": "deployments", "namespaced": true, "verbs": ["delete"]}]})).unwrap();
-    assert_eq!(apps[0].gvr.to_string(), "apps/v1, Resource=deployments");
-}
-
-#[test]
-fn group_versions_parse_like_upstream() {
-    assert_eq!(parse_group_version("v1"), Ok((String::new(), "v1".into())));
-    assert_eq!(parse_group_version("apps/v1"), Ok(("apps".into(), "v1".into())));
-    assert!(parse_group_version("a/b/c").is_err());
-}
-
-#[test]
 fn conditions_start_all_false_and_flip_with_a_transition_time_only_on_status_change() {
     let mut conds = Value::Null;
     assert!(update_conditions(&mut conds, &[], "t0"));
@@ -442,16 +404,6 @@ fn only_the_kubernetes_finalizer_is_removed() {
 #[tokio::test]
 async fn resource_served_only_at_a_non_preferred_version_is_still_deleted() {
     let f = core(&[("configmaps", ALL)]);
-    f.gets.lock().unwrap().insert(
-        "/apis".into(),
-        (
-            200,
-            json!({"groups": [{
-                "preferredVersion": {"groupVersion": "x.io/v1"},
-                "versions": [{"groupVersion": "x.io/v1"}, {"groupVersion": "x.io/v1alpha1"}],
-            }]}),
-        ),
-    );
     f.serve("x.io/v1", &[("widgets", ALL)]);
     f.serve("x.io/v1alpha1", &[("widgets", ALL), ("gadgets", ALL)]);
     f.collection("v1", "configmaps", vec![], Collection::Works);
@@ -470,5 +422,51 @@ async fn resource_served_only_at_a_non_preferred_version_is_still_deleted() {
         f.left(&format!("/apis/x.io/v1alpha1/namespaces/{NS}/widgets")),
         1,
         "a resource served at the preferred version is deleted there only, as upstream does"
+    );
+}
+
+#[tokio::test]
+async fn resource_the_preferred_version_cannot_delete_is_not_rescued_by_an_older_version() {
+    let f = core(&[("configmaps", ALL)]);
+    f.serve("x.io/v1", &[("widgets", &["list"])]);
+    f.serve("x.io/v1alpha1", &[("widgets", ALL)]);
+    f.collection("v1", "configmaps", vec![], Collection::Works);
+    f.collection("x.io/v1alpha1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    let d = drain(&f, 60).await;
+    assert!(d.errors.is_empty(), "{d:?}");
+    assert_eq!(
+        deletes(&f),
+        [format!("DELETE /api/v1/namespaces/{NS}/configmaps")],
+        "upstream picks the version first and filters verbs after, so a resource its preferred version cannot delete is skipped even if an older version can"
+    );
+}
+
+#[tokio::test]
+async fn first_listed_version_is_the_preferred_one_whatever_its_name() {
+    let f = Fake::default();
+    f.serve("x.io/v1beta1", &[("widgets", ALL)]);
+    f.serve("x.io/v1", &[("widgets", ALL)]);
+    f.collection("x.io/v1beta1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    f.collection("x.io/v1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    let d = drain(&f, 60).await;
+    assert!(d.errors.is_empty(), "{d:?}");
+    assert_eq!(
+        deletes(&f),
+        [format!("DELETE /apis/x.io/v1beta1/namespaces/{NS}/widgets")],
+        "aggregated discovery lists versions in priority order, so a version name that sorts lower must not be demoted"
+    );
+}
+
+#[tokio::test]
+async fn cluster_scoped_and_undeletable_entries_are_not_namespace_content() {
+    let f = core(&[("configmaps", ALL), ("bindings", &["create"])]);
+    f.serve_cluster("v1", &[("nodes", ALL)]);
+    f.collection("v1", "configmaps", vec![], Collection::Works);
+    let d = drain(&f, 60).await;
+    assert!(d.errors.is_empty(), "{d:?}");
+    assert_eq!(
+        deletes(&f),
+        [format!("DELETE /api/v1/namespaces/{NS}/configmaps")],
+        "nodes are cluster-scoped and bindings cannot be deleted"
     );
 }

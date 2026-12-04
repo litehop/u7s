@@ -18,6 +18,7 @@ fn res(group: &str, resource: &str, kind: &str, namespaced: bool) -> Arc<Resourc
         api_version,
         kind: kind.into(),
         namespaced,
+        verbs: vec![],
     })
 }
 
@@ -510,6 +511,20 @@ fn only_resources_that_can_be_listed_watched_and_deleted_are_monitored() {
         ],
         "events are ignored in both groups, bindings cannot be listed, and a resource comes from \
          the preferred version first with the other versions filling gaps"
+    );
+}
+
+#[test]
+fn a_resource_the_preferred_version_cannot_delete_is_not_monitored_from_an_older_one() {
+    let r = |verbs: &[&str]| json!({"resource": "widgets", "responseKind": {"kind": "Widget"},
+        "scope": "Namespaced", "verbs": verbs});
+    let apis = json!({"items": [{"metadata": {"name": "example.com"}, "versions": [
+        {"version": "v2", "resources": [r(&["get", "list", "watch"])]},
+        {"version": "v1", "resources": [r(&["get", "list", "watch", "delete"])]}]}]});
+    let d = discovery::parse(&json!({"items": []}), &apis);
+    assert!(
+        d.deletable.is_empty(),
+        "upstream selects the preferred version before filtering verbs, so the older version must not stand in"
     );
 }
 
