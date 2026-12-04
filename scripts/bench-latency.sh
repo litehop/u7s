@@ -10,10 +10,9 @@ set -euo pipefail
 REQUESTS=100
 SERVER_PID=""
 
-# The apiserver accepts only TLS 1.3 + X25519MLKEM768; a curl built on SecureTransport,
-# LibreSSL or OpenSSL < 3.5 cannot complete the handshake.
-if ! curl --version | grep -qE 'OpenSSL/(3\.([5-9]|[1-9][0-9])|[4-9])'; then
-    echo "ERROR: curl must be built with OpenSSL >= 3.5 (ML-KEM); found: $(curl --version | head -n1)" >&2
+# The apiserver requires TLS 1.3; a curl built on SecureTransport (macOS /usr/bin/curl) cannot speak it.
+if curl --version | grep -q SecureTransport; then
+    echo "ERROR: curl must support TLS 1.3 (not SecureTransport); found: $(curl --version | head -n1)" >&2
     exit 1
 fi
 

@@ -705,13 +705,9 @@ pub(crate) fn build_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
-    // TLS 1.3 with the hybrid group only: a client or on-path attacker must not be able to
-    // force a classical key exchange whose recording can be decrypted later.
-    let mut provider = (*pq_provider()).clone();
-    provider
-        .kx_groups
-        .retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
-    let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+    // TLS 1.3 only, hybrid group preferred. Classical groups stay as fallback because
+    // pre-Go-1.24 clients (e.g. the conformance sample-apiserver) cannot offer ML-KEM.
+    let mut server_config = ServerConfig::builder_with_provider(pq_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_cert_chain, server_key_der)?;
@@ -3545,19 +3541,33 @@ mod tests {
         );
     }
 
-    /// A client that offers only a classical group must be refused rather than silently
-    /// served over a key exchange whose recording can be decrypted later.
+    /// Pre-Go-1.24 clients (the conformance sample-apiserver image) cannot offer ML-KEM; if
+    /// they were refused, the aggregated-API conformance spec would fail.
     #[test]
-    fn serving_config_rejects_a_tls13_client_offering_only_classical_x25519() {
+    fn serving_config_serves_a_classical_only_x25519_client() {
         let (server, ca) = serving_config_and_ca();
         let client = client_offering(
             &ca,
             &[rustls::NamedGroup::X25519],
             &[&rustls::version::TLS13],
         );
-        assert!(
-            !crate::test_tls::handshake_completes(client, server),
-            "a classical-only client must be refused on the serving listener"
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+
+    /// A client offering every group the provider supports must end up on the hybrid, otherwise
+    /// kubelet/kubectl sessions would be silently recorded under a classical exchange. (rustls
+    /// follows the client's group order, so this pins the provider order the serving side offers.)
+    #[test]
+    fn serving_config_negotiates_hybrid_with_a_client_offering_every_group() {
+        let (server, ca) = serving_config_and_ca();
+        let all: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all, &[&rustls::version::TLS13]);
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
         );
     }
 

@@ -85,7 +85,7 @@ fi
 echo ""
 echo "==> apiserver running under dhat (PID $SERVER_PID)."
 echo "    kubeconfig: $PROFILE_DIR/kubeconfig"
-echo "    Bearer token: $ALLOC_TOKEN (kubectl --server https://127.0.0.1:$PORT --token $ALLOC_TOKEN --certificate-authority <ca> ...; curl needs OpenSSL >= 3.5)"
+echo "    Bearer token: $ALLOC_TOKEN (curl -k -H \"Authorization: Bearer $ALLOC_TOKEN\" https://127.0.0.1:$PORT/...)"
 echo "    Run your representative workload now."
 echo ""
 
