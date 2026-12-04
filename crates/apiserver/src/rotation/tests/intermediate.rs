@@ -284,7 +284,7 @@ fn kcm_signing_files_hold_one_certificate_matching_the_key_and_follow_rotation()
              certificate, so signing stops entirely"
         );
         assert_eq!(certs[0], r.intermediate_der());
-        let key = rcgen::KeyPair::from_pem(
+        let key = crate::pki::PkiKey::from_pem(
             &std::fs::read_to_string(h.dir.join("intermediate.key")).unwrap(), // lgtm[rust/path-injection]
         )
         .unwrap();

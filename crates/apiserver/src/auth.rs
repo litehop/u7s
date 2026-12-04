@@ -1554,6 +1554,12 @@ where
                     AUTHENTICATION_ATTEMPTS
                         .with_label_values(&["success"])
                         .inc();
+                    if let Some(conn) = req.extensions().get::<crate::conn_stats::ConnExt>() {
+                        conn.0.attribute(&u.username);
+                        if req.headers().contains_key(axum::http::header::UPGRADE) {
+                            conn.0.mark_upgrade();
+                        }
+                    }
                     u
                 }
                 AuthnResult::BadToken => {

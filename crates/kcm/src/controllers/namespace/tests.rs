@@ -53,7 +53,9 @@ impl Fake {
     fn discovery(&self, groups: &[&str]) {
         let g: Vec<_> = groups
             .iter()
-            .map(|gv| json!({"preferredVersion": {"groupVersion": gv}}))
+            .map(|gv| {
+                json!({"preferredVersion": {"groupVersion": gv}, "versions": [{"groupVersion": gv}]})
+            })
             .collect();
         self.gets
             .lock()
@@ -272,9 +274,10 @@ async fn pods_go_first_and_the_rest_waits_until_none_remain() {
         "no request may touch other content while pods remain"
     );
     assert_eq!(d.estimate, 30, "the pod's grace period bounds the wait");
-    let c = failing(&d, CONTENT_REMAINING).expect("content remaining condition");
-    assert_eq!(c.reason, "SomeResourcesRemain");
-    assert_eq!(c.message, "Some resources are remaining: pods. has 1 resource instances");
+    assert!(
+        failing(&d, CONTENT_REMAINING).is_none(),
+        "upstream reports no remaining-content condition while it waits on pods, so none may be set"
+    );
 }
 
 #[tokio::test]
@@ -434,4 +437,38 @@ fn only_the_kubernetes_finalizer_is_removed() {
     );
     assert!(without_finalizer(&json!(["kubernetes"]), "kubernetes").is_empty());
     assert!(without_finalizer(&Value::Null, "kubernetes").is_empty());
+}
+
+#[tokio::test]
+async fn resource_served_only_at_a_non_preferred_version_is_still_deleted() {
+    let f = core(&[("configmaps", ALL)]);
+    f.gets.lock().unwrap().insert(
+        "/apis".into(),
+        (
+            200,
+            json!({"groups": [{
+                "preferredVersion": {"groupVersion": "x.io/v1"},
+                "versions": [{"groupVersion": "x.io/v1"}, {"groupVersion": "x.io/v1alpha1"}],
+            }]}),
+        ),
+    );
+    f.serve("x.io/v1", &[("widgets", ALL)]);
+    f.serve("x.io/v1alpha1", &[("widgets", ALL), ("gadgets", ALL)]);
+    f.collection("v1", "configmaps", vec![], Collection::Works);
+    f.collection("x.io/v1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    f.collection("x.io/v1alpha1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    f.collection("x.io/v1alpha1", "gadgets", vec![obj("g", &[], false)], Collection::Works);
+    let d = drain(&f, 60).await;
+    assert!(d.errors.is_empty(), "{d:?}");
+    assert_eq!(
+        f.left(&format!("/apis/x.io/v1alpha1/namespaces/{NS}/gadgets")),
+        0,
+        "a kind served only at a non-preferred version must be deleted, or the namespace is released with it orphaned"
+    );
+    assert_eq!(f.left(&format!("/apis/x.io/v1/namespaces/{NS}/widgets")), 0);
+    assert_eq!(
+        f.left(&format!("/apis/x.io/v1alpha1/namespaces/{NS}/widgets")),
+        1,
+        "a resource served at the preferred version is deleted there only, as upstream does"
+    );
 }

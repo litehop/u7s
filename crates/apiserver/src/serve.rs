@@ -209,6 +209,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
         .timer(hyper_util::rt::TokioTimer::new());
 
     crate::log_limit::spawn_flush();
+    crate::conn_stats::spawn_sampler();
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let per_ip = PerIpLimiter::new(limits.max_connections_per_ip);
     let mut last_error_log: Option<Instant> = None;
@@ -254,6 +255,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
         tokio::spawn(async move {
             let _permit = permit;
             let _ip_slot = ip_slot;
+            let conn_handle = crate::conn_stats::global().open(peer_addr.ip());
             let tls_stream = match tokio::time::timeout(
                 limits.tls_handshake_timeout,
                 acceptor.accept(tcp_stream),
@@ -304,10 +306,14 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
             let seen = Arc::clone(&request_seen);
             let (in_flight_tx, in_flight_rx) = tokio::sync::watch::channel(0usize);
             let in_flight = Arc::new(InFlight(in_flight_tx));
+            // The task, not the service, owns the handle: an upgraded (exec/attach) socket
+            // outlives the service, and must keep counting until it closes.
+            let svc_handle = Arc::clone(&conn_handle);
             let service = hyper::service::service_fn(move |mut req: axum::http::Request<_>| {
                 seen.store(true, Ordering::Relaxed);
                 let guard = in_flight.start();
                 let peer_cert = Arc::clone(&peer_cert);
+                let conn_ext = crate::conn_stats::ConnExt(Arc::clone(&svc_handle));
                 let mut app = app.clone();
                 async move {
                     if let Some(cert) = peer_cert.as_ref().as_ref() {
@@ -315,6 +321,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                     }
                     req.extensions_mut()
                         .insert(crate::auth::PeerAddr(peer_addr));
+                    req.extensions_mut().insert(conn_ext);
                     let (parts, body) = app.call(req).await.unwrap().into_parts();
                     // The guard lives as long as the response body, so a watch or log
                     // stream keeps the connection out of the idle window.
