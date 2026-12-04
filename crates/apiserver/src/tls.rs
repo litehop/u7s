@@ -703,8 +703,14 @@ pub(crate) fn build_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
-    let mut server_config = ServerConfig::builder_with_provider(pq_provider())
-        .with_safe_default_protocol_versions()?
+    // TLS 1.3 with the hybrid group only: a client or on-path attacker must not be able to
+    // force a classical key exchange whose recording can be decrypted later.
+    let mut provider = (*pq_provider()).clone();
+    provider
+        .kx_groups
+        .retain(|g| g.name() == rustls::NamedGroup::X25519MLKEM768);
+    let mut server_config = ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_cert_chain, server_key_der)?;
     // h2 first so clients that support both (kubelet, kubectl, controllers) prefer
@@ -3509,6 +3515,35 @@ mod tests {
         let tls = generate_tls(&args).expect("generate_tls must succeed");
         let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
         (tls.server_config.get(), tls.ca_cert_der.clone())
+    }
+
+    /// A TLS 1.2 handshake would let an on-path attacker strip the hybrid exchange by
+    /// downgrading, so the recorded session could be decrypted by a quantum adversary.
+    #[test]
+    fn serving_config_rejects_a_tls12_client_so_the_hybrid_cannot_be_downgraded_away() {
+        let (server, ca) = serving_config_and_ca();
+        let all_groups: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all_groups, &[&rustls::version::TLS12]);
+        assert!(
+            !crate::test_tls::handshake_completes(client, server),
+            "TLS 1.2 must be refused on the serving listener"
+        );
+    }
+
+    /// A client that offers only a classical group must be refused rather than silently
+    /// served over a key exchange whose recording can be decrypted later.
+    #[test]
+    fn serving_config_rejects_a_tls13_client_offering_only_classical_x25519() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519],
+            &[&rustls::version::TLS13],
+        );
+        assert!(
+            !crate::test_tls::handshake_completes(client, server),
+            "a classical-only client must be refused on the serving listener"
+        );
     }
 
     /// kubelet/kubectl/KCM sessions are recorded today and decrypted later by a quantum
