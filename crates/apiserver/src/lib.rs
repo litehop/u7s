@@ -2915,7 +2915,7 @@ async fn seed_cluster_config(
 
     let data = cluster_config_data(service_cluster_ip_range, pod_cidr, kube_dns_override)?;
     let key = keys::object_key("configmaps", "kube-system", CLUSTER_CONFIG_NAME);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
@@ -2925,6 +2925,7 @@ async fn seed_cluster_config(
         },
         "data": data
     });
+    util::ensure_identity(&mut body, boot_timestamp());
     for _ in 0..5 {
         let res = match store.get(&key).await? {
             None => store
@@ -2937,6 +2938,7 @@ async fn seed_cluster_config(
                     return Ok(());
                 }
                 cm["data"] = data.clone();
+                util::ensure_identity(&mut cm, boot_timestamp());
                 store
                     .put(&key, Bytes::from(cm.to_string()), Some(stored.revision))
                     .await
@@ -3495,6 +3497,7 @@ pub async fn reconcile_extension_apiserver_authentication(
         serde_json::Value::String("[\"X-Remote-Group\"]".to_owned());
     body["data"]["requestheader-username-headers"] =
         serde_json::Value::String("[\"X-Remote-User\"]".to_owned());
+    util::ensure_identity(&mut body, boot_timestamp());
 
     match store
         .put(&key, Bytes::from(body.to_string()), Some(expected_revision))
@@ -3648,16 +3651,16 @@ async fn seed_kube_root_ca(store: &SqliteStore, ca_ders: &[Vec<u8>]) -> anyhow::
         for _ in 0..5 {
             let res = match store.get(&key).await? {
                 None => {
-                    let body = serde_json::json!({
+                    let mut body = serde_json::json!({
                         "apiVersion": "v1",
                         "kind": "ConfigMap",
                         "metadata": {
                             "name": "kube-root-ca.crt",
-                            "namespace": ns,
-                            "creationTimestamp": "2024-01-01T00:00:00Z"
+                            "namespace": ns
                         },
                         "data": { "ca.crt": ca_pem }
                     });
+                    util::ensure_identity(&mut body, boot_timestamp());
                     store
                         .put(&key, Bytes::from(body.to_string()), Some(0))
                         .await
@@ -3669,6 +3672,7 @@ async fn seed_kube_root_ca(store: &SqliteStore, ca_ders: &[Vec<u8>]) -> anyhow::
                         break;
                     }
                     cm["data"]["ca.crt"] = serde_json::Value::String(ca_pem.clone());
+                    util::ensure_identity(&mut cm, boot_timestamp());
                     store
                         .put(&key, Bytes::from(cm.to_string()), Some(stored.revision))
                         .await
@@ -3708,7 +3712,7 @@ async fn seed_cluster_info(
         "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {ca_pem_b64}\n    server: {server}\n  name: \"\"\ncontexts: null\ncurrent-context: \"\"\nkind: Config\npreferences: {{}}\nusers: null\n"
     );
     let key = keys::object_key("configmaps", "kube-public", "cluster-info");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
@@ -3718,6 +3722,7 @@ async fn seed_cluster_info(
         },
         "data": { "kubeconfig": kubeconfig }
     });
+    util::ensure_identity(&mut body, boot_timestamp());
     for _ in 0..5 {
         let res = match store.get(&key).await? {
             None => store
@@ -3730,6 +3735,7 @@ async fn seed_cluster_info(
                     return Ok(());
                 }
                 cm["data"]["kubeconfig"] = serde_json::Value::String(kubeconfig.clone());
+                util::ensure_identity(&mut cm, boot_timestamp());
                 store
                     .put(&key, Bytes::from(cm.to_string()), Some(stored.revision))
                     .await
@@ -9366,6 +9372,88 @@ mod tests {
                  not raw DER or an empty placeholder"
             );
         }
+    }
+
+    async fn assert_has_identity(store: &SqliteStore, key: &str) -> serde_json::Value {
+        let cm: serde_json::Value =
+            serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap();
+        assert!(
+            uuid::Uuid::parse_str(cm["metadata"]["uid"].as_str().unwrap_or("")).is_ok(),
+            "{key} must carry a uid so the GC and uid-precondition clients can act on it: {cm}"
+        );
+        assert!(
+            cm["metadata"]["creationTimestamp"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "{key} must carry a creationTimestamp: {cm}"
+        );
+        cm
+    }
+
+    /// Boot seeders write ConfigMaps straight to the store, bypassing create defaulting; every
+    /// one must still stamp identity or consumers that key on uid skip or choke on the object.
+    #[tokio::test]
+    async fn boot_seeded_configmaps_have_uid_and_creation_timestamp() {
+        let store = make_store();
+        let ca = [b"fake-ca-der-bytes".to_vec()];
+        seed_kube_root_ca(&store, &ca).await.unwrap();
+        seed_cluster_config(&store, "10.96.0.0/12", "10.244.0.0/16", None)
+            .await
+            .unwrap();
+        seed_cluster_info(&store, "https://10.0.0.1:6443", &ca)
+            .await
+            .unwrap();
+        let dir = write_temp_ca_certs("identity", b"fake-ca-der-bytes-v1", b"fake-proxy-ca-v1");
+        assert!(
+            reconcile_extension_apiserver_authentication(
+                &store,
+                &dir.join("ca.crt").to_string_lossy(),
+                &dir.join("proxy-client-ca.crt").to_string_lossy(),
+            )
+            .await
+        );
+        for key in [
+            keys::object_key("configmaps", "default", "kube-root-ca.crt"),
+            keys::object_key("configmaps", "kube-system", CLUSTER_CONFIG_NAME),
+            keys::object_key("configmaps", "kube-public", "cluster-info"),
+            keys::object_key(
+                "configmaps",
+                "kube-system",
+                "extension-apiserver-authentication",
+            ),
+        ] {
+            assert_has_identity(&store, &key).await;
+        }
+    }
+
+    /// A kube-root-ca.crt stored without identity by an earlier boot is repaired when the CA
+    /// bundle changes and the seeder rewrites it, keeping the uid stable afterwards.
+    #[tokio::test]
+    async fn seed_kube_root_ca_backfills_identity_on_a_legacy_uidless_configmap() {
+        use u7s_store::Store;
+        let store = make_store();
+        let key = keys::object_key("configmaps", "default", "kube-root-ca.crt");
+        let legacy = serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "kube-root-ca.crt", "namespace": "default"},
+            "data": {"ca.crt": "stale"}
+        });
+        store
+            .put(&key, bytes::Bytes::from(legacy.to_string()), Some(0))
+            .await
+            .unwrap();
+        seed_kube_root_ca(&store, &[b"fake-ca-der-bytes".to_vec()])
+            .await
+            .unwrap();
+        let first = assert_has_identity(&store, &key).await;
+        seed_kube_root_ca(&store, &[b"fake-ca-der-bytes".to_vec(), b"other".to_vec()])
+            .await
+            .unwrap();
+        let second = assert_has_identity(&store, &key).await;
+        assert_eq!(
+            first["metadata"]["uid"], second["metadata"]["uid"],
+            "a rewrite must not change the object's uid"
+        );
     }
 
     #[tokio::test]

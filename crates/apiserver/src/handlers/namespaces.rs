@@ -273,12 +273,13 @@ pub(crate) async fn seed_root_ca_configmap<S: Store>(state: &AppState<S>, name: 
     if let Some(ca_ders) = state.cluster_ca_ders.get() {
         let cm_key = crate::keys::object_key("configmaps", name, "kube-root-ca.crt");
         let ca_pem = String::from_utf8_lossy(&crate::tls::pem_encode_bundle(&ca_ders)).into_owned();
-        let cm_body = serde_json::json!({
+        let mut cm_body = serde_json::json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
             "metadata": { "name": "kube-root-ca.crt", "namespace": name },
             "data": { "ca.crt": ca_pem }
         });
+        crate::util::ensure_identity(&mut cm_body, &crate::util::utc_now_rfc3339());
         match state
             .store
             .put(&cm_key, Bytes::from(cm_body.to_string()), Some(0))

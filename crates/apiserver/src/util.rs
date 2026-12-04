@@ -392,6 +392,22 @@ pub(crate) fn parse_watch_value(v: &str) -> Option<bool> {
     }
 }
 
+/// Gives a server-written object the identity every stored object carries: a fresh
+/// `metadata.uid` and a `creationTimestamp`, each only when absent or empty so an existing
+/// object keeps its identity across rewrites. Boot-time seeders write straight to the store,
+/// bypassing create defaulting, so they must call this before `put`.
+pub(crate) fn ensure_identity(body: &mut serde_json::Value, creation_timestamp: &str) {
+    let meta = &mut body["metadata"];
+    for (field, default) in [
+        ("uid", uuid::Uuid::new_v4().to_string()),
+        ("creationTimestamp", creation_timestamp.to_owned()),
+    ] {
+        if meta[field].as_str().is_none_or(str::is_empty) {
+            meta[field] = serde_json::Value::String(default);
+        }
+    }
+}
+
 /// Returns the current UTC time formatted as RFC3339 (`YYYY-MM-DDThh:mm:ssZ`).
 /// Uses only `std::time` — no chrono dependency.
 pub fn utc_now_rfc3339() -> String {

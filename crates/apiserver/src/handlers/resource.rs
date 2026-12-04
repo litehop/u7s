@@ -32930,4 +32930,28 @@ mod tests {
             "SSA-created namespace must get kube-root-ca.crt"
         );
     }
+
+    /// A namespace-create seeds kube-root-ca.crt straight into the store, bypassing create
+    /// defaulting. Without a uid and creationTimestamp the GC and any uid-precondition client
+    /// cannot act on the ConfigMap.
+    #[tokio::test]
+    async fn namespace_seeded_root_ca_configmap_has_uid_and_creation_timestamp() {
+        let mut state = make_state();
+        state.cluster_ca_ders =
+            crate::pki::Swap::new(Some(std::sync::Arc::new(vec![vec![1, 2, 3]])));
+        super::super::namespaces::seed_root_ca_configmap(&state, "fresh-ns").await;
+        let key = crate::keys::object_key("configmaps", "fresh-ns", "kube-root-ca.crt");
+        let cm: serde_json::Value =
+            serde_json::from_slice(&state.store.get(&key).await.unwrap().unwrap().value).unwrap();
+        assert!(
+            uuid::Uuid::parse_str(cm["metadata"]["uid"].as_str().unwrap_or("")).is_ok(),
+            "seeded ConfigMap must carry a uid: {cm}"
+        );
+        assert!(
+            cm["metadata"]["creationTimestamp"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "seeded ConfigMap must carry a creationTimestamp: {cm}"
+        );
+    }
 }

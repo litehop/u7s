@@ -325,11 +325,6 @@ impl Graph {
     ) -> Effects {
         let mut fx = Effects::default();
         let uid = new.metadata.uid.clone();
-        // The apiserver serves some objects (the `kube-root-ca.crt` ConfigMaps) without a uid.
-        // Nothing can name such an object as an owner, and a failed decode would stall the list.
-        if uid.is_empty() {
-            return fx;
-        }
         let existing = self.nodes.remove(&uid);
         let was_tracked = existing.as_ref().is_some_and(|n| n.tracked);
         let previous = existing.as_ref().map(|n| n.obj.clone());

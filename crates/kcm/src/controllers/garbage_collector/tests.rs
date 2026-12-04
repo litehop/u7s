@@ -544,13 +544,16 @@ fn a_reference_name_cannot_steer_the_path_of_the_live_read() {
 }
 
 #[test]
-fn an_object_served_without_a_uid_does_not_fail_the_list_and_never_enters_the_graph() {
+fn a_root_ca_configmap_with_server_assigned_identity_is_tracked_and_never_collected() {
     let o: Arc<GcObject> = Arc::new(
-        serde_json::from_value(json!({"metadata": {"name": "kube-root-ca.crt", "namespace": "default"}}))
-            .expect("one uid-less object must not fail a list page, or that resource's monitor never syncs"),
+        serde_json::from_value(json!({"metadata": {
+            "name": "kube-root-ca.crt", "namespace": "default",
+            "uid": "uid-root-ca", "creationTimestamp": "2024-01-01T00:00:00Z"
+        }}))
+        .expect("a ConfigMap with a uid must decode, or that resource's monitor never syncs"),
     );
     let mut g = Graph::default();
     let fx = put(&mut g, &res("", "configmaps", "ConfigMap", true), o);
-    assert!(g.is_empty());
-    assert!(fx.delete.is_empty());
+    assert!(g.get("uid-root-ca").is_some(), "uid-keyed graph must hold the ConfigMap so it can be named as an owner");
+    assert!(fx.delete.is_empty(), "an ownerless object must never be collected");
 }
