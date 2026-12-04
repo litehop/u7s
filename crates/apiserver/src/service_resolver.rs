@@ -100,7 +100,7 @@ pub(crate) async fn resolve_service_addr<S: Store>(
     let key = crate::keys::object_key("services", namespace, name);
     // Store, decode and DNS errors carry internal detail and reach clients inside
     // webhook failure messages, so they are logged, not embedded in `message`.
-    let stored = state.store.get(&key).await.map_err(|e| {
+    let stored = state.store.get(key).await.map_err(|e| {
         tracing::warn!(service = name, error = %e, "service resolver: store read failed");
         err(
             REASON_RESOLVE_FAILED,
