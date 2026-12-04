@@ -160,5 +160,29 @@ check "saving is baseline minus the run (a negative one is kept, not clamped)" "
 check "KCM_TRIM_EXCLUDE from the environment replaces the default trim, so the sweep excludes exactly one controller" \
   "ExecStart=x --controllers=*,-only-this y" "$(KCM_TRIM_EXCLUDE=-only-this bash -c '. "$1"; echo "ExecStart=x --controllers=* y" | kcm_trim_execstart' _ "$REPO/scripts/conformance/kcm-mode.sh")"
 
+mkproc 50 u7s-kcm 6144
+check "u7s-kcm counts as KCM-side anon: H must be gated on Go plus Rust, not Go alone" "46.00 30.00" \
+  "$(KCM_MEM_PROC_ROOT="$T" kcm_sample_procs | kcm_parse_sample)"
+
+mkdir -p "$T/gate"
+# R 40/42/46, H 38/41/45 (total), T 36/38/42; third R/H run varies so medians differ from means.
+i=0; for v in "R 40 42 46" "R 44 45 47" "R 38 41 45" "H 38 41 45" "H 39 40 44" "H 41 44 48" "T 36 38 42" "T 35 37 41" "T 37 39 43"; do
+  set -- $v; i=$((i + 1)); run "$1" "$2" "$3" 28 30 "$4" > "$T/gate/$i.json"
+done
+g="$(kcm_gate "$T"/gate/*.json)"
+check "H-R is the difference of medians per stage" "-1 -1 -1" "$(jq -r '[.stages.idle.hr_diff_mib, .stages.wordpress.hr_diff_mib, .stages.burst.hr_diff_mib] | map(tostring) | join(" ")' <<<"$g")"
+check "total gate passes when H is not above R at any stage" "PASS" "$(jq -r .total_gate <<<"$g")"
+check "cumulative cap fails when H's KCM-side anon exceeds the trimmed Go KCM: Phase 4 would not shrink the KCM" "FAIL" "$(jq -r .cumulative_cap <<<"$g")"
+mkdir -p "$T/gate2"
+i=0; for v in "R 40 42 46" "R 44 45 47" "R 38 41 45" "H 42 44 48" "H 43 45 49" "H 41 43 47"; do
+  set -- $v; i=$((i + 1)); run "$1" "$2" "$3" 28 30 "$4" > "$T/gate2/$i.json"
+done
+check "H above R by at most 3 on 3 runs is INCONCLUSIVE, not a pass" "INCONCLUSIVE" "$(jq -r .total_gate <<<"$(kcm_gate "$T"/gate2/*.json)")"
+mkdir -p "$T/gate3"
+i=0; for v in "R 40 42 46" "R 44 45 47" "R 38 41 45" "H 48 50 54" "H 49 51 55" "H 47 49 53"; do
+  set -- $v; i=$((i + 1)); run "$1" "$2" "$3" 28 30 "$4" > "$T/gate3/$i.json"
+done
+check "H above R by more than 3 on 3 runs fails" "FAIL" "$(jq -r .total_gate <<<"$(kcm_gate "$T"/gate3/*.json)")"
+
 echo "kcm-mem logic:$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

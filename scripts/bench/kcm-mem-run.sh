@@ -16,7 +16,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VM=""; MODE=""; OUT=""; WORKDIR="$PWD/temp/u7s"; SETTLE=60; SAMPLES=3; INTERVAL=10
+VM=""; MODE=""; OUT=""; WORKDIR="$PWD/temp/u7s"; SETTLE=60; SAMPLES=3; INTERVAL=10; RUST_KCM_BINARY=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm) VM="$2"; shift 2 ;;
@@ -26,11 +26,12 @@ while [ $# -gt 0 ]; do
     --settle) SETTLE="$2"; shift 2 ;;
     --samples) SAMPLES="$2"; shift 2 ;;
     --sample-interval) INTERVAL="$2"; shift 2 ;;
+    --rust-kcm-binary) RUST_KCM_BINARY="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 [ -n "$VM" ] && [ -n "$OUT" ] || { echo "usage: $0 --vm <name> --mode R|T --out <dir>" >&2; exit 2; }
-case "$MODE" in R|T) ;; *) echo "--mode must be R or T, got '$MODE'" >&2; exit 2 ;; esac
+case "$MODE" in R|T) ;; H) [ -x "$RUST_KCM_BINARY" ] || { echo "mode H needs --rust-kcm-binary <executable u7s-kcm>" >&2; exit 2; } ;; *) echo "--mode must be R, T or H, got '$MODE'" >&2; exit 2 ;; esac
 
 # shellcheck source=scripts/bench/kcm-mem-lib.sh
 . "$HERE/kcm-mem-lib.sh"
@@ -49,9 +50,16 @@ dirty=0; [ -z "$(git -C "$ROOT" status --porcelain --untracked-files=no)" ] || d
 cap_write_run_meta "$OUT" "$sha" "$dirty" "$(date -u +%Y-%m-%d)" "$(git -C "$ROOT" describe --tags --always)"
 
 echo "kcm-mem: mode $MODE on $VM"
-flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode "$MODE")"
+flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode "$([ "$MODE" = H ] && echo R || echo "$MODE")")"
 [ -n "$flag" ] || { echo "kcm-mem: could not read the effective --controllers of u7s-kcm" >&2; exit 1; }
-if [ "$MODE" = T ]; then
+if [ "$MODE" = H ]; then
+  limactl shell "$VM" sudo "$ROOT/scripts/conformance/install-rust-kcm.sh" --binary "$RUST_KCM_BINARY" \
+    --admin-kubeconfig /var/lib/u7s/kubeconfig
+  flag="$(limactl shell "$VM" sudo systemctl show -p ExecStart --value u7s-kcm.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
+  case "$flag" in *-endpoints-controller*) ;; *) echo "kcm-mem: mode H but the Go KCM still owns the ported controllers: $flag" >&2; exit 1 ;; esac
+  limactl shell "$VM" sudo systemctl is-active --quiet u7s-kcm-rust.service \
+    || { echo "kcm-mem: mode H but u7s-kcm-rust is not active" >&2; exit 1; }
+elif [ "$MODE" = T ]; then
   case "$flag" in *-horizontal-pod-autoscaler-controller*) ;; *) echo "kcm-mem: mode T but the running KCM has no trim: $flag" >&2; exit 1 ;; esac
 else
   case "$flag" in *-horizontal-pod-autoscaler-controller*) echo "kcm-mem: mode R but the running KCM is trimmed: $flag" >&2; exit 1 ;; esac
@@ -91,6 +99,10 @@ sleep "$SETTLE"
 burst="$(kcm_stage_sample "$VM" "$SAMPLES" "$INTERVAL")"
 
 restarts="$(limactl shell "$VM" sudo systemctl show -p NRestarts --value u7s-kcm.service | tr -d '[:space:]')"
+if [ "$MODE" = H ]; then
+  rust_restarts="$(limactl shell "$VM" sudo systemctl show -p NRestarts --value u7s-kcm-rust.service | tr -d '[:space:]')"
+  restarts=$((${restarts:-0} + ${rust_restarts:-0}))
+fi
 vm_json="$(limactl shell "$VM" bash -c 'echo "$(uname -r) $(nproc) $(awk "/^MemTotal:/ {print \$2}" /proc/meminfo) $(uname -m)"' \
   | jq -R -c 'split(" ") | {name: "'"$VM"'", kernel: .[0], vcpus: (.[1] | tonumber), mem_total_kb: (.[2] | tonumber), arch: .[3]}')"
 host_json="$(jq -n -c --arg os "$(uname -sr)" --argjson ncpu "$(sysctl -n hw.ncpu 2>/dev/null || nproc)" '{os: $os, ncpu: $ncpu}')"
