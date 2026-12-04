@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "kcm_mode": "R",
+  "ported_controllers": [],
+  "kcm_controllers": "--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller",
+  "kcm_restarts": 0,
+  "git_sha": "247ff3be260ea84545e081e9ada7240316e46027",
+  "git_dirty": true,
+  "date": "2026-12-04",
+  "vm": {
+    "name": "lima-node-2",
+    "kernel": "7.0.0-44-generic",
+    "vcpus": 8,
+    "mem_total_kb": 8103496,
+    "arch": "aarch64"
+  },
+  "host": {
+    "os": "Darwin 27.0.0",
+    "ncpu": 12
+  },
+  "stages": {
+    "idle": {
+      "kcm_mib": 41.89,
+      "apiserver_mib": 18.76,
+      "samples_mib": {
+        "kcm": [
+          41.02,
+          41.89,
+          42.57
+        ],
+        "apiserver": [
+          18.76,
+          18.76,
+          18.76
+        ]
+      }
+    },
+    "wordpress": {
+      "kcm_mib": 46.60,
+      "apiserver_mib": 19.98,
+      "samples_mib": {
+        "kcm": [
+          46.59,
+          46.60,
+          46.61
+        ],
+        "apiserver": [
+          19.98,
+          19.98,
+          19.98
+        ]
+      }
+    },
+    "burst": {
+      "kcm_mib": 47.01,
+      "apiserver_mib": 22.83,
+      "samples_mib": {
+        "kcm": [
+          47.01,
+          47.01,
+          47.01
+        ],
+        "apiserver": [
+          22.83,
+          22.83,
+          22.83
+        ]
+      }
+    }
+  }
+}

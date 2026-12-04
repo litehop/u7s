@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "kcm_mode": "T",
+  "ported_controllers": [],
+  "kcm_controllers": "--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-ttl-controller,-legacy-serviceaccount-token-cleaner-controller,-validatingadmissionpolicy-status-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-kube-apiserver-serving-clustertrustbundle-publisher-controller,-podcertificaterequest-cleaner-controller,-podgroup-protection-controller,-resourcepoolstatusrequest-controller,-horizontal-pod-autoscaler-controller",
+  "kcm_restarts": 0,
+  "git_sha": "247ff3be260ea84545e081e9ada7240316e46027",
+  "git_dirty": true,
+  "date": "2026-12-04",
+  "vm": {
+    "name": "lima-node-2",
+    "kernel": "7.0.0-44-generic",
+    "vcpus": 8,
+    "mem_total_kb": 8103496,
+    "arch": "aarch64"
+  },
+  "host": {
+    "os": "Darwin 27.0.0",
+    "ncpu": 12
+  },
+  "stages": {
+    "idle": {
+      "kcm_mib": 33.17,
+      "apiserver_mib": 19.85,
+      "samples_mib": {
+        "kcm": [
+          32.79,
+          33.17,
+          33.21
+        ],
+        "apiserver": [
+          19.82,
+          19.85,
+          19.85
+        ]
+      }
+    },
+    "wordpress": {
+      "kcm_mib": 34.41,
+      "apiserver_mib": 21.23,
+      "samples_mib": {
+        "kcm": [
+          34.38,
+          34.41,
+          34.42
+        ],
+        "apiserver": [
+          21.23,
+          21.23,
+          21.23
+        ]
+      }
+    },
+    "burst": {
+      "kcm_mib": 38.31,
+      "apiserver_mib": 24.30,
+      "samples_mib": {
+        "kcm": [
+          38.30,
+          38.31,
+          38.31
+        ],
+        "apiserver": [
+          24.30,
+          24.30,
+          24.32
+        ]
+      }
+    }
+  }
+}

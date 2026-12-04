@@ -294,8 +294,9 @@ for known in u7s-apiserver.service u7s-kcm.service u7s-scheduler.service; do
     *) bad "install.sh unit discovery missed $known, so the cleared-list check below compares against an incomplete set" ;;
   esac
 done
-assert_eq "clear-native-units.sh clears exactly the u7s units install.sh writes or retires, so no install leftover survives a rig bring-up" \
-  "$cleared_units" "$install_units"
+assert_eq "clear-native-units.sh clears exactly the u7s units install.sh writes or retires plus the harness's u7s-kcm-rust.service, so no leftover survives a rig bring-up or the next install" \
+  "$(grep -vx u7s-kcm-rust.service <<<"$cleared_units")" "$install_units"
+case $'\n'"$cleared_units"$'\n' in *$'\n'u7s-kcm-rust.service$'\n'*) ok "u7s-kcm-rust.service is cleared" ;; *) bad "u7s-kcm-rust.service is not cleared: a Rust-KCM run would leave it for the next bring-up" ;; esac
 # install.sh's kubelet.service Requires=u7s-apiserver.service; left in place after the
 # apiserver unit is removed it fails every rig kubelet start ("Unit u7s-apiserver.service not found").
 UD="$TMP/unitdir"
