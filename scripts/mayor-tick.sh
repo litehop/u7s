@@ -983,7 +983,11 @@ branch_needs_no_action() {  # $1=worktree path
   # committed: it is trivially in origin/main but shipped nothing.
   local branch base
   branch=$(git -C "$1" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
-  base=$(git -C "$REPO_ROOT" reflog show --format=%H "refs/heads/$branch" 2>/dev/null | tail -n 1)
+  # Only the reflog's creation entry counts: after partial expiry the oldest
+  # surviving entry is a later commit, which would make a shipped-looking tip
+  # pass as work. No creation entry means unknown, so not shipped.
+  base=$(git -C "$REPO_ROOT" reflog show --format='%H %gs' "refs/heads/$branch" 2>/dev/null \
+    | grep ' branch: Created' | tail -n 1 | cut -d' ' -f1 || true)
   if [ -n "$base" ] && [ "$tip" != "$base" ]; then
     git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
   fi

@@ -1082,6 +1082,25 @@ invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
 assert "a merged-tip worker branch with uncommitted files still returns exit 30 -- unsaved work must not be hidden" \
   "$([ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
 
+build_scratch_repo "noreflog-agent"
+WTIP=$(git -C "$SCRATCH_REPO" rev-parse worker/agent-noreflog-agent)
+git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main "$WTIP"
+rm -f "$SCRATCH_REPO/.git/logs/refs/heads/worker/agent-noreflog-agent"
+invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a merged-tip branch with no reflog still returns exit 30 -- an unknown creation point must not count as shipped" \
+  "$([ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+
+build_scratch_repo "expiredlog-agent"
+git -C "$(dirname "$SCRATCH_REPO")/worker-worktree" commit -q --allow-empty -m "second worker commit"
+WTIP=$(git -C "$SCRATCH_REPO" rev-parse worker/agent-expiredlog-agent)
+git -C "$SCRATCH_REPO" update-ref refs/remotes/origin/main "$WTIP"
+EXPIRED_LOG="$SCRATCH_REPO/.git/logs/refs/heads/worker/agent-expiredlog-agent"
+sed -i.bak 1d "$EXPIRED_LOG"
+rm -f "$EXPIRED_LOG.bak"
+invoke_tick "$STUB_EMPTY_BIN" "$SCRATCH_REPO" 1 "" ""
+assert "a partially expired reflog (creation entry gone, a later commit now oldest) must not make the tip look shipped: exit 30" \
+  "$([ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+
 # ---------------------------------------------------------------------------
 # 16. Stale-blocking-verdict reconcile -- pure-function building blocks.
 #     verdict_is_blocking/has_commit_after are what let
