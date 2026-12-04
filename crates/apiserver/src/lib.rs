@@ -19,6 +19,7 @@ mod bootstrap_token;
 mod cel_runtime;
 mod cert_expiry;
 mod certificates_gen_adapter;
+mod conn_identity;
 mod conn_stats;
 mod content_type;
 mod coord_gen_adapter;
@@ -70,6 +71,7 @@ mod test_tls;
 mod test_utils;
 mod tls;
 mod types;
+mod unread_budget;
 mod util;
 mod warnings;
 
@@ -814,10 +816,14 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     //     pools, so its store reads and signature checks are bounded by a separate
     //     try-acquire guard (`MAX_PRE_AUTH_VERIFICATIONS`, 429 + Retry-After when busy).
     //     BodyBudgetLayer sits inside inflight so only admitted requests reserve body bytes.
+    //     UnreadBudgetLayer sits outside inflight so requests queued there with unread bodies
+    //     are charged too.
     let app = build_router(state.clone())
         .layer(ContentTypeLayer)
         .layer(BodyBudgetLayer::new())
         .layer(InflightLayer::new())
+        .layer(unread_budget::UnreadBudgetLayer::new())
+        .layer(conn_identity::ConnIdentityLayer)
         .layer(AuthLayer::new(
             Arc::clone(&state.rbac_index),
             (*state.token_map).clone(),
@@ -14028,7 +14034,7 @@ mod tests {
         use tokio::net::{TcpListener, TcpStream};
         use tokio::sync::Barrier;
 
-        const N: usize = 20;
+        const N: usize = 24;
 
         rustls_post_quantum::provider().install_default().ok();
 

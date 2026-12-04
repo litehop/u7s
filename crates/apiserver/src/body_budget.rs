@@ -4,7 +4,7 @@
 // patching, and mirrored into the watch ring, so the memory a request costs scales with
 // its body size, not with the request count the inflight pools bound. This layer:
 //   - rejects a declared Content-Length above MAX_BODY_BYTES with 413 before any body
-//     byte is read;
+//     byte is read (not for proxy requests, which are streamed);
 //   - reserves body bytes from a shared budget incrementally, as each chunk arrives, and
 //     holds them until the handler's future finishes (or the client disconnects), or, for
 //     proxy handlers, until they call BodyBudgetRelease once upstream has answered with
@@ -20,7 +20,8 @@
 //     into the Status object kubectl and client-go expect.
 //
 // Streamed bodies (exec, attach, log, portforward, watch) are not metered. Proxy
-// requests are: their handlers buffer the whole body before dialling upstream.
+// requests are, but their handlers forward the body as it arrives, so they have no size cap
+// and reserve only the chunk in flight.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -32,6 +33,7 @@ use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, Response, StatusCode};
 use axum::response::IntoResponse as _;
 use futures_util::StreamExt as _;
+use hyper::body::Body as _;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Layer;
 use tower_service::Service;
@@ -46,16 +48,32 @@ use crate::status::Status;
 /// pod creates) cost a few KiB each and never notice the budget.
 const BODY_BUDGET_BYTES: usize = 6 * 1024 * 1024;
 
+/// Streamed proxy uploads that may run at once. Streaming holds a bounded pipeline per
+/// upload instead of a share of the byte budget, so without a count cap N uploads would
+/// cost N pipelines. The named buffers are the h2 stream window (64 KiB), one h2 frame
+/// (16 KiB), hyper's client write queue (~408 KiB, not configurable through reqwest) and
+/// rustls' write buffer (64 KiB): about 552 KiB, so 16 uploads hold about 8.6 MiB.
+pub(crate) const MAX_STREAMED_UPLOADS: usize = 16;
+
 #[derive(Clone)]
 pub struct BodyBudgetLayer {
     budget: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
 impl BodyBudgetLayer {
     pub fn new() -> Self {
         BodyBudgetLayer {
             budget: Arc::new(Semaphore::new(BODY_BUDGET_BYTES)),
+            uploads: Arc::new(Semaphore::new(MAX_STREAMED_UPLOADS)),
         }
+    }
+}
+
+#[cfg(test)]
+impl BodyBudgetLayer {
+    pub(crate) fn reserved(&self) -> usize {
+        BODY_BUDGET_BYTES - self.budget.available_permits()
     }
 }
 
@@ -66,6 +84,7 @@ impl<S> Layer<S> for BodyBudgetLayer {
         BodyBudgetService {
             inner,
             budget: Arc::clone(&self.budget),
+            uploads: Arc::clone(&self.uploads),
         }
     }
 }
@@ -74,9 +93,10 @@ impl<S> Layer<S> for BodyBudgetLayer {
 pub struct BodyBudgetService<S> {
     inner: S,
     budget: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
 }
 
-fn declared_length(req: &Request<Body>) -> Option<usize> {
+pub(crate) fn declared_length(req: &Request<Body>) -> Option<usize> {
     req.headers()
         .get(header::CONTENT_LENGTH)?
         .to_str()
@@ -85,7 +105,7 @@ fn declared_length(req: &Request<Body>) -> Option<usize> {
         .ok()
 }
 
-fn is_metered(req: &Request<Body>) -> bool {
+pub(crate) fn is_metered(req: &Request<Body>) -> bool {
     !is_long_running_request(req.method(), req.uri().path(), req.uri().query())
         || is_proxy_request(req.uri().path())
 }
@@ -117,10 +137,19 @@ impl BodyBudgetRelease {
     }
 }
 
-fn meter(body: Body, budget: Arc<Semaphore>, held: Arc<Held>) -> Body {
+/// `streamed` bodies are forwarded chunk by chunk, so only the chunk in flight is
+/// reserved: the previous chunk's bytes are returned when the next one is requested.
+/// Other bodies are buffered whole and keep everything read until the request ends.
+fn meter(body: Body, budget: Arc<Semaphore>, held: Arc<Held>, streamed: bool) -> Body {
+    if body.is_end_stream() {
+        return body;
+    }
     let frames = futures_util::stream::unfold(
         (body.into_data_stream(), budget, held),
-        |(mut s, budget, held)| async move {
+        move |(mut s, budget, held)| async move {
+            if streamed {
+                held.permit.lock().unwrap().take();
+            }
             let item = s.next().await?;
             if let Err(e) = &item {
                 if crate::inflight::is_body_timeout(e) {
@@ -166,10 +195,30 @@ where
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let mut inner = self.inner.clone();
 
-        if declared_length(&req).is_some_and(|n| n > crate::MAX_BODY_BYTES) {
+        let proxy = is_proxy_request(req.uri().path());
+        if !proxy && declared_length(&req).is_some_and(|n| n > crate::MAX_BODY_BYTES) {
             let resp = too_large(crate::MAX_BODY_BYTES);
             return Box::pin(async move { Ok(resp) });
         }
+
+        // A bodyless proxy request (a GET) streams nothing, and must keep its end-of-stream
+        // flag: re-wrapping it in a stream body would make the proxy send it chunked.
+        let upload_slot = if proxy && !req.body().is_end_stream() {
+            match Arc::clone(&self.uploads).try_acquire_owned() {
+                Ok(slot) => Some(slot),
+                Err(_) => {
+                    crate::metrics::INFLIGHT_REJECTED_TOTAL
+                        .with_label_values(&["proxy_uploads"])
+                        .inc();
+                    let resp =
+                        Status::too_many_requests_retry_after("Too many requests".to_owned(), 1)
+                            .into_response();
+                    return Box::pin(async move { Ok(resp) });
+                }
+            }
+        } else {
+            None
+        };
 
         let held = Arc::new(Held {
             permit: Mutex::new(None),
@@ -178,7 +227,7 @@ where
         });
         let req = if is_metered(&req) {
             let budget = Arc::clone(&self.budget);
-            let mut req = req.map(|b| meter(b, budget, Arc::clone(&held)));
+            let mut req = req.map(|b| meter(b, budget, Arc::clone(&held), proxy));
             req.extensions_mut()
                 .insert(BodyBudgetRelease(Arc::clone(&held)));
             req
@@ -187,6 +236,7 @@ where
         };
 
         Box::pin(async move {
+            let _upload_slot = upload_slot;
             let mut resp = inner.call(req).await;
             if held.exhausted.load(Ordering::SeqCst) {
                 crate::metrics::INFLIGHT_REJECTED_TOTAL
@@ -473,7 +523,7 @@ mod tests {
         drop(tx);
     }
 
-    async fn stalled_body_is_cut_with_504(uri: &str) {
+    async fn stalled_body_is_cut_with_504(uri: &str, held_mid_body: usize) {
         let layer = BodyBudgetLayer::new();
         let router = Router::new()
             .fallback(echo_len)
@@ -482,7 +532,10 @@ mod tests {
         let (req, tx) = trickle_req(uri, crate::MAX_BODY_BYTES);
         tx.send(Ok(Bytes::from(vec![b'a'; 1024]))).await.unwrap();
         let task = tokio::spawn(router.clone().oneshot(req));
-        settle_until(&layer, 1024).await;
+        settle_until(&layer, held_mid_body).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
 
         let n = 1024 * 1024;
         let resp = router
@@ -517,6 +570,12 @@ mod tests {
             BODY_BUDGET_BYTES,
             "timed-out body kept its bytes reserved"
         );
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "a body cut by the deadline kept its upload slot, so stalled clients would lock \
+             streamed uploads out for everyone"
+        );
         drop(tx);
     }
 
@@ -525,18 +584,63 @@ mod tests {
     /// and an inflight seat indefinitely.
     #[tokio::test(start_paused = true)]
     async fn stalled_body_times_out_with_504_and_releases_its_budget() {
-        stalled_body_is_cut_with_504(CM).await;
+        stalled_body_is_cut_with_504(CM, 1024).await;
     }
 
-    /// Proxy is exempt from inflight seats but its buffered body draws on the budget, so a
+    /// Proxy is exempt from inflight seats but its body draws on the budget, so a
     /// trickling proxy POST must be cut too, or one principal pins the budget indefinitely.
     #[tokio::test(start_paused = true)]
     async fn stalled_proxy_body_times_out_with_504_and_releases_its_budget() {
-        stalled_body_is_cut_with_504("/api/v1/namespaces/default/pods/p/proxy/x").await;
+        stalled_body_is_cut_with_504("/api/v1/namespaces/default/pods/p/proxy/x", 0).await;
     }
 
-    /// Proxy handlers buffer the request body up to the limit, so it must draw on the same
-    /// budget; if proxy were exempt, concurrent proxied POSTs would bypass the cap entirely.
+    /// A proxied body is forwarded as it arrives, so it must not be refused for its size and
+    /// must hold only the chunk in flight: reserving everything read would make two large
+    /// uploads starve every other write, and a size cap would refuse what upstream accepts.
+    #[tokio::test]
+    async fn proxy_body_over_limit_is_not_refused_and_holds_only_the_chunk_in_flight() {
+        const MIB: usize = 1024 * 1024;
+        let layer = BodyBudgetLayer::new();
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = layer.clone();
+        let seen = Arc::clone(&peak);
+        let router = Router::new()
+            .fallback(move |body: Body| {
+                let (probe, seen) = (probe.clone(), Arc::clone(&seen));
+                async move {
+                    let mut stream = body.into_data_stream();
+                    let mut total = 0usize;
+                    while let Some(chunk) = stream.next().await {
+                        total += chunk.unwrap().len();
+                        seen.fetch_max(probe.reserved(), Ordering::SeqCst);
+                    }
+                    total.to_string()
+                }
+            })
+            .layer(layer.clone());
+        let chunk = Bytes::from(vec![b'a'; MIB]);
+        let n = 8usize;
+        let body = Body::from_stream(futures_util::stream::iter(
+            (0..n).map(move |_| Ok::<_, std::io::Error>(chunk.clone())),
+        ));
+        let mut req = post_req(body, Some(n * MIB));
+        *req.uri_mut() = "/api/v1/namespaces/default/pods/p/proxy/x".parse().unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "an 8 MiB proxied body was refused"
+        );
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            MIB,
+            "a streamed body must reserve only the chunk in flight, not the bytes read so far"
+        );
+        assert_eq!(layer.reserved(), 0);
+    }
+
+    /// Proxy bodies draw on the same budget; if proxy were exempt, concurrent proxied POSTs
+    /// would bypass it entirely.
     #[tokio::test]
     async fn proxy_bodies_are_metered_and_shed_with_429() {
         let layer = BodyBudgetLayer::new();
@@ -552,5 +656,129 @@ mod tests {
         *req.uri_mut() = "/api/v1/namespaces/default/pods/p/proxy/x".parse().unwrap();
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    const PROXY_URI: &str = "/api/v1/namespaces/default/pods/p/proxy/x";
+
+    fn proxy_upload_req() -> Request<Body> {
+        let mut req = post_req(
+            Body::from_stream(futures_util::stream::iter([Ok::<_, std::io::Error>(
+                Bytes::from_static(b"x"),
+            )])),
+            Some(1),
+        );
+        *req.uri_mut() = PROXY_URI.parse().unwrap();
+        req
+    }
+
+    /// The slot lives in the response future, so a client that disconnects mid-upload (the
+    /// server drops the future) or an upstream that fails the request must hand it back;
+    /// otherwise 16 aborted uploads would answer every later upload 429 until restart.
+    #[tokio::test]
+    async fn upload_slot_is_released_on_client_abort_and_on_upstream_error() {
+        let layer = BodyBudgetLayer::new();
+        let router = Router::new()
+            .fallback(|req: Request<Body>| async move {
+                if req.headers().contains_key("x-fail") {
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+                std::future::pending::<Response<Body>>().await
+            })
+            .layer(layer.clone());
+
+        let (req, tx) = trickle_req(PROXY_URI, 1024);
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        let task = tokio::spawn(router.clone().oneshot(req));
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS - 1,
+            "mid-upload the request must hold a slot or the test measures nothing"
+        );
+        task.abort();
+        let _ = task.await;
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "an upload aborted by its client leaked its slot"
+        );
+        drop(tx);
+
+        let (mut req, tx) = trickle_req(PROXY_URI, 1024);
+        req.headers_mut()
+            .insert("x-fail", HeaderValue::from_static("1"));
+        tx.send(Ok(Bytes::from_static(b"x"))).await.unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            layer.uploads.available_permits(),
+            MAX_STREAMED_UPLOADS,
+            "an upload the upstream failed leaked its slot"
+        );
+        drop(tx);
+    }
+
+    /// Streamed uploads cost a pipeline each rather than a share of the byte budget, so the
+    /// count cap is what keeps N concurrent uploads inside the memory target: past it the
+    /// client must get a retryable 429, a finished upload must free its slot, and a
+    /// bodyless proxy GET (which streams nothing) must not need one.
+    #[tokio::test]
+    async fn streamed_proxy_uploads_beyond_the_cap_get_429_and_slots_are_returned() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let router = {
+            let gate = Arc::clone(&gate);
+            Router::new()
+                .fallback(move |req: Request<Body>| {
+                    let gate = Arc::clone(&gate);
+                    async move {
+                        if req.method() != Method::GET {
+                            gate.notified().await;
+                        }
+                        "done"
+                    }
+                })
+                .layer(BodyBudgetLayer::new())
+        };
+        let held: Vec<_> = (0..MAX_STREAMED_UPLOADS)
+            .map(|_| tokio::spawn(router.clone().oneshot(proxy_upload_req())))
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let over = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            router.clone().oneshot(proxy_upload_req()),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "upload number {} was admitted: concurrent streamed uploads are unbounded",
+                MAX_STREAMED_UPLOADS + 1
+            )
+        })
+        .unwrap();
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(over.headers().get(header::RETRY_AFTER).unwrap(), "1");
+
+        let get = Request::get(PROXY_URI).body(Body::empty()).unwrap();
+        assert_eq!(
+            router.clone().oneshot(get).await.unwrap().status(),
+            StatusCode::OK,
+            "a bodyless proxy GET streams nothing and must not need an upload slot"
+        );
+
+        gate.notify_waiters();
+        for h in held {
+            assert_eq!(h.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
+        let again = tokio::spawn(router.clone().oneshot(proxy_upload_req()));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        gate.notify_one();
+        assert_eq!(
+            again.await.unwrap().unwrap().status(),
+            StatusCode::OK,
+            "finished uploads leaked their slots"
+        );
     }
 }

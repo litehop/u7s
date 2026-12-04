@@ -23,8 +23,6 @@ use crate::auth::PeerCertificate;
 pub(crate) struct ServeLimits {
     /// Accepted connections in flight, including those still handshaking. Above this
     /// the loop stops calling `accept()` so the kernel backlog absorbs the burst.
-    /// 1024 connections at an unmeasured 50-100 KiB each (rustls + hyper buffers) is
-    /// ~50-100 MiB on a 1 GiB host, and stays under the raised RLIMIT_NOFILE.
     pub max_connections: usize,
     /// Connections one non-loopback source may hold (per IPv4 address, per IPv6 /64),
     /// so a single client or slowloris burst cannot take every slot. Loopback is
@@ -32,6 +30,8 @@ pub(crate) struct ServeLimits {
     /// 127.0.0.1. Trade-off: nodes behind one NAT address (or in one IPv6 /64) share
     /// this budget; there is no override.
     pub max_connections_per_ip: usize,
+    /// Connections one authenticated identity may hold; see `conn_identity`.
+    pub max_connections_per_identity: usize,
     /// Upper bound on the TLS handshake (Go's net/http has no default; 10 s is
     /// generous for the slowest legitimate client).
     pub tls_handshake_timeout: Duration,
@@ -48,14 +48,31 @@ pub(crate) struct ServeLimits {
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            max_connections: 1024,
-            max_connections_per_ip: 256,
+            max_connections: 128,
+            max_connections_per_ip: 64,
+            max_connections_per_identity: crate::conn_identity::MAX_CONNECTIONS_PER_IDENTITY,
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(10),
             h2_idle_timeout: Duration::from_secs(90),
         }
     }
 }
+
+/// Receive-side buffering a client can force before the handler reads. A request body is
+/// pulled by the handler, so these bound what an upload parks in the server regardless of
+/// its size (h2: one stream window per request in flight; h1: one read buffer per
+/// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
+/// pinned (not left to hyper's 1 MiB defaults, not adaptive). h2 flow control is enforced
+/// per connection too, and hyper returns stream and connection window together only as a
+/// handler reads, so stalled streams hold connection window. The connection window is one
+/// stream window per concurrent stream plus one, so siblings on a connection never starve;
+/// it is not a memory term, because `UnreadBudgetLayer` caps the unread bytes parked
+/// across all connections.
+pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
+pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
+pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
+pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 =
+    H2_STREAM_WINDOW_BYTES * (H2_MAX_CONCURRENT_STREAMS + 1);
 
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
@@ -203,15 +220,21 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
     conn_builder
         .http1()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(limits.header_read_timeout);
+        .header_read_timeout(limits.header_read_timeout)
+        .max_buf_size(H1_MAX_BUF_BYTES);
     conn_builder
         .http2()
-        .timer(hyper_util::rt::TokioTimer::new());
+        .timer(hyper_util::rt::TokioTimer::new())
+        .initial_stream_window_size(H2_STREAM_WINDOW_BYTES)
+        .initial_connection_window_size(H2_CONNECTION_WINDOW_BYTES)
+        .adaptive_window(false)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
 
     crate::log_limit::spawn_flush();
     crate::conn_stats::spawn_sampler();
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let per_ip = PerIpLimiter::new(limits.max_connections_per_ip);
+    let identity_conns = Arc::new(crate::conn_identity::IdentityConns::default());
     let mut last_error_log: Option<Instant> = None;
     let mut last_ip_log: Option<Instant> = None;
 
@@ -251,6 +274,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
         let acceptor = TlsAcceptor::from(server_config.get());
         let app = app.clone();
         let conn_builder = conn_builder.clone();
+        let identity_conns = Arc::clone(&identity_conns);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -306,6 +330,11 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
             let seen = Arc::clone(&request_seen);
             let (in_flight_tx, in_flight_rx) = tokio::sync::watch::channel(0usize);
             let in_flight = Arc::new(InFlight(in_flight_tx));
+            let conn_identity = crate::conn_identity::ConnIdentity::new(
+                identity_conns,
+                limits.max_connections_per_identity,
+            );
+            let evict_handle = Arc::clone(&conn_identity);
             // The task, not the service, owns the handle: an upgraded (exec/attach) socket
             // outlives the service, and must keep counting until it closes.
             let svc_handle = Arc::clone(&conn_handle);
@@ -313,6 +342,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                 seen.store(true, Ordering::Relaxed);
                 let guard = in_flight.start();
                 let peer_cert = Arc::clone(&peer_cert);
+                let conn_identity = Arc::clone(&conn_identity);
                 let conn_ext = crate::conn_stats::ConnExt(Arc::clone(&svc_handle));
                 let mut app = app.clone();
                 async move {
@@ -321,6 +351,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                     }
                     req.extensions_mut()
                         .insert(crate::auth::PeerAddr(peer_addr));
+                    req.extensions_mut().insert(conn_identity);
                     req.extensions_mut().insert(conn_ext);
                     let (parts, body) = app.call(req).await.unwrap().into_parts();
                     // The guard lives as long as the response body, so a watch or log
@@ -370,6 +401,11 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                 () = first_request_deadline => {
                     tracing::debug!("no request received within header read timeout");
                 }
+                () = evict_handle.evict.notified() => {
+                    tracing::debug!("closing connection over its identity cap");
+                    conn.as_mut().graceful_shutdown();
+                    drain_after_goaway(&mut conn, drain_rx, limits.header_read_timeout).await;
+                }
                 () = idle_deadline => {
                     tracing::debug!("closing idle HTTP/2 connection");
                     conn.as_mut().graceful_shutdown();
@@ -381,30 +417,31 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const SHORT: Duration = Duration::from_millis(200);
 
-    fn test_limits() -> ServeLimits {
+    pub(crate) fn test_limits() -> ServeLimits {
         ServeLimits {
             max_connections: 1024,
             max_connections_per_ip: 1024,
+            max_connections_per_identity: 1024,
             tls_handshake_timeout: SHORT,
             header_read_timeout: SHORT,
             h2_idle_timeout: SHORT,
         }
     }
 
-    struct TestTls {
-        server: Arc<rustls::ServerConfig>,
-        connector: tokio_rustls::TlsConnector,
-        h2_connector: tokio_rustls::TlsConnector,
+    pub(crate) struct TestTls {
+        pub(crate) server: Arc<rustls::ServerConfig>,
+        pub(crate) connector: tokio_rustls::TlsConnector,
+        pub(crate) h2_connector: tokio_rustls::TlsConnector,
     }
 
-    fn test_tls() -> TestTls {
+    pub(crate) fn test_tls() -> TestTls {
         rustls_post_quantum::provider().install_default().ok();
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = key.cert.der().clone();
@@ -640,6 +677,59 @@ mod tests {
         }
     }
 
+    /// hyper's h1 `max_buf_size` also bounds the request head. Pinning it to 64 KiB for the
+    /// body-memory bound must not shrink the head below what real clients send (a 40 KiB
+    /// block of ten 4 KiB headers, e.g. large impersonation or cookie values) or they would
+    /// get 431 where they got 200 before.
+    #[tokio::test]
+    async fn h1_head_of_40_kib_is_accepted_under_the_pinned_buffer() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        start(listener, ok_app(), &tls, test_limits()).await;
+
+        let mut req = String::from("GET / HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..10 {
+            req.push_str(&format!("X-Big-{i}: {}\r\n", "a".repeat(4096)));
+        }
+        req.push_str("\r\n");
+        let mut s = tls_connect(&tls, addr).await;
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).await.unwrap();
+        let status_line = std::str::from_utf8(&buf[..n]).unwrap();
+        assert!(
+            status_line.starts_with("HTTP/1.1 200"),
+            "a 40 KiB h1 head must be served, got {status_line:?}"
+        );
+    }
+
+    /// The documented h2 header-list limit (hyper default, 16 KiB) still applies: a
+    /// header list under it passes, one over it never reaches the handler.
+    #[tokio::test]
+    async fn h2_header_list_limit_is_16_kib() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        start(listener, ok_app(), &tls, test_limits()).await;
+
+        let (mut sender, _closed) = h2_connect(&tls, addr).await;
+        let with_headers = |n: usize| {
+            let mut b = axum::http::Request::get("https://localhost/");
+            for i in 0..n {
+                b = b.header(format!("x-big-{i}"), "a".repeat(1000));
+            }
+            b.body(axum::body::Body::empty()).unwrap()
+        };
+        let ok = sender.send_request(with_headers(8)).await.unwrap();
+        assert_eq!(ok.status(), 200, "an 8 KiB h2 header list must pass");
+        let over = sender.send_request(with_headers(24)).await;
+        assert!(
+            over.map_or(true, |r| r.status() == 431),
+            "a 24 KiB h2 header list must be rejected"
+        );
+    }
+
     #[tokio::test]
     async fn client_that_never_sends_a_request_is_dropped() {
         let tls = test_tls();
@@ -871,6 +961,27 @@ mod tests {
         );
     }
 
+    /// The global connection max is what bounds the h1 read buffers an attacker can fill
+    /// (one per connection); raising it silently breaks the 128 MiB worst case documented
+    /// in docs/apiserver-request-limits.md. Idle RSS and the 6 MiB body budget are the
+    /// measured and fixed terms of that table.
+    #[test]
+    fn default_connection_max_keeps_the_adversarial_worst_case_within_128_mib() {
+        const MIB: usize = 1024 * 1024;
+        let limits = ServeLimits::default();
+        let h1_buffers = limits.max_connections * H1_MAX_BUF_BYTES;
+        let uploads = crate::body_budget::MAX_STREAMED_UPLOADS * 552 * 1024;
+        let worst = 34 * MIB
+            + uploads
+            + 6 * MIB
+            + crate::unread_budget::UNREAD_BODY_BUDGET_BYTES
+            + h1_buffers;
+        assert!(worst <= 128 * MIB, "worst case {} KiB", worst / 1024);
+        assert!(limits.max_connections_per_ip <= limits.max_connections);
+        assert!(limits.max_connections_per_identity <= limits.max_connections);
+        const { assert!(crate::conn_identity::MAX_CONNECTIONS_PER_IDENTITY >= 38 * 3 / 2) };
+    }
+
     #[test]
     fn ipv6_hosts_in_one_slash_64_share_a_cap_so_address_rotation_cannot_evade_it() {
         let limiter = PerIpLimiter::new(2);
@@ -1077,6 +1188,190 @@ mod tests {
             "a dual-stack listener reports IPv4 peers as v4-mapped; they must count against \
              the same cap or one client doubles its allowance"
         );
+    }
+
+    /// Handlers that never read their body (a stalled upstream, a slow disk) must not let a
+    /// client park more than one stream window per request: h2 flow control, not the kernel,
+    /// is what stops the sender. Counts bytes the client's body streams were asked for,
+    /// which hyper does only when the server has granted window. At hyper's 1 MiB default
+    /// windows each stream would take 1 MiB and this fails.
+    #[tokio::test]
+    async fn h2_stream_window_caps_what_an_unread_upload_can_park() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/up",
+            axum::routing::post(|body: axum::body::Body| async move {
+                let _held = body;
+                std::future::pending::<()>().await;
+            }),
+        );
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        const CHUNK: usize = 16 * 1024;
+        let produced = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let streams = 4usize;
+        for _ in 0..streams {
+            let produced = Arc::clone(&produced);
+            let body =
+                axum::body::Body::from_stream(futures_util::stream::unfold(0usize, move |n| {
+                    let produced = Arc::clone(&produced);
+                    async move {
+                        if n >= 64 {
+                            return None;
+                        }
+                        produced.fetch_add(CHUNK as u64, Ordering::SeqCst);
+                        Some((
+                            Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; CHUNK])),
+                            n + 1,
+                        ))
+                    }
+                }));
+            let req = axum::http::Request::post("https://localhost/up")
+                .body(body)
+                .unwrap();
+            let mut sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send_request(req).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let parked = produced.load(Ordering::SeqCst);
+        let limit = (streams * (H2_STREAM_WINDOW_BYTES as usize + CHUNK)) as u64;
+        assert!(
+            parked <= limit,
+            "{streams} unread uploads took {parked} B, over the {limit} B the stream window \
+             plus one in-hand chunk per stream allows: the h2 receive window is not what \
+             limits a client"
+        );
+        assert!(parked > 0, "no upload started; the test measured nothing");
+    }
+
+    /// h2 enforces the connection window too and returns it only when a handler reads, so
+    /// streams whose handlers never read (a stalled upstream, up to the 60 s body deadline)
+    /// hold their share of it. With every other stream stalled, a connection window of only the streams' windows would
+    /// would leave the siblings on the connection no credit at all and every request on it
+    /// would hang; one extra stream window leaves a sibling its own.
+    #[tokio::test]
+    async fn stalled_uploads_do_not_starve_a_sibling_stream_on_the_same_h2_connection() {
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/stall",
+                axum::routing::post(|body: axum::body::Body| async move {
+                    let _held = body;
+                    std::future::pending::<()>().await;
+                }),
+            )
+            .route(
+                "/echo",
+                axum::routing::post(|body: bytes::Bytes| async move { body.len().to_string() }),
+            );
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        for _ in 0..H2_MAX_CONCURRENT_STREAMS - 1 {
+            let body = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
+                Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; 16 * 1024]))
+            }));
+            let req = axum::http::Request::post("https://localhost/stall")
+                .body(body)
+                .unwrap();
+            let mut sender = sender.clone();
+            tokio::spawn(async move {
+                let _ = sender.send_request(req).await;
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let req = axum::http::Request::post("https://localhost/echo")
+            .body(axum::body::Body::from(vec![1u8; 4096]))
+            .unwrap();
+        let mut sender = sender.clone();
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+            .await
+            .expect(
+                "a sibling stream hung behind stalled uploads: the h2 connection window is \
+                 smaller than one stream window per concurrent stream plus one",
+            )
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"4096");
+    }
+
+    /// A controller manager multiplexes every informer watch (~21 and growing) plus its
+    /// requests over one h2 connection. If the stream cap sat at or below that count, the
+    /// extra watches would queue forever and their controllers would never start.
+    #[tokio::test]
+    async fn one_h2_client_can_hold_more_long_lived_watches_than_a_controller_manager_opens() {
+        use futures_util::StreamExt as _;
+        const WATCHES: usize = 40;
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/watch",
+                axum::routing::get(|| async {
+                    axum::body::Body::from_stream(
+                        futures_util::stream::once(async {
+                            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"event\n"))
+                        })
+                        .chain(futures_util::stream::pending::<
+                            Result<bytes::Bytes, std::io::Error>,
+                        >()),
+                    )
+                }),
+            )
+            .route("/get", axum::routing::get(|| async { "ok" }));
+        let limits = ServeLimits {
+            h2_idle_timeout: Duration::from_secs(30),
+            header_read_timeout: Duration::from_secs(30),
+            ..test_limits()
+        };
+        start(listener, app, &tls, limits).await;
+
+        let (sender, _closed) = h2_connect(&tls, addr).await;
+        let mut open = Vec::new();
+        for i in 0..WATCHES {
+            let mut sender = sender.clone();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(3),
+                sender.send_request(h2_get("/watch")),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "watch {i} of {WATCHES} stalled: the stream cap is below what one \
+                         controller-manager connection needs"
+                )
+            })
+            .unwrap();
+            assert_eq!(resp.status(), 200);
+            open.push(resp);
+        }
+        let mut sender = sender.clone();
+        let resp =
+            tokio::time::timeout(Duration::from_secs(3), sender.send_request(h2_get("/get")))
+                .await
+                .expect("a plain request hung behind the open watches")
+                .unwrap();
+        assert_eq!(resp.status(), 200);
     }
 
     #[test]
