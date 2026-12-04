@@ -9,6 +9,9 @@
 // advertised stream window; `tiny` fills the same window with 1-byte DATA frames; `idle` opens
 // connections, does one GET /version and holds them. Every probe is capped (--cap-secs, default
 // 120) and reports RSS from `ps` for the apiserver pid. `--cert/--key` present a client cert.
+// `--streams` is clamped to the server's advertised MAX_CONCURRENT_STREAMS and connection
+// window (see `effective_streams`). One size per invocation: restart the apiserver between
+// sizes, because the allocator keeps freed pages resident and RSS cannot separate them.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -138,6 +141,8 @@ struct Counters {
     goaway_code: std::sync::atomic::AtomicU32,
     closed: AtomicUsize,
     sent_bytes: AtomicU64,
+    planned_bytes: AtomicU64,
+    effective_streams: AtomicUsize,
 }
 
 fn tls_config(a: &Args) -> Arc<ClientConfig> {
@@ -162,17 +167,32 @@ fn tls_config(a: &Args) -> Arc<ClientConfig> {
     Arc::new(cfg)
 }
 
+fn ps_field(pid: &str, field: &str) -> String {
+    let o = std::process::Command::new("ps")
+        .args(["-o", field, "-p", pid])
+        .output()
+        .expect("ps must run");
+    assert!(
+        o.status.success(),
+        "ps found no process {pid}; the apiserver died or --pid is wrong"
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+fn assert_is_apiserver(pid: &str) {
+    let comm = ps_field(pid, "comm=");
+    assert!(
+        comm.contains("u7s-apiserver"),
+        "--pid {pid} is {comm:?}, not u7s-apiserver"
+    );
+}
+
 async fn rss_kib(pid: &str) -> u64 {
     let pid = pid.to_string();
     tokio::task::spawn_blocking(move || {
-        let o = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&o.stdout)
-            .trim()
+        ps_field(&pid, "rss=")
             .parse()
-            .unwrap_or(0)
+            .expect("ps rss must be a number")
     })
     .await
     .unwrap()
@@ -206,26 +226,41 @@ async fn conn_task(
     w.write_all(&hello).await.unwrap();
 
     let mut win: usize = 65535;
+    let mut max_streams: usize = usize::MAX;
+    let mut conn_win: usize = 65535;
     let (mut got_settings, mut got_wu) = (false, false);
-    let hs = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         while !(got_settings && got_wu) {
-            let (ty, fl, sid, p) = read_frame(&mut r).await.unwrap();
+            let (ty, fl, sid, p) = read_frame(&mut r).await.expect("handshake read");
             if ty == SETTINGS && fl & 1 == 0 {
                 got_settings = true;
                 for kv in p.chunks(6) {
-                    if u16::from_be_bytes([kv[0], kv[1]]) == 4 {
-                        win = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]) as usize;
+                    let v = u32::from_be_bytes([kv[2], kv[3], kv[4], kv[5]]) as usize;
+                    match u16::from_be_bytes([kv[0], kv[1]]) {
+                        3 => max_streams = v,
+                        4 => win = v,
+                        _ => {}
                     }
                 }
                 w.write_all(&frame(SETTINGS, 1, 0, &[])).await.unwrap();
             }
             if ty == WINDOW_UPDATE && sid == 0 {
                 got_wu = true;
+                conn_win += u32::from_be_bytes([p[0] & 0x7f, p[1], p[2], p[3]]) as usize;
             }
         }
     })
-    .await;
-    let _ = hs;
+    .await
+    .expect("h2 handshake did not deliver SETTINGS and a connection WINDOW_UPDATE in 5s");
+    let streams = if a.mode == "idle" {
+        streams
+    } else {
+        streams.min(max_streams).min(conn_win / win)
+    };
+    c.effective_streams.store(streams, Relaxed);
+    if a.mode != "idle" {
+        c.planned_bytes.fetch_add((streams * win) as u64, Relaxed);
+    }
 
     if a.mode == "idle" {
         let h = request_headers(false, "/version", None, token);
@@ -331,7 +366,8 @@ async fn probe(a: Arc<Args>, tls: Arc<ClientConfig>, n: usize, s: usize) {
     let deadline = send_start + a.cap;
     let mut settled_at = None;
     let mut last_sent = 0;
-    let total = (n * s) as u64 * if a.mode == "idle" { 0 } else { 65536 };
+    let total = c.planned_bytes.load(Relaxed);
+    let eff_streams = c.effective_streams.load(Relaxed);
     while Instant::now() < deadline {
         peak = peak.max(rss_kib(&a.pid).await);
         let sent = c.sent_bytes.load(Relaxed);
@@ -350,9 +386,9 @@ async fn probe(a: Arc<Args>, tls: Arc<ClientConfig>, n: usize, s: usize) {
     let send_secs = send_start.elapsed().as_secs_f64();
     let fin = rss_kib(&a.pid).await;
     println!(
-        "PROBE mode={} conns={} streams={} base_kib={} ready_kib={} peak_kib={} final_kib={} \
+        "PROBE mode={} conns={} streams={} effective_streams={} base_kib={} ready_kib={} peak_kib={} final_kib={} \
          sent_bytes={} resp_headers={} rst={} goaway={} goaway_code={} closed={} secs={:.1} total_secs={:.1} capped={}",
-        a.mode, n, s, base, after_ready, peak, fin, c.sent_bytes.load(Relaxed),
+        a.mode, n, s, eff_streams, base, after_ready, peak, fin, c.sent_bytes.load(Relaxed),
         c.resp_headers.load(Relaxed), c.rst.load(Relaxed), c.goaway.load(Relaxed),
         c.goaway_code.load(Relaxed),
         c.closed.load(Relaxed), send_secs, started.elapsed().as_secs_f64(), capped
@@ -366,6 +402,11 @@ async fn probe(a: Arc<Args>, tls: Arc<ClientConfig>, n: usize, s: usize) {
 #[tokio::main]
 async fn main() {
     let a = Arc::new(parse_args());
+    assert_is_apiserver(&a.pid);
+    assert!(
+        a.conns.len() == 1 && (a.mode == "idle" || a.streams.len() == 1),
+        "one size per invocation: restart the apiserver between sizes, the allocator keeps freed pages"
+    );
     let tls = tls_config(&a);
     let streams = if a.mode == "idle" {
         vec![0]
