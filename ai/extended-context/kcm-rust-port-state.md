@@ -56,8 +56,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 Design: tag `archive/mayor-x65t2.1-findings`. D1 order as the table, after PR0.
 D2 (revised 2026-12-03) garbage-collector runs one metadata-only informer per
 deletable resource (aggregated discovery, resynced every 30 s, started 8 at a
-time), graph in KCM; measured 65 monitors +0.76 MiB Pss_Anon idle, cache plus
-graph 357 B/object (N = 448, `tests/bytes_phase4.rs`). D3 quota = ResourceQuota informer,
+time), graph in KCM; measured 65 monitors +0.76 MiB Pss_Anon idle, cache+graph 357 B/object (N=448). D3 quota = ResourceQuota informer,
 shared Pod cache, paginated live LISTs, quota math in one crate shared with
 apiserver admission. D4 `mayor-lxvxm` lands before disruption. D5 bytes/object
 test per new shape (`tests/bytes_phase4.rs`), Pod N re-derived after
