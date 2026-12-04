@@ -169,7 +169,8 @@ rules:
     verbs: ["get"]
   # taint-eviction-controller (live pod read, DisruptionTarget by pods/status patch and the
   # delete are granted above)
-  # persistentvolume-protection-controller (finalizer by patch)
+  # persistentvolume-protection-controller, persistentvolumeclaim-protection-controller (finalizer
+  # by patch; claims are patched above; pods are read through list)
   - apiGroups: [""]
     resources: ["persistentvolumes"]
     verbs: ["patch"]

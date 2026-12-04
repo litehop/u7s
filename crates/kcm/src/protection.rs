@@ -3,6 +3,7 @@
 use crate::api::MERGE_PATCH;
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
+use serde::Deserialize;
 use serde_json::json;
 
 pub const PV_FINALIZER: &str = "kubernetes.io/pv-protection";
@@ -79,6 +80,38 @@ pub async fn apply(
     } else {
         Err(format!("PATCH {path}: HTTP {st}: {resp}"))
     }
+}
+
+/// The fields a finalizer write is decided on, read live because a cached shape need not keep them.
+#[derive(Deserialize)]
+pub struct Live {
+    pub metadata: LiveMeta,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveMeta {
+    pub resource_version: Option<String>,
+    pub deletion_timestamp: Option<String>,
+    #[serde(default)]
+    pub finalizers: Vec<String>,
+}
+
+/// `None` if the object is gone.
+pub async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Live>, String> {
+    let (st, body) = client
+        .request(Method::GET, path, None)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if st == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !st.is_success() {
+        return Err(format!("GET {path}: HTTP {st}: {body}"));
+    }
+    serde_json::from_str(&body)
+        .map(Some)
+        .map_err(|e| format!("GET {path}: {e}"))
 }
 
 #[cfg(test)]

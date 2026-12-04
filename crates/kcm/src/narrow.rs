@@ -989,14 +989,22 @@ pub struct PvcMeta {
     #[serde(default, deserialize_with = "deletion_time")]
     pub deletion_timestamp: Option<i64>,
     pub owner_references: Option<Vec<OwnerRef>>,
-    #[serde(default)]
-    pub finalizers: Vec<String>,
+    /// Whether `finalizers` holds `kubernetes.io/pvc-protection`; the list itself is read live
+    /// before a write.
+    #[serde(default, rename = "finalizers", deserialize_with = "pvc_protected")]
+    pub protected: bool,
+}
+
+fn pvc_protected<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let f: Option<Vec<String>> = Deserialize::deserialize(d)?;
+    Ok(f.into_iter()
+        .flatten()
+        .any(|f| f == "kubernetes.io/pvc-protection"))
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PvcSpec {
-    pub volume_name: Option<String>,
     pub volume_attributes_class_name: Option<String>,
 }
 

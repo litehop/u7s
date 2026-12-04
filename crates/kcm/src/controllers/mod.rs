@@ -47,6 +47,7 @@ controllers![
     node_ipam,
     node_lifecycle,
     persistentvolume_protection,
+    persistentvolumeclaim_protection,
     pod_gc,
     replicaset,
     replicationcontroller,
