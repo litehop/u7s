@@ -120,6 +120,15 @@ report_gh_timeouts() {
   done < "$GH_TIMEOUT_LOG"
 }
 
+# A non-timeout gh failure (auth, rate limit, network) is unknown state, not
+# "no PR / no reviews": warn into the state file so a persistent failure is
+# visible, and let the caller skip the item. Timeouts (124) are reported by
+# report_gh_timeouts.
+warn_gh_failure() {  # $1=rc $2=command description
+  echo "mayor-tick: WARNING $2 failed (rc=$1); item skipped this tick" >&2
+  QUEUE_WARNINGS+=("$(jq -nc --arg cmd "$2" --argjson rc "$1" '{reason:"gh-failure", command:$cmd, rc:$rc}')")
+}
+
 # ---------------------------------------------------------------------------
 # Pure helpers (unit-tested directly via `__call`).
 # ---------------------------------------------------------------------------
@@ -554,7 +563,10 @@ dashboard_open_prs() {
     printf 'Unknown (gh timed out).'
     return
   fi
-  [ "$rc" -eq 0 ] || json='[]'
+  if [ "$rc" -ne 0 ]; then
+    printf 'Unknown (gh failed).'
+    return
+  fi
   count=$(printf '%s' "$json" | jq 'length' 2>/dev/null || echo 0)
   if [ "$count" -eq 0 ]; then
     printf 'None open.'
@@ -624,6 +636,7 @@ PENDING_REVIEW_PRS=()
 PENDING_NON_PR_REVIEWS=()
 QUEUE_WARNINGS=()
 GATE_EXCEPTIONS=()
+CHECKOUT_PULL_BLOCKED=0
 MERGED_PRS=()
 BD_READY_IDS=()
 WORKTREE_ANOMALIES=()
@@ -665,12 +678,12 @@ process_review_queue() {
         if [ -n "$prnum" ]; then
           rc=0
           reviews_json=$(gh pr view "$prnum" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-          if [ "$rc" -eq 124 ]; then
+          if [ "$rc" -ne 0 ]; then
             # Unknown review state: keep queued, don't surface a dispatch.
+            [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $prnum --json reviews"
             QUEUE_FILES_REMAINING+=("$f")
             continue
           fi
-          [ "$rc" -eq 0 ] || reviews_json='[]'
           latest=$(latest_reviewer_review "$reviews_json")
           submitted_at=$(printf '%s' "$latest" | jq -r '.submittedAt // empty' 2>/dev/null || true)
           if queue_is_drained "$queued_at" "$submitted_at"; then
@@ -733,8 +746,10 @@ gate_and_merge_prs() {
 
     rc=0
     reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-    [ "$rc" -ne 124 ] || continue
-    [ "$rc" -eq 0 ] || reviews_json='[]'
+    if [ "$rc" -ne 0 ]; then
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $n --json reviews"
+      continue
+    fi
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick: PR #$n not enqueued: no critical-reviewer review"
@@ -768,8 +783,40 @@ gate_and_merge_prs() {
 # a gate exception (exit 20) instead of aborting the tick. A failed fetch
 # (offline) only warns. Runs first in the tick so every later step sees fresh
 # state, and again before worktree cleanup to pick up merges issued this tick.
+# The dashboard minus its tick-owned parts: AUTO section bodies and the
+# hook-stamped updated: line. Equal output means the only differences are ones
+# the tick re-renders after the pull.
+dashboard_without_auto() {
+  awk '
+    /^<!-- BEGIN AUTO: / { print; skip = 1; next }
+    /^<!-- END AUTO: /   { skip = 0 }
+    skip { next }
+    /^updated: / && !seen_updated { seen_updated = 1; next }
+    { print }
+  '
+}
+
+# If the local dashboard differs from HEAD only in AUTO sections / updated:
+# and the incoming range changes the dashboard, overwrite it with HEAD's copy
+# so the pull can land. A write rather than checkout/restore: the mayor guard
+# blocks those on the mayor checkout, and any non-AUTO difference (operator
+# prose) is left alone so the pull stays blocked. Returns 1 only when the
+# overwrite itself fails.
+discard_auto_only_dashboard_changes() {
+  local rel=ai/dashboard.md
+  [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no -- "$rel")" ] || return 0
+  git -C "$REPO_ROOT" diff --quiet HEAD origin/main -- "$rel" && return 0
+  [ "$(dashboard_without_auto < "$REPO_ROOT/$rel")" = "$(git -C "$REPO_ROOT" show "HEAD:$rel" | dashboard_without_auto)" ] || return 0
+  echo "mayor-tick: discarding AUTO-only dashboard changes before pull"
+  if [ "${MAYOR_TICK_DRY_RUN:-0}" != "1" ]; then
+    git -C "$REPO_ROOT" show "HEAD:$rel" > "$REPO_ROOT/$rel" || return 1
+  fi
+}
+
 sync_checkout_to_main() {
   local dirty_beads pull_blocked=0
+  # A block already recorded this tick would only repeat on the second call.
+  [ "$CHECKOUT_PULL_BLOCKED" -eq 1 ] && return 0
   git -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1 || return 0
   # Explicit fetch+merge of ONLY main, not a bare `pull --ff-only`:
   # the wildcard fetch refspec populates FETCH_HEAD with every
@@ -787,12 +834,14 @@ sync_checkout_to_main() {
         pull_blocked=1
       fi
     fi
+    discard_auto_only_dashboard_changes || pull_blocked=1
   else
     echo "mayor-tick: warning: fetch origin main failed; checkout left as is" >&2
     return 0
   fi
   if [ "$pull_blocked" -eq 1 ] \
     || ! run_cmd git -C "$REPO_ROOT" merge --ff-only origin/main; then
+    CHECKOUT_PULL_BLOCKED=1
     GATE_EXCEPTIONS+=("$(jq -nc '{reason:"checkout-pull-blocked"}')")
     QUEUE_WARNINGS+=("$(jq -nc --arg dirty "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no | cut -c4- | tr '\n' ' ')" '{reason:"checkout-pull-blocked", dirty_paths:$dirty}')")
     return 0
@@ -818,6 +867,21 @@ INPROGRESS_BEADS_JSON='[]'
 BEAD_LIST_OK=1
 BEAD_CLOSE_HOLD=0
 BEAD_HOLD_FLOOR=""
+BEAD_SHOW_JSON='[]'
+
+# One `bd show` for every bead any scanned PR could close (title IDs plus
+# in_progress beads carrying a "PR #N opened" note); ids bd does not know are
+# simply absent, which close_merged_pr_beads reports as not found.
+load_bead_show() {  # $1=PR rows JSON
+  local ids
+  ids=$({ printf '%s' "$1" | jq -r '.[]?.title // empty' 2>/dev/null | while IFS= read -r t; do extract_bead_ids "$t"; done
+    printf '%s' "$INPROGRESS_BEADS_JSON" | jq -r '.[]? | select((.notes // "") | test("PR #[0-9]+ opened")) | .id' 2>/dev/null || true; } | sort -u)
+  BEAD_SHOW_JSON='[]'
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  BEAD_SHOW_JSON=$(bd show $ids --json 2>/dev/null) || BEAD_SHOW_JSON='[]'
+  printf '%s' "$BEAD_SHOW_JSON" | jq -e 'type=="array"' >/dev/null 2>&1 || BEAD_SHOW_JSON='[]'
+}
 
 # Flags a retryable skip: the cursor holds so the PR is rescanned, but only while
 # it is inside the lookback window, so one stale PR cannot pin the cursor.
@@ -836,7 +900,7 @@ close_merged_pr_beads() {
     return 0
   fi
   for id in $ids; do
-    show=$(bd show "$id" --json 2>/dev/null || true)
+    show=$(printf '%s' "$BEAD_SHOW_JSON" | jq -c --arg id "$id" '[.[]? | select(.id == $id)]' 2>/dev/null || true)
     status=$(printf '%s' "$show" | jq -r '.[0].status // empty' 2>/dev/null || true)
     case "$status" in
       closed) continue ;;
@@ -910,6 +974,7 @@ close_beads_of_merged_prs() {
   INPROGRESS_BEADS_JSON=$(bd list --status in_progress --limit 0 --json 2>/dev/null) || BEAD_LIST_OK=0
   printf '%s' "$INPROGRESS_BEADS_JSON" | jq -e 'type=="array"' >/dev/null 2>&1 || BEAD_LIST_OK=0
   [ "$BEAD_LIST_OK" -eq 1 ] || INPROGRESS_BEADS_JSON='[]'
+  load_bead_show "$prs_json"
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     close_merged_pr_beads \
@@ -928,6 +993,33 @@ close_beads_of_merged_prs() {
   if [ -n "$newest" ] && [[ "$newest" > "$prior" ]]; then BEAD_CLOSE_CURSOR="$newest"; fi
 }
 
+# Newest PR for a branch as {number,state}, in BRANCH_PR (empty = none). One
+# `gh pr list` answers every branch; a branch absent from it (older than the
+# page) is confirmed with a per-branch lookup so a PR is never reported missing
+# just for falling off the page. A failed batch is remembered (BRANCH_PRS_RC) so
+# every later branch skips instead of repeating the failing call. Not callable
+# from a subshell: the cache lives in this shell.
+BRANCH_PRS_JSON=""
+BRANCH_PRS_LOADED=0
+BRANCH_PRS_RC=0
+BRANCH_PR=""
+lookup_branch_pr() {  # $1=branch; rc = gh's on failure
+  local rc=0
+  BRANCH_PR=""
+  if [ "$BRANCH_PRS_LOADED" -eq 0 ]; then
+    BRANCH_PRS_LOADED=1
+    BRANCH_PRS_JSON=$(gh pr list --state all --limit 1000 --json number,state,headRefName 2>/dev/null) || BRANCH_PRS_RC=$?
+  fi
+  [ "$BRANCH_PRS_RC" -eq 0 ] || return "$BRANCH_PRS_RC"
+  BRANCH_PR=$(printf '%s' "$BRANCH_PRS_JSON" | jq -c --arg b "$1" '[.[]? | select(.headRefName == $b) | {number,state}] | .[0] // empty' 2>/dev/null || true)
+  [ -z "$BRANCH_PR" ] || return 0
+  BRANCH_PR=$(gh pr list --head "$1" --state all --json number,state --jq '.[0] // empty' 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$BRANCH_PR" ]; then
+    BRANCH_PRS_JSON=$(printf '%s' "$BRANCH_PRS_JSON" | jq -c --arg b "$1" --argjson pr "$BRANCH_PR" '. + [$pr + {headRefName:$b}]')
+  fi
+  return "$rc"
+}
+
 cleanup_merged_worktrees() {
   local path branch pr_state st num
   sync_checkout_to_main
@@ -939,7 +1031,8 @@ cleanup_merged_worktrees() {
       worker/agent-*) ;;
       *) continue ;;
     esac
-    pr_state=$(gh pr list --head "$branch" --state all --json number,state --jq '.[0] // empty' 2>/dev/null || true)
+    lookup_branch_pr "$branch" || continue
+    pr_state="$BRANCH_PR"
     [ -z "$pr_state" ] && continue
     st=$(printf '%s' "$pr_state" | jq -r '.state')
     num=$(printf '%s' "$pr_state" | jq -r '.number')
@@ -979,7 +1072,11 @@ branch_needs_no_action() {  # $1=worktree path
   # committed: it is trivially in origin/main but shipped nothing.
   local branch base
   branch=$(git -C "$1" rev-parse --abbrev-ref HEAD 2>/dev/null) || return 1
-  base=$(git -C "$REPO_ROOT" reflog show --format=%H "refs/heads/$branch" 2>/dev/null | tail -n 1)
+  # Only the reflog's creation entry counts: after partial expiry the oldest
+  # surviving entry is a later commit, which would make a shipped-looking tip
+  # pass as work. No creation entry means unknown, so not shipped.
+  base=$(git -C "$REPO_ROOT" reflog show --format='%H %gs' "refs/heads/$branch" 2>/dev/null \
+    | grep ' branch: Created' | tail -n 1 | cut -d' ' -f1 || true)
   if [ -n "$base" ] && [ "$tip" != "$base" ]; then
     git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" origin/main 2>/dev/null && return 0
   fi
@@ -1004,7 +1101,7 @@ branch_needs_no_action() {  # $1=worktree path
 # fail-toward-surfacing bias elsewhere (e.g. is_valid_queued_at), rather
 # than silently assuming an unknown worker is fine.
 check_worktree_anomalies() {
-  local path branch count rc
+  local path branch rc
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     [ "$path" = "$REPO_ROOT" ] && continue
@@ -1014,12 +1111,12 @@ check_worktree_anomalies() {
       *) continue ;;
     esac
     rc=0
-    count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null) || rc=$?
+    lookup_branch_pr "$branch" || rc=$?
     if [ "$rc" -ne 0 ]; then  # unknown (timeout, auth, rate limit), not "no PR"
-      echo "mayor-tick: WARNING gh pr list --head $branch failed (rc=$rc); branch skipped this tick" >&2
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr list --state all (branch $branch)"
       continue
     fi
-    if [ "${count:-0}" -eq 0 ]; then
+    if [ -z "$BRANCH_PR" ]; then
       if is_live_agent_branch "$branch" "$LIVE_AGENTS"; then
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch-in-flight"}')")
       else
@@ -1027,7 +1124,7 @@ check_worktree_anomalies() {
         branch_needs_no_action "$path" || rc=$?
         [ "$rc" -eq 0 ] && continue
         if [ "$rc" -eq 2 ]; then
-          echo "mayor-tick: WARNING gh pr list --state open failed; branch $branch skipped this tick" >&2
+          warn_gh_failure 1 "gh pr list --state open (branch $branch)"
           continue
         fi
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch"}')")
@@ -1123,8 +1220,10 @@ reconcile_missing_queue_entries() {
 
     rc=0
     reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-    [ "$rc" -ne 124 ] || continue
-    [ "$rc" -eq 0 ] || reviews_json='[]'
+    if [ "$rc" -ne 0 ]; then
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $n --json reviews"
+      continue
+    fi
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick reconcile: PR #$n ($url) has no review-queue entry and no critical-reviewer review -- synthesizing pending_reviews entry" >&2
