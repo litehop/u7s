@@ -1604,12 +1604,12 @@ assert "an up-to-date checkout leaves a regenerated bead JSONL alone: it is only
 # $1=repo-relative path both origin's new commit and the local checkout edit.
 # Sets FF_REPO/FF_ORIGIN_SHA, runs the tick, sets TICK_RC/TICK_STATE.
 run_blocked_pull_tick() {
-  local blocked_path="$1"
+  local blocked_path="$1" base="${2:-base}" upstream="${3:-upstream}" local_edit="${4:-local-edit}"
   build_scratch_repo "merged-ff"
   FF_REPO="$SCRATCH_REPO"
   local origin="$(dirname "$FF_REPO")/origin.git" advancer="$(dirname "$FF_REPO")/advancer"
   mkdir -p "$FF_REPO/$(dirname "$blocked_path")"
-  echo base > "$FF_REPO/$blocked_path"
+  printf '%s\n' "$base" > "$FF_REPO/$blocked_path"
   git -C "$FF_REPO" add "$blocked_path"
   git -C "$FF_REPO" commit -q -m "track $blocked_path"
   git init -q --bare -b main "$origin"
@@ -1619,11 +1619,11 @@ run_blocked_pull_tick() {
   git clone -q -b main "$origin" "$advancer" 2>/dev/null
   git -C "$advancer" config user.email test@example.com
   git -C "$advancer" config user.name "Test"
-  echo upstream > "$advancer/$blocked_path"
+  printf '%s\n' "$upstream" > "$advancer/$blocked_path"
   git -C "$advancer" commit -q -am "snapshot lands on origin main"
   git -C "$advancer" push -q origin HEAD:main 2>/dev/null
   FF_ORIGIN_SHA=$(git -C "$advancer" rev-parse HEAD)
-  echo local-edit > "$FF_REPO/$blocked_path"
+  printf '%s\n' "$local_edit" > "$FF_REPO/$blocked_path"
   invoke_tick "$STUB_MERGED_BIN" "$FF_REPO" 0
 }
 
@@ -1648,6 +1648,23 @@ assert "a blocked pull is recorded once per tick (main() and cleanup both sync):
   "$([ "$(jq '[.queue_warnings[]|select(.reason=="checkout-pull-blocked")]|length' "$TICK_STATE")" -eq 1 ] && echo 1 || echo 0)"
 assert "...and one gate exception, not a duplicate that inflates the exception count" \
   "$([ "$(jq '[.gate_exceptions[]|select(.reason=="checkout-pull-blocked")]|length' "$TICK_STATE")" -eq 1 ] && echo 1 || echo 0)"
+
+DASH_BASE=$'---\nupdated: T0\n---\nprose v1\n<!-- BEGIN AUTO: repo-state -->\nauto v1\n<!-- END AUTO: repo-state -->'
+DASH_UPSTREAM=$'---\nupdated: T1\n---\nprose v2\n<!-- BEGIN AUTO: repo-state -->\nauto v1\n<!-- END AUTO: repo-state -->'
+DASH_AUTO_ONLY=$'---\nupdated: T2\n---\nprose v1\n<!-- BEGIN AUTO: repo-state -->\nauto local\n<!-- END AUTO: repo-state -->'
+DASH_PROSE_EDIT=$'---\nupdated: T2\n---\noperator note\n<!-- BEGIN AUTO: repo-state -->\nauto local\n<!-- END AUTO: repo-state -->'
+
+run_blocked_pull_tick "ai/dashboard.md" "$DASH_BASE" "$DASH_UPSTREAM" "$DASH_AUTO_ONLY"
+assert "a dashboard dirty only in AUTO sections and updated: does not block the pull (the snapshot PR must not wedge the checkout)" \
+  "$([ "$(git -C "$FF_REPO" rev-parse HEAD)" = "$FF_ORIGIN_SHA" ] && echo 1 || echo 0)"
+assert "...and no checkout-pull-blocked is raised for it" \
+  "$([ "$(jq '[.queue_warnings[]|select(.reason=="checkout-pull-blocked")]|length' "$TICK_STATE")" -eq 0 ] && echo 1 || echo 0)"
+
+run_blocked_pull_tick "ai/dashboard.md" "$DASH_BASE" "$DASH_UPSTREAM" "$DASH_PROSE_EDIT"
+assert "operator-written non-AUTO dashboard edits are never discarded: the local edit survives" \
+  "$(grep -q 'operator note' "$FF_REPO/ai/dashboard.md" && echo 1 || echo 0)"
+assert "...and the pull stays blocked (exit 20, checkout-pull-blocked)" \
+  "$([ "$TICK_RC" -eq 20 ] && [ "$(jq -r '.queue_warnings[0].reason' "$TICK_STATE")" = "checkout-pull-blocked" ] && echo 1 || echo 0)"
 
 # A failing .beads restore (here: a held index lock) is a blocked pull, not a
 # tick abort: set -e must not turn it into exit 1.

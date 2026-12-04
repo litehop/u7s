@@ -783,6 +783,36 @@ gate_and_merge_prs() {
 # a gate exception (exit 20) instead of aborting the tick. A failed fetch
 # (offline) only warns. Runs first in the tick so every later step sees fresh
 # state, and again before worktree cleanup to pick up merges issued this tick.
+# The dashboard minus its tick-owned parts: AUTO section bodies and the
+# hook-stamped updated: line. Equal output means the only differences are ones
+# the tick re-renders after the pull.
+dashboard_without_auto() {
+  awk '
+    /^<!-- BEGIN AUTO: / { print; skip = 1; next }
+    /^<!-- END AUTO: /   { skip = 0 }
+    skip { next }
+    /^updated: / && !seen_updated { seen_updated = 1; next }
+    { print }
+  '
+}
+
+# If the local dashboard differs from HEAD only in AUTO sections / updated:
+# and the incoming range changes the dashboard, overwrite it with HEAD's copy
+# so the pull can land. A write rather than checkout/restore: the mayor guard
+# blocks those on the mayor checkout, and any non-AUTO difference (operator
+# prose) is left alone so the pull stays blocked. Returns 1 only when the
+# overwrite itself fails.
+discard_auto_only_dashboard_changes() {
+  local rel=ai/dashboard.md
+  [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no -- "$rel")" ] || return 0
+  git -C "$REPO_ROOT" diff --quiet HEAD origin/main -- "$rel" && return 0
+  [ "$(dashboard_without_auto < "$REPO_ROOT/$rel")" = "$(git -C "$REPO_ROOT" show "HEAD:$rel" | dashboard_without_auto)" ] || return 0
+  echo "mayor-tick: discarding AUTO-only dashboard changes before pull"
+  if [ "${MAYOR_TICK_DRY_RUN:-0}" != "1" ]; then
+    git -C "$REPO_ROOT" show "HEAD:$rel" > "$REPO_ROOT/$rel" || return 1
+  fi
+}
+
 sync_checkout_to_main() {
   local dirty_beads pull_blocked=0
   # A block already recorded this tick would only repeat on the second call.
@@ -804,6 +834,7 @@ sync_checkout_to_main() {
         pull_blocked=1
       fi
     fi
+    discard_auto_only_dashboard_changes || pull_blocked=1
   else
     echo "mayor-tick: warning: fetch origin main failed; checkout left as is" >&2
     return 0
