@@ -1011,6 +1011,11 @@ fn pvc_protected<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
         .any(|f| f == "kubernetes.io/pvc-protection"))
 }
 
+fn phase_bound<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    let p: Option<String> = Deserialize::deserialize(d)?;
+    Ok(p.as_deref() == Some("Bound"))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PvcSpec {
@@ -1020,6 +1025,8 @@ pub struct PvcSpec {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PvcStatus {
+    #[serde(default, rename = "phase", deserialize_with = "phase_bound")]
+    pub bound: bool,
     pub current_volume_attributes_class_name: Option<String>,
     pub modify_volume_status: Option<ModifyVolumeStatus>,
 }
@@ -1070,17 +1077,44 @@ impl Object for Pvc {
 #[serde(rename_all = "camelCase")]
 pub struct ClusterMeta {
     pub name: String,
+    pub uid: Option<String>,
     pub resource_version: Option<String>,
+    #[serde(default, deserialize_with = "creation_time")]
+    pub creation_timestamp: Option<i64>,
     #[serde(default, deserialize_with = "deletion_time")]
     pub deletion_timestamp: Option<i64>,
     #[serde(default)]
     pub finalizers: Vec<String>,
+    #[serde(default)]
+    pub labels: PackedLabels,
+    #[serde(default)]
+    pub annotations: BTreeMap<String, String>,
+}
+
+/// The claim a volume is reserved for; `uid` is empty until the claim is bound.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ClaimRef {
+    #[serde(default)]
+    pub namespace: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub uid: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PvSpec {
+    #[serde(default)]
+    pub capacity: BTreeMap<String, String>,
+    #[serde(default)]
+    pub access_modes: Vec<String>,
+    pub claim_ref: Option<ClaimRef>,
+    pub storage_class_name: Option<String>,
+    pub persistent_volume_reclaim_policy: Option<String>,
+    pub volume_mode: Option<String>,
     pub volume_attributes_class_name: Option<String>,
+    pub csi: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1099,6 +1133,25 @@ pub struct Pv {
 }
 
 impl Object for Pv {
+    fn namespace(&self) -> &str {
+        ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
+/// Shared projection of `/apis/storage.k8s.io/v1/storageclasses`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageClass {
+    pub metadata: ClusterMeta,
+    #[serde(default)]
+    pub provisioner: String,
+    pub volume_binding_mode: Option<String>,
+}
+
+impl Object for StorageClass {
     fn namespace(&self) -> &str {
         ""
     }

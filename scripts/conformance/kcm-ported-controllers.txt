@@ -23,3 +23,4 @@ persistentvolume-protection-controller
 persistentvolumeclaim-protection-controller
 volumeattributesclass-protection-controller
 ephemeral-volume-controller
+persistentvolume-binder-controller
