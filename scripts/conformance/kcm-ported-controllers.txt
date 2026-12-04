@@ -15,4 +15,5 @@ statefulset-controller
 node-ipam-controller
 disruption-controller
 resourcequota-controller
+garbage-collector-controller
 namespace-controller

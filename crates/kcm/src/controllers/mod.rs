@@ -40,6 +40,7 @@ controllers![
     endpoint,
     endpointslice,
     endpointslice_mirroring,
+    garbage_collector,
     job,
     namespace,
     node_ipam,
