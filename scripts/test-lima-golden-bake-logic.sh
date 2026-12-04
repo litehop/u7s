@@ -141,7 +141,7 @@ export GOLDEN_STATUS="Stopped"
 rc=0
 OUT=$(RECORDED_STAMP=old bash "$SCRIPT" 2>&1) || rc=$?
 assert "stale golden: bake without --force fails loud and names --force" \
-  "$([ "$rc" != 0 ] && echo "$OUT" | grep -qF 'lima-golden-bake.sh --force' && echo 1 || echo 0)"
+  "$([ "$rc" != 0 ] && grep -qF 'lima-golden-bake.sh --force' <<<"$OUT" && echo 1 || echo 0)"
 assert "stale golden: bake without --force does not provision" \
   "$(grep -q '^start ' "$LIMACTL_LOG" && echo 0 || echo 1)"
 

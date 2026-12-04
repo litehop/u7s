@@ -67,22 +67,25 @@ LIMA_START="$DIR/lima-start.sh"
 BRINGUP="$DIR/install-bringup.sh"
 BAKE="$DIR/lima-golden-bake.sh"
 code_of() { grep -vE '^[[:space:]]*#' "$1"; }
+# Capture then match: `grep -q` exiting early SIGPIPEs a still-writing producer, which pipefail turns into a false miss.
+has_f() { local c; c="$(code_of "$1")"; grep -qF -e "$2" <<<"$c"; }
+has_e() { local c; c="$(code_of "$1")"; grep -qE -e "$2" <<<"$c"; }
 for f in "$LIMA_START" "$BRINGUP"; do
   assert "$(basename "$f") checks the pin stamp of a kept VM" \
-    "$(code_of "$f" | grep -qF 'lima_assert_pin_stamp "' && echo 1 || echo 0)"
+    "$(has_f "$f" 'lima_assert_pin_stamp "' && echo 1 || echo 0)"
   assert "$(basename "$f") creates a new VM only by cloning the golden (no fresh-provision path)" \
-    "$(code_of "$f" | grep -qF 'lima_clone_from_golden' && ! code_of "$f" | grep -qE 'limactl start .*(--name|\.yaml)' && echo 1 || echo 0)"
+    "$(has_f "$f" 'lima_clone_from_golden' && ! has_e "$f" 'limactl start .*(--name|\.yaml)' && echo 1 || echo 0)"
   assert "$(basename "$f") runs no package manager on a clone (the golden is the only place packages install)" \
-    "$(code_of "$f" | grep -qE 'apt-get|apt |dpkg|pip install' && echo 0 || echo 1)"
+    "$(has_e "$f" 'apt-get|apt |dpkg|pip install' && echo 0 || echo 1)"
 done
 assert "_lib.sh runs no package manager (rig_apply_vm_rig_setup is config only)" \
-  "$(code_of "$DIR/_lib.sh" | grep -qE 'apt-get|dpkg' && echo 0 || echo 1)"
+  "$(has_e "$DIR/_lib.sh" 'apt-get|dpkg' && echo 0 || echo 1)"
 assert "the clone helper empties the clone's provision script, so booting it installs nothing" \
-  "$(code_of "$DIR/_lib.sh" | grep -qF -e '--set ".provision = []"' && echo 1 || echo 0)"
+  "$(has_f "$DIR/_lib.sh" '--set ".provision = []"' && echo 1 || echo 0)"
 assert "the bake records the stamp in the golden's lima.yaml" \
-  "$(code_of "$BAKE" | grep -q 'U7S_PIN_STAMP' && code_of "$BAKE" | grep -q 'lima_pin_stamp' && echo 1 || echo 0)"
+  "$(has_f "$BAKE" 'U7S_PIN_STAMP' && has_f "$BAKE" 'lima_pin_stamp' && echo 1 || echo 0)"
 assert "the post-boot repair path is gone (lima_sync_provision / assert_vm_package_pins)" \
-  "$(grep -lE 'lima_sync_provision|assert_vm_package_pins' "$DIR"/[a-z_]*.sh | grep -qv '/test-' && echo 0 || echo 1)"
+  "$([ -n "$(grep -lE 'lima_sync_provision|assert_vm_package_pins' "$DIR"/[a-z_]*.sh | grep -v '/test-' || true)" ] && echo 0 || echo 1)"
 assert "the provision script uses the stamp param (lima rejects a param no probe or provision uses)" \
   "$(grep -qF 'PARAM_U7S_PIN_STAMP' "$LIMA_YAML" && echo 1 || echo 0)"
 
