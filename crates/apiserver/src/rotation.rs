@@ -9,14 +9,14 @@
 //! clients that trust only the root keep verifying across an intermediate rotation.
 
 use crate::pki::{
-    cert_validity, ensure_ca_cert, ensure_signed_by, renew_at, CertRole, CertSpec, Pki, Signer,
-    Swap,
+    cert_validity, ensure_ca_cert, ensure_signed_by, renew_at, CertRole, CertSpec, Pki, PkiKey,
+    Signer, Swap,
 };
 use crate::tls::{
     build_server_config, intermediate_cert_pem_path, leaf_cert_chain_validates_at,
     load_persisted_leaf, pem_encode, persist_leaf, random_ca_suffix, replace_file, LeafFiles,
 };
-use rcgen::{Issuer, KeyPair, SanType};
+use rcgen::{Issuer, SanType};
 use rustls::ServerConfig;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -42,7 +42,7 @@ pub(crate) enum CaKind {
 }
 
 pub(crate) struct CaSigner {
-    pub issuer: Issuer<'static, KeyPair>,
+    pub issuer: Issuer<'static, PkiKey>,
     pub cert_der: Vec<u8>,
     pub not_after: OffsetDateTime,
     /// The self-signed root this signer chains to; `cert_der` itself for a root.
@@ -185,7 +185,7 @@ fn common_name(cert_der: &[u8]) -> anyhow::Result<String> {
 fn intermediate_signer(
     pki: &Pki,
     root: &CaSigner,
-    key: KeyPair,
+    key: PkiKey,
     cert_der: Vec<u8>,
     lifetime: Duration,
 ) -> anyhow::Result<CaSigner> {
@@ -281,7 +281,7 @@ fn load_or_issue_intermediate(
             let cn = common_name(&cert_der)?;
             pki.record_loaded(&intermediate_spec(&cn, lifetime), &cert_der)?;
             publish_intermediate_pem(files, &cert_der)?;
-            let key = KeyPair::from_pem(&String::from_utf8_lossy(&key_pem))?;
+            let key = PkiKey::from_pem(&String::from_utf8_lossy(&key_pem))?;
             tracing::info!("loaded intermediate CA from {}", files.cert.display());
             return intermediate_signer(pki, root, key, cert_der, lifetime);
         }

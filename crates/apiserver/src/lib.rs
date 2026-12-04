@@ -14079,6 +14079,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         let tls = crate::tls::generate_tls(&args).expect("generate_tls must succeed");
 
@@ -14898,6 +14899,7 @@ mod tests {
             manifest_dir: manifest_dir.to_string_lossy().into_owned(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         let kubeconfig_path = std::path::PathBuf::from(&args.kubeconfig);
 
@@ -15101,6 +15103,7 @@ mod tests {
             manifest_dir: manifest_dir.to_string_lossy().into_owned(),
             embedded_scheduler,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         (args, dir, port)
     }
