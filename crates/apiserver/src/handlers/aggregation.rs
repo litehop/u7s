@@ -614,27 +614,52 @@ pub async fn discovery_resources_for_apiservice<S: Store>(
     state: &AppState<S>,
     apiservice: &serde_json::Value,
     user: &UserInfo,
-) -> Option<serde_json::Value> {
-    let spec = apiservice.get("spec")?;
-    let group = spec.get("group")?.as_str()?;
-    let version = spec.get("version")?.as_str()?;
-    // An invalid spec.service is treated the same as "no backend" here: this function's
-    // contract is "give me resources or None", with no channel to surface a distinct error
-    // to the discovery caller — the resource proxy path (proxy_middleware/proxy_to_backend)
-    // is what surfaces the rejection explicitly.
-    let base = backend_base_url(apiservice).ok().flatten()?;
-    let client = build_backend_client(state, apiservice).await.ok()?;
+) -> BackendDiscovery {
+    let Some(spec) = apiservice.get("spec") else {
+        return BackendDiscovery::Local;
+    };
+    let (Some(group), Some(version)) = (
+        spec.get("group").and_then(|g| g.as_str()),
+        spec.get("version").and_then(|v| v.as_str()),
+    ) else {
+        return BackendDiscovery::Local;
+    };
+    // kube-aggregator fetches only APIServices with a spec.service; an invalid one is a
+    // failed fetch (the resource proxy path surfaces the rejection explicitly).
+    let base = match backend_base_url(apiservice) {
+        Ok(Some(base)) => base,
+        Ok(None) => return BackendDiscovery::Local,
+        Err(_) => return BackendDiscovery::Failed,
+    };
+    let Ok(client) = build_backend_client(state, apiservice).await else {
+        return BackendDiscovery::Failed;
+    };
     let url = format!("{base}/apis/{group}/{version}");
     let mut req = client.get(&url);
     for (name, value) in discovery_request_headers(user) {
         req = req.header(name, value);
     }
-    let resp = req.send().await.ok()?;
+    let Ok(resp) = req.send().await else {
+        return BackendDiscovery::Failed;
+    };
     if !resp.status().is_success() {
-        return None;
+        return BackendDiscovery::Failed;
     }
-    let bytes = resp.bytes().await.ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let Ok(bytes) = resp.bytes().await else {
+        return BackendDiscovery::Failed;
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(doc) => BackendDiscovery::Fetched(doc),
+        Err(_) => BackendDiscovery::Failed,
+    }
+}
+
+/// Outcome of the backend discovery fetch. `Local` (no `spec.service`) is not a failure:
+/// upstream never fetches those and serves them from the local registry.
+pub enum BackendDiscovery {
+    Local,
+    Fetched(serde_json::Value),
+    Failed,
 }
 
 /// Headers attached to the backend discovery fetch. Split out as a pure function so a
@@ -2489,9 +2514,10 @@ mod tests {
         assert_eq!(resp.status(), axum::http::StatusCode::OK);
 
         assert!(
-            discovery_resources_for_apiservice(&state, &apiservice, &user)
-                .await
-                .is_some(),
+            matches!(
+                discovery_resources_for_apiservice(&state, &apiservice, &user).await,
+                BackendDiscovery::Fetched(_)
+            ),
             "discovery fetch must reach the backend via ClusterIP"
         );
         assert_eq!(backend.hits.load(std::sync::atomic::Ordering::SeqCst), 3);

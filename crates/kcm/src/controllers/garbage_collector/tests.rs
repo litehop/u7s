@@ -655,3 +655,33 @@ fn monitor_of_a_stale_group_keeps_running_so_its_objects_stay_in_the_graph() {
     );
 }
 
+#[test]
+fn a_resource_kept_at_a_stale_version_is_not_also_monitored_at_the_fallback_version() {
+    let r = json!({"resource": "things", "responseKind": {"kind": "Thing"},
+        "scope": "Namespaced", "verbs": ["get", "list", "watch", "delete"]});
+    let doc = |v1_stale: bool| {
+        let v1 = if v1_stale {
+            json!({"version": "v1", "freshness": "Stale", "resources": []})
+        } else {
+            json!({"version": "v1", "freshness": "Current", "resources": [r.clone()]})
+        };
+        json!({"items": [{"metadata": {"name": "example.com"}, "versions": [
+            v1, {"version": "v1beta1", "freshness": "Current", "resources": [r.clone()]}]}]})
+    };
+    let empty = json!({"items": []});
+    let before = discovery::parse(&empty, &doc(false));
+    let kept = before.deletable[0].clone();
+    let path = kept.path();
+    assert_eq!(path, "/apis/example.com/v1/things");
+
+    let during = discovery::parse(&empty, &doc(true));
+    assert!(during.failed.contains("example.com/v1"));
+    let want: std::collections::HashMap<_, _> =
+        during.deletable.iter().map(|r| (r.path(), r.clone())).collect();
+    assert_eq!(want.len(), 1, "the fallback version is what discovery offers meanwhile");
+    assert!(
+        super::new_monitors([(&path, &kept)], want).is_empty(),
+        "a second monitor of the same resource lists every object into the graph twice"
+    );
+}
+

@@ -595,8 +595,11 @@ async fn resolve_group_version_resources<S: Store>(
     match super::aggregation::find_apiservice(state, group, version).await {
         Some(svc) => {
             match super::aggregation::discovery_resources_for_apiservice(state, &svc, user).await {
-                Some(rl) => (api_resources_to_discovery_resources(&rl), false),
-                None => (crd_resources, true),
+                super::aggregation::BackendDiscovery::Fetched(rl) => {
+                    (api_resources_to_discovery_resources(&rl), false)
+                }
+                super::aggregation::BackendDiscovery::Local => (crd_resources, false),
+                super::aggregation::BackendDiscovery::Failed => (crd_resources, true),
             }
         }
         None => (crd_resources, false),
@@ -6269,14 +6272,34 @@ mod tests {
     /// without deleting the group's objects, and the garbage collector sees its owners as gone.
     #[tokio::test]
     async fn aggregated_discovery_marks_unreachable_apiservice_version_stale() {
+        let fresh = freshness_of_seeded_apiservice(serde_json::json!({
+            "group": "broken.example.com",
+            "version": "v1alpha1",
+            "service": { "namespace": "nowhere", "name": "missing", "port": 443 }
+        }))
+        .await;
+        assert_eq!(fresh, "Stale");
+    }
+
+    /// A local APIService (no `spec.service`) is never fetched upstream and so never Stale;
+    /// marking it Stale would permanently block finalization of every namespace, since
+    /// clients treat any Stale group as a discovery failure.
+    #[tokio::test]
+    async fn aggregated_discovery_keeps_local_apiservice_current() {
+        let fresh = freshness_of_seeded_apiservice(serde_json::json!({
+            "group": "broken.example.com",
+            "version": "v1alpha1"
+        }))
+        .await;
+        assert_eq!(fresh, "Current");
+    }
+
+    async fn freshness_of_seeded_apiservice(spec: serde_json::Value) -> serde_json::Value {
         let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
         let name = "v1alpha1.broken.example.com";
         let key =
             crate::keys::group_object_key("apiregistration.k8s.io", "apiservices", None, name);
-        let body = serde_json::json!({
-            "metadata": { "name": name },
-            "spec": { "group": "broken.example.com", "version": "v1alpha1" }
-        });
+        let body = serde_json::json!({ "metadata": { "name": name }, "spec": spec });
         store
             .put(&key, Bytes::from(body.to_string()), Some(0))
             .await
@@ -6299,12 +6322,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("{group} missing"))["versions"][0]["freshness"]
                 .clone()
         };
-        assert_eq!(fresh("broken.example.com"), "Stale");
         assert_eq!(
             fresh("apps"),
             "Current",
             "built-in groups are unaffected by a broken backend"
         );
+        fresh("broken.example.com")
     }
 
     // ---------------------------------------------------------------------------

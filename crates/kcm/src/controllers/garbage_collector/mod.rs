@@ -61,6 +61,23 @@ fn stopped_monitors<'a>(
         .collect()
 }
 
+/// The wanted monitors still to start: none for a path already monitored, nor for a resource a
+/// kept monitor (of a stale version) already covers at another version, which would list every
+/// object twice into the graph.
+fn new_monitors<'a>(
+    running: impl IntoIterator<Item = (&'a String, &'a Resource)>,
+    want: HashMap<String, Resource>,
+) -> HashMap<String, Resource> {
+    let running: Vec<_> = running.into_iter().collect();
+    want.into_iter()
+        .filter(|(p, w)| {
+            !running.iter().any(|(rp, r)| {
+                *rp == p || (r.group() == w.group() && r.resource == w.resource)
+            })
+        })
+        .collect()
+}
+
 const START_BATCH: usize = 8;
 const START_BATCH_WAIT: Duration = Duration::from_secs(30);
 /// Upstream's `absentOwnerCache` size.
@@ -237,7 +254,7 @@ impl Gc {
                     tracing::info!("stopped monitoring {p}");
                 }
             }
-            want.retain(|p, _| !monitors.contains_key(p));
+            want = new_monitors(monitors.iter().map(|(p, m)| (p, &*m.kind)), want);
         }
         let mut starting: Vec<(String, Resource)> = want.into_iter().collect();
         while !starting.is_empty() {
