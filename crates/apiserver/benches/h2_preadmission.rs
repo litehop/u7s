@@ -401,6 +401,11 @@ async fn probe(a: Arc<Args>, tls: Arc<ClientConfig>, n: usize, s: usize) {
 
 #[tokio::main]
 async fn main() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |i| {
+        hook(i);
+        std::process::exit(1);
+    }));
     let a = Arc::new(parse_args());
     assert_is_apiserver(&a.pid);
     assert!(
