@@ -2915,7 +2915,7 @@ async fn seed_cluster_config(
 
     let data = cluster_config_data(service_cluster_ip_range, pod_cidr, kube_dns_override)?;
     let key = keys::object_key("configmaps", "kube-system", CLUSTER_CONFIG_NAME);
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
@@ -2925,6 +2925,7 @@ async fn seed_cluster_config(
         },
         "data": data
     });
+    util::ensure_identity(&mut body, boot_timestamp());
     for _ in 0..5 {
         let res = match store.get(&key).await? {
             None => store
@@ -2933,7 +2934,8 @@ async fn seed_cluster_config(
                 .map(|_| tracing::info!("seeded ConfigMap: kube-system/{CLUSTER_CONFIG_NAME}")),
             Some(stored) => {
                 let mut cm: serde_json::Value = serde_json::from_slice(&stored.value)?;
-                if cm["data"] == data {
+                let identity_added = util::ensure_identity(&mut cm, boot_timestamp());
+                if cm["data"] == data && !identity_added {
                     return Ok(());
                 }
                 cm["data"] = data.clone();
@@ -3447,7 +3449,7 @@ pub async fn reconcile_extension_apiserver_authentication(
     );
     let (expected_revision, mut body) = match store.get(&key).await {
         Ok(Some(obj)) => {
-            let existing: serde_json::Value = match serde_json::from_slice(&obj.value) {
+            let mut existing: serde_json::Value = match serde_json::from_slice(&obj.value) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!(
@@ -3457,9 +3459,11 @@ pub async fn reconcile_extension_apiserver_authentication(
                     return false;
                 }
             };
+            let identity_added = util::ensure_identity(&mut existing, boot_timestamp());
             if existing["data"]["client-ca-file"].as_str() == Some(ca_pem.as_str())
                 && existing["data"]["requestheader-client-ca-file"].as_str()
                     == Some(proxy_client_ca_pem.as_str())
+                && !identity_added
             {
                 return true;
             }
@@ -3495,6 +3499,7 @@ pub async fn reconcile_extension_apiserver_authentication(
         serde_json::Value::String("[\"X-Remote-Group\"]".to_owned());
     body["data"]["requestheader-username-headers"] =
         serde_json::Value::String("[\"X-Remote-User\"]".to_owned());
+    util::ensure_identity(&mut body, boot_timestamp());
 
     match store
         .put(&key, Bytes::from(body.to_string()), Some(expected_revision))
@@ -3648,16 +3653,16 @@ async fn seed_kube_root_ca(store: &SqliteStore, ca_ders: &[Vec<u8>]) -> anyhow::
         for _ in 0..5 {
             let res = match store.get(&key).await? {
                 None => {
-                    let body = serde_json::json!({
+                    let mut body = serde_json::json!({
                         "apiVersion": "v1",
                         "kind": "ConfigMap",
                         "metadata": {
                             "name": "kube-root-ca.crt",
-                            "namespace": ns,
-                            "creationTimestamp": "2024-01-01T00:00:00Z"
+                            "namespace": ns
                         },
                         "data": { "ca.crt": ca_pem }
                     });
+                    util::ensure_identity(&mut body, boot_timestamp());
                     store
                         .put(&key, Bytes::from(body.to_string()), Some(0))
                         .await
@@ -3665,7 +3670,8 @@ async fn seed_kube_root_ca(store: &SqliteStore, ca_ders: &[Vec<u8>]) -> anyhow::
                 }
                 Some(stored) => {
                     let mut cm: serde_json::Value = serde_json::from_slice(&stored.value)?;
-                    if cm["data"]["ca.crt"].as_str() == Some(ca_pem.as_str()) {
+                    let identity_added = util::ensure_identity(&mut cm, boot_timestamp());
+                    if cm["data"]["ca.crt"].as_str() == Some(ca_pem.as_str()) && !identity_added {
                         break;
                     }
                     cm["data"]["ca.crt"] = serde_json::Value::String(ca_pem.clone());
@@ -3708,7 +3714,7 @@ async fn seed_cluster_info(
         "apiVersion: v1\nclusters:\n- cluster:\n    certificate-authority-data: {ca_pem_b64}\n    server: {server}\n  name: \"\"\ncontexts: null\ncurrent-context: \"\"\nkind: Config\npreferences: {{}}\nusers: null\n"
     );
     let key = keys::object_key("configmaps", "kube-public", "cluster-info");
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "apiVersion": "v1",
         "kind": "ConfigMap",
         "metadata": {
@@ -3718,6 +3724,7 @@ async fn seed_cluster_info(
         },
         "data": { "kubeconfig": kubeconfig }
     });
+    util::ensure_identity(&mut body, boot_timestamp());
     for _ in 0..5 {
         let res = match store.get(&key).await? {
             None => store
@@ -3726,7 +3733,9 @@ async fn seed_cluster_info(
                 .map(|_| tracing::info!("seeded ConfigMap: kube-public/cluster-info")),
             Some(stored) => {
                 let mut cm: serde_json::Value = serde_json::from_slice(&stored.value)?;
-                if cm["data"]["kubeconfig"].as_str() == Some(kubeconfig.as_str()) {
+                let identity_added = util::ensure_identity(&mut cm, boot_timestamp());
+                if cm["data"]["kubeconfig"].as_str() == Some(kubeconfig.as_str()) && !identity_added
+                {
                     return Ok(());
                 }
                 cm["data"]["kubeconfig"] = serde_json::Value::String(kubeconfig.clone());
@@ -9366,6 +9375,167 @@ mod tests {
                  not raw DER or an empty placeholder"
             );
         }
+    }
+
+    async fn assert_has_identity(store: &SqliteStore, key: &str) -> serde_json::Value {
+        let cm: serde_json::Value =
+            serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap();
+        assert!(
+            uuid::Uuid::parse_str(cm["metadata"]["uid"].as_str().unwrap_or("")).is_ok(),
+            "{key} must carry a uid so the GC and uid-precondition clients can act on it: {cm}"
+        );
+        assert!(
+            cm["metadata"]["creationTimestamp"]
+                .as_str()
+                .is_some_and(|t| !t.is_empty()),
+            "{key} must carry a creationTimestamp: {cm}"
+        );
+        cm
+    }
+
+    /// Boot seeders write ConfigMaps straight to the store, bypassing create defaulting; every
+    /// one must still stamp identity or consumers that key on uid skip or choke on the object.
+    #[tokio::test]
+    async fn boot_seeded_configmaps_have_uid_and_creation_timestamp() {
+        let store = make_store();
+        let ca = [b"fake-ca-der-bytes".to_vec()];
+        seed_kube_root_ca(&store, &ca).await.unwrap();
+        seed_cluster_config(&store, "10.96.0.0/12", "10.244.0.0/16", None)
+            .await
+            .unwrap();
+        seed_cluster_info(&store, "https://10.0.0.1:6443", &ca)
+            .await
+            .unwrap();
+        let dir = write_temp_ca_certs("identity", b"fake-ca-der-bytes-v1", b"fake-proxy-ca-v1");
+        assert!(
+            reconcile_extension_apiserver_authentication(
+                &store,
+                &dir.join("ca.crt").to_string_lossy(),
+                &dir.join("proxy-client-ca.crt").to_string_lossy(),
+            )
+            .await
+        );
+        for key in [
+            keys::object_key("configmaps", "default", "kube-root-ca.crt"),
+            keys::object_key("configmaps", "kube-system", CLUSTER_CONFIG_NAME),
+            keys::object_key("configmaps", "kube-public", "cluster-info"),
+            keys::object_key(
+                "configmaps",
+                "kube-system",
+                "extension-apiserver-authentication",
+            ),
+        ] {
+            assert_has_identity(&store, &key).await;
+        }
+    }
+
+    /// Seeds once, strips uid/creationTimestamp straight out of the database file (the shape an
+    /// earlier boot left behind; `put` itself now refuses to store such an object), then
+    /// reseeds with unchanged data. The object must gain an identity it keeps on a further reseed.
+    async fn assert_reseed_backfills_legacy_identity<F, Fut>(tag: &str, key: &str, reseed: F)
+    where
+        F: Fn(SqliteStore) -> Fut,
+        Fut: std::future::Future<Output = SqliteStore>,
+    {
+        let path =
+            std::env::temp_dir().join(format!("u7s-legacy-{tag}-{}.db", uuid::Uuid::new_v4()));
+        let path_str = path.to_string_lossy().into_owned();
+        let store = reseed(SqliteStore::new(&path_str).expect("open db")).await;
+        assert_has_identity(&store, key).await;
+        {
+            let conn = rusqlite::Connection::open(&path).expect("open raw db");
+            let n = conn
+                .execute(
+                    "UPDATE objects SET value = CAST(json_remove(CAST(value AS TEXT), \
+                     '$.metadata.uid', '$.metadata.creationTimestamp') AS BLOB) WHERE key = ?1",
+                    [key],
+                )
+                .expect("strip identity");
+            assert_eq!(n, 1, "{key} must exist to be made legacy");
+        }
+        let legacy: serde_json::Value = {
+            use u7s_store::Store;
+            serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap()
+        };
+        assert!(
+            legacy["metadata"]["uid"].is_null(),
+            "test setup must produce a uid-less object: {legacy}"
+        );
+        let store = reseed(store).await;
+        let first = assert_has_identity(&store, key).await;
+        let store = reseed(store).await;
+        let second = assert_has_identity(&store, key).await;
+        assert_eq!(
+            first["metadata"]["uid"], second["metadata"]["uid"],
+            "a reseed must not change the object's uid"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn seed_kube_root_ca_backfills_identity_when_data_is_unchanged() {
+        let key = keys::object_key("configmaps", "default", "kube-root-ca.crt");
+        assert_reseed_backfills_legacy_identity("rootca", &key, |store| async move {
+            seed_kube_root_ca(&store, &[b"fake-ca-der-bytes".to_vec()])
+                .await
+                .unwrap();
+            store
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn seed_cluster_config_backfills_identity_when_data_is_unchanged() {
+        let key = keys::object_key("configmaps", "kube-system", CLUSTER_CONFIG_NAME);
+        assert_reseed_backfills_legacy_identity("clusterconfig", &key, |store| async move {
+            seed_cluster_config(&store, "10.96.0.0/12", "10.244.0.0/16", None)
+                .await
+                .unwrap();
+            store
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn seed_cluster_info_backfills_identity_when_data_is_unchanged() {
+        let key = keys::object_key("configmaps", "kube-public", "cluster-info");
+        assert_reseed_backfills_legacy_identity("clusterinfo", &key, |store| async move {
+            seed_cluster_info(
+                &store,
+                "https://10.0.0.1:6443",
+                &[b"fake-ca-der-bytes".to_vec()],
+            )
+            .await
+            .unwrap();
+            store
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn extension_apiserver_authentication_backfills_identity_when_data_is_unchanged() {
+        let key = keys::object_key(
+            "configmaps",
+            "kube-system",
+            "extension-apiserver-authentication",
+        );
+        let dir = write_temp_ca_certs("backfill", b"fake-ca-der-bytes-v1", b"fake-proxy-ca-v1");
+        assert_reseed_backfills_legacy_identity("extauth", &key, |store| {
+            let dir = dir.clone();
+            async move {
+                assert!(
+                    reconcile_extension_apiserver_authentication(
+                        &store,
+                        &dir.join("ca.crt").to_string_lossy(),
+                        &dir.join("proxy-client-ca.crt").to_string_lossy(),
+                    )
+                    .await
+                );
+                store
+            }
+        })
+        .await;
     }
 
     #[tokio::test]
