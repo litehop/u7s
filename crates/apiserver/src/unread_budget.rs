@@ -74,6 +74,7 @@ struct IdentityCharge {
 
 impl Drop for IdentityCharge {
     fn drop(&mut self) {
+        crate::metrics::UNREAD_BODY_BYTES.sub(self.bytes as i64);
         let mut m = self.identities.lock().unwrap();
         if let Some(n) = m.get_mut(&self.identity) {
             *n -= self.bytes;
@@ -95,6 +96,7 @@ impl Pools {
             return None;
         }
         *n += bytes;
+        crate::metrics::UNREAD_BODY_BYTES.add(bytes as i64);
         Some(IdentityCharge {
             identities: Arc::clone(&self.identities),
             identity: identity.to_owned(),
@@ -617,6 +619,21 @@ mod tests {
             RESERVED_BODY_BYTES + SHARED_BODY_BYTES,
             UNREAD_BODY_BUDGET_BYTES
         );
+    }
+
+    /// Operators size the h2 pre-admission terms against this gauge; a held charge that
+    /// does not show up makes the unread-body budget invisible. The gauge is process-wide
+    /// and tests run in parallel, so only the held lower bound is asserted.
+    #[test]
+    fn held_charge_is_visible_in_the_unread_body_gauge() {
+        let layer = UnreadBudgetLayer::with_budget(1 << 20, 1 << 20);
+        let bytes = 1 << 19;
+        let held = layer.pools.charge_identity("gauge-test", bytes).unwrap();
+        assert!(
+            crate::metrics::UNREAD_BODY_BYTES.get() >= bytes as i64,
+            "charged bytes must be exported in u7s_unread_body_bytes"
+        );
+        drop(held);
     }
 
     #[test]

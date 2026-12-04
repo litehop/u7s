@@ -147,6 +147,20 @@ pub static WATCH_BROADCAST_RECEIVERS: LazyLock<IntGauge> = LazyLock::new(|| {
     gauge
 });
 
+/// Request-body bytes currently charged to `UnreadBudgetLayer` (admitted, body not yet ended).
+/// Bytes h2 parks before the charge, or beyond it, are not counted.
+pub static UNREAD_BODY_BYTES: LazyLock<IntGauge> = LazyLock::new(|| {
+    let gauge = IntGauge::new(
+        "u7s_unread_body_bytes",
+        "Request-body bytes currently charged against the unread-body budget.",
+    )
+    .expect("static metric definition is valid");
+    prometheus::default_registry()
+        .register(Box::new(gauge.clone()))
+        .expect("u7s_unread_body_bytes is registered exactly once per process");
+    gauge
+});
+
 /// Time spent inside `Store::watch()`'s initial-connect call, labeled by the exact resource
 /// identity (`group`, `resource`) already in scope at the call site via `WatchConfig`. This
 /// call synchronously performs the ring-buffer replay scan before the returned stream is even
