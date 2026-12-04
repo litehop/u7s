@@ -290,3 +290,30 @@ async fn a_dependent_in_another_namespace_cannot_pin_the_owners_foreground_delet
     delete(&admin, "default", "owner", "Foreground").await;
     gone(&admin, "default", "owner").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmanaged_object_the_user_foreground_deletes_is_finalized_not_left_hanging() {
+    let api = Apiserver::start("gc-unmanaged-foreground").await;
+    let admin = api.admin();
+    let _kcm = collector_running(&api).await;
+    let refs: Vec<Value> = (0..65)
+        .map(|i| owner_ref(&format!("absent{i}"), &format!("uid-absent-{i}"), false))
+        .collect();
+    let (st, b) = send(
+        &admin,
+        Method::POST,
+        &cms("default"),
+        Some(json!({"apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "big", "ownerReferences": refs}})),
+        "application/json",
+    )
+    .await;
+    assert_eq!(st, 201, "{b}");
+    settle().await;
+    assert!(
+        get(&admin, "default", "big").await.is_some(),
+        "an object whose references were not all recorded must not be collected as dangling"
+    );
+    delete(&admin, "default", "big", "Foreground").await;
+    gone(&admin, "default", "big").await;
+}

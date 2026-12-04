@@ -269,6 +269,23 @@ fn an_object_left_untracked_by_the_edge_limit_is_not_collected_once_edges_free_u
 }
 
 #[test]
+fn a_relist_of_a_live_unmanaged_object_keeps_it_unmanaged() {
+    // The informer reports a still-live key on relist as Applied with the cached object as
+    // `old`, never as Deleted then Applied; the flag must survive that.
+    let mut g = Graph::with_edge_limit(1);
+    put(&mut g, &rs(), plain("uid-rs", "ns", "web", &[]));
+    put(&mut g, &pods(), plain("uid-pod-0", "ns", "p0", &[RS_REF]));
+    let skipped = plain("uid-pod-1", "ns", "p1", &[RS_REF]);
+    put(&mut g, &pods(), skipped.clone());
+    g.remove("uid-pod-0");
+    let fx = g.upsert(&pods(), Some(&skipped), skipped.clone());
+    assert!(
+        g.is_unmanaged("uid-pod-1") && fx.delete.is_empty(),
+        "edges freed up before a relist must not make an object the graph missed collectable"
+    );
+}
+
+#[test]
 fn growing_the_references_of_a_tracked_object_cannot_pass_the_edge_limit() {
     let mut g = Graph::with_edge_limit(2);
     let before = plain("uid-pod", "ns", "p", &[RS_REF]);

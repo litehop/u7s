@@ -361,7 +361,9 @@ impl Gc {
             };
             let m = &obj.metadata;
             let waiting = m.deleting_dependents();
-            let quick = g.is_unmanaged(uid)
+            // An unmanaged object is never collected, but a foreground delete the user asked
+            // for on it still has to finish: that path only releases its own finalizer.
+            let quick = (g.is_unmanaged(uid) && !waiting)
                 || (m.deleting && !waiting)
                 || (!waiting && (m.owners.is_empty() || g.owners_all_present(uid)));
             (obj, kind, quick)
