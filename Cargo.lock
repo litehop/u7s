@@ -3631,6 +3631,7 @@ dependencies = [
  "regex-automata",
  "reqwest",
  "rlimit",
+ "rusqlite",
  "rustls",
  "rustls-post-quantum",
  "schemars",
@@ -3769,6 +3770,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
