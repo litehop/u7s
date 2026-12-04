@@ -11,8 +11,9 @@ REQUESTS=100
 SERVER_PID=""
 
 # The apiserver requires TLS 1.3; a curl built on SecureTransport (macOS /usr/bin/curl) cannot speak it.
-if curl --version | grep -q SecureTransport; then
-    echo "ERROR: curl must support TLS 1.3 (not SecureTransport); found: $(curl --version | head -n1)" >&2
+curl_version="$(curl --version)"
+if [[ $curl_version == *SecureTransport* ]]; then
+    echo "ERROR: curl must support TLS 1.3 (not SecureTransport); found: ${curl_version%%$'\n'*}" >&2
     exit 1
 fi
 
