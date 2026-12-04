@@ -3278,7 +3278,7 @@ pub(crate) async fn get_namespaced_resource<S: Store>(
     let key = group_object_key(&group, &plural, Some(&ns), &name);
     let stored = state
         .store
-        .get(&key)
+        .get(key)
         .await
         .map_err(|e| Status::internal(e.to_string()))?
         .ok_or_else(|| Status::not_found(&group, &plural, &name))?;
@@ -4690,7 +4690,7 @@ pub(crate) async fn patch_collection_namespaced_resource<S: Store>(
     let prefix = group_list_prefix(&group, &plural, Some(&ns));
     let resp = state
         .store
-        .list(&prefix, ListOptions::default())
+        .list(prefix, ListOptions::default())
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
 
@@ -4844,7 +4844,7 @@ pub(crate) async fn delete_collection_resource<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector
@@ -5043,7 +5043,7 @@ pub(crate) async fn delete_collection_namespaced_resource<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector

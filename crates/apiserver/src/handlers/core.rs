@@ -93,7 +93,7 @@ pub(crate) async fn core_list_resource<S: Store>(
                         },
                     )
                     .await
-                    .map_err(|e| Status::internal(e.to_string()))?;
+                    .map_err(|e| Status::list_failure(&e))?;
                 let mut pods: Vec<serde_json::Value> = resp
                     .items
                     .iter()
