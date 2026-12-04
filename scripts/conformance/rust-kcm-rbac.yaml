@@ -169,6 +169,10 @@ rules:
     verbs: ["get"]
   # taint-eviction-controller (live pod read, DisruptionTarget by pods/status patch and the
   # delete are granted above)
+  # persistentvolume-protection-controller (finalizer by patch)
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
