@@ -425,9 +425,10 @@ pub(crate) async fn build_aggregated_discovery<S: Store>(
         .filter(|(group, _preferred, _served)| !seen.contains(group))
         .map(|(group, _preferred, served)| async move {
             let version_futures = served.iter().map(|version| async {
-                let resources = resolve_group_version_resources(state, &group, version, user).await;
+                let (resources, stale) =
+                    resolve_group_version_resources(state, &group, version, user).await;
                 APIVersionDiscovery {
-                    freshness: "Current",
+                    freshness: freshness_label(stale),
                     resources,
                     version: version.clone(),
                 }
@@ -488,7 +489,7 @@ pub(crate) async fn refresh_discovery_cache<S: Store>(state: &AppState<S>) {
             // this function's own doc), so `resolve_group_version_resources` below always
             // returns from its static/CRD branches and never reaches the APIService branch
             // that actually reads `user` -- an anonymous placeholder is safe here.
-            let resources = resolve_group_version_resources(
+            let (resources, _) = resolve_group_version_resources(
                 state,
                 group.name.as_str(),
                 gv.version.as_str(),
@@ -571,29 +572,45 @@ fn cached_resource_to_typed(r: &CachedDiscoveryResource) -> APIResourceDiscovery
 /// document rather than guessing. Split out of `build_aggregated_discovery`'s loop so each
 /// group+version is an independent future that can be driven concurrently with the others
 /// instead of one at a time.
+///
+/// The bool is true when an `APIService` backend exists but its discovery fetch failed: the
+/// empty resource list then means "unknown", not "none", and the version must be emitted
+/// `freshness: Stale` (kube-aggregator `syncAPIService`) so clients treat the group as failed
+/// instead of empty.
 async fn resolve_group_version_resources<S: Store>(
     state: &AppState<S>,
     group: &str,
     version: &str,
     user: &UserInfo,
-) -> Vec<APIResourceDiscovery> {
+) -> (Vec<APIResourceDiscovery>, bool) {
     if let Some(rl) = static_group_resources(group, version) {
-        return api_resources_to_discovery_resources(&rl);
+        return (api_resources_to_discovery_resources(&rl), false);
     }
     // Dynamic group (CRD-backed): look up resources from the store.
     let crd_resources = crd_group_resources(state, group, version).await;
     if !crd_resources.is_empty() {
-        return crd_resources;
+        return (crd_resources, false);
     }
     // Not a CRD either: try an APIService-backed (aggregated) group.
     match super::aggregation::find_apiservice(state, group, version).await {
         Some(svc) => {
             match super::aggregation::discovery_resources_for_apiservice(state, &svc, user).await {
-                Some(rl) => api_resources_to_discovery_resources(&rl),
-                None => crd_resources,
+                super::aggregation::BackendDiscovery::Fetched(rl) => {
+                    (api_resources_to_discovery_resources(&rl), false)
+                }
+                super::aggregation::BackendDiscovery::Local => (crd_resources, false),
+                super::aggregation::BackendDiscovery::Failed => (crd_resources, true),
             }
         }
-        None => crd_resources,
+        None => (crd_resources, false),
+    }
+}
+
+fn freshness_label(stale: bool) -> &'static str {
+    if stale {
+        "Stale"
+    } else {
+        "Current"
     }
 }
 
@@ -6247,6 +6264,70 @@ mod tests {
              are also slow, got {elapsed:?}",
             DELAY * BACKEND_COUNT as u32
         );
+    }
+
+    /// An APIService whose backend discovery cannot be fetched must be emitted
+    /// `freshness: Stale` (kube-aggregator `syncAPIService`). As `Current` with no resources,
+    /// client-go reads the group as empty: the namespace controller finalizes a namespace
+    /// without deleting the group's objects, and the garbage collector sees its owners as gone.
+    #[tokio::test]
+    async fn aggregated_discovery_marks_unreachable_apiservice_version_stale() {
+        let fresh = freshness_of_seeded_apiservice(serde_json::json!({
+            "group": "broken.example.com",
+            "version": "v1alpha1",
+            "service": { "namespace": "nowhere", "name": "missing", "port": 443 }
+        }))
+        .await;
+        assert_eq!(fresh, "Stale");
+    }
+
+    /// A local APIService (no `spec.service`) is never fetched upstream and so never Stale;
+    /// marking it Stale would permanently block finalization of every namespace, since
+    /// clients treat any Stale group as a discovery failure.
+    #[tokio::test]
+    async fn aggregated_discovery_keeps_local_apiservice_current() {
+        let fresh = freshness_of_seeded_apiservice(serde_json::json!({
+            "group": "broken.example.com",
+            "version": "v1alpha1"
+        }))
+        .await;
+        assert_eq!(fresh, "Current");
+    }
+
+    async fn freshness_of_seeded_apiservice(spec: serde_json::Value) -> serde_json::Value {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let name = "v1alpha1.broken.example.com";
+        let key =
+            crate::keys::group_object_key("apiregistration.k8s.io", "apiservices", None, name);
+        let body = serde_json::json!({ "metadata": { "name": name }, "spec": spec });
+        store
+            .put(&key, Bytes::from(body.to_string()), Some(0))
+            .await
+            .expect("seed apiservice");
+        let state = AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let doc =
+            build_aggregated_discovery(&state, "v2", false, &UserInfo::default(), "/apis").await;
+        let doc = serde_json::to_value(&doc).unwrap();
+        let fresh = |group: &str| {
+            doc["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["metadata"]["name"] == group)
+                .unwrap_or_else(|| panic!("{group} missing"))["versions"][0]["freshness"]
+                .clone()
+        };
+        assert_eq!(
+            fresh("apps"),
+            "Current",
+            "built-in groups are unaffected by a broken backend"
+        );
+        fresh("broken.example.com")
     }
 
     // ---------------------------------------------------------------------------

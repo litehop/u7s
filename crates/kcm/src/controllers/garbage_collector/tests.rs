@@ -18,6 +18,7 @@ fn res(group: &str, resource: &str, kind: &str, namespaced: bool) -> Arc<Resourc
         api_version,
         kind: kind.into(),
         namespaced,
+        verbs: vec![],
     })
 }
 
@@ -514,6 +515,20 @@ fn only_resources_that_can_be_listed_watched_and_deleted_are_monitored() {
 }
 
 #[test]
+fn a_resource_the_preferred_version_cannot_delete_is_not_monitored_from_an_older_one() {
+    let r = |verbs: &[&str]| json!({"resource": "widgets", "responseKind": {"kind": "Widget"},
+        "scope": "Namespaced", "verbs": verbs});
+    let apis = json!({"items": [{"metadata": {"name": "example.com"}, "versions": [
+        {"version": "v2", "resources": [r(&["get", "list", "watch"])]},
+        {"version": "v1", "resources": [r(&["get", "list", "watch", "delete"])]}]}]});
+    let d = discovery::parse(&json!({"items": []}), &apis);
+    assert!(
+        d.deletable.is_empty(),
+        "upstream selects the preferred version before filtering verbs, so the older version must not stand in"
+    );
+}
+
+#[test]
 fn every_served_version_resolves_owner_references_even_if_not_monitored() {
     let (core, apis) = discovery_doc();
     let d = discovery::parse(&core, &apis);
@@ -565,6 +580,108 @@ fn uid_less_objects_in_different_namespaces_are_never_merged_or_deleted() {
     assert!(
         fx_a.delete.is_empty() && fx_b.delete.is_empty(),
         "an object the GC cannot identify must never be queued for deletion"
+    );
+}
+
+fn with_stale_group() -> (Value, Value) {
+    let all = ["get", "list", "watch", "delete"];
+    let r = |name: &str, kind: &str| json!({"resource": name, "responseKind": {"kind": kind},
+        "scope": "Namespaced", "verbs": all});
+    let core = json!({"items": [{"metadata": {"name": ""},
+        "versions": [{"version": "v1", "resources": [r("pods", "Pod")]}]}]});
+    let apis = json!({"items": [
+        {"metadata": {"name": "broken.example.com"}, "versions": [
+            {"version": "v1alpha1", "freshness": "Stale", "resources": []}]},
+        {"metadata": {"name": "example.com"}, "versions": [
+            {"version": "v1", "freshness": "Current", "resources": [r("widgets", "Widget")]}]}]});
+    (core, apis)
+}
+
+#[test]
+fn stale_version_is_a_failure_with_clientgo_message_and_never_an_empty_group() {
+    let (core, apis) = with_stale_group();
+    let d = discovery::parse(&core, &apis);
+    assert_eq!(
+        d.failure().as_deref(),
+        Some(
+            "unable to retrieve the complete list of server APIs: broken.example.com/v1alpha1: \
+             stale GroupVersion discovery: broken.example.com/v1alpha1"
+        ),
+        "a backend that is down must read as failed, not as a group with no resources"
+    );
+    let paths: Vec<String> = d.deletable.iter().map(|r| r.path()).collect();
+    assert_eq!(paths, ["/api/v1/pods", "/apis/example.com/v1/widgets"], "other groups are unaffected");
+}
+
+#[test]
+fn owner_in_a_stale_group_keeps_resolving_so_it_is_never_judged_absent() {
+    let mut old = discovery::parse(&json!({"items": []}), &json!({"items": [
+        {"metadata": {"name": "broken.example.com"}, "versions": [{"version": "v1alpha1",
+            "resources": [{"resource": "things", "responseKind": {"kind": "Thing"},
+                "scope": "Namespaced", "verbs": ["get", "list", "watch", "delete"]}]}]}]}));
+    let (core, apis) = with_stale_group();
+    let mut now = discovery::parse(&core, &apis);
+    now.keep_failed(&old.mapper);
+    assert!(
+        now.mapper
+            .contains_key(&("broken.example.com/v1alpha1".to_owned(), "Thing".to_owned())),
+        "an unmappable owner kind is treated as an error and retried; losing it must not turn \
+         into a not-found that deletes the dependents"
+    );
+    old.failed.clear();
+    let mut other = discovery::parse(&core, &apis);
+    other.failed.clear();
+    other.keep_failed(&old.mapper);
+    assert!(other.mapper.len() < now.mapper.len(), "only failed versions are carried over");
+}
+
+#[test]
+fn monitor_of_a_stale_group_keeps_running_so_its_objects_stay_in_the_graph() {
+    let thing = res("broken.example.com", "things", "Thing", true);
+    let mut thing = Arc::try_unwrap(thing).unwrap();
+    thing.api_version = "broken.example.com/v1alpha1".into();
+    let path = "/apis/broken.example.com/v1alpha1/things".to_owned();
+    let running = [(&path, &thing)];
+    let want = std::collections::HashMap::new();
+    let failed = std::collections::BTreeSet::from(["broken.example.com/v1alpha1".to_owned()]);
+    assert!(
+        super::stopped_monitors(running, &want, &failed).is_empty(),
+        "forgetting the group's objects would let an owner be orphaned/finalized without its dependents"
+    );
+    assert_eq!(
+        super::stopped_monitors(running, &want, &Default::default()),
+        [path],
+        "a group that is genuinely gone is still unmonitored"
+    );
+}
+
+#[test]
+fn a_resource_kept_at_a_stale_version_is_not_also_monitored_at_the_fallback_version() {
+    let r = json!({"resource": "things", "responseKind": {"kind": "Thing"},
+        "scope": "Namespaced", "verbs": ["get", "list", "watch", "delete"]});
+    let doc = |v1_stale: bool| {
+        let v1 = if v1_stale {
+            json!({"version": "v1", "freshness": "Stale", "resources": []})
+        } else {
+            json!({"version": "v1", "freshness": "Current", "resources": [r.clone()]})
+        };
+        json!({"items": [{"metadata": {"name": "example.com"}, "versions": [
+            v1, {"version": "v1beta1", "freshness": "Current", "resources": [r.clone()]}]}]})
+    };
+    let empty = json!({"items": []});
+    let before = discovery::parse(&empty, &doc(false));
+    let kept = before.deletable[0].clone();
+    let path = kept.path();
+    assert_eq!(path, "/apis/example.com/v1/things");
+
+    let during = discovery::parse(&empty, &doc(true));
+    assert!(during.failed.contains("example.com/v1"));
+    let want: std::collections::HashMap<_, _> =
+        during.deletable.iter().map(|r| (r.path(), r.clone())).collect();
+    assert_eq!(want.len(), 1, "the fallback version is what discovery offers meanwhile");
+    assert!(
+        super::new_monitors([(&path, &kept)], want).is_empty(),
+        "a second monitor of the same resource lists every object into the graph twice"
     );
 }
 
