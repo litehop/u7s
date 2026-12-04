@@ -17,6 +17,7 @@ pub async fn metrics<S: Store>(State(state): State<AppState<S>>) -> Response {
     // metric is visible on the very first scrape rather than only after the first watch
     // happens to close for a given reason (see prime_watch_closed_total's doc for why).
     u7s_store::metrics::prime_watch_closed_total();
+    crate::metrics::UNREAD_BODY_BYTES.add(0);
     crate::cert_expiry::sync_metrics(&state.cert_watch.inventory, state.cert_watch.clock.now());
 
     let metric_families = prometheus::gather();
@@ -168,6 +169,7 @@ mod tests {
             "u7s_deletion_log_len",
             "u7s_watch_lag_recovery_duration_seconds",
             "apiserver_watch_open_duration_seconds",
+            "u7s_unread_body_bytes",
         ] {
             assert!(
                 text.contains(&format!("# TYPE {metric_name} ")),
