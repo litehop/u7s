@@ -63,7 +63,7 @@ impl Harness {
     /// A CA over `key_pem`; `existing_der` reuses a cert already "on disk" so the CA is
     /// stable across simulated restarts.
     fn signer_for(&self, key_pem: &str, existing_der: Option<Vec<u8>>) -> CaSigner {
-        let key = rcgen::KeyPair::from_pem(key_pem).unwrap();
+        let key = crate::pki::PkiKey::from_pem(key_pem).unwrap();
         let spec = Self::ca_spec("test-ca");
         let cert_der = existing_der.unwrap_or_else(|| {
             let nb = self.pki.clock.now() - time::Duration::minutes(5);
