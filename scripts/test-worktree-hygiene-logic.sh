@@ -2220,8 +2220,9 @@ age_b "$B/ai/worktrees/agent-bbundle"
 PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees >/dev/null || true
 B_BUNDLE=$(ls "$B"/temp/hygiene-salvage/bbundle-20250101T000000Z-*.bundle 2>/dev/null | sed -n 1p || true)
 B_UNTR=$(ls "$B"/temp/hygiene-salvage/bbundle-20250101T000000Z-*-untracked.tar 2>/dev/null | sed -n 1p || true)
+B_UNTR_LIST=$([ -n "$B_UNTR" ] && tar -tf "$B_UNTR" 2>/dev/null || true)
 assert "STEP G salvages untracked non-ignored files of a kept worktree into a tar -- the patch only covers tracked files" \
-  "$([ -n "$B_UNTR" ] && tar -tf "$B_UNTR" | grep -q 'untracked.txt' && echo 1 || echo 0)"
+  "$([[ "$B_UNTR_LIST" == *untracked.txt* ]] && echo 1 || echo 0)"
 : > "$B_BUNDLE"
 rm -f "$B_UNTR"
 age_b "$B/ai/worktrees/agent-bbundle"
