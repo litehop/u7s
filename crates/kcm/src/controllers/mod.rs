@@ -42,6 +42,7 @@ controllers![
     endpointslice_mirroring,
     garbage_collector,
     job,
+    namespace,
     node_ipam,
     pod_gc,
     replicaset,
