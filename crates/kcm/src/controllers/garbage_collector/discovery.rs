@@ -113,7 +113,7 @@ pub fn parse(core: &Value, apis: &Value) -> Discovered {
             }
         }
     }
-    d.deletable.sort_by(|a, b| a.path().cmp(&b.path()));
+    d.deletable.sort_by_key(Resource::path);
     d
 }
 

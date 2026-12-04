@@ -11,7 +11,7 @@
 //! preconditions. See `graph` for how tenant-written references are kept from steering that.
 //! Events about invalid cross-namespace references are posted, as upstream does.
 
-mod discovery;
+pub mod discovery;
 pub mod graph;
 mod logic;
 #[cfg(test)]
@@ -540,7 +540,7 @@ impl Gc {
             let deps: Vec<_> = g
                 .dependents_of(uid)
                 .into_iter()
-                .filter_map(|(d, _)| g.get(&d).map(|(o, k)| (o, k)))
+                .filter_map(|(d, _)| g.get(&d))
                 .collect();
             (owner, kind, deps)
         };

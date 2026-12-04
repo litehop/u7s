@@ -466,9 +466,9 @@ fn every_served_version_resolves_owner_references_even_if_not_monitored() {
     let old = d.mapper.get(&("example.com/v1".to_owned(), "Widget".to_owned())).unwrap();
     assert_eq!(old.path(), "/apis/example.com/v1/widgets", "a reference may carry an older version");
     assert!(old.namespaced);
-    assert!(d.mapper.get(&("v1".to_owned(), "Binding".to_owned())).is_some());
+    assert!(d.mapper.contains_key(&("v1".to_owned(), "Binding".to_owned())));
     assert!(
-        d.mapper.get(&("v1".to_owned(), "status".to_owned())).is_none(),
+        !d.mapper.contains_key(&("v1".to_owned(), "status".to_owned())),
         "subresources are not kinds"
     );
 }
