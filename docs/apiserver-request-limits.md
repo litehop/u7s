@@ -63,7 +63,7 @@ buffer on the path from client socket to upstream socket:
 | Buffer | Bound | Set by |
 |---|---|---|
 | h2 receive window, per request | 64 KiB | `H2_STREAM_WINDOW_BYTES` (adaptive window off) |
-| h2 receive window, per connection | 6.4 MiB (stream window x (100 streams + 1)); not a memory term | `H2_CONNECTION_WINDOW_BYTES` |
+| h2 receive window, per connection | 256 KiB (4 stream windows); a memory term, see below | `H2_CONNECTION_WINDOW_BYTES` |
 | h2 frame / one body chunk | 16 KiB (h1: up to 64 KiB) | hyper default / `H1_MAX_BUF_BYTES` |
 | h1 read buffer, per connection | 64 KiB | `H1_MAX_BUF_BYTES` (hyper default ~400 KiB) |
 | body-budget meter, deadline and forwarding wrappers | one chunk each | no queue; the upstream's read pulls the client's |
@@ -77,12 +77,29 @@ One upload therefore holds about 552 KiB in the apiserver (64 KiB window +
 
 h2 flow control returns window only as a handler reads, and hyper returns
 stream and connection window together, so a stream whose handler stalls (up to
-the 60 s body deadline) holds up to 64 KiB of the connection window. A small
-connection window would therefore starve siblings behind stalled streams. The
-connection window is instead one stream window per concurrent stream plus one
-(100 x 64 KiB + 64 KiB = 6.4 MiB), so a sibling always has its own window, and
-the unread bytes parked across all connections are bounded by the global
-unread-body budget below. The connection window is not a memory term.
+the 60 s body deadline) holds up to 64 KiB of the connection window.
+
+The connection window bounds what a connection parks before any admission:
+DATA payload up to the window, plus h2's small-frame overhead budget (half the
+window), which 1-byte DATA frames spend at 255 B each before h2 closes the
+connection with GOAWAY `ENHANCE_YOUR_CALM`. hyper does not expose that budget,
+so it is set through the window: 256 KiB gives 128 x 1.5 x 256 KiB = 48 MiB
+across all connections. The earlier 6.4 MiB window (100 streams x 64 KiB)
+allowed ~13k frames, 1.4 MiB per connection measured, ~180 MiB at 128
+connections. The cost: four stalled full-window uploads on one connection
+leave its other body-carrying streams no credit until a handler reads or the
+body deadline fires. Requests without a body are unaffected.
+
+Measured on a macOS host apiserver (release, `ps` RSS, restarted per size;
+`crates/apiserver/benches/h2_preadmission.rs`, 120 s cap, send-limited):
+
+| Probe | Before | After |
+|---|---|---|
+| 32 conns, 1-byte DATA frames filling the window (all got GOAWAY 11) | +45.9 MiB (1.43 MiB/conn) | +3.7 MiB (0.12 MiB/conn) |
+| 128 conns x 100 streams, full windows, 8 identities (`--streams` clamps to what the server advertises) | +66 MiB (100 streams) | +7 MiB (4 streams) |
+
+`u7s_unread_body_bytes` exports the bytes charged to the unread-body budget;
+it does not see bytes h2 parks before the charge.
 
 ### Unread-body budget (divergence)
 
@@ -123,18 +140,19 @@ and `--max-mutating-requests-inflight`, which answer 429 with `Retry-After`.
 
 Worst case against the 128 MiB control-plane target, everything at once:
 
-| Term | Arithmetic | Before | After |
+| Term | Arithmetic | Documented before | Now |
 |---|---|---|---|
 | idle apiserver RSS | measured | ~34 MiB | ~34 MiB |
 | streamed upload pipelines (incl. their stream windows) | 16 x 552 KiB | ~8.6 MiB | ~8.6 MiB |
 | shared in-flight body budget | fixed | 6 MiB | 6 MiB |
-| unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB | 45.5 MiB |
-| h1 read buffers, adversarial | connections x 64 KiB, each filled with an unfinished request head | 1024 x 64 KiB = 64 MiB | 128 x 64 KiB = 8 MiB |
-| total, no overlap | | ~158 MiB | ~102 MiB |
+| h2 pre-admission: window DATA plus small-frame overhead | 128 connections x 1.5 x 256 KiB | not counted; 1-byte frames projected ~180 MiB | 48 MiB |
+| unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB | in the row above for h2 (charged bytes are window bytes) |
+| h1 read buffers, adversarial | 128 x 64 KiB, each filled with an unfinished request head | 8 MiB | in the row above (a connection is h1 or h2; 64 KiB < 384 KiB) |
+| total, no overlap | | ~102 MiB (understated) | ~97 MiB |
 
-The worst case now fits 128 MiB with ~26 MiB of headroom. Only the connection
-max changed: it bounds the h1 buffers, the one term that scaled with
-connections. The caps are sized from one full 1-node conformance run (peak 54
+The worst case fits 128 MiB with ~31 MiB of headroom. The connection max
+bounds the h1 buffers and, with the connection window, the h2 term. The caps
+are sized from one full 1-node conformance run (peak 54
 total connections; the e2e service account, 16 ginkgo processes, peaked 38;
 system identities at most 2 each; unauthenticated peaked 9). Source-IP spread
 could not be measured (loopback only).
