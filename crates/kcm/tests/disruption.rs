@@ -299,7 +299,6 @@ async fn expired_disrupted_pod_entries_are_dropped_and_fresh_ones_kept() {
 async fn stale_disruption_target_condition_is_reset_to_false() {
     let api = Apiserver::start("pdb-stale").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
     create_pod(&admin, "survivor", None, true).await;
     call(
         &admin,
@@ -311,6 +310,9 @@ async fn stale_disruption_target_condition_is_reset_to_false() {
         Some(MERGE),
     )
     .await;
+    // Started only now: a controller that already saw the pod without the condition would defer
+    // the check by the full 2 minute stale timeout instead of examining the pod on first sight.
+    let _kcm = Kcm::start(&api);
 
     let start = Instant::now();
     loop {
