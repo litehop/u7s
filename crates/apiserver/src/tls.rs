@@ -705,8 +705,10 @@ pub(crate) fn build_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
+    // TLS 1.3 only, hybrid group preferred. Classical groups stay as fallback because
+    // pre-Go-1.24 clients (e.g. the conformance sample-apiserver) cannot offer ML-KEM.
     let mut server_config = ServerConfig::builder_with_provider(pq_provider())
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_cert_chain, server_key_der)?;
     // h2 first so clients that support both (kubelet, kubectl, controllers) prefer
@@ -3493,6 +3495,97 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
+    }
+
+    /// A client that offers only the hybrid group, trusting `ca_der`.
+    fn client_offering(
+        ca_der: &[u8],
+        groups: &[rustls::NamedGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut provider = (*pq_provider()).clone();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn serving_config_and_ca() -> (Arc<ServerConfig>, Vec<u8>) {
+        let dir = test_temp_dir("serving-kx");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let tls = generate_tls(&args).expect("generate_tls must succeed");
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
+        (tls.server_config.get(), tls.ca_cert_der.clone())
+    }
+
+    /// A TLS 1.2 handshake would let an on-path attacker strip the hybrid exchange by
+    /// downgrading, so the recorded session could be decrypted by a quantum adversary.
+    #[test]
+    fn serving_config_rejects_a_tls12_client_so_the_hybrid_cannot_be_downgraded_away() {
+        let (server, ca) = serving_config_and_ca();
+        let all_groups: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all_groups, &[&rustls::version::TLS12]);
+        assert!(
+            !crate::test_tls::handshake_completes(client, server),
+            "TLS 1.2 must be refused on the serving listener"
+        );
+    }
+
+    /// Pre-Go-1.24 clients (the conformance sample-apiserver image) cannot offer ML-KEM; if
+    /// they were refused, the aggregated-API conformance spec would fail.
+    #[test]
+    fn serving_config_serves_a_classical_only_x25519_client() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519],
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+
+    /// A client offering every group the provider supports must end up on the hybrid, otherwise
+    /// kubelet/kubectl sessions would be silently recorded under a classical exchange. (rustls
+    /// follows the client's group order, so this pins the provider order the serving side offers.)
+    #[test]
+    fn serving_config_negotiates_hybrid_with_a_client_offering_every_group() {
+        let (server, ca) = serving_config_and_ca();
+        let all: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all, &[&rustls::version::TLS13]);
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// kubelet/kubectl/KCM sessions are recorded today and decrypted later by a quantum
+    /// adversary unless the serving side actually completes the hybrid exchange with a client
+    /// that offers nothing else.
+    #[test]
+    fn serving_config_completes_a_hybrid_only_client_handshake() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
     }
 
     /// Webhook, aggregated-API and service-resolver calls go through reqwest, which keys its
