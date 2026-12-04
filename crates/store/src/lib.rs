@@ -3,8 +3,10 @@ use thiserror::Error;
 
 pub mod metrics;
 pub mod sqlite;
+mod time;
 
 pub use sqlite::SqliteStore;
+pub use time::secs_to_rfc3339;
 
 /// A single stored Kubernetes object.
 #[derive(Debug, Clone)]

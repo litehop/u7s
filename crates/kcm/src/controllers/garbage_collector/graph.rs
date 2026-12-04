@@ -325,6 +325,12 @@ impl Graph {
     ) -> Effects {
         let mut fx = Effects::default();
         let uid = new.metadata.uid.clone();
+        // Nodes are keyed by uid: an object with none would share the "" node with every other
+        // such object, merging them and letting one's owner references delete another. Skipping
+        // also keeps a decode of a uid-less object from stalling the list.
+        if uid.is_empty() {
+            return fx;
+        }
         let existing = self.nodes.remove(&uid);
         let was_tracked = existing.as_ref().is_some_and(|n| n.tracked);
         let previous = existing.as_ref().map(|n| n.obj.clone());

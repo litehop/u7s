@@ -544,16 +544,27 @@ fn a_reference_name_cannot_steer_the_path_of_the_live_read() {
 }
 
 #[test]
-fn a_root_ca_configmap_with_server_assigned_identity_is_tracked_and_never_collected() {
-    let o: Arc<GcObject> = Arc::new(
-        serde_json::from_value(json!({"metadata": {
-            "name": "kube-root-ca.crt", "namespace": "default",
-            "uid": "uid-root-ca", "creationTimestamp": "2024-01-01T00:00:00Z"
-        }}))
-        .expect("a ConfigMap with a uid must decode, or that resource's monitor never syncs"),
-    );
+fn uid_less_objects_in_different_namespaces_are_never_merged_or_deleted() {
+    let uidless = |ns: &str, owner_uid: &str| -> Arc<GcObject> {
+        Arc::new(
+            serde_json::from_value(json!({"metadata": {
+                "name": "kube-root-ca.crt", "namespace": ns,
+                "ownerReferences": [{"apiVersion": "v1", "kind": "Namespace", "name": ns, "uid": owner_uid}]
+            }}))
+            .expect("a uid-less object must decode, or that resource's monitor never syncs"),
+        )
+    };
     let mut g = Graph::default();
-    let fx = put(&mut g, &res("", "configmaps", "ConfigMap", true), o);
-    assert!(g.get("uid-root-ca").is_some(), "uid-keyed graph must hold the ConfigMap so it can be named as an owner");
-    assert!(fx.delete.is_empty(), "an ownerless object must never be collected");
+    let k = res("", "configmaps", "ConfigMap", true);
+    let fx_a = put(&mut g, &k, uidless("ns-a", "uid-missing-a"));
+    let fx_b = put(&mut g, &k, uidless("ns-b", "uid-missing-b"));
+    assert!(
+        g.is_empty(),
+        "uid-less objects share the \"\" key; tracking one would merge every legacy ConfigMap into one node"
+    );
+    assert!(
+        fx_a.delete.is_empty() && fx_b.delete.is_empty(),
+        "an object the GC cannot identify must never be queued for deletion"
+    );
 }
+
