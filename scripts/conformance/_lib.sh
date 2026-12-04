@@ -695,53 +695,50 @@ rig_kubelet_unit_script() {
     "$RIG_KUBELET_STATE_DIR" "$2" "$3" "$flags" "$unit" "$RIG_KUBELET_DROPIN"
 }
 
-# Package pins the rig VMs must run: cri-o and kubelet as pinned in lima/kubelet.yaml's
-# provision script, and CNI plugins at the version install tarballs ship
-# (scripts/lib/release-fetch.sh). A clone's frozen provision script, or a held package,
-# can leave a VM on other versions silently.
-# lima_yaml_pin <yaml> <VAR>: the value of VAR="..." in the yaml's provision script.
-lima_yaml_pin() {
-  sed -n "s/^ *$2=\"\\([^\"]*\\)\".*/\\1/p" "$1" | sed -n 1p
+LIMA_REBAKE_CMD="scripts/conformance/lima-golden-bake.sh --force"
+
+# The golden image is the only place packages and binaries are installed; every slot VM is a
+# clone of it. The stamp is a digest of every pin lima/kubelet.yaml's provision script
+# installs (the *_VERSION and *_SHA256_* assignments and the pre-pulled image list); the bake
+# records it in the golden's lima.yaml (param U7S_PIN_STAMP), which clones inherit.
+lima_pin_stamp() {
+  grep -E '^ *([A-Z0-9_]+_VERSION|[A-Z0-9_]+_SHA256_[A-Z0-9]+)="[^"$]*"|^ *"registry\.k8s\.io/' "$1" \
+    | sed 's/^ *//' | shasum -a 256 | cut -c1-16
 }
 
-# Fails loud, naming each mismatch, when <vm>'s cri-o, kubelet or kubernetes-cni (CNI
-# plugins) differ from the pins. Args: <vm> <lima yaml> <release-fetch.sh>.
-assert_vm_package_pins() {
-  local vm="$1" yaml="$2" fetch="$3" crio_pin kubelet_pin cni_pin have bad=0 pair pkg pin
-  crio_pin="$(lima_yaml_pin "$yaml" CRIO_VERSION)"
-  kubelet_pin="$(lima_yaml_pin "$yaml" KUBELET_VERSION)"
-  cni_pin="$(sed -n 's/^CNI_PLUGINS_VERSION="\([^"]*\)"$/\1/p' "$fetch")"
-  if [ -z "$crio_pin" ] || [ -z "$kubelet_pin" ] || [ -z "$cni_pin" ]; then
-    echo "error: could not read CRIO_VERSION/KUBELET_VERSION from $yaml or CNI_PLUGINS_VERSION from $fetch" >&2
+# Fails loud, before the VM boots, when <vm>'s recorded pin stamp is not the current
+# lima/kubelet.yaml's. Args: <vm> <lima yaml>.
+lima_assert_pin_stamp() {
+  local vm="$1" want have
+  want="$(lima_pin_stamp "$2")"
+  [ -n "$want" ] || { echo "error: no pins found in $2" >&2; return 1; }
+  have="$(limactl template yq "$HOME/.lima/$vm/lima.yaml" '.param.U7S_PIN_STAMP // ""' 2>/dev/null || true)"
+  [ "$have" != "$want" ] || return 0
+  if [ "$vm" = lima-golden ]; then
+    echo "error: lima-golden is stale (pin stamp '${have:-none}', lima/kubelet.yaml pins stamp to '$want'): rebake with $LIMA_REBAKE_CMD" >&2
+  else
+    echo "error: $vm is stale (pin stamp '${have:-none}', lima/kubelet.yaml pins stamp to '$want'): rebake the golden if it is stale too ($LIMA_REBAKE_CMD), then recreate the VM from it (scripts/conformance/run-all.sh --reset --vm $vm ...)" >&2
+  fi
+  return 1
+}
+
+# Creates and boots <vm> as a clone of lima-golden, patched to this slot's network and
+# kubelet port. The clone's provision script is emptied, so booting it runs no package
+# manager: its software is the golden's. Args: <vm> <network> <kubelet port> <lima yaml>.
+lima_clone_from_golden() {
+  local vm="$1" network="$2" port="$3" yaml="$4" status
+  status="$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk '$1 == "lima-golden" {print $2}')"
+  if [ "$status" != "Stopped" ]; then
+    echo "error: lima-golden is ${status:-missing}, not a baked Stopped template: bake it with scripts/conformance/lima-golden-bake.sh" >&2
     return 1
   fi
-  for pair in "cri-o=$crio_pin" "kubelet=$kubelet_pin" "cni-plugins=$cni_pin"; do
-    pkg="${pair%%=*}"
-    pin="${pair#*=}"
-    case "$pkg" in
-      cri-o) have="$(limactl shell "$vm" dpkg-query -W -f='${Version}' cri-o 2>/dev/null || true)" ;;
-      kubelet) have="$(limactl shell "$vm" /usr/bin/kubelet --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sed -n 1p || true)" ;;
-      cni-plugins) have="$(limactl shell "$vm" cat /opt/cni/bin/.u7s-cni-plugins-version 2>/dev/null || true)" ;;
-    esac
-    if [ "$have" != "$pin" ]; then
-      echo "error: $vm runs $pkg '${have:-not installed}' but the rig pins '$pin'; the provision script that applies pins runs at boot (limactl stop $vm, then re-run), or re-bake lima-golden (scripts/conformance/lima-golden-bake.sh --force)" >&2
-      bad=1
-    fi
-  done
-  return "$bad"
-}
-
-# A VM cloned from lima-golden carries the golden's lima.yaml, so it re-runs the golden's
-# frozen provision script at every boot, not the current lima/kubelet.yaml's: pin bumps and
-# removed steps never reach it. Replaces <vm>'s provision with <yaml>'s when they differ;
-# only valid while the VM is stopped. Args: <vm> <lima yaml>.
-lima_sync_provision() {
-  local vm="$1" yaml="$2" want have
-  want="$(limactl template yq "$yaml" '.provision | to_json')" || return 1
-  have="$(limactl template yq "$HOME/.lima/$vm/lima.yaml" '.provision | to_json')" || return 1
-  [ "$want" != "$have" ] || return 0
-  echo "Syncing $vm's provision script with $(basename "$yaml") (it was cloned from an older lima-golden)..."
-  limactl edit "$vm" --tty=false --set ".provision = $(printf '%s' "$want" | jq -c .)"
+  lima_assert_pin_stamp lima-golden "$yaml" || return 1
+  limactl clone lima-golden "$vm" \
+    --set ".networks[0].lima = \"${network}\"" \
+    --set ".portForwards[0].hostPort = ${port}" \
+    --set ".provision = []" \
+    --tty=false
+  limactl start --tty=false "$vm"
 }
 
 # Add-ons applied after install.sh purely so specs that need them can run; u7s does not
@@ -837,9 +834,9 @@ rig_apply_apparmor_rig_setup() {
 }
 
 # Both topologies: VM userspace additions u7s does not ship -- log rotation and journald
-# retention sized for a long conformance run, and nfs-common (the /sbin/mount.nfs helper
-# every nfs/nfs3 storage spec needs; without it kubelet's `mount -t nfs` fails with "need
-# /sbin/mount.<type> helper program"). Idempotent; fails loud on any step. Args: <vm>.
+# retention sized for a long conformance run. Config only: packages (nfs-common, the
+# /sbin/mount.nfs helper every nfs/nfs3 storage spec needs) are baked into lima-golden.
+# Idempotent; fails loud on any step. Args: <vm>.
 rig_apply_vm_rig_setup() {
   local vm="$1"
   # Cap syslog growth: rotate at 2GB (keep 2 rotations = max 6GB) so a long conformance
@@ -938,9 +935,6 @@ EOF
   # host by 06-run-sonobuoy.sh's end-of-run collection.
   limactl shell "$vm" sudo journalctl --rotate
   limactl shell "$vm" sudo journalctl --vacuum-size=1M
-
-  limactl shell "$vm" sudo apt-get -o DPkg::Lock::Timeout=300 update
-  limactl shell "$vm" sudo apt-get -o DPkg::Lock::Timeout=300 install -y nfs-common
 }
 
 # Cargo features of the host-rig apiserver binary. Args: <prebuilt 0|1> <profile 0|1>
@@ -1061,14 +1055,14 @@ vm_install_state_probe() { _vm_state_probe "install state" "$1" "$INSTALL_STATE_
 vm_rig_state_probe() { _vm_state_probe "rig state" "$1" "$RIG_STATE_MARKER" "$RIG_STATE_LEGACY_UNIT"; }
 
 # _probe_starting_stopped <probe fn> <label> <dir> <vm> <kubelet port>: the probe's return code. A
-# stopped VM is started the way lima-start.sh does (port check, provision sync) and re-probed.
+# stopped VM is started the way lima-start.sh does (port check, pin-stamp check) and re-probed.
 _probe_starting_stopped() {
   local probe="$1" label="$2" dir="$3" vm="$4" port="$5" rc=0
   "$probe" "$vm" || rc=$?
   if [ "$rc" -eq 3 ]; then
     echo "[run-all] $vm is stopped; starting it to probe for $label" >&2
     check_port_free "$port" "kubelet" || return 4
-    lima_sync_provision "$vm" "$dir/../../lima/kubelet.yaml" || return 4
+    lima_assert_pin_stamp "$vm" "$dir/../../lima/kubelet.yaml" || return 4
     limactl start "$vm" >&2 || return 4
     rc=0; "$probe" "$vm" || rc=$?
   fi

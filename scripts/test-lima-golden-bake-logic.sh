@@ -18,6 +18,9 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/drain-grep.sh"
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 SCRIPT="$REPO/scripts/conformance/lima-golden-bake.sh"
+# shellcheck source=scripts/conformance/_lib.sh
+source "$REPO/scripts/conformance/_lib.sh"
+export RECORDED_STAMP="$(lima_pin_stamp "$REPO/lima/kubelet.yaml")"
 
 PASS=0
 FAIL=0
@@ -48,6 +51,7 @@ case "$1" in
     echo "lima-golden ${GOLDEN_STATUS:-Stopped}"
     ;;
   start)
+    cp "${@: -1}" "$LIMACTL_LOG.baked-yaml"
     # Mirror real limactl: --name=X creates ~/.lima/X.
     for arg in "$@"; do
       case "$arg" in
@@ -63,6 +67,9 @@ case "$1" in
         *) rm -rf "$HOME/.lima/$arg" ;;
       esac
     done
+    ;;
+  template)
+    echo "${RECORDED_STAMP:-}"
     ;;
   stop)
     :
@@ -92,6 +99,8 @@ assert "absent golden: bake script provisions it (limactl start invoked)" \
   "$(grep -q '^start ' "$LIMACTL_LOG" && echo 1 || echo 0)"
 assert "absent golden: bake script stops it after provisioning (limactl stop invoked)" \
   "$(grep -q '^stop ' "$LIMACTL_LOG" && echo 1 || echo 0)"
+assert "absent golden: the baked lima.yaml carries the current pin stamp (clones refuse a golden without it)" \
+  "$(grep -qF "U7S_PIN_STAMP: \"$RECORDED_STAMP\"" "$LIMACTL_LOG.baked-yaml" && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 2. Already-baked (Stopped) golden -> no-op. A re-provision here would waste
@@ -122,9 +131,24 @@ assert "running golden: bake script issues limactl stop" \
   "$(grep -q '^stop ' "$LIMACTL_LOG" && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# 3b. Stopped golden baked from older pins -> fail loud rather than no-op (the old no-op left
+#     a stale golden in service). Provisioning happens only on --force.
+# ---------------------------------------------------------------------------
+: > "$LIMACTL_LOG"
+export HOME="$WORKDIR/home-stale"
+mkdir -p "$HOME/.lima/lima-golden"
+export GOLDEN_STATUS="Stopped"
+rc=0
+OUT=$(RECORDED_STAMP=old bash "$SCRIPT" 2>&1) || rc=$?
+assert "stale golden: bake without --force fails loud and names --force" \
+  "$([ "$rc" != 0 ] && echo "$OUT" | grep -qF 'lima-golden-bake.sh --force' && echo 1 || echo 0)"
+assert "stale golden: bake without --force does not provision" \
+  "$(grep -q '^start ' "$LIMACTL_LOG" && echo 0 || echo 1)"
+
+# ---------------------------------------------------------------------------
 # 4. --force with an existing golden -> delete then re-provision, the
-#    operator's only lever to refresh a stale template (Phase E's automatic
-#    staleness gate is deliberately out of scope here).
+#    operator's only lever to refresh a stale template (no automatic
+#    rebake, by design).
 # ---------------------------------------------------------------------------
 : > "$LIMACTL_LOG"
 export HOME="$WORKDIR/home-force"

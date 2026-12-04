@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# Bakes a stopped "lima-golden" template VM carrying the exact package/image
-# set lima/kubelet.yaml's provision script installs (apt packages, crictl
-# image pulls, sonobuoy). scripts/conformance/lima-start.sh clones this
-# template (APFS copy-on-write) for new VMs instead of re-running that ~9min
-# provisioning script from scratch every time.
+# Bakes a stopped "lima-golden" template VM: the single source of VM state. It carries
+# everything lima/kubelet.yaml's provision script installs (apt packages, kubelet, CNI
+# plugins, crictl image pulls, sonobuoy) and a stamp of the pins that were installed
+# (lima.yaml param U7S_PIN_STAMP). Slot VMs are clones of it (scripts/conformance/lima-start.sh,
+# APFS copy-on-write) and install nothing; lima-start.sh refuses to clone or start a VM whose
+# stamp differs from the current lima/kubelet.yaml pins.
 #
-# Idempotent: re-running against an already-baked (stopped) golden is a
-# no-op. Use --force to delete and re-bake from scratch (e.g. after
-# lima/kubelet.yaml's provision script changes; clones sync that script from
-# lima/kubelet.yaml before booting and lima-start.sh asserts the package pins,
-# so a stale golden costs boot time, not correctness).
+# After changing a pin in lima/kubelet.yaml, rebake by hand (~9min), then recreate slot VMs
+# (run-all.sh --reset --vm <VM> ...):
+#   scripts/conformance/lima-golden-bake.sh --force
 #
-# Usage:
-#   scripts/conformance/lima-golden-bake.sh [--force]
+# Without --force: a Stopped golden whose stamp is current is a no-op; a stale one fails
+# loud.
 set -euo pipefail
 
-LIMA_YAML="$(cd "$(dirname "$0")/../.." && pwd)/lima/kubelet.yaml"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+LIMA_YAML="$DIR/../../lima/kubelet.yaml"
+# shellcheck source=scripts/conformance/_lib.sh
+source "$DIR/_lib.sh"
 GOLDEN_NAME="lima-golden"
 GOLDEN_DIR="${HOME}/.lima/${GOLDEN_NAME}"
 
@@ -43,37 +45,34 @@ fi
 # transiently return empty output while lima is busy).
 if [ -d "$GOLDEN_DIR" ]; then
   STATUS=$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk "/^${GOLDEN_NAME} / {print \$2}")
-  case "$STATUS" in
-    Stopped)
-      echo "${GOLDEN_NAME} already baked and stopped -- nothing to do."
-      exit 0
-      ;;
-    Running)
-      echo "${GOLDEN_NAME} is running; stopping it (golden sits idle between clones)..."
-      limactl stop "$GOLDEN_NAME"
-      exit 0
-      ;;
-    *)
-      echo "error: ${GOLDEN_NAME} exists but its status ('${STATUS:-unknown}') is neither Running nor Stopped." >&2
-      echo "  Inspect manually (limactl list), or re-bake from scratch: $0 --force" >&2
-      exit 1
-      ;;
-  esac
+  if [ "$STATUS" = "Running" ]; then
+    echo "${GOLDEN_NAME} is running; stopping it (golden sits idle between clones)..."
+    limactl stop "$GOLDEN_NAME"
+    STATUS=Stopped
+  fi
+  if [ "$STATUS" != "Stopped" ]; then
+    echo "error: ${GOLDEN_NAME} exists but its status ('${STATUS:-unknown}') is neither Running nor Stopped." >&2
+    echo "  Inspect manually (limactl list), or re-bake from scratch: $0 --force" >&2
+    exit 1
+  fi
+  lima_assert_pin_stamp "$GOLDEN_NAME" "$LIMA_YAML"
+  echo "${GOLDEN_NAME} already baked and stopped -- nothing to do."
+  exit 0
 fi
 
 echo "Provisioning ${GOLDEN_NAME} from lima/kubelet.yaml (one-time, ~9min with the e2e-test-image pre-pull)..."
 
 # kubelet.yaml's default kubelet-hostPort forward (10250) may already be
 # bound by a live worker's own VM -- irrelevant once cloned (every clone
-# overrides hostPort via `limactl clone --set`, see lima-start.sh), so bake
+# overrides hostPort via `limactl clone --set`, see lima_clone_from_golden), so bake
 # onto a dedicated out-of-band port instead of colliding with a live session.
 BAKE_YAML=$(mktemp)
 trap 'rm -f "$BAKE_YAML"' EXIT
 sed 's/hostPort: 10250/hostPort: 19250/' "$LIMA_YAML" > "$BAKE_YAML"
+printf '\nparam:\n  U7S_PIN_STAMP: "%s"\n' "$(lima_pin_stamp "$LIMA_YAML")" >> "$BAKE_YAML"
 
-# Same extended timeout as lima-start.sh's fresh-provision path, for the same
-# reason: the provision script's ~25 crictl image pulls can outlast lima's
-# own 10m default boot-readiness timeout.
+# The provision script's ~25 crictl image pulls can outlast lima's own 10m default
+# boot-readiness timeout.
 limactl start --tty=false --timeout 30m --name="$GOLDEN_NAME" "$BAKE_YAML"
 
 echo "Stopping ${GOLDEN_NAME} (golden sits idle -- 0 CPU/RAM -- between clones)..."
