@@ -15,6 +15,7 @@ use crate::{
     workqueue,
 };
 use hyper::{Method, StatusCode};
+use std::future::Future;
 use politeia::HyperApiClient;
 use serde_json::{json, Value};
 
@@ -89,27 +90,44 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let Some(csr) = csrs.get("", &name) else {
             return Ok(());
         };
-        if settled(&csr) {
-            return Ok(());
-        }
-        let parsed = parse_spec_request(&csr.spec.request)
-            .map_err(|e| format!("unable to parse csr {name:?}: {e}"))?;
-        let recognized = recognize(&csr, &parsed);
-        for r in &recognized {
-            if allowed(client, &csr, *r).await? {
-                return approve(client, &name, r.message).await;
-            }
-        }
-        if recognized.is_empty() {
-            Ok(())
-        } else {
-            let tried: Vec<_> = recognized.iter().map(|r| r.subresource).collect();
-            Err(format!(
-                "recognized csr {name:?} as {tried:?} but subject access review was not approved"
-            ))
-        }
+        sync_csr(
+            &csr,
+            |r| allowed(client, &csr, r),
+            |r| approve(client, &name, &csr.metadata.uid, r.message),
+        )
+        .await
     })
     .await
+}
+
+/// A requester the SubjectAccessReview denies is final, not an error: upstream ignores it, so it
+/// is not requeued and the review is not re-issued with backoff.
+async fn sync_csr<A, AF, P, PF>(csr: &NarrowCsr, allowed: A, approve: P) -> Result<(), String>
+where
+    A: Fn(Recognized) -> AF,
+    AF: Future<Output = Result<bool, String>>,
+    P: Fn(Recognized) -> PF,
+    PF: Future<Output = Result<(), String>>,
+{
+    if settled(csr) {
+        return Ok(());
+    }
+    let name = csr.name();
+    let parsed = parse_spec_request(&csr.spec.request)
+        .map_err(|e| format!("unable to parse csr {name:?}: {e}"))?;
+    let recognized = recognize(csr, &parsed);
+    for r in &recognized {
+        if allowed(*r).await? {
+            return approve(*r).await;
+        }
+    }
+    if !recognized.is_empty() {
+        let tried: Vec<_> = recognized.iter().map(|r| r.subresource).collect();
+        tracing::info!(
+            "recognized csr {name:?} as {tried:?} but subject access review was not approved"
+        );
+    }
+    Ok(())
 }
 
 async fn allowed(client: &HyperApiClient, csr: &NarrowCsr, r: Recognized) -> Result<bool, String> {
@@ -124,13 +142,19 @@ async fn allowed(client: &HyperApiClient, csr: &NarrowCsr, r: Recognized) -> Res
     Ok(v["status"]["allowed"].as_bool().unwrap_or(false))
 }
 
-/// Appends `Approved` to the live CSR through `/approval`, unless it was settled meanwhile.
-async fn approve(client: &HyperApiClient, name: &str, message: &str) -> Result<(), String> {
+/// Appends `Approved` to the live CSR through `/approval`, unless it was settled meanwhile or
+/// replaced by a same-named CSR with another UID.
+async fn approve(
+    client: &HyperApiClient,
+    name: &str,
+    uid: &str,
+    message: &str,
+) -> Result<(), String> {
     let path = format!("{CSR_PATH}/{name}");
     let Some(mut live) = get_json(client, &path).await? else {
         return Ok(());
     };
-    if !add_approval(&mut live, message) {
+    if !add_approval(&mut live, uid, message) {
         return Ok(());
     }
     let url = format!("{path}/approval");
@@ -148,8 +172,12 @@ async fn approve(client: &HyperApiClient, name: &str, message: &str) -> Result<(
     }
 }
 
-/// False when the live CSR already has a certificate, an approval or a denial.
-pub fn add_approval(live: &mut Value, message: &str) -> bool {
+/// False when `live` is not the judged CSR (`uid`), or already has a certificate, an approval or
+/// a denial.
+pub fn add_approval(live: &mut Value, uid: &str, message: &str) -> bool {
+    if !csr::is_same_object(live, uid) {
+        return false;
+    }
     let mut conds = live["status"]["conditions"].as_array().cloned().unwrap_or_default();
     let decided = conds.iter().any(|c| c["type"] == "Approved" || c["type"] == "Denied");
     if decided || live["status"]["certificate"].as_str().is_some_and(|c| !c.is_empty()) {
@@ -251,14 +279,44 @@ mod tests {
 
     #[test]
     fn approval_is_appended_once_and_never_over_a_decision() {
-        let mut live = json!({"status": {"conditions": [{"type": "Foo", "status": "True"}]}});
-        assert!(add_approval(&mut live, "m"));
+        let meta = json!({"uid": "u1"});
+        let mut live =
+            json!({"metadata": meta, "status": {"conditions": [{"type": "Foo", "status": "True"}]}});
+        assert!(add_approval(&mut live, "u1", "m"));
         assert_eq!(live["status"]["conditions"][1]["type"], "Approved");
         assert_eq!(live["status"]["conditions"][1]["reason"], "AutoApproved");
-        assert!(!add_approval(&mut live, "m"), "already approved");
-        let mut denied = json!({"status": {"conditions": [{"type": "Denied"}]}});
-        assert!(!add_approval(&mut denied, "m"));
-        let mut issued = json!({"status": {"certificate": "abc"}});
-        assert!(!add_approval(&mut issued, "m"));
+        assert!(!add_approval(&mut live, "u1", "m"), "already approved");
+        let mut denied = json!({"metadata": meta, "status": {"conditions": [{"type": "Denied"}]}});
+        assert!(!add_approval(&mut denied, "u1", "m"));
+        let mut issued = json!({"metadata": meta, "status": {"certificate": "abc"}});
+        assert!(!add_approval(&mut issued, "u1", "m"));
+    }
+
+    #[test]
+    fn a_recreated_request_with_the_same_name_is_not_approved_on_the_old_ones_review() {
+        let mut recreated = json!({"metadata": {"uid": "new"}, "status": {}});
+        assert!(
+            !add_approval(&mut recreated, "old", "m"),
+            "the review judged another request; approving this one would bypass authorization"
+        );
+        assert!(recreated["status"]["conditions"].is_null());
+    }
+
+    #[tokio::test]
+    async fn a_denied_requester_is_ignored_not_requeued() {
+        let pem = csr_pem("system:node:n1", &["system:nodes"], &[], &[]);
+        let c = csr(csr::KUBELET_CLIENT, "system:bootstrap:abcdef", &CLIENT, &pem);
+        let reviews = std::cell::Cell::new(0);
+        let res = sync_csr(
+            &c,
+            |_| {
+                reviews.set(reviews.get() + 1);
+                async { Ok(false) }
+            },
+            |_| async { panic!("denied requester must not be approved") },
+        )
+        .await;
+        assert_eq!(res, Ok(()), "Err would requeue with backoff and re-issue the SAR each time");
+        assert_eq!(reviews.get(), 1);
     }
 }

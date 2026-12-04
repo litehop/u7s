@@ -313,17 +313,27 @@ fn an_unparseable_request_is_retried_not_failed() {
 
 #[test]
 fn outcome_is_applied_only_to_a_live_approved_unsigned_request() {
-    let mut live = json!({"status": {"conditions": [{"type": "Approved", "status": "True"}]}});
-    assert!(apply_outcome(&mut live, &json!({"certificate": "Zm9v"})));
+    let mut live = json!({"metadata": {"uid": "u1"}, "status": {"conditions": [{"type": "Approved", "status": "True"}]}});
+    assert!(apply_outcome(&mut live, "u1", &json!({"certificate": "Zm9v"})));
     assert_eq!(live["status"]["certificate"], "Zm9v");
-    assert!(!apply_outcome(&mut live, &json!({"certificate": "YmFy"})), "never replace an issued certificate");
-    let mut failed = json!({"status": {"conditions": [{"type": "Approved", "status": "True"}]}});
-    assert!(apply_outcome(&mut failed, &json!({"fail": "bad usage"})));
+    assert!(!apply_outcome(&mut live, "u1", &json!({"certificate": "YmFy"})), "never replace an issued certificate");
+    let mut failed = json!({"metadata": {"uid": "u1"}, "status": {"conditions": [{"type": "Approved", "status": "True"}]}});
+    assert!(apply_outcome(&mut failed, "u1", &json!({"fail": "bad usage"})));
     let c = &failed["status"]["conditions"][1];
     assert_eq!((c["type"].as_str(), c["reason"].as_str()), (Some("Failed"), Some("SignerValidationFailure")));
-    let mut unapproved = json!({"status": {}});
-    assert!(!apply_outcome(&mut unapproved, &json!({"certificate": "Zm9v"})), "the cache may lag a denial");
-    let mut denied = json!({"status": {"conditions": [{"type": "Approved"}, {"type": "Denied"}]}});
-    assert!(!apply_outcome(&mut denied, &json!({"certificate": "Zm9v"})));
+    let mut unapproved = json!({"metadata": {"uid": "u1"}, "status": {}});
+    assert!(!apply_outcome(&mut unapproved, "u1", &json!({"certificate": "Zm9v"})), "the cache may lag a denial");
+    let mut denied = json!({"metadata": {"uid": "u1"}, "status": {"conditions": [{"type": "Approved"}, {"type": "Denied"}]}});
+    assert!(!apply_outcome(&mut denied, "u1", &json!({"certificate": "Zm9v"})));
+}
+
+#[test]
+fn a_recreated_request_with_the_same_name_never_gets_the_certificate_judged_for_another() {
+    let mut recreated = json!({"metadata": {"uid": "new"}, "status": {"conditions": [{"type": "Approved", "status": "True"}]}});
+    assert!(
+        !apply_outcome(&mut recreated, "old", &json!({"certificate": "Zm9v"})),
+        "a certificate for the old request's key must not be attached to its replacement"
+    );
+    assert!(recreated["status"]["certificate"].is_null());
 }
 

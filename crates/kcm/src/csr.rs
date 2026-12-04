@@ -30,6 +30,13 @@ pub const CSR_PATH: &str = "/apis/certificates.k8s.io/v1/certificatesigningreque
 #[derive(Clone, Debug, Deserialize)]
 pub struct CsrMeta {
     pub name: String,
+    #[serde(default)]
+    pub uid: String,
+}
+
+/// True when `live` is the very object (by UID) that was judged, not a same-named recreation.
+pub fn is_same_object(live: &serde_json::Value, uid: &str) -> bool {
+    !uid.is_empty() && live["metadata"]["uid"].as_str() == Some(uid)
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

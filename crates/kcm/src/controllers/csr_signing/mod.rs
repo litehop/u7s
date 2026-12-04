@@ -130,7 +130,11 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             Plan::Skip => return Ok(()),
             Plan::Fail(message) => json!({"fail": message}),
             Plan::Sign(parsed) => {
-                let authority = Authority::load(&flags.cert_file, &flags.key_file)?;
+                let (cert_file, key_file) = (flags.cert_file.clone(), flags.key_file.clone());
+                let authority =
+                    tokio::task::spawn_blocking(move || Authority::load(&cert_file, &key_file))
+                        .await
+                        .map_err(|e| format!("loading CA: {e}"))??;
                 let ttl = authority::duration(flags.duration, csr.spec.expiration_seconds);
                 let pem = authority
                     .sign(&parsed, &csr.spec.usages, ttl, SystemTime::now())
@@ -138,7 +142,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
                 json!({"certificate": STANDARD.encode(pem)})
             }
         };
-        write_status(client, &name, &status).await
+        write_status(client, &name, &csr.metadata.uid, &status).await
     })
     .await
 }
@@ -148,13 +152,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 async fn write_status(
     client: &politeia::HyperApiClient,
     name: &str,
+    uid: &str,
     outcome: &Value,
 ) -> Result<(), String> {
     let path = format!("{CSR_PATH}/{name}");
     let Some(mut live) = get_json(client, &path).await? else {
         return Ok(());
     };
-    if !apply_outcome(&mut live, outcome) {
+    if !apply_outcome(&mut live, uid, outcome) {
         return Ok(());
     }
     let url = format!("{path}/status");
@@ -169,8 +174,12 @@ async fn write_status(
     }
 }
 
-/// Edits `live` in place; false when the live object no longer needs the outcome.
-pub fn apply_outcome(live: &mut Value, outcome: &Value) -> bool {
+/// Edits `live` in place; false when it is not the judged CSR (`uid`) or no longer needs the
+/// outcome.
+pub fn apply_outcome(live: &mut Value, uid: &str, outcome: &Value) -> bool {
+    if !csr::is_same_object(live, uid) {
+        return false;
+    }
     let conds = live["status"]["conditions"].as_array().cloned().unwrap_or_default();
     let has = |t: &str| conds.iter().any(|c| c["type"] == t);
     let failed = conds.iter().any(|c| c["type"] == "Failed" && c["status"] == "True");
