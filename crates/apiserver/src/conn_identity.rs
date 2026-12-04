@@ -74,6 +74,8 @@ impl ConnIdentity {
         if slot.as_ref().is_some_and(|s| s.identity == identity) {
             return true;
         }
+        // Cleared before the cap check: after a refused switch, streams already in
+        // flight on this connection run uncounted until the bounded drain closes it.
         *slot = None;
         let mut counts = self.registry.counts.lock().unwrap();
         let n = counts.entry(identity.to_owned()).or_insert(0);
