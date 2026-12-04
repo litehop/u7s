@@ -14,6 +14,7 @@ pub struct Ctx {
     pub terminated_pod_gc_threshold: i32,
     pub node_ipam: Arc<node_ipam::Flags>,
     pub node_lifecycle: Arc<node_lifecycle::Flags>,
+    pub cluster_signing: Arc<csr_signing::Flags>,
 }
 
 macro_rules! controllers {
@@ -36,6 +37,8 @@ macro_rules! controllers {
 controllers![
     bootstrap_signer,
     cronjob,
+    csr_approving,
+    csr_signing,
     daemonset,
     deployment,
     disruption,

@@ -3669,6 +3669,7 @@ dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
  "croner",
+ "der",
  "hyper",
  "jiff",
  "politeia",
@@ -3682,6 +3683,7 @@ dependencies = [
  "tracing-subscriber",
  "u7s-quota",
  "u7s-version",
+ "x509-cert",
 ]
 
 [[package]]

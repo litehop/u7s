@@ -21,3 +21,5 @@ node-lifecycle-controller
 taint-eviction-controller
 bootstrap-signer-controller
 token-cleaner-controller
+certificatesigningrequest-approving-controller
+certificatesigningrequest-signing-controller

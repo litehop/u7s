@@ -57,6 +57,11 @@ RUST_UNIT="$(rust_unit /usr/local/bin/u7s-kcm "$PORTED" "$IPAM")"
 grep -q -- '--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56' <<<"$RUST_UNIT" \
   && ok "Rust unit carries the node-ipam flags, so podCIDRs are allocated with the cluster's ranges" || bad "Rust unit lacks node-ipam flags"
 
+SIGN="$(cluster_signing_flags <<<"$GO_UNIT_IN --cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h --leader-elect=false")"
+[ "$SIGN" = "--cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h" ] \
+  && ok "cluster-signing flags are lifted from the Go unit, so the Rust signer uses the same CA" || bad "cluster-signing flags not extracted: $SIGN"
+[ -z "$(cluster_signing_flags <<<"$GO_UNIT_IN")" ] && ok "a Go unit without signing flags yields none" || bad "invented signing flags"
+
 restart_count_clean u7s-kcm 0 2>/dev/null && ok "zero restarts passes" || bad "a clean run was rejected"
 for v in 1 7 ""; do
   if restart_count_clean u7s-kcm-rust "$v" 2>/dev/null; then
