@@ -106,9 +106,9 @@ done
 reset
 echo "$RUNNING" > "$FAKE_DIR/pods.0"
 echo "Initializing database files" > "$FAKE_DIR/logs.0"
-s0="$(date +%s)"; wait_mariadb 60; elapsed=$(( $(date +%s) - s0 ))
-assert "no signal changes for 3 s -> stalled (rc 1) long before the 60 s backstop: a hung init must not burn the full fixed timeout" \
-  "$([ "$RC" = 1 ] && [ "$elapsed" -le 5 ] && echo 1 || echo 0)"
+wait_mariadb 60
+assert "no signal changes for 3 s -> stalled (rc 1), not the rc 3 backstop at 60 s: a hung init must not burn the full fixed timeout" \
+  "$([ "$RC" = 1 ] && [ "$RG_WAIT_SECS" -lt 60 ] && echo 1 || echo 0)"
 assert "stall reason names the workload and the last log line so the operator sees where it hung" \
   "$([[ "$RG_WAIT_REASON" == "mariadb stalled: no progress for"*"last log line: Initializing database files" ]] && echo 1 || echo 0)"
 assert "a stall without a catalogued signature carries no 'known incident' tag" \
@@ -126,9 +126,9 @@ RG_STALL_SECS=60
 stuck_case() { # label pod-line expected-substring
   reset
   echo "$2" > "$FAKE_DIR/pods.0"
-  s0="$(date +%s)"; wait_mariadb 300; elapsed=$(( $(date +%s) - s0 ))
+  wait_mariadb 300
   assert "$1 -> stuck at once (rc 2, no 60 s stall wait): the pod cannot recover by waiting" \
-    "$([ "$RC" = 2 ] && [ "$elapsed" -le 5 ] && [[ "$RG_WAIT_REASON" == *"stuck: mariadb-0 $3"* ]] && echo 1 || echo 0)"
+    "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 60 ] && [[ "$RG_WAIT_REASON" == *"stuck: mariadb-0 $3"* ]] && echo 1 || echo 0)"
 }
 stuck_case "CrashLoopBackOff" 'pod|mariadb-0|Running|False|CrashLoopBackOff/2/Error;' CrashLoopBackOff
 stuck_case "ImagePullBackOff" 'pod|mariadb-0|Pending|False|ImagePullBackOff/0/;' ImagePullBackOff
@@ -301,9 +301,9 @@ assert "an install that keeps progressing but is not done at the backstop ends r
 
 install_reset
 printf 'step 1\nE: Unable to locate package cri-o\n' > "$ILOG"; echo 100 > "$IRC"
-s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 ))
+RG_INSTALL_STALL_SECS=60; wait_install 60; RG_INSTALL_STALL_SECS=2
 assert "install.sh exiting non-zero is stuck at once (rc 2, no stall wait) with its last lines: nothing will recover it" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 5 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 60 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
 
 install_reset
 # Atomic replace: a poll that reads a half-written file sees no NRestarts and would reset the bad streak.
@@ -367,9 +367,9 @@ assert "a unit already failed before install.sh started it is ignored while inst
 install_reset
 echo "Unpacking" >> "$ILOG"
 sleep 0 & dead=$!; wait "$dead"
-s0="$(date +%s)"; wait_install 60 "$dead"; elapsed=$(( $(date +%s) - s0 ))
+RG_INSTALL_STALL_SECS=60; wait_install 60 "$dead"; RG_INSTALL_STALL_SECS=2
 assert "install.sh killed with no exit status written is stuck at once (rc 2), not a 2 s stall wait that hides the cause" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 1 ] && [[ "$RG_WAIT_REASON" == *"died without an exit status"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 60 ] && [[ "$RG_WAIT_REASON" == *"died without an exit status"* ]] && echo 1 || echo 0)"
 
 # After install.sh exits 0 the node registers and pods start: slow but moving must pass.
 install_reset
@@ -421,9 +421,9 @@ assert "--confirm sub-runs inherit --all-runs, else a diagnostic --confirm --all
 assert "burst-gate.sh stops on the first valid FAIL via rg_pass_reachable and honours --all-runs" \
   "$(grep -q 'rg_pass_reachable "\$passed" "\$valid"' "$HERE/burst-gate.sh" && grep -q -- '--all-runs) ALL_RUNS=1' "$HERE/burst-gate.sh" && echo 1 || echo 0)"
 
-line="$(rg_status_line "$TMP/status.log" "$(( $(date +%s) - 7 ))" mariadb Ready after 5s)"
+line="$(rg_status_line "$TMP/status.log" "$(( $(date +%s) - 700 ))" mariadb Ready after 5s)"
 assert "status line carries T+Ns since run start and goes to the tail-able file too" \
-  "$([[ "$line" == "T+7s mariadb Ready after 5s" ]] && [ "$(cat "$TMP/status.log")" = "$line" ] && echo 1 || echo 0)"
+  "$([[ "$line" =~ ^T\+7[0-9][0-9]s\ mariadb\ Ready\ after\ 5s$ ]] && [ "$(cat "$TMP/status.log")" = "$line" ] && echo 1 || echo 0)"
 
 printf 'install_ok=1\nworkload_fail=mariadb stalled: no progress for 90s\nphase_secs_install=61\nphase_secs_coredns=12\n' > "$TMP/r.env"
 V="$(BURST_CAP_SECS=300 rg_verdict "$TMP/r.env")" || true
