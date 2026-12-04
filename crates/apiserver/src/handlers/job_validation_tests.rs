@@ -20,7 +20,7 @@ fn job(spec: Value, status: Value) -> Value {
     spec["manualSelector"] = json!(true);
     let mut obj = json!({
         "apiVersion": "batch/v1", "kind": "Job",
-        "metadata": {"name": "j", "namespace": "default", "uid": "uid-1"},
+        "metadata": {"name": "j", "namespace": "default", "uid": "uid-1", "creationTimestamp": "2026-01-01T00:00:00Z"},
         "spec": spec, "status": status
     });
     crate::handlers::defaults::apply_defaults("batch", "jobs", &mut obj);

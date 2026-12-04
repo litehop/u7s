@@ -3601,7 +3601,7 @@ mod tests {
         let mut obj = serde_json::json!({
             "apiVersion": "v1",
             "kind": "ConfigMap",
-            "metadata": { "name": "cm-fast", "namespace": "default" },
+            "metadata": { "name": "cm-fast", "namespace": "default", "uid": "u-fast", "creationTimestamp": "2026-01-01T00:00:00Z" },
             "data": { "k": "v" }
         });
         let revision = store
