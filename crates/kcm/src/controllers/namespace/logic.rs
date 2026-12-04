@@ -52,91 +52,6 @@ impl fmt::Display for Gvr {
     }
 }
 
-/// A namespaced resource that can be deleted, with the verbs that pick how its content is
-/// removed and checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Resource {
-    pub gvr: Gvr,
-    pub list: bool,
-    pub delete_collection: bool,
-}
-
-/// Upstream's `schema.ParseGroupVersion`.
-pub fn parse_group_version(s: &str) -> Result<(String, String), String> {
-    match s.matches('/').count() {
-        0 => Ok((String::new(), s.to_owned())),
-        1 => {
-            let (g, v) = s.split_once('/').unwrap_or_default();
-            Ok((g.to_owned(), v.to_owned()))
-        }
-        _ => Err(format!("unexpected GroupVersion string: {s}")),
-    }
-}
-
-/// The deletable namespaced resources of one discovered `APIResourceList`. Subresources and
-/// resources without `delete` are not content to remove.
-pub fn deletable(gv: &str, list: &Value) -> Result<Vec<Resource>, String> {
-    let (group, version) = parse_group_version(gv)?;
-    let mut out = Vec::new();
-    for r in list["resources"].as_array().into_iter().flatten() {
-        let Some(name) = r["name"].as_str() else {
-            continue;
-        };
-        let has = |verb: &str| {
-            r["verbs"]
-                .as_array()
-                .is_some_and(|v| v.iter().any(|x| x == verb))
-        };
-        if r["namespaced"] != true || name.contains('/') || !has("delete") {
-            continue;
-        }
-        out.push(Resource {
-            gvr: Gvr {
-                group: group.clone(),
-                version: version.clone(),
-                resource: name.to_owned(),
-            },
-            list: has("list"),
-            delete_collection: has("deletecollection"),
-        });
-    }
-    Ok(out)
-}
-
-/// Upstream's `ServerPreferredResources` selection: one version per group resource. The
-/// preferred version wins; a resource served only by other versions keeps the first (highest
-/// priority) of them. `lists` are `(is the group's preferred version, resources)` in server
-/// order.
-pub fn preferred(lists: Vec<(bool, Vec<Resource>)>) -> Vec<Resource> {
-    let mut out: Vec<Resource> = Vec::new();
-    let mut at: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (is_preferred, resources) in lists {
-        for r in resources {
-            let key = (r.gvr.group.clone(), r.gvr.resource.clone());
-            match at.get(&key) {
-                Some(&i) if is_preferred => out[i] = r,
-                Some(_) => {}
-                None => {
-                    at.insert(key, out.len());
-                    out.push(r);
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The message of the discovery condition when some group versions could not be read, in
-/// upstream's `ErrGroupDiscoveryFailed` wording.
-pub fn discovery_failed_message(failed: &BTreeMap<String, String>) -> String {
-    let each: Vec<_> = failed.iter().map(|(gv, e)| format!("{gv}: {e}")).collect();
-    format!(
-        "Discovery failed for some groups, {} failing: unable to retrieve the complete list of server APIs: {}",
-        failed.len(),
-        each.join(", ")
-    )
-}
-
 /// What one resource still holds after its delete pass.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct GvrState {
@@ -243,10 +158,6 @@ impl Failures {
 
     pub fn discovery(&mut self, message: String) {
         self.failing(DISCOVERY_FAILURE, "DiscoveryFailed", message);
-    }
-
-    pub fn group_version_parsing(&mut self, message: String) {
-        self.failing(GV_PARSING_FAILURE, "GroupVersionParsingFailed", message);
     }
 
     pub fn content_error(&mut self, message: String) {

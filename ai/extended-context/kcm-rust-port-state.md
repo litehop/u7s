@@ -5,9 +5,10 @@ kind: initiative-state
 
 # KCM Rust port state
 
-**AS OF 2026-12-02.** Decision record:
-`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phases 0-3 are
-done. Finished-phase measurements and per-controller deviations:
+**AS OF 2026-12-04.** Decision record:
+`docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 4 memory and
+conformance gates passed (gate below); projection P was not evaluated (no
+`kcm-memory-projection.sh`), so the gates doc's continue-condition is pending. Finished-phase measurements and per-controller deviations:
 `kcm-rust-port-history.md`. Decision table D1-D8, memory gate, verification
 protocol and trim validation: `kcm-rust-port-gates.md`.
 
@@ -32,10 +33,12 @@ releases.
 | Rewrite-only residual after flags | 10-22 |
 
 Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
-restart with 100 pods present (operator, 2026-11-30); Pod cache at most N = 896
-bytes/pod (`scripts/conformance/kcm-pod-bytes.txt`): 1.25 x 708 B/pod Pss_Anon,
-measured in-process on glibc (aarch64 VM) by decoding 1000 pods through the LIST
-path. `tests/bytes_per_pod.rs` enforces N.
+restart with 100 pods present (operator, 2026-11-30); Pod cache at most N = 960
+bytes/pod (`scripts/conformance/kcm-pod-bytes.txt`), enforced by
+`tests/bytes_per_pod.rs`. A 2026-12-04 re-measure after toleration interning read
+335 / 407 / 560 B/pod at 1k / 5k / 10k pods (aarch64 VM, in-process Pss delta,
+allocator count 610) but x86_64 CI read 710 at 5k, so N = 704 failed
+`test-coverage` and 960 stays; derive any new N from x86_64.
 
 ## Phase plan
 
@@ -53,33 +56,35 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 
 ## Phase 4 (operator decisions 2026-12-02, epic `mayor-x65t2`)
 
-Design: tag `archive/mayor-x65t2.1-findings`. D1 order as the table, after PR0.
-D2 (revised 2026-12-03) garbage-collector runs one metadata-only informer per
-deletable resource (aggregated discovery, resynced every 30 s, started 8 at a
-time), graph in KCM; measured 65 monitors +0.76 MiB Pss_Anon idle, cache+graph 357 B/object (N=448). D3 quota = ResourceQuota informer,
-shared Pod cache, paginated live LISTs, quota math in one crate shared with
-apiserver admission. D4 `mayor-lxvxm` lands before disruption. D5 bytes/object
-test per new shape (`tests/bytes_phase4.rs`), Pod N re-derived after
-tolerations (`mayor-x65t2.9`). D6 this doc. D7 namespace and quota specs lean
-on Go until their PRs land.
+Design: tag `archive/mayor-x65t2.1-findings`. Garbage-collector runs one
+metadata-only informer per deletable resource (resynced every 30 s, started 8 at
+a time), graph in KCM: 65 monitors +0.76 MiB Pss_Anon idle, 357 B/object (N=448).
+Quota math lives in one crate shared with apiserver admission. Bytes/object test
+per new shape: `tests/bytes_phase4.rs`.
 
-PR0 plumbing: Node (podCIDR(s), unschedulable, conditions with times, deletion
-mark) and Namespace (finalizers, conditions, deletion mark) projections.
-
-node-ipam: an unwired controller is loud (no `spec.podCIDRs`, `_lib.sh` times
-out); a wrong allocation after restart (overlap, service-CIDR overlap,
-occupation order) is silent and breaks pod networking. L1 tests target that.
-
+node-ipam: an unwired controller is loud (no `spec.podCIDRs`); a wrong allocation
+after restart (overlap, occupation order) is silent and breaks pod networking.
 A cluster with no Ready node never evicts; eviction needs two nodes.
+
+## Phase 4 gate (2026-12-04, `mayor-x65t2.10`)
+
+Memory, install mode, lima-node-2, 5 interleaved R/H/T runs, Pss_Anon MiB medians
+(KCM-side = Go + Rust; H = 21 ported controllers in `u7s-kcm`): idle R 42.4 / H 30.1
+/ T 34.0; WordPress 46.1 / 32.2 / 34.9; burst 47.0 / 34.0 / 38.0. Total gate PASS
+(H-R about -13), apiserver growth at most 1.8, cumulative cap H <= T PASS, 0 restarts
+(`docs/benchmarks/2026-12-04-247ff3be-lima-kcm-mem`). Projection P not evaluated
+(`kcm-memory-projection.sh` does not exist); `u7s-kcm` alone against the 8 MiB
+target was not re-measured. 2-node `--rust-kcm`: parallel 459/460, disruptive 2/2
+(Go baseline 460/460); the failure (in-place resize, fresh pod `cpu.max`
+`2000 200000`, expected `1000 100000`) is kubelet/CRI-O side, absent from the KCM
+log, and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
 
 ## Phase 6 needs more than Phase 4
 
 Phase 4 does not remove Go: the Go KCM stays about 63 MiB Pss_Anon while Rust
-adds about 6, so the memory benefit arrives only at removal. Also needed:
-16 Go controllers no phase lists (default-on unverified): serviceaccount-token,
-csr-signing/approving/cleaner, pv-binder, attach-detach, expander,
-pvc/pv-protection, ephemeral-volume, resourceclaim, bootstrap-signer,
-token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after Phase 4: unmeasured guess, 20-40 MiB.
+adds about 6, so the memory benefit arrives only at removal. Phase 6 needs only
+the controllers u7s uses, per audit mayor-x65t2.23 (operator 2026-12-04). Go
+after Phase 4: unmeasured guess, 20-40 MiB.
 
 ## Memory traps (Phase 1)
 
@@ -105,30 +110,21 @@ token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after 
   handler must only queue a key; a slow one stalls that watch, and a stall past
   retained history recovers via the 410 relist. A late subscriber gets the
   cache replayed.
-- Workqueue retries use upstream's `DefaultControllerRateLimiter` (per-item
-  exponential 5 ms to 1000 s, 10 qps / 100 burst bucket, the larger delay).
-- Verification: a pure `desired = f(...)` function, L1 and `--focus`; replay
-  corpora only for behaviour upstream e2e does not assert.
+- Workqueue retries use upstream's `DefaultControllerRateLimiter`.
+- Verification: a pure `desired = f(...)` function, L1 and `--focus`.
 
 ## Measured cells (2026-12-02, VM lima-node-2, Pss_Anon)
 
-- Idle watch (temporary hook in u7s-kcm, reverted, 7 starts, 15 s settle, empty
-  selectors): 0 informers 0.36 MiB; the first adds 2.3 MiB once; marginal
-  0.05-0.07 MiB per watch; 12 informers 3.2 MiB (one start 4.9); 70 informers
-  5.8-7.6 MiB. 65 more watches add 3.25-4.55 MiB, so per-kind GC informers
-  (option A, needs at most 0.03) do not fit.
-- u7s `kubectl api-resources --verbs=list,watch,delete`: 67 (65 without the two
-  `events`), plus one per CRD.
+- Idle watch (7 starts): 0 informers 0.36 MiB; the first adds 2.3 MiB once;
+  marginal 0.05-0.07 MiB per watch; 70 informers 5.8-7.6 MiB, so per-kind GC
+  informers do not fit. u7s serves 67 list/watch/delete resources plus one per CRD.
 - Restart with 100 pods, 14 controllers: 4584, 5748, 5320 kB (3 starts, 60-70 s
   up); pods created while running: 6300 kB.
 - GC graph prototype (`tests/bytes_phase4.rs`): 203 B/object at 390 objects, 234
   at 1470 (N = 300); 0.08 MiB at the 100-pod fixture, 0.33 MiB at 1000 pods.
 - Node 1.9 kB (limit 2560), Namespace 0.9 kB (limit 1280).
-- MODELED, apiserver side of the feed: one root-shard watch is about 40 KB of
-  channel plus up to 512 retained events (about 0.75 MiB); 65 per-type shards
-  would be 2.5 MiB of channels. `mayor-x65t2.7` must measure apiserver Pss_Anon
-  with the feed attached versus not at 390 and 1470 objects, LIST projection
-  CPU, and broadcast lag at 200 ev/s.
+- Apiserver feed for GC: growth H-R at most 1.8 MiB in the Phase 4 gate; per-feed
+  LIST projection CPU and broadcast lag at 200 ev/s are unmeasured.
 
 ## Open
 

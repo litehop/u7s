@@ -1,0 +1,46 @@
+{
+  "runs": {
+    "H": 3,
+    "R": 3
+  },
+  "stages": {
+    "burst": {
+      "R": {
+        "kcm_mib": 46.98,
+        "apiserver_mib": 22.83
+      },
+      "H": {
+        "kcm_mib": 34.04,
+        "apiserver_mib": 24.79
+      },
+      "hr_diff_mib": -12.94,
+      "api_growth_mib": 1.96
+    },
+    "idle": {
+      "R": {
+        "kcm_mib": 42.39,
+        "apiserver_mib": 18.76
+      },
+      "H": {
+        "kcm_mib": 30.15,
+        "apiserver_mib": 19.34
+      },
+      "hr_diff_mib": -12.24,
+      "api_growth_mib": 0.58
+    },
+    "wordpress": {
+      "R": {
+        "kcm_mib": 46.60,
+        "apiserver_mib": 19.98
+      },
+      "H": {
+        "kcm_mib": 32.21,
+        "apiserver_mib": 21.16
+      },
+      "hr_diff_mib": -14.39,
+      "api_growth_mib": 1.18
+    }
+  },
+  "total_gate": "PASS",
+  "apiserver_growth_ok": true
+}

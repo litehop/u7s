@@ -2,12 +2,16 @@
 //! a collection delete (or a list and one delete per object where the resource has no
 //! collection delete) and a check of what is left.
 
-use super::logic::{self, Cond, Failures, Gvr, GvrState, Resource, Totals};
-use crate::{api::api_error, informer::enc};
+use super::logic::{self, Cond, Failures, Gvr, GvrState, Totals};
+use crate::{
+    api::api_error,
+    controllers::garbage_collector::discovery::{self, Resource, ACCEPT_AGGREGATED},
+    informer::enc,
+};
 use hyper::{Method, StatusCode};
 use politeia::{HyperApiClient, ACCEPT_JSON, ACCEPT_METADATA_LIST};
 use serde::{de::DeserializeOwned, Deserialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
 
 const PAGE_LIMIT: usize = 500;
@@ -52,11 +56,17 @@ pub struct Drained {
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub resources: Vec<Resource>,
-    /// Group versions whose resource list could not be read, with the reason.
-    pub failed: BTreeMap<String, String>,
-    pub parse_errors: Vec<String>,
-    /// The group list itself could not be read.
+    /// Discovery could not be read, or not for every group; `resources` is then what was
+    /// readable, and the namespace must not be released.
     pub fatal: Option<String>,
+}
+
+fn gvr_of(r: &Resource) -> Gvr {
+    Gvr {
+        group: r.group().to_owned(),
+        version: r.api_version.rsplit('/').next().unwrap_or_default().to_owned(),
+        resource: r.resource.clone(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -112,21 +122,12 @@ impl<B: Backend> Content<B> {
         if let Some(e) = found.fatal {
             failures.discovery(e.clone());
             out.errors.push(e);
-        } else if !found.failed.is_empty() {
-            let message = logic::discovery_failed_message(&found.failed);
-            failures.discovery(message.clone());
-            out.errors.push(message);
-        }
-        if !found.parse_errors.is_empty() {
-            let message = found.parse_errors.join(", ");
-            failures.group_version_parsing(message.clone());
-            out.errors.push(message);
         }
 
         let mut totals = Totals::default();
         let pods = Gvr::pods();
         let (pod_resources, others): (Vec<_>, Vec<_>) =
-            found.resources.iter().partition(|r| r.gvr == pods);
+            found.resources.iter().partition(|r| gvr_of(r) == pods);
         for r in pod_resources {
             let (state, result) = self.delete_gvr(r, ns, deleted_at, now).await;
             if let Err(e) = result {
@@ -135,7 +136,7 @@ impl<B: Backend> Content<B> {
                 failures.content_error(e);
             }
             out.estimate = out.estimate.max(state.estimate);
-            totals.add(&r.gvr, &state);
+            totals.add(&gvr_of(r), &state);
             if state.remaining > 0 {
                 out.conditions = failures.finish();
                 return out;
@@ -148,71 +149,37 @@ impl<B: Backend> Content<B> {
                 failures.content_error(e);
             }
             out.estimate = out.estimate.max(state.estimate);
-            totals.add(&r.gvr, &state);
+            totals.add(&gvr_of(r), &state);
         }
         failures.totals(&totals);
         out.conditions = failures.finish();
         out
     }
 
-    /// Reads the deletable namespaced resources of every version of every group, one version
-    /// per resource as upstream selects them, keeping what could be read when some group
-    /// cannot be.
+    /// The namespaced resources that can be deleted, at the version upstream selects for each
+    /// (chosen before the verbs and scope are looked at).
     pub async fn discover(&self) -> Discovery {
-        let mut d = Discovery::default();
-        let mut versions = vec![("v1".to_owned(), true)];
-        let mut lists = Vec::new();
-        match self.get_json("/apis").await {
-            Ok(Some(groups)) => {
-                for g in groups["groups"].as_array().into_iter().flatten() {
-                    let preferred = g["preferredVersion"]["groupVersion"].as_str();
-                    for v in g["versions"].as_array().into_iter().flatten() {
-                        if let Some(gv) = v["groupVersion"].as_str() {
-                            versions.push((gv.to_owned(), Some(gv) == preferred));
-                        }
-                    }
-                }
-            }
-            Ok(None) => d.fatal = Some("GET /apis: not found".to_owned()),
-            Err(e) => d.fatal = Some(e),
+        match discovery::fetch_with(|path| self.0.call(Method::GET, path, None, ACCEPT_AGGREGATED))
+            .await
+        {
+            Ok(d) => Discovery {
+                fatal: d.failure().map(|e| {
+                    format!(
+                        "Discovery failed for some groups, {} failing: {e}",
+                        d.failed.len()
+                    )
+                }),
+                resources: d
+                    .preferred
+                    .into_iter()
+                    .filter(|r| r.namespaced && r.has("delete"))
+                    .collect(),
+            },
+            Err(e) => Discovery {
+                resources: Vec::new(),
+                fatal: Some(e),
+            },
         }
-        for (gv, is_preferred) in versions {
-            let path = match gv.contains('/') {
-                true => format!("/apis/{gv}"),
-                false => format!("/api/{gv}"),
-            };
-            match self.get_json(&path).await {
-                Ok(Some(list)) => match logic::deletable(&gv, &list) {
-                    Ok(rs) => lists.push((is_preferred, rs)),
-                    Err(e) => d.parse_errors.push(e),
-                },
-                Ok(None) => {
-                    d.failed
-                        .insert(gv, "the server could not find the requested resource".into());
-                }
-                Err(e) => {
-                    d.failed.insert(gv, e);
-                }
-            }
-        }
-        d.resources = logic::preferred(lists);
-        d
-    }
-
-    async fn get_json(&self, path: &str) -> Result<Option<Value>, String> {
-        let (st, body) = self
-            .0
-            .call(Method::GET, path, None, ACCEPT_JSON)
-            .await?;
-        if st == StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !st.is_success() {
-            return Err(api_error(&format!("GET {path}"), st, &body));
-        }
-        serde_json::from_str(&body)
-            .map(Some)
-            .map_err(|e| format!("GET {path}: {e}"))
     }
 
     /// Removes everything of one resource in `ns` and reports what is left.
@@ -223,7 +190,8 @@ impl<B: Backend> Content<B> {
         deleted_at: i64,
         now: i64,
     ) -> (GvrState, Result<(), String>) {
-        let estimate = match self.estimate(&r.gvr, ns, deleted_at, now).await {
+        let gvr = gvr_of(r);
+        let estimate = match self.estimate(&gvr, ns, deleted_at, now).await {
             Ok(e) => e,
             Err(e) => return (GvrState::default(), Err(e)),
         };
@@ -231,15 +199,15 @@ impl<B: Backend> Content<B> {
             estimate,
             ..GvrState::default()
         };
-        let path = r.gvr.namespaced_path(ns);
-        let collected = match r.delete_collection {
+        let path = gvr.namespaced_path(ns);
+        let collected = match r.has("deletecollection") {
             true => match self.delete_collection(&path).await {
                 Ok(supported) => supported,
                 Err(e) => return (kept(), Err(e)),
             },
             false => false,
         };
-        if !r.list {
+        if !r.has("list") {
             return (kept(), Ok(()));
         }
         if !collected {
@@ -251,7 +219,7 @@ impl<B: Backend> Content<B> {
             Err(e) => (kept(), Err(e)),
             Ok(None) => (kept(), Ok(())),
             Ok(Some((left, finalizers))) => {
-                logic::after_delete(estimate, ns, &r.gvr, left, finalizers)
+                logic::after_delete(estimate, ns, &gvr, left, finalizers)
             }
         }
     }

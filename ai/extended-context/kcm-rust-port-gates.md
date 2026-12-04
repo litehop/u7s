@@ -20,7 +20,7 @@ verification regime, not a shipping plan.
 | D1 | Trim shipped Go KCM `--controllers` | Moot until ship time; shipped Go KCM unchanged |
 | D2 | Client-stack rule (lowest idle anon at 10k pods, fewer crates within 10%) | Adopted |
 | D3 | Phase 6 total KCM anon target (25 MiB) | Ship-time check; number set then |
-| D4 | Order | Controllers with strong e2e coverage first; namespace, GC, node-lifecycle are ported last in Phase 4 and required for Phase 6, which also needs taint-eviction and 16 unplanned controllers (state doc; operator, 2026-12-01) |
+| D4 | Order | Controllers with strong e2e coverage first; namespace, GC, node-lifecycle are ported last in Phase 4 and required for Phase 6, which also needs taint-eviction and only the controllers u7s uses, per audit mayor-x65t2.23 (operator, 2026-12-04) |
 | D5 | Metadata-only WATCH | Resolved: JSON PartialObjectMetadata works; gaps in `mayor-ju5k1`, `mayor-ynnoq` |
 | D6 | Drop specs the trim breaks | Moot until ship time |
 | D7 | Multi-node specs | Lima, locally; no CI investment yet |
@@ -30,8 +30,8 @@ verification regime, not a shipping plan.
 
 Metric: `Pss_Anon` from `smaps_rollup` for KCM-Go, KCM-Rust and the apiserver,
 in `--install` mode on a Lima VM, three stages (idle, WordPress+MariaDB,
-50-pod burst). Run-meta records `kcm_mode`; the ported-controller list and
-`scripts/conformance/kcm-memory-projection.sh` are not yet written.
+50-pod burst). Run-meta records `kcm_mode`; `scripts/conformance/kcm-memory-projection.sh`
+is not yet written. H runs: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
 
 - Gate the R/H comparison on the per-stage total, not per controller.
 - R = shipped Go-only, H = phase build. Three interleaved runs each, same VM,

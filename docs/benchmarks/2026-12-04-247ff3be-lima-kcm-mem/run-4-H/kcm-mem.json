@@ -1,0 +1,71 @@
+{
+  "schema_version": 1,
+  "kcm_mode": "H",
+  "ported_controllers": [],
+  "kcm_controllers": "--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-endpoints-controller,-endpointslice-controller,-pod-garbage-collector-controller,-root-ca-certificate-publisher-controller,-serviceaccount-controller,-ttl-after-finished-controller,-endpointslice-mirroring-controller,-replicaset-controller,-replicationcontroller-controller,-deployment-controller,-cronjob-controller,-daemonset-controller,-job-controller,-statefulset-controller,-node-ipam-controller,-disruption-controller,-resourcequota-controller,-garbage-collector-controller,-namespace-controller,-node-lifecycle-controller,-taint-eviction-controller",
+  "kcm_restarts": 0,
+  "git_sha": "247ff3be260ea84545e081e9ada7240316e46027",
+  "git_dirty": true,
+  "date": "2026-12-04",
+  "vm": {
+    "name": "lima-node-2",
+    "kernel": "7.0.0-44-generic",
+    "vcpus": 8,
+    "mem_total_kb": 8103496,
+    "arch": "aarch64"
+  },
+  "host": {
+    "os": "Darwin 27.0.0",
+    "ncpu": 12
+  },
+  "stages": {
+    "idle": {
+      "kcm_mib": 30.11,
+      "apiserver_mib": 19.41,
+      "samples_mib": {
+        "kcm": [
+          29.89,
+          30.11,
+          30.36
+        ],
+        "apiserver": [
+          19.41,
+          19.41,
+          19.46
+        ]
+      }
+    },
+    "wordpress": {
+      "kcm_mib": 32.73,
+      "apiserver_mib": 21.22,
+      "samples_mib": {
+        "kcm": [
+          32.69,
+          32.73,
+          32.79
+        ],
+        "apiserver": [
+          21.22,
+          21.22,
+          21.22
+        ]
+      }
+    },
+    "burst": {
+      "kcm_mib": 34.32,
+      "apiserver_mib": 24.67,
+      "samples_mib": {
+        "kcm": [
+          34.28,
+          34.32,
+          34.33
+        ],
+        "apiserver": [
+          24.67,
+          24.67,
+          24.68
+        ]
+      }
+    }
+  }
+}

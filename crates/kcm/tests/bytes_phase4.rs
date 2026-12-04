@@ -171,6 +171,7 @@ mod gc {
             api_version,
             kind: kind.into(),
             namespaced: true,
+            verbs: vec![],
         })
     }
 
