@@ -679,10 +679,12 @@ pub(crate) fn build_server_config(
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    let server_key = KeyPair::from_pem(&String::from_utf8_lossy(&server.key_pem))
-        .map_err(|e| anyhow::anyhow!("serving key: {e}"))?;
-    let server_key_der = PrivateKeyDer::try_from(server_key.serialize_der())
-        .map_err(|e| anyhow::anyhow!("key error: {e}"))?;
+    // rcgen cannot reload an ML-DSA key, so hand the PEM straight to rustls.
+    let server_key_der = {
+        use rustls::pki_types::pem::PemObject as _;
+        PrivateKeyDer::from_pem_slice(&server.key_pem)
+            .map_err(|e| anyhow::anyhow!("serving key: {e}"))?
+    };
 
     // Enable mTLS: request (but don't require) client certs.
     // Clients that present a cert signed by our CA will be authenticated via x509.
@@ -3946,6 +3948,40 @@ mod tests {
             );
             assert_eq!(cert.signature_algorithm().oid.to_string(), ECDSA_SHA256);
         }
+    }
+
+    #[test]
+    fn ml_dsa_chain_completes_handshakes_on_serving_and_kubelet_configs() {
+        use crate::handlers::proxy::build_kubelet_tls_config_for;
+        let dir = test_temp_dir("ml-dsa");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let pki = Pki {
+            algorithm: crate::pki::KeyAlgorithm::MlDsa65,
+            ..Pki::default()
+        };
+        let tls = generate_tls_with(&args, &pki, SERVING_CERT_LIFETIME, RENEW_FRACTION)
+            .expect("ML-DSA root/intermediate/leaf chain must be issued and loadable");
+        {
+            use x509_cert::der::Decode as _;
+            let root = x509_cert::Certificate::from_der(&tls.ca_cert_der).unwrap();
+            assert_eq!(
+                root.signature_algorithm().oid.to_string(),
+                "2.16.840.1.101.3.4.3.18",
+                "the root must really be ML-DSA-65, or this test proves nothing about it"
+            );
+        }
+        let client =
+            build_kubelet_tls_config_for(Some(std::slice::from_ref(&tls.ca_cert_der)), None, None)
+                .unwrap();
+        assert!(
+            crate::test_tls::negotiated_group(client, tls.server_config.get()).is_some(),
+            "a client trusting the ML-DSA root must complete a handshake against the serving config"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
     }
 
     fn assert_admin_refuses_and_preserves(present: &str, remove: &str, tag: &str) {

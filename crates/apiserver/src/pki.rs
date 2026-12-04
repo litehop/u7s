@@ -127,12 +127,16 @@ impl<T: Clone> Swap<T> {
 pub(crate) enum KeyAlgorithm {
     #[default]
     EcdsaP256,
+    /// Selected only through `Pki::algorithm`; no CLI surface exposes it yet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    MlDsa65,
 }
 
 impl KeyAlgorithm {
     pub(crate) fn signature_algorithm(self) -> &'static rcgen::SignatureAlgorithm {
         match self {
             Self::EcdsaP256 => &rcgen::PKCS_ECDSA_P256_SHA256,
+            Self::MlDsa65 => &rcgen::PKCS_ML_DSA_65,
         }
     }
 
@@ -353,13 +357,15 @@ pub(crate) fn cert_validity(der: &[u8]) -> anyhow::Result<(OffsetDateTime, Offse
 }
 
 /// Err unless `cert_der` names `issuer_der`'s subject as its issuer and carries a valid
-/// ECDSA P-256/SHA-256 signature by `issuer_der`'s key. Webpki refuses to validate a CA
-/// certificate as an end entity, so a persisted intermediate cannot be checked through the
-/// handshake verifier.
+/// valid signature by `issuer_der`'s key, verified with the algorithm the certificate's own
+/// signature OID names (ECDSA P-256/SHA-256 or ML-DSA-65; anything else is refused). Webpki
+/// refuses to validate a CA certificate as an end entity, so a persisted intermediate cannot
+/// be checked through the handshake verifier.
 pub(crate) fn ensure_signed_by(cert_der: &[u8], issuer_der: &[u8]) -> anyhow::Result<()> {
-    use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1};
+    use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ML_DSA_65};
     use x509_cert::der::{Decode as _, Encode as _};
     const ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+    const ML_DSA_65_OID: &str = "2.16.840.1.101.3.4.3.18";
     let cert = x509_cert::Certificate::from_der(cert_der)
         .map_err(|e| anyhow::anyhow!("cert is not valid DER X.509: {e}"))?;
     let issuer = x509_cert::Certificate::from_der(issuer_der)
@@ -368,14 +374,15 @@ pub(crate) fn ensure_signed_by(cert_der: &[u8], issuer_der: &[u8]) -> anyhow::Re
         cert.tbs_certificate().issuer() == issuer.tbs_certificate().subject(),
         "issuer name does not match the issuing CA's subject"
     );
-    anyhow::ensure!(
-        cert.signature_algorithm().oid.to_string() == ECDSA_SHA256,
-        "unsupported signature algorithm {}",
-        cert.signature_algorithm().oid
-    );
+    let oid = cert.signature_algorithm().oid.to_string();
+    let verify: &dyn aws_lc_rs::signature::VerificationAlgorithm = match oid.as_str() {
+        ECDSA_SHA256 => &ECDSA_P256_SHA256_ASN1,
+        ML_DSA_65_OID => &ML_DSA_65,
+        _ => anyhow::bail!("unsupported signature algorithm {oid}"),
+    };
     let tbs = cert.tbs_certificate().to_der()?;
     UnparsedPublicKey::new(
-        &ECDSA_P256_SHA256_ASN1,
+        verify,
         issuer
             .tbs_certificate()
             .subject_public_key_info()
@@ -384,4 +391,67 @@ pub(crate) fn ensure_signed_by(cert_der: &[u8], issuer_der: &[u8]) -> anyhow::Re
     )
     .verify(&tbs, cert.signature().raw_bytes())
     .map_err(|_| anyhow::anyhow!("signature does not verify under the issuing CA's key"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ca(alg: &'static rcgen::SignatureAlgorithm) -> (Issuer<'static, KeyPair>, Vec<u8>) {
+        let key = KeyPair::generate_for(alg).unwrap();
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "same-name-ca");
+        let der = params.self_signed(&key).unwrap().der().to_vec();
+        (Issuer::new(params, key), der)
+    }
+
+    fn leaf_by(issuer: &Issuer<'static, KeyPair>) -> Vec<u8> {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = CertificateParams::default();
+        params.signed_by(&key, issuer).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn ml_dsa_signed_cert_verifies_so_a_pq_intermediate_is_not_rejected_at_startup() {
+        let (root, root_der) = ca(&rcgen::PKCS_ML_DSA_65);
+        ensure_signed_by(&leaf_by(&root), &root_der).expect("ML-DSA signature must verify");
+    }
+
+    #[test]
+    fn ecdsa_signed_cert_still_verifies_so_the_default_chain_is_not_rejected() {
+        let (root, root_der) = ca(&rcgen::PKCS_ECDSA_P256_SHA256);
+        ensure_signed_by(&leaf_by(&root), &root_der).expect("ECDSA signature must verify");
+    }
+
+    #[test]
+    fn cert_claiming_one_algorithm_but_checked_against_a_key_of_another_is_rejected() {
+        let (pq_root, pq_der) = ca(&rcgen::PKCS_ML_DSA_65);
+        let (ec_root, ec_der) = ca(&rcgen::PKCS_ECDSA_P256_SHA256);
+        assert!(
+            ensure_signed_by(&leaf_by(&pq_root), &ec_der).is_err(),
+            "ML-DSA-signed cert must not verify under an ECDSA issuer key of the same name"
+        );
+        assert!(
+            ensure_signed_by(&leaf_by(&ec_root), &pq_der).is_err(),
+            "ECDSA-signed cert must not verify under an ML-DSA issuer key of the same name"
+        );
+    }
+
+    #[test]
+    fn unknown_signature_oid_fails_closed_instead_of_being_waved_through() {
+        let (root, root_der) = ca(&rcgen::PKCS_ED25519);
+        let err = ensure_signed_by(&leaf_by(&root), &root_der)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported signature algorithm"), "{err}");
+    }
+
+    #[test]
+    fn default_issuance_is_ecdsa_p256_until_upstream_supports_ml_dsa_end_to_end() {
+        assert_eq!(KeyAlgorithm::default(), KeyAlgorithm::EcdsaP256);
+        assert_eq!(Pki::default().algorithm, KeyAlgorithm::EcdsaP256);
+    }
 }
