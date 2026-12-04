@@ -84,11 +84,11 @@ DATA payload up to the window, plus h2's small-frame overhead budget (half the
 window), which 1-byte DATA frames spend at 255 B each before h2 closes the
 connection with GOAWAY `ENHANCE_YOUR_CALM`. hyper does not expose that budget,
 so it is set through the window: 256 KiB gives 128 x 1.5 x 256 KiB = 48 MiB
-across all connections. The earlier 6.4 MiB window (100 streams x 64 KiB)
+across all connections (an analytical bound: neither measured run reaches the full-window ceiling, 128 x 4 x 64 KiB = 32 MiB expected versus +7 MiB observed). The earlier 6.4 MiB window (100 streams x 64 KiB)
 allowed ~13k frames, 1.4 MiB per connection measured, ~180 MiB at 128
 connections. The cost: four stalled full-window uploads on one connection
 leave its other body-carrying streams no credit until a handler reads or the
-body deadline fires. Requests without a body are unaffected.
+body deadline fires. Only client-to-server DATA is gated: responses, bodyless requests (GET, watch), and other connections are unaffected, and a single upload stream (64 KiB window) is unaffected. Aggregate upload throughput per connection is capped at 256 KiB per RTT.
 
 Measured on a macOS host apiserver (release, `ps` RSS, restarted per size;
 `crates/apiserver/benches/h2_preadmission.rs`, 120 s cap, send-limited):
@@ -96,7 +96,7 @@ Measured on a macOS host apiserver (release, `ps` RSS, restarted per size;
 | Probe | Before | After |
 |---|---|---|
 | 32 conns, 1-byte DATA frames filling the window (all got GOAWAY 11) | +45.9 MiB (1.43 MiB/conn) | +3.7 MiB (0.12 MiB/conn) |
-| 128 conns x 100 streams, full windows, 8 identities (`--streams` clamps to what the server advertises) | +66 MiB (100 streams) | +7 MiB (4 streams) |
+| 128 conns x 100 streams, full windows, 8 identities (`--streams` clamps to what the server advertises) | +66 MiB (100 streams) | +7 MiB (client clamped to window/stream-window = 4 streams; the server still advertises 100) |
 
 `u7s_unread_body_bytes` exports the bytes charged to the unread-body budget;
 it does not see bytes h2 parks before the charge.
@@ -145,7 +145,7 @@ Worst case against the 128 MiB control-plane target, everything at once:
 | idle apiserver RSS | measured | ~34 MiB | ~34 MiB |
 | streamed upload pipelines (incl. their stream windows) | 16 x 552 KiB | ~8.6 MiB | ~8.6 MiB |
 | shared in-flight body budget | fixed | 6 MiB | 6 MiB |
-| h2 pre-admission: window DATA plus small-frame overhead | 128 connections x 1.5 x 256 KiB | not counted; 1-byte frames projected ~180 MiB | 48 MiB |
+| h2 pre-admission: window DATA plus small-frame overhead | 128 connections x 1.5 x 256 KiB | not counted; 1-byte frames projected ~180 MiB | 48 MiB (analytical bound) |
 | unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB | in the row above for h2 (charged bytes are window bytes) |
 | h1 read buffers, adversarial | 128 x 64 KiB, each filled with an unfinished request head | 8 MiB | in the row above (a connection is h1 or h2; 64 KiB < 384 KiB) |
 | total, no overlap | | ~102 MiB (understated) | ~97 MiB |
