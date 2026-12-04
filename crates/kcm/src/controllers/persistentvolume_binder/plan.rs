@@ -717,7 +717,7 @@ mod tests {
         );
         let c = claim(json!({"spec": {"volumeName": "v"}}));
         assert!(matches!(
-            plan_claim(&c, &[taken.clone()], &[]).unwrap(),
+            plan_claim(&c, std::slice::from_ref(&taken), &[]).unwrap(),
             ClaimPlan::Pending(Some((true, "FailedBinding", _)))
         ));
         let c = claim(json!({"spec": {"volumeName": "v"},

@@ -47,6 +47,7 @@ controllers![
     namespace,
     node_ipam,
     node_lifecycle,
+    persistentvolume_attach_detach,
     persistentvolume_binder,
     persistentvolume_protection,
     persistentvolumeclaim_protection,

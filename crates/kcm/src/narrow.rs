@@ -492,6 +492,8 @@ fn intern_tolerations(list: Vec<Toleration>) -> Tolerations {
 #[derive(Deserialize)]
 struct RawVolume {
     ephemeral: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "persistentVolumeClaim")]
+    persistent_volume_claim: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -521,6 +523,8 @@ pub struct PodSpec {
     pub tolerations: Tolerations,
     /// Whether any volume is a generic ephemeral volume; the templates are read live.
     pub has_ephemeral_volume: bool,
+    /// Whether any volume is a `persistentVolumeClaim` volume.
+    pub has_claim_volume: bool,
 }
 
 impl From<RawPodSpec> for PodSpec {
@@ -552,6 +556,11 @@ impl From<RawPodSpec> for PodSpec {
             named_ports,
             tolerations: intern_tolerations(r.tolerations.unwrap_or_default()),
             has_ephemeral_volume: r.volumes.iter().flatten().any(|v| v.ephemeral.is_some()),
+            has_claim_volume: r
+                .volumes
+                .iter()
+                .flatten()
+                .any(|v| v.persistent_volume_claim.is_some()),
         }
     }
 }
@@ -1114,7 +1123,16 @@ pub struct PvSpec {
     pub persistent_volume_reclaim_policy: Option<String>,
     pub volume_mode: Option<String>,
     pub volume_attributes_class_name: Option<String>,
-    pub csi: Option<serde::de::IgnoredAny>,
+    pub csi: Option<CsiSource>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsiSource {
+    #[serde(default)]
+    pub driver: String,
+    #[serde(default)]
+    pub volume_handle: String,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -1152,6 +1170,71 @@ pub struct StorageClass {
 }
 
 impl Object for StorageClass {
+    fn namespace(&self) -> &str {
+        ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaSpec {
+    #[serde(default)]
+    pub attacher: String,
+    #[serde(default)]
+    pub node_name: String,
+    #[serde(default)]
+    pub source: VaSource,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaSource {
+    pub persistent_volume_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct VaStatus {
+    #[serde(default)]
+    pub attached: bool,
+}
+
+/// Shared projection of `/apis/storage.k8s.io/v1/volumeattachments`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Va {
+    pub metadata: ClusterMeta,
+    #[serde(default)]
+    pub spec: VaSpec,
+    #[serde(default)]
+    pub status: VaStatus,
+}
+
+impl Object for Va {
+    fn namespace(&self) -> &str {
+        ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CsiDriverSpec {
+    pub attach_required: Option<bool>,
+}
+
+/// Shared projection of `/apis/storage.k8s.io/v1/csidrivers`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CsiDriver {
+    pub metadata: ClusterMeta,
+    #[serde(default)]
+    pub spec: CsiDriverSpec,
+}
+
+impl Object for CsiDriver {
     fn namespace(&self) -> &str {
         ""
     }

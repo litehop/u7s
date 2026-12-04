@@ -183,6 +183,14 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     verbs: ["get"]
+  # persistentvolume-attach-detach-controller (one VolumeAttachment per volume and node; the
+  # node advertises attached volumes through status; pods and nodes are read live)
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["create", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
   # volumeattributesclass-protection-controller (finalizer by patch)
   - apiGroups: ["storage.k8s.io"]
     resources: ["volumeattributesclasses"]

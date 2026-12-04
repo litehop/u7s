@@ -54,6 +54,16 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
+## Phase 5 storage controllers (2026-12-05)
+
+Ported in `u7s-kcm`: persistentvolume-protection, persistentvolumeclaim-protection,
+volumeattributesclass-protection, ephemeral-volume, persistentvolume-binder,
+persistentvolume-attach-detach. Subset ported: CSI and external provisioners only. Not ported:
+in-tree provisioners, deleters and recyclers (a request is reported as a Failed volume), CSI
+migration, `PersistentVolumeClaimUnusedSinceTime`, inline CSI volumes. Cached shapes stay lean
+(PVC keeps `protected` and `bound` flags, a Pod keeps two volume flags) and objects are re-read
+live before a write.
+
 ## Phase 4 (operator decisions 2026-12-02, epic `mayor-x65t2`)
 
 Design: tag `archive/mayor-x65t2.1-findings`. Garbage-collector runs one
