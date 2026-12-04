@@ -17,7 +17,7 @@ kcm_sample_procs() {
   for d in "$r"/proc/[0-9]*; do
     read -r c < "$d/comm" 2>/dev/null || continue
     case "$c" in
-      kube-controller) n=kcm ;;
+      kube-controller|u7s-kcm) n=kcm ;;
       u7s-apiserver) n=apiserver ;;
       *) continue ;;
     esac
@@ -73,12 +73,12 @@ kcm_burst_manifest() {
 }
 
 # $1 mode  $2 effective controllers flag  $3 restarts  $4 sha  $5 dirty 1|0  $6 date
-# $7 vm JSON  $8 host JSON  $9 stages JSON (object)
+# $7 vm JSON  $8 host JSON  $9 stages JSON (object)  ${10} ported controllers, comma-joined (optional)
 kcm_mem_json() {
   jq -n --argjson v "$KCM_MEM_SCHEMA_VERSION" --arg mode "$1" --arg flag "$2" --argjson restarts "$3" \
     --arg sha "$4" --argjson dirty "$([ "$5" = 1 ] && echo true || echo false)" --arg date "$6" \
-    --argjson vm "$7" --argjson host "$8" --argjson stages "$9" \
-    '{schema_version: $v, kcm_mode: $mode, ported_controllers: [], kcm_controllers: $flag, kcm_restarts: $restarts,
+    --argjson vm "$7" --argjson host "$8" --argjson stages "$9" --arg ported "${10:-}" \
+    '{schema_version: $v, kcm_mode: $mode, ported_controllers: ($ported | split(",") | map(select(. != ""))), kcm_controllers: $flag, kcm_restarts: $restarts,
       git_sha: $sha, git_dirty: $dirty, date: $date, vm: $vm, host: $host, stages: $stages}'
 }
 
@@ -115,4 +115,34 @@ kcm_loo_table() {
     | ($r | median) as $b
     | {baseline_mib: ($b | r2), baseline_spread_mib: ((($r | max) - ($r | min)) | r2),
        rows: ([.[] | select(.controller != "R") | {controller, kcm_mib, saved_mib: (($b - .kcm_mib) | r2)}] | sort_by(-.saved_mib))}'
+}
+
+# $@ kcm-mem.json files with modes R, H and optionally T (H = the Go KCM minus the ported controllers
+# plus u7s-kcm; KCM-side anon is the sum of both). stdout: per-stage medians per mode, H-R (total gate:
+# PASS when <= 0 at every stage; with fewer than 5 R runs FAIL above 3 and INCONCLUSIVE between 0 and 3;
+# with 5 or more FAIL above 0), apiserver growth H-R (must be <= 2) and the cumulative cap H <= T.
+kcm_gate() {
+  jq -s '
+    def median: sort | if length == 0 then null elif length % 2 == 1 then .[length / 2 | floor] else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+    def r2: . * 100 | round / 100;
+    def med($all; $mode; $stage; $proc): [$all[] | select(.kcm_mode == $mode) | .stages[$stage][$proc]] | median;
+    . as $all
+    | ([$all[] | select(.kcm_mode == "R")] | length) as $nr
+    | ([$all[] | select(.kcm_mode == "T")] | length > 0) as $has_t
+    | ([.[].stages | keys[]] | unique) as $stages
+    | {
+        runs: (group_by(.kcm_mode) | map({key: .[0].kcm_mode, value: length}) | from_entries),
+        stages: ($stages | map(. as $s | {key: $s, value: (
+          {R: {kcm_mib: med($all; "R"; $s; "kcm_mib"), apiserver_mib: med($all; "R"; $s; "apiserver_mib")},
+           H: {kcm_mib: med($all; "H"; $s; "kcm_mib"), apiserver_mib: med($all; "H"; $s; "apiserver_mib")}}
+          + (if $has_t then {T: {kcm_mib: med($all; "T"; $s; "kcm_mib"), apiserver_mib: med($all; "T"; $s; "apiserver_mib")}} else {} end))}) | from_entries)
+      }
+    | .stages |= with_entries(.value.hr_diff_mib = ((.value.H.kcm_mib - .value.R.kcm_mib) | r2)
+        | .value.api_growth_mib = ((.value.H.apiserver_mib - .value.R.apiserver_mib) | r2)
+        | if .value.T then .value.ht_diff_mib = ((.value.H.kcm_mib - .value.T.kcm_mib) | r2) else . end)
+    | ([.stages[].hr_diff_mib]) as $d
+    | .total_gate = (if ($d | all(. <= 0)) then "PASS" elif $nr >= 5 or ($d | any(. > 3)) then "FAIL" else "INCONCLUSIVE" end)
+    | .apiserver_growth_ok = ([.stages[].api_growth_mib <= 2] | all)
+    | if $has_t then .cumulative_cap = (if ([.stages[].ht_diff_mib <= 0] | all) then "PASS" else "FAIL" end) else . end
+  ' "$@"
 }

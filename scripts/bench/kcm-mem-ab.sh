@@ -16,7 +16,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
-VM=""; PORT=""; KUBELET_PORT=""; WORKDIR="$PWD/temp/u7s"; RUNS=3; SETTLE=60; OUT_ROOT="$ROOT/docs/benchmarks"
+VM=""; PORT=""; KUBELET_PORT=""; WORKDIR="$PWD/temp/u7s"; RUNS=3; MODES="R T"; SETTLE=60; OUT_ROOT="$ROOT/docs/benchmarks"
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm) VM="$2"; shift 2 ;;
@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
     --runs) RUNS="$2"; shift 2 ;;
     --settle) SETTLE="$2"; shift 2 ;;
     --out-root) OUT_ROOT="$2"; shift 2 ;;
+    --modes) MODES="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -48,12 +49,13 @@ bash "$ROOT/scripts/release-gate/build-arm64-tarball.sh" "$ARTIFACTS"
 
 kcm_mode_revert_on_exit "$VM"
 for i in $(seq 1 "$RUNS"); do
-  for mode in R T; do
+  for mode in $MODES; do
     echo "==== run $i/$RUNS mode $mode ===="
     bash "$ROOT/scripts/conformance/install-teardown.sh" --vm "$VM" --workdir "$WORKDIR"
     bash "$ROOT/scripts/conformance/install-bringup.sh" --vm "$VM" --port "$PORT" --kubelet-port "$KUBELET_PORT" \
       --workdir "$WORKDIR" --tarball "$ARTIFACTS/u7s-gate-aarch64-unknown-linux-gnu.tar.gz"
-    bash "$HERE/kcm-mem-run.sh" --vm "$VM" --mode "$mode" --workdir "$WORKDIR" --settle "$SETTLE" --out "$RAW/run-$i-$mode"
+    bash "$HERE/kcm-mem-run.sh" --vm "$VM" --mode "$mode" --workdir "$WORKDIR" --settle "$SETTLE" --out "$RAW/run-$i-$mode" \
+      --rust-kcm-binary "$ARTIFACTS/u7s-kcm"
   done
 done
 
@@ -62,6 +64,17 @@ for r in "$RAW"/run-*; do
   mkdir -p "$DIR/$(basename "$r")"
   cp "$r/kcm-mem.json" "$r/run-meta.env" "$DIR/$(basename "$r")/"
 done
+case " $MODES " in
+  *" H "*)
+    # R/H verdict on the first 3 runs, then on all of them (the doc's extend-to-5 rule); H/T cap on all.
+    kcm_gate "$DIR"/run-[123]-[RH]/kcm-mem.json > "$DIR/summary-first3.json"
+    kcm_gate "$DIR"/run-*/kcm-mem.json > "$DIR/summary.json"
+    jq -r '"first 3 runs: total_gate \(.total_gate)"' "$DIR/summary-first3.json"
+    jq -r '"all \(.runs | tostring): total_gate \(.total_gate), apiserver_growth_ok \(.apiserver_growth_ok), cumulative_cap \(.cumulative_cap // "n/a")\n", (.stages | to_entries[] | "\(.key): \(.value | tostring)")' \
+      "$DIR/summary.json" | tee "$DIR/summary.md"
+    echo "artefact: $DIR (raw: $RAW)"
+    exit 0 ;;
+esac
 kcm_aggregate "$DIR"/run-*/kcm-mem.json > "$DIR/summary.json"
 jq -r '
   "# KCM memory A/B (Pss_Anon MiB, medians of \(.runs.R) R and \(.runs.T) T runs, interleaved)\n",
