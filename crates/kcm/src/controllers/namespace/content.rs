@@ -137,7 +137,6 @@ impl<B: Backend> Content<B> {
             out.estimate = out.estimate.max(state.estimate);
             totals.add(&r.gvr, &state);
             if state.remaining > 0 {
-                failures.totals(&totals);
                 out.conditions = failures.finish();
                 return out;
             }
@@ -156,31 +155,35 @@ impl<B: Backend> Content<B> {
         out
     }
 
-    /// Reads the deletable namespaced resources of every group's preferred version, keeping
-    /// what could be read when some group cannot be.
+    /// Reads the deletable namespaced resources of every version of every group, one version
+    /// per resource as upstream selects them, keeping what could be read when some group
+    /// cannot be.
     pub async fn discover(&self) -> Discovery {
         let mut d = Discovery::default();
-        let mut versions = vec!["v1".to_owned()];
+        let mut versions = vec![("v1".to_owned(), true)];
+        let mut lists = Vec::new();
         match self.get_json("/apis").await {
-            Ok(Some(groups)) => versions.extend(
-                groups["groups"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|g| g["preferredVersion"]["groupVersion"].as_str())
-                    .map(str::to_owned),
-            ),
+            Ok(Some(groups)) => {
+                for g in groups["groups"].as_array().into_iter().flatten() {
+                    let preferred = g["preferredVersion"]["groupVersion"].as_str();
+                    for v in g["versions"].as_array().into_iter().flatten() {
+                        if let Some(gv) = v["groupVersion"].as_str() {
+                            versions.push((gv.to_owned(), Some(gv) == preferred));
+                        }
+                    }
+                }
+            }
             Ok(None) => d.fatal = Some("GET /apis: not found".to_owned()),
             Err(e) => d.fatal = Some(e),
         }
-        for gv in versions {
+        for (gv, is_preferred) in versions {
             let path = match gv.contains('/') {
                 true => format!("/apis/{gv}"),
                 false => format!("/api/{gv}"),
             };
             match self.get_json(&path).await {
                 Ok(Some(list)) => match logic::deletable(&gv, &list) {
-                    Ok(rs) => d.resources.extend(rs),
+                    Ok(rs) => lists.push((is_preferred, rs)),
                     Err(e) => d.parse_errors.push(e),
                 },
                 Ok(None) => {
@@ -192,6 +195,7 @@ impl<B: Backend> Content<B> {
                 }
             }
         }
+        d.resources = logic::preferred(lists);
         d
     }
 
