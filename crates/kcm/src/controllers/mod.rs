@@ -41,6 +41,7 @@ controllers![
     endpoint,
     endpointslice,
     endpointslice_mirroring,
+    ephemeral_volume,
     garbage_collector,
     job,
     namespace,

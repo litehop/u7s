@@ -490,6 +490,11 @@ fn intern_tolerations(list: Vec<Toleration>) -> Tolerations {
 }
 
 #[derive(Deserialize)]
+struct RawVolume {
+    ephemeral: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawPodSpec {
     node_name: Option<String>,
@@ -499,6 +504,7 @@ struct RawPodSpec {
     init_containers: Option<Vec<RawContainer>>,
     affinity: Option<RawAffinity>,
     tolerations: Option<Vec<Toleration>>,
+    volumes: Option<Vec<RawVolume>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -513,6 +519,8 @@ pub struct PodSpec {
     /// spec order: the lookup order of a Service's named `targetPort`.
     pub named_ports: Box<[NamedPort]>,
     pub tolerations: Tolerations,
+    /// Whether any volume is a generic ephemeral volume; the templates are read live.
+    pub has_ephemeral_volume: bool,
 }
 
 impl From<RawPodSpec> for PodSpec {
@@ -543,6 +551,7 @@ impl From<RawPodSpec> for PodSpec {
             subdomain: r.subdomain,
             named_ports,
             tolerations: intern_tolerations(r.tolerations.unwrap_or_default()),
+            has_ephemeral_volume: r.volumes.iter().flatten().any(|v| v.ephemeral.is_some()),
         }
     }
 }
