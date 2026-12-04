@@ -55,6 +55,7 @@ controllers![
     serviceaccount,
     statefulset,
     taint_eviction,
+    token_cleaner,
     ttl_after_finished,
 ];
 #[cfg(test)]

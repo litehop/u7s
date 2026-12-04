@@ -23,6 +23,8 @@ croner = { version = "5", default-features = false, features = ["jiff"] }
 jiff = { version = "1", default-features = false, features = ["std", "tzdb-bundle-always"] }
 base64 = "0.23"
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+x509-cert = { version = "0.3", features = ["pem"] }
+der = { version = "0.8", features = ["derive"] }
 
 [dev-dependencies]
 rcgen        = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }

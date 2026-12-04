@@ -11,47 +11,24 @@ use super::Ctx;
 use crate::{
     api::{api_error, get_json},
     informer::{Config, Object},
-    narrow::{namespaced_object, Meta, NarrowCm},
-    time::{now_secs, parse_time},
+    bootstrap_token::{token_secrets, NarrowSecret, NAME_PREFIX, TOKEN_NAMESPACE},
+    narrow::NarrowCm,
+    time::now_secs,
     workqueue,
 };
 use aws_lc_rs::hmac;
-use base64::{engine::general_purpose::STANDARD, engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use hyper::{Method, StatusCode};
-use serde::Deserialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 
 pub const NAME: &str = "bootstrap-signer-controller";
 const CONFIGMAP_NAMESPACE: &str = "kube-public";
 const CONFIGMAP: &str = "cluster-info";
-const TOKEN_NAMESPACE: &str = "kube-system";
-const TOKEN_TYPE: &str = "bootstrap.kubernetes.io/token";
-const NAME_PREFIX: &str = "bootstrap-token-";
 const KUBECONFIG_KEY: &str = "kubeconfig";
 const JWS_PREFIX: &str = "jws-kubeconfig-";
 /// The queue holds one key: every secret and ConfigMap event recomputes the whole ConfigMap.
 const KEY: &str = "cluster-info";
-
-#[derive(Deserialize)]
-pub struct NarrowSecret {
-    pub metadata: Meta,
-    pub data: Option<BTreeMap<String, String>>,
-}
-
-namespaced_object!(NarrowSecret);
-
-impl NarrowSecret {
-    /// The decoded value of a data key; empty when absent or not base64, as upstream's `GetData`.
-    fn get(&self, key: &str) -> String {
-        self.data
-            .as_ref()
-            .and_then(|d| d.get(key))
-            .and_then(|v| STANDARD.decode(v).ok())
-            .and_then(|b| String::from_utf8(b).ok())
-            .unwrap_or_default()
-    }
-}
 
 /// `(token id, token secret)` when `secret` may sign at time `now`.
 pub fn signing_token(secret: &NarrowSecret, now: i64) -> Option<(String, String)> {
@@ -68,8 +45,7 @@ pub fn signing_token(secret: &NarrowSecret, now: i64) -> Option<(String, String)
     if token_secret.is_empty() {
         return None;
     }
-    let expiration = secret.get("expiration");
-    if !expiration.is_empty() && parse_time(&expiration).is_none_or(|t| t <= now) {
+    if secret.expiration(now).1 {
         return None;
     }
     (secret.get("usage-bootstrap-signing") == "true").then_some((id, token_secret))
@@ -114,9 +90,7 @@ fn tokens(secrets: &crate::informer::Informer<NarrowSecret>) -> BTreeMap<String,
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let q = workqueue::queue();
-    let mut cfg = Config::new(format!("/api/v1/namespaces/{TOKEN_NAMESPACE}/secrets"));
-    cfg.field_selector = Some(format!("type={TOKEN_TYPE}"));
-    let secrets = ctx.informers.informer::<NarrowSecret>(cfg);
+    let secrets = token_secrets(&ctx.informers);
     let q_s = q.clone();
     secrets.subscribe(move |_| q_s.add(KEY));
     let mut cfg = Config::new(format!("/api/v1/namespaces/{CONFIGMAP_NAMESPACE}/configmaps"));
@@ -164,6 +138,7 @@ fn write_outcome(path: &str, st: StatusCode, body: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
 
     fn b64(s: &str) -> String {
         STANDARD.encode(s)
