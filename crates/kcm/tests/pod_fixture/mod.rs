@@ -42,7 +42,12 @@ pub fn pod(i: usize) -> serde_json::Value {
                  "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}}},
                 {"name": "sidecar", "image": "registry.k8s.io/pause:3.10"}
             ],
-            "volumes": [{"name": "scratch", "emptyDir": {}}]
+            "volumes": [{"name": "scratch", "emptyDir": {}}],
+            "tolerations": [
+                {"key": "node.kubernetes.io/not-ready", "operator": "Exists",
+                 "effect": "NoExecute", "tolerationSeconds": 300},
+                {"key": "node.kubernetes.io/unreachable", "operator": "Exists",
+                 "effect": "NoExecute", "tolerationSeconds": 300}]
         },
         "status": {
             "phase": "Running",

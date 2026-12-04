@@ -155,6 +155,20 @@ rules:
   - apiGroups: ["*"]
     resources: ["*"]
     verbs: ["delete", "deletecollection"]
+  # node-lifecycle-controller (nodes: taints by update, beta labels by patch above, Unknown
+  # conditions through nodes/status; the node's lease is read live before it is judged silent;
+  # pods/status update marks the pods of a not-Ready node not Ready, granted above with pod get)
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["update"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get"]
+  # taint-eviction-controller (live pod read, DisruptionTarget by pods/status patch and the
+  # delete are granted above)
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -70,15 +70,16 @@ node-ipam: an unwired controller is loud (no `spec.podCIDRs`, `_lib.sh` times
 out); a wrong allocation after restart (overlap, service-CIDR overlap,
 occupation order) is silent and breaks pod networking. L1 tests target that.
 
+A cluster with no Ready node never evicts; eviction needs two nodes.
+
 ## Phase 6 needs more than Phase 4
 
 Phase 4 does not remove Go: the Go KCM stays about 63 MiB Pss_Anon while Rust
 adds about 6, so the memory benefit arrives only at removal. Also needed:
-taint-eviction (separate from node-lifecycle in 1.37) and 16 Go controllers no
-phase lists (default-on state unverified): serviceaccount-token,
+16 Go controllers no phase lists (default-on unverified): serviceaccount-token,
 csr-signing/approving/cleaner, pv-binder, attach-detach, expander,
 pvc/pv-protection, ephemeral-volume, resourceclaim, bootstrap-signer,
-token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after Phase 4 is an unmeasured guess of 20-40 MiB.
+token-cleaner, VAC protection, selinux-warning, device-taint-eviction. Go after Phase 4: unmeasured guess, 20-40 MiB.
 
 ## Memory traps (Phase 1)
 

@@ -39,9 +39,38 @@ pub fn parse_time(s: &str) -> Option<i64> {
     Some(days * 86400 + h * 3600 + mi * 60 + sec)
 }
 
+/// Microseconds since the epoch of an RFC 3339 UTC timestamp with optional fractional seconds, as
+/// a `MicroTime` is written (`2026-01-02T03:04:05.123456Z`).
+pub fn parse_time_micros(s: &str) -> Option<i64> {
+    let secs = parse_time(s)?;
+    let frac = s.get(19..s.len() - 1)?;
+    let micros = match frac.strip_prefix('.') {
+        None if frac.is_empty() => 0,
+        None => return None,
+        Some(d) if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => {
+            format!("{:0<6}", &d[..d.len().min(6)])
+                .parse::<i64>()
+                .ok()?
+        }
+        Some(_) => return None,
+    };
+    Some(secs * 1_000_000 + micros)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn micro_timestamp_keeps_the_fraction() {
+        assert_eq!(parse_time_micros("1970-01-01T00:00:01.5Z"), Some(1_500_000));
+        assert_eq!(
+            parse_time_micros("1970-01-01T00:00:01.000123Z"),
+            Some(1_000_123)
+        );
+        assert_eq!(parse_time_micros("1970-01-01T00:00:01Z"), Some(1_000_000));
+        assert_eq!(parse_time_micros("1970-01-01T00:00:01.xZ"), None);
+    }
 
     #[test]
     fn timestamp_parses_to_epoch_seconds() {
