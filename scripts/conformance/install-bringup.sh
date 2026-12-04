@@ -68,36 +68,21 @@ NETWORK="${NETWORK:-$(default_network_for_vm "$VM_NAME")}"
 # ── VM ───────────────────────────────────────────────────────────────────────
 VM_DIR="${HOME}/.lima/${VM_NAME}"
 
-# Args: <vm> <kubelet host port>. Resumes an existing VM or provisions one on $NETWORK.
+# Args: <vm> <kubelet host port>. Resumes an existing VM or clones one from lima-golden on $NETWORK.
 provision_vm() {
   local vm="$1" kubelet_port="$2" vm_dir="${HOME}/.lima/$1"
   banner "VM: provision or resume $vm"
   if [ -d "$vm_dir" ]; then
     assert_kubelet_port_matches_vm "$vm" "$kubelet_port" || exit 1
+    lima_assert_pin_stamp "$vm" "$REPO/lima/kubelet.yaml" || exit 1
     if [ "$(limactl list --format '{{.Name}} {{.Status}}' | awk -v n="$vm" '$1 == n {print $2}')" != "Running" ]; then
       check_port_free "$kubelet_port" "kubelet"
-      lima_sync_provision "$vm" "$REPO/lima/kubelet.yaml"
       limactl start "$vm"
     fi
   else
     check_port_free "$kubelet_port" "kubelet"
-    local golden_status
-    golden_status=$(limactl list --format '{{.Name}} {{.Status}}' | awk '$1 == "lima-golden" {print $2}')
-    if [ "$golden_status" = "Stopped" ]; then
-      limactl clone lima-golden "$vm" \
-        --set ".networks[0].lima = \"${NETWORK}\"" \
-        --set ".portForwards[0].hostPort = ${kubelet_port}" \
-        --tty=false
-      lima_sync_provision "$vm" "$REPO/lima/kubelet.yaml"
-      limactl start --tty=false "$vm"
-    else
-      sed -e "s/hostPort: 10250/hostPort: ${kubelet_port}/" \
-          -e "s/lima: user-v2/lima: ${NETWORK}/" \
-          "$REPO/lima/kubelet.yaml" > "$WORKDIR/kubelet-patched-${vm}.yaml"
-      limactl start --tty=false --timeout 30m --name="$vm" "$WORKDIR/kubelet-patched-${vm}.yaml"
-    fi
+    lima_clone_from_golden "$vm" "$NETWORK" "$kubelet_port" "$REPO/lima/kubelet.yaml" || exit 1
   fi
-  assert_vm_package_pins "$vm" "$REPO/lima/kubelet.yaml" "$REPO/scripts/lib/release-fetch.sh" || exit 1
 }
 
 provision_vm "$VM_NAME" "$KUBELET_PORT"

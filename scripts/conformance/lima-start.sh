@@ -118,21 +118,6 @@ KONNECTIVITY_SERVER_PORT=$(konnectivity_server_port_for "$PORT" "${_KONNECTIVITY
 # Agent port: server_port-3 (matches the layout 8135/8132 and slot offsets 8235/8232, etc.)
 KONNECTIVITY_AGENT_PORT=$(( KONNECTIVITY_SERVER_PORT - 3 ))
 
-# When a non-default kubelet port is requested, write a patched yaml with the
-# correct hostPort into the worktree temp dir so each worker VM uses its own
-# host-side port and parallel workers don't collide on 10250.
-if [ "$KUBELET_PORT" != "10250" ] || [ "$NETWORK" != "user-v2" ]; then
-  if [ -n "$_WORKDIR_OVERRIDE" ]; then
-    _YAML_DIR="$_WORKDIR_OVERRIDE"
-  else
-    _YAML_DIR="$PWD/temp/u7s"
-  fi
-  mkdir -p "$_YAML_DIR"
-  sed -e "s/hostPort: 10250/hostPort: ${KUBELET_PORT}/" \
-      -e "s/lima: user-v2/lima: ${NETWORK}/" \
-      "$LIMA_YAML" > "$_YAML_DIR/kubelet-patched.yaml"
-  LIMA_YAML="$_YAML_DIR/kubelet-patched.yaml"
-fi
 # --workdir sets the kubeconfig path. Takes priority over ambient $KUBECONFIG so
 # that workers on non-default VMs are not silently routed to the mayor's apiserver.
 if [ -n "$_WORKDIR_OVERRIDE" ]; then
@@ -203,11 +188,11 @@ echo "u7s is reachable."
 VM_DIR="${HOME}/.lima/${VM_NAME}"
 if [ -d "$VM_DIR" ]; then
   [ -z "$_KUBELET_PORT_OVERRIDE" ] || assert_kubelet_port_matches_vm "$VM_NAME" "$KUBELET_PORT" || exit 1
+  lima_assert_pin_stamp "$VM_NAME" "$LIMA_YAML" || exit 1
   STATUS=$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk "/^${VM_NAME} / {print \$2}")
   if [ "$STATUS" != "Running" ]; then
     check_port_free "$KUBELET_PORT" "kubelet"
     echo "Starting stopped VM '$VM_NAME'..."
-    lima_sync_provision "$VM_NAME" "$LIMA_YAML"
     limactl start "$VM_NAME"
   else
     echo "VM '$VM_NAME' already running."
@@ -231,67 +216,17 @@ if [ -d "$VM_DIR" ]; then
     exit 1
   fi
 else
-  # lima-golden (scripts/conformance/lima-golden-bake.sh) is a stopped template
-  # already carrying the full package/image/sonobuoy install this VM would
-  # otherwise need ~9min of provisioning to reach. Cloning it is an APFS
-  # copy-on-write of its disk, so a new VM starts from that same state in
-  # seconds instead of re-running the provision script. The clone inherits the
-  # golden's OWN networks:/portForwards: verbatim, so both must be patched to
-  # this VM's slot at clone time -- `--set` is limactl's own embedded yq
-  # engine (no external yq binary needed). Everything else lima-start.sh does
-  # below (pod-subnet CNI rewrite, kubelet/kube-proxy config, certs) already
-  # runs unconditionally against the live VM regardless of how it was
-  # provisioned, so no further clone-specific handling is needed.
-  # `limactl clone` only refuses a *Running* source -- a golden left
-  # Broken/Installing/Uninitialized by a failed bake is NOT blocked by a
-  # directory-existence check alone, and would get silently cloned into a
-  # broken worker VM. Gate on the same Stopped status check
-  # lima-golden-bake.sh itself uses to consider the golden "baked" -- any
-  # other status falls back to the fresh-provision path below.
-  GOLDEN_DIR="${HOME}/.lima/lima-golden"
-  GOLDEN_USABLE=0
-  if [ "$VM_NAME" != "lima-golden" ] && [ -d "$GOLDEN_DIR" ]; then
-    GOLDEN_STATUS=$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk '/^lima-golden / {print $2}')
-    [ "$GOLDEN_STATUS" = "Stopped" ] && GOLDEN_USABLE=1
-  fi
-  if [ "$GOLDEN_USABLE" -eq 1 ]; then
-    echo "Provisioning VM '$VM_NAME' via golden-clone (lima-golden template found)..."
-    check_port_free "$KUBELET_PORT" "kubelet"
-    # No-op here ($VM_DIR already doesn't exist in this branch), but mirrors
-    # the approved golden-clone design (delete-then-clone) so this stays
-    # correct even if limactl's own state ever drifts from the directory
-    # check above.
-    limactl delete --force "$VM_NAME" 2>/dev/null || true
-    limactl clone lima-golden "$VM_NAME" \
-      --set ".networks[0].lima = \"${NETWORK}\"" \
-      --set ".portForwards[0].hostPort = ${KUBELET_PORT}" \
-      --tty=false
-    # The clone carries the golden's frozen provision script; swap in this checkout's
-    # before the first boot runs it.
-    lima_sync_provision "$VM_NAME" "$LIMA_YAML"
-    limactl start --tty=false "$VM_NAME"
-  else
-    echo "Provisioning VM '$VM_NAME' (first run, takes ~15-20 min with the e2e-test-image pre-pull)..."
-    # lima's own default boot-readiness timeout (10m, DefaultWatchHostAgentEventsTimeout
-    # in lima-vm/lima) is tuned for a provision script that doesn't pull ~25 conformance
-    # images -- that alone can take longer than 10m, which made a real run fail with
-    # "did not receive an event with the running status" partway through the pull loop.
-    # 30m matches the value lima's own code already uses as an "extended" timeout for
-    # slow-boot cases (WinDefaultWatchHostAgentEventsTimeout).
-    check_port_free "$KUBELET_PORT" "kubelet"
-    limactl start --tty=false --timeout 30m --name="$VM_NAME" "$LIMA_YAML"
-  fi
+  # Every slot VM is a clone of lima-golden, the single source of VM state: no packages
+  # are installed here, only per-slot config. --reset takes this same path.
+  check_port_free "$KUBELET_PORT" "kubelet"
+  echo "Cloning VM '$VM_NAME' from lima-golden..."
+  lima_clone_from_golden "$VM_NAME" "$NETWORK" "$KUBELET_PORT" "$LIMA_YAML" || exit 1
 fi
 
 # Flannel's cross-node VXLAN needs a real L2 path between this VM and every node
 # already in the cluster; fail before anything is applied if they are on
 # different Lima networks.
 assert_same_lima_network "$VM_NAME" "$KUBECONFIG_PATH" || exit 1
-
-# Fail loud when the VM's cri-o, kubelet or CNI plugins differ from the pins: a stale
-# golden or a still-running VM with an older provision script would otherwise run the
-# conformance suite against other versions than lima/kubelet.yaml and install tarballs name.
-assert_vm_package_pins "$VM_NAME" "$LIMA_YAML" "$(dirname "$0")/../lib/release-fetch.sh" || exit 1
 
 # A prior install.sh run on this slot leaves u7s-apiserver/u7s-kcm enabled; they collide with
 # the host rig's KCM on :10257 and race it for podCIDRs. Idempotent.
