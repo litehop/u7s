@@ -10,6 +10,13 @@ set -euo pipefail
 REQUESTS=100
 SERVER_PID=""
 
+# The apiserver accepts only TLS 1.3 + X25519MLKEM768; a curl built on SecureTransport,
+# LibreSSL or OpenSSL < 3.5 cannot complete the handshake.
+if ! curl --version | grep -qE 'OpenSSL/(3\.([5-9]|[1-9][0-9])|[4-9])'; then
+    echo "ERROR: curl must be built with OpenSSL >= 3.5 (ML-KEM); found: $(curl --version | head -n1)" >&2
+    exit 1
+fi
+
 TMPDIR="$(mktemp -d /tmp/u7s-bench-latency-XXXXXX)"
 trap 'if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi' EXIT
 

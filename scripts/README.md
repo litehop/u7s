@@ -137,7 +137,7 @@ certificate signature failure
 
 **This is a false alarm.** The certificate and server are fine.
 
-**Root cause:** Ubuntu 22.04 ships OpenSSL 3.0.x, which does not support the `X25519MLKEM768` post-quantum key-exchange extension used by u7s's `rustls-post-quantum` TLS stack. OpenSSL 3.0.x cannot complete the handshake and misreports this as a certificate error.
+**Root cause:** The apiserver serves only TLS 1.3 with the `X25519MLKEM768` post-quantum key exchange and refuses every other client (log: `TLS accept error: ... NoKxGroupsInCommon`). OpenSSL before 3.5 (Ubuntu 22.04/24.04 ship 3.0.x), LibreSSL and macOS SecureTransport (`/usr/bin/curl`, `/usr/bin/openssl`) cannot offer it, so the handshake fails and is misreported as a certificate error. The 26.04 Lima VMs ship OpenSSL 3.5, whose `curl` and `openssl s_client` work.
 
 **Verification:** Go clients (kubelet, kcm, kubectl) use a modern TLS implementation and connect successfully. Use these instead:
 
