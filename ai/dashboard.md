@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-05T02:30 JST
+updated: 2026-12-05T02:42 JST
 ---
 # Dashboard — 2026-12-05 (SESSION CLOSED), main `be61854f`
 **Stance:** alpha; correctness (incl. conformance) > security > perf > features; upstream 1.37.3, test last two minors; queue on green, never `--admin`; security/API PRs drafted. KCM gates need `--rust-kcm`.
@@ -10,7 +10,7 @@ updated: 2026-12-05T02:30 JST
 
 ## ▶ Next session first
 - **Every VM slot except `lima-node-smoke` predates the pin stamp: `run-all.sh --reset --vm <VM>` once before use** (memory `lima-golden-is-single-source-reset-slots-after-stamp`). Rebake on a pin bump: `scripts/conformance/lima-golden-bake.sh --force`.
-- Draft #2484 KCM storage (`x65t2.32`, `.31`, `.30`, `.35`, `.28`, `.29`): held. Land the P1 double-attach fix `x65t2.37` IN this PR (Shape 7), plus a live VolumeAttachment test (no csi-hostpath yet). VAC lifecycle PASS; PVC protection kubectl-verified. Ephemeral pod blocked by node-authorizer gap `9s0jk` (P2).
+- Draft #2484 KCM storage: land P1 double-attach fix `x65t2.37` in it, plus a live VolumeAttachment test. Ephemeral pod blocked by node-authorizer gap `9s0jk`.
 - `x65t2.36` (P2): seeded KCM role is list/watch only; blocks shipping the Rust KCM.
 
 ## Queue
@@ -19,7 +19,7 @@ updated: 2026-12-05T02:30 JST
 - Parked: `50c05` (RC gate); `rq5k7.5` needs design.
 
 ## ✅ Merged
-#2487 golden image is the single VM source: pin stamp, stale golden refused pre-boot, no post-clone provisioning (`4mh3f`) · #2486 store: nodeName key range, put() peak 2.07x→1.07x, LIST scan budget → 504, focus gate 4/4 (`g0tmt`, `3wow5`, `d3xjm`, `nxep6`, `3y5ja`; `qap3i.39` partial; follow-ups `ehumn`) · #2481 hygiene: free-space-bounded salvage, bundle verify, TOCTOU re-check (`0wvbv`; leftovers `h88ef`) · #2483 mayor-tick: dedupe pull-blocked, gh-failure warnings, AUTO-only dashboard pull, batched bd/gh (`01wat`, `iragj`, `7s6az`, `ge5do`, `7xqw6`) · #2482 Lima fleet repaired (all 6 slots), atomic sonobuoy install, slot table resynced (`qojtm`, `uen0i`, `ex89s`) · #2477 h2 256 KiB conn window + small-frame/pre-admission terms documented (`ai8vr`, `02bxh`; decision A) · #2480 KCM Phase 4 gate results (`x65t2.10`) · #2478 namespace controller on shared aggregated discovery; unavailable APIService is Stale (`x65t2.22`, `85xap`) · #2471 Rust node-lifecycle + taint-eviction · #2474 store-level uid/creationTimestamp · #2473 KCM hybrid-kx test · #2475 h2 bench · #2472 bead snapshot · #2422 bounded proxied bodies · #2465 Rust GC · #2469 TLS 1.3 hybrid-preferred · #2467 ML-DSA option · #2466 + #2461 namespace controller · #2468 conn gauges · #2470 flake fixes.
+#2487 golden image single VM source · #2486 store fixes, LIST budget → 504 · #2483 mayor-tick fixes · #2482 Lima fleet repair · #2481 hygiene salvage bound · #2477 h2 256 KiB window. Earlier: `git log`.
 
 <!-- BEGIN AUTO: open-prs -->
 - #2485 feat(kcm): Rust bootstrap-signer, token-cleaner, CSR approving and signing controllers (mayor-x65t2.26, mayor-x65t2.27, mayor-x65t2.25, mayor-x65t2.24) (`worker/agent-a4a19a5b9b8d497b8`, BLOCKED)
