@@ -1548,43 +1548,40 @@ fn open_conn(path: &str, cache_size_kib: i64) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Stamps metadata.resourceVersion into the stored JSON.
-/// Parses the JSON, sets the field, re-serializes.
-/// Also extracts ns and obj_name from the single parse to avoid a second deserialization.
+/// Stamps metadata.resourceVersion into an already-parsed object and serializes it.
+/// Also extracts ns and obj_name from the same tree.
 fn stamp_resource_version(
-    value: &Bytes,
+    obj: &mut serde_json::Value,
     revision: u64,
 ) -> Result<(Bytes, Option<String>, Option<String>)> {
-    let mut obj: serde_json::Value = serde_json::from_slice(value)?;
     let ns = obj["metadata"]["namespace"].as_str().map(str::to_owned);
     let obj_name = obj["metadata"]["name"].as_str().map(str::to_owned);
     obj["metadata"]["resourceVersion"] = serde_json::Value::String(revision.to_string());
-    Ok((Bytes::from(serde_json::to_vec(&obj)?), ns, obj_name))
+    Ok((Bytes::from(serde_json::to_vec(obj)?), ns, obj_name))
 }
 
 /// Guarantees every named object lands with `metadata.uid` and `metadata.creationTimestamp`,
 /// whichever writer produced it. A missing field is inherited from the value being replaced,
 /// else generated, so a rewrite never changes an object's identity and a legacy uid-less object
 /// is repaired by its next write. Values whose `metadata` has no name (not an API object) and
-/// values that already carry both fields are returned byte-for-byte.
-fn with_identity(value: Bytes, replaced: Option<&[u8]>) -> Result<Bytes> {
-    let mut obj: serde_json::Value = serde_json::from_slice(&value)?;
+/// values that already carry both fields are left untouched.
+fn apply_identity(obj: &mut serde_json::Value, replaced: Option<&[u8]>) {
     let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
-        return Ok(value);
+        return;
     };
     if meta
         .get("name")
         .and_then(|n| n.as_str())
         .is_none_or(str::is_empty)
     {
-        return Ok(value);
+        return;
     }
     let missing = |m: &serde_json::Map<String, serde_json::Value>, f: &str| {
         m.get(f).and_then(|v| v.as_str()).is_none_or(str::is_empty)
     };
     let (uid_missing, ts_missing) = (missing(meta, "uid"), missing(meta, "creationTimestamp"));
     if !uid_missing && !ts_missing {
-        return Ok(value);
+        return;
     }
     let replaced: Option<serde_json::Value> = replaced.and_then(|r| serde_json::from_slice(r).ok());
     let inherited = |f: &str| {
@@ -1608,38 +1605,6 @@ fn with_identity(value: Bytes, replaced: Option<&[u8]>) -> Result<Bytes> {
         });
         meta.insert("creationTimestamp".into(), ts.into());
     }
-    Ok(Bytes::from(serde_json::to_vec(&obj)?))
-}
-
-/// Compares `new_value` against `stored_value` for semantic equality, ignoring
-/// `metadata.resourceVersion` — the only field the store itself unconditionally stamps on
-/// every write regardless of content (see `stamp_resource_version`). `metadata.generation`
-/// is deliberately NOT excluded: callers only bump it when the spec actually changes, so a
-/// generation difference is a real content change, not a write-path artifact.
-///
-/// This must be a value-level (parsed JSON) comparison rather than raw byte-equality: u7s
-/// does not control JSON key ordering the way upstream's protobuf/etcd3 encoding does, so
-/// two semantically-identical objects can serialize to different byte sequences.
-///
-/// Malformed JSON on either side compares as unequal — an unparsable stored value should
-/// never suppress a write, since we cannot prove the content is actually unchanged.
-fn semantically_equal_ignoring_resource_version(new_value: &[u8], stored_value: &[u8]) -> bool {
-    let (Ok(mut new_json), Ok(mut stored_json)) = (
-        serde_json::from_slice::<serde_json::Value>(new_value),
-        serde_json::from_slice::<serde_json::Value>(stored_value),
-    ) else {
-        return false;
-    };
-    if let Some(m) = new_json.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-        m.remove("resourceVersion");
-    }
-    if let Some(m) = stored_json
-        .get_mut("metadata")
-        .and_then(|m| m.as_object_mut())
-    {
-        m.remove("resourceVersion");
-    }
-    new_json == stored_json
 }
 
 // Full write procedure — runs inside spawn_blocking.
@@ -1708,17 +1673,29 @@ fn put_sync(
 
     // Identity is applied before the no-op comparison so an unchanged rewrite that omits the
     // uid still compares equal to the stored object instead of bumping the revision.
-    let value = with_identity(value, stored.as_ref().map(|(_, v)| v.as_slice()))?;
+    // The new value is parsed exactly once and that single tree serves identity, the no-op
+    // check and the stamp: each extra tree of a large object is a transient multiple of its
+    // size on the write path.
+    let mut obj: serde_json::Value = serde_json::from_slice(&value)?;
+    drop(value);
+    apply_identity(&mut obj, stored.as_ref().map(|(_, v)| v.as_slice()));
 
     // 3.5. No-op short-circuit (mirrors etcd3's GuaranteedUpdate byte-equality check): if the
     // precondition above passed AND this is an update (not a create — a first write for a key
-    // must never be treated as a no-op) AND the new content is semantically identical to what's
-    // already stored, skip the write entirely. Return the EXISTING revision so this looks like
+    // must never be treated as a no-op) AND the new content is identical to what's already
+    // stored, skip the write entirely. Return the EXISTING revision so this looks like
     // a normal successful put() to the caller, without bumping the global revision or firing a
     // watch/MODIFIED event. This is what absorbs kubelet's routine, unchanged status re-PATCHes
     // (every 10s per pod) without flooding every watcher in the cluster.
+    //
+    // Stored rows are always this function's own output (compact, key-sorted serde_json with
+    // `metadata.resourceVersion` equal to the row's revision), so serializing the candidate
+    // with that same revision makes unchanged content byte-identical regardless of the
+    // caller's key order. That avoids holding a second parsed tree of the stored object. A
+    // legacy row in another encoding just fails to match once and is rewritten canonically.
     if let Some((existing_revision, existing_value)) = &stored {
-        if semantically_equal_ignoring_resource_version(&value, existing_value) {
+        let (candidate, _, _) = stamp_resource_version(&mut obj, *existing_revision)?;
+        if candidate.as_ref() == existing_value.as_slice() {
             // No write happened: let `tx` drop below without committing, which rolls back
             // the (empty) transaction instead of leaving it open.
             tracing::debug!(key, existing_revision, "put_sync: no-op write suppressed");
@@ -1743,7 +1720,8 @@ fn put_sync(
 
     // 6. Stamp metadata.resourceVersion in the JSON value and extract indexed columns
     //    from the single parse, avoiding a second deserialization of the stamped bytes.
-    let (stamped_value, ns, obj_name) = stamp_resource_version(&value, new_revision)?;
+    let (stamped_value, ns, obj_name) = stamp_resource_version(&mut obj, new_revision)?;
+    drop(obj);
 
     // 7. Upsert the object.
     conn.prepare_cached(
@@ -1889,8 +1867,9 @@ fn create_if_namespace_active_sync(
         .prepare_cached("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision'")?
         .query_row([], |r| r.get::<_, i64>(0).map(|v| v as u64))?;
 
-    let value = with_identity(value, None)?;
-    let (stamped_value, ns, obj_name) = stamp_resource_version(&value, new_revision)?;
+    let mut obj: serde_json::Value = serde_json::from_slice(&value).map_err(StoreError::from)?;
+    apply_identity(&mut obj, None);
+    let (stamped_value, ns, obj_name) = stamp_resource_version(&mut obj, new_revision)?;
     conn.prepare_cached(
         "INSERT INTO objects (key, value, revision, ns, obj_name) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
@@ -6545,6 +6524,65 @@ mod tests {
             "no watch event may be emitted for a no-op write — a watcher observing an event \
              here (even just a Bookmark) means the flood this fix exists to prevent is still \
              happening"
+        );
+    }
+
+    /// The no-op check must ignore the caller's key order, whitespace and a stale
+    /// `resourceVersion`, and a stored row in non-canonical encoding must self-heal on its next
+    /// write instead of looking "changed" forever.
+    ///
+    /// Why it matters: the check compares serialized bytes rather than two parsed trees (to keep
+    /// the write-path peak at one tree). If it depended on the caller's encoding, kubelet's
+    /// unchanged status re-PATCH would bump the revision and flood watchers every cycle.
+    #[tokio::test]
+    async fn no_op_detection_ignores_encoding_and_heals_non_canonical_rows() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/pods/default/p";
+        let rv1 = store
+            .put(
+                key,
+                Bytes::from(
+                    r#"{"metadata":{"name":"p","namespace":"default","uid":"u","creationTimestamp":"2020-01-01T00:00:00Z"},"a":1,"b":[1,2]}"#,
+                ),
+                None,
+            )
+            .await
+            .expect("create");
+
+        let reordered = Bytes::from(
+            r#"{ "b": [1, 2], "a": 1, "metadata": {"resourceVersion":"999","creationTimestamp":"2020-01-01T00:00:00Z","uid":"u","namespace":"default","name":"p"} }"#,
+        );
+        let rv2 = store
+            .put(key, reordered.clone(), Some(rv1))
+            .await
+            .expect("put");
+        assert_eq!(
+            rv2, rv1,
+            "same content in another key order with a stale resourceVersion must be a no-op"
+        );
+
+        {
+            let conn = store.write_conn.lock().await;
+            conn.execute(
+                "UPDATE objects SET value = ?1 WHERE key = ?2",
+                params![
+                    format!(
+                        r#"{{ "metadata": {{"name":"p","namespace":"default","uid":"u","creationTimestamp":"2020-01-01T00:00:00Z","resourceVersion":"{rv1}"}}, "a": 1, "b": [1,2] }}"#
+                    ).into_bytes(),
+                    key
+                ],
+            )
+            .expect("simulate a non-canonical legacy row");
+        }
+        let rv3 = store
+            .put(key, reordered.clone(), Some(rv1))
+            .await
+            .expect("put");
+        assert!(rv3 > rv1, "a non-canonical stored row is rewritten once");
+        let rv4 = store.put(key, reordered, Some(rv3)).await.expect("put");
+        assert_eq!(
+            rv4, rv3,
+            "after the rewrite the row is canonical and no-ops again"
         );
     }
 
