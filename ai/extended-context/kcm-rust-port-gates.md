@@ -30,8 +30,8 @@ verification regime, not a shipping plan.
 
 Metric: `Pss_Anon` from `smaps_rollup` for KCM-Go, KCM-Rust and the apiserver,
 in `--install` mode on a Lima VM, three stages (idle, WordPress+MariaDB,
-50-pod burst). Run-meta records `kcm_mode`; the ported-controller list and
-`scripts/conformance/kcm-memory-projection.sh` are not yet written.
+50-pod burst). Run-meta records `kcm_mode`; `scripts/conformance/kcm-memory-projection.sh`
+is not yet written. H runs: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
 
 - Gate the R/H comparison on the per-stage total, not per controller.
 - R = shipped Go-only, H = phase build. Three interleaved runs each, same VM,
