@@ -449,6 +449,46 @@ fn affinity_node(a: Option<RawAffinity>) -> Option<Arc<str>> {
     }
 }
 
+/// A pod toleration. Strings are interned; the whole list is interned too (`Tolerations`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Toleration {
+    #[serde(default, deserialize_with = "interned")]
+    pub key: Option<Arc<str>>,
+    #[serde(default, deserialize_with = "interned")]
+    pub operator: Option<Arc<str>>,
+    #[serde(default, deserialize_with = "interned")]
+    pub value: Option<Arc<str>>,
+    #[serde(default, deserialize_with = "interned")]
+    pub effect: Option<Arc<str>>,
+    pub toleration_seconds: Option<i64>,
+}
+
+/// A pod's tolerations in spec order. Admission gives nearly every pod the same list (not-ready
+/// and unreachable for 300 s), so one allocation serves them all.
+pub type Tolerations = Arc<[Toleration]>;
+
+thread_local! {
+    static INTERNED_TOLERATIONS: RefCell<(HashSet<Tolerations>, usize)> =
+        RefCell::new((HashSet::new(), 0));
+}
+
+fn intern_tolerations(list: Vec<Toleration>) -> Tolerations {
+    INTERNED_TOLERATIONS.with(|i| {
+        let (set, prune_at) = &mut *i.borrow_mut();
+        if let Some(a) = set.get(list.as_slice()) {
+            return a.clone();
+        }
+        if set.len() >= (*prune_at).max(64) {
+            set.retain(|a| Arc::strong_count(a) > 1);
+            *prune_at = set.len() * 2;
+        }
+        let a: Tolerations = list.into();
+        set.insert(a.clone());
+        a
+    })
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawPodSpec {
@@ -458,6 +498,7 @@ struct RawPodSpec {
     containers: Option<Vec<RawContainer>>,
     init_containers: Option<Vec<RawContainer>>,
     affinity: Option<RawAffinity>,
+    tolerations: Option<Vec<Toleration>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -471,6 +512,7 @@ pub struct PodSpec {
     /// Containers' named ports, then sidecars' (init containers with restartPolicy Always), in
     /// spec order: the lookup order of a Service's named `targetPort`.
     pub named_ports: Box<[NamedPort]>,
+    pub tolerations: Tolerations,
 }
 
 impl From<RawPodSpec> for PodSpec {
@@ -500,6 +542,7 @@ impl From<RawPodSpec> for PodSpec {
             hostname: r.hostname,
             subdomain: r.subdomain,
             named_ports,
+            tolerations: intern_tolerations(r.tolerations.unwrap_or_default()),
         }
     }
 }
@@ -875,6 +918,8 @@ pub struct NodeMeta {
     pub name: String,
     pub uid: Option<Box<str>>,
     pub labels: Option<BTreeMap<String, String>>,
+    #[serde(default, deserialize_with = "creation_time")]
+    pub creation_timestamp: Option<i64>,
     #[serde(default, deserialize_with = "deletion_time")]
     pub deletion_timestamp: Option<i64>,
 }
@@ -889,6 +934,43 @@ pub struct Node {
 impl Object for Node {
     fn namespace(&self) -> &str {
         ""
+    }
+    fn name(&self) -> &str {
+        &self.metadata.name
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseMeta {
+    pub name: Box<str>,
+    pub namespace: Option<Box<str>>,
+    pub resource_version: Option<Box<str>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeaseSpec {
+    /// Microseconds since the epoch.
+    #[serde(default, deserialize_with = "micro_time")]
+    pub renew_time: Option<i64>,
+}
+
+/// Shared projection of a Lease: a node's heartbeat is its `renewTime`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Lease {
+    pub metadata: LeaseMeta,
+    pub spec: Option<LeaseSpec>,
+}
+
+fn micro_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let s: Option<String> = Deserialize::deserialize(d)?;
+    Ok(s.as_deref().and_then(crate::time::parse_time_micros))
+}
+
+impl Object for Lease {
+    fn namespace(&self) -> &str {
+        self.metadata.namespace.as_deref().unwrap_or("")
     }
     fn name(&self) -> &str {
         &self.metadata.name

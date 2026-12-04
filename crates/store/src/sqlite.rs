@@ -1525,6 +1525,55 @@ fn stamp_resource_version(
     Ok((Bytes::from(serde_json::to_vec(&obj)?), ns, obj_name))
 }
 
+/// Guarantees every named object lands with `metadata.uid` and `metadata.creationTimestamp`,
+/// whichever writer produced it. A missing field is inherited from the value being replaced,
+/// else generated, so a rewrite never changes an object's identity and a legacy uid-less object
+/// is repaired by its next write. Values whose `metadata` has no name (not an API object) and
+/// values that already carry both fields are returned byte-for-byte.
+fn with_identity(value: Bytes, replaced: Option<&[u8]>) -> Result<Bytes> {
+    let mut obj: serde_json::Value = serde_json::from_slice(&value)?;
+    let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
+        return Ok(value);
+    };
+    if meta
+        .get("name")
+        .and_then(|n| n.as_str())
+        .is_none_or(str::is_empty)
+    {
+        return Ok(value);
+    }
+    let missing = |m: &serde_json::Map<String, serde_json::Value>, f: &str| {
+        m.get(f).and_then(|v| v.as_str()).is_none_or(str::is_empty)
+    };
+    let (uid_missing, ts_missing) = (missing(meta, "uid"), missing(meta, "creationTimestamp"));
+    if !uid_missing && !ts_missing {
+        return Ok(value);
+    }
+    let replaced: Option<serde_json::Value> = replaced.and_then(|r| serde_json::from_slice(r).ok());
+    let inherited = |f: &str| {
+        replaced
+            .as_ref()
+            .and_then(|r| r["metadata"][f].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    if uid_missing {
+        let uid = inherited("uid").unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        meta.insert("uid".into(), uid.into());
+    }
+    if ts_missing {
+        let ts = inherited("creationTimestamp").unwrap_or_else(|| {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            crate::secs_to_rfc3339(secs as i64)
+        });
+        meta.insert("creationTimestamp".into(), ts.into());
+    }
+    Ok(Bytes::from(serde_json::to_vec(&obj)?))
+}
+
 /// Compares `new_value` against `stored_value` for semantic equality, ignoring
 /// `metadata.resourceVersion` — the only field the store itself unconditionally stamps on
 /// every write regardless of content (see `stamp_resource_version`). `metadata.generation`
@@ -1619,6 +1668,10 @@ fn put_sync(
             });
         }
     }
+
+    // Identity is applied before the no-op comparison so an unchanged rewrite that omits the
+    // uid still compares equal to the stored object instead of bumping the revision.
+    let value = with_identity(value, stored.as_ref().map(|(_, v)| v.as_slice()))?;
 
     // 3.5. No-op short-circuit (mirrors etcd3's GuaranteedUpdate byte-equality check): if the
     // precondition above passed AND this is an update (not a create — a first write for a key
@@ -1799,6 +1852,7 @@ fn create_if_namespace_active_sync(
         .prepare_cached("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision'")?
         .query_row([], |r| r.get::<_, i64>(0).map(|v| v as u64))?;
 
+    let value = with_identity(value, None)?;
     let (stamped_value, ns, obj_name) = stamp_resource_version(&value, new_revision)?;
     conn.prepare_cached(
         "INSERT INTO objects (key, value, revision, ns, obj_name) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -4320,6 +4374,123 @@ mod tests {
     /// in SQLite diverge from the stored object, breaking field-selector queries by namespace
     /// or name — controllers that list pods by nodeName or services by namespace never find
     /// their objects and reconcile loops stall indefinitely.
+    async fn stored_json(store: &SqliteStore, key: &str) -> serde_json::Value {
+        serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap()
+    }
+
+    /// A writer that forgets metadata.uid / creationTimestamp must not be able to land an
+    /// identity-less object: the GC and uid-precondition clients cannot act on it.
+    #[tokio::test]
+    async fn put_gives_every_named_object_a_uid_and_creation_timestamp() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/configmaps/ns/cm";
+        store
+            .put(
+                key,
+                Bytes::from(r#"{"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let v = stored_json(&store, key).await;
+        assert_eq!(v["metadata"]["uid"].as_str().map(str::len), Some(36), "{v}");
+        let ts = v["metadata"]["creationTimestamp"].as_str().unwrap_or("");
+        assert!(ts.len() == 20 && ts.ends_with('Z'), "{v}");
+    }
+
+    #[tokio::test]
+    async fn put_via_create_if_namespace_active_also_gets_identity() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/configmaps/ns/cm";
+        store
+            .create_if_namespace_active(
+                None,
+                key,
+                Bytes::from(r#"{"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#),
+            )
+            .await
+            .unwrap();
+        let v = stored_json(&store, key).await;
+        assert!(
+            v["metadata"]["uid"].as_str().is_some_and(|u| !u.is_empty()),
+            "{v}"
+        );
+        assert!(v["metadata"]["creationTimestamp"].is_string(), "{v}");
+    }
+
+    /// Rewriting an object without its uid (a legacy writer, a seeder) must keep the uid it
+    /// already has and, when nothing else changed, must not bump the revision: a fresh uid per
+    /// rewrite would orphan every dependent's ownerReference and flood watchers.
+    #[tokio::test]
+    async fn put_without_uid_inherits_the_stored_uid_and_stays_a_no_op() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/configmaps/ns/cm";
+        let body = Bytes::from(r#"{"kind":"ConfigMap","metadata":{"name":"cm","namespace":"ns"}}"#);
+        let rv1 = store.put(key, body.clone(), Some(0)).await.unwrap();
+        let uid = stored_json(&store, key).await["metadata"]["uid"].clone();
+        let rv2 = store.put(key, body, None).await.unwrap();
+        assert_eq!(
+            rv1, rv2,
+            "an unchanged uid-less rewrite must be suppressed as a no-op"
+        );
+        assert_eq!(stored_json(&store, key).await["metadata"]["uid"], uid);
+        assert_eq!(
+            uid.as_str().map(str::len),
+            Some(36),
+            "first write must have generated one"
+        );
+
+        let other = "/registry/core/configmaps/ns/other";
+        let with_uid = r#"{"metadata":{"name":"other","namespace":"ns","uid":"u-9","creationTimestamp":"2020-01-01T00:00:00Z"}}"#;
+        store
+            .put(other, Bytes::from(with_uid), Some(0))
+            .await
+            .unwrap();
+        store
+            .put(
+                other,
+                Bytes::from(r#"{"metadata":{"name":"other","namespace":"ns","labels":{"a":"b"}}}"#),
+                None,
+            )
+            .await
+            .unwrap();
+        let v = stored_json(&store, other).await;
+        assert_eq!(
+            v["metadata"]["uid"], "u-9",
+            "a rewrite that drops the uid must not rotate it"
+        );
+        assert_eq!(v["metadata"]["creationTimestamp"], "2020-01-01T00:00:00Z");
+        assert_eq!(v["metadata"]["labels"]["a"], "b");
+    }
+
+    #[tokio::test]
+    async fn put_keeps_a_supplied_uid_and_ignores_values_without_a_named_metadata() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/configmaps/ns/cm";
+        store
+            .put(
+                key,
+                Bytes::from(r#"{"metadata":{"name":"cm","uid":"u-1","creationTimestamp":"2020-01-01T00:00:00Z"}}"#),
+                None,
+            )
+            .await
+            .unwrap();
+        let v = stored_json(&store, key).await;
+        assert_eq!(v["metadata"]["uid"], "u-1");
+        assert_eq!(v["metadata"]["creationTimestamp"], "2020-01-01T00:00:00Z");
+
+        let raw = "/registry/misc/allocator";
+        store
+            .put(raw, Bytes::from(r#"{"bitmap":"AAAA"}"#), None)
+            .await
+            .unwrap();
+        let v = stored_json(&store, raw).await;
+        assert!(
+            v.get("metadata").is_none_or(|m| m.get("uid").is_none()),
+            "{v}"
+        );
+    }
+
     #[tokio::test]
     async fn put_stamps_rv_and_preserves_ns_obj_name() {
         let store = SqliteStore::new(":memory:").expect("in-memory store");

@@ -325,8 +325,9 @@ impl Graph {
     ) -> Effects {
         let mut fx = Effects::default();
         let uid = new.metadata.uid.clone();
-        // The apiserver serves some objects (the `kube-root-ca.crt` ConfigMaps) without a uid.
-        // Nothing can name such an object as an owner, and a failed decode would stall the list.
+        // Nodes are keyed by uid: an object with none would share the "" node with every other
+        // such object, merging them and letting one's owner references delete another. Skipping
+        // also keeps a decode of a uid-less object from stalling the list.
         if uid.is_empty() {
             return fx;
         }

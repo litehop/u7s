@@ -3,13 +3,17 @@
 //!         [--allocate-node-cidrs[=<bool>] --cluster-cidr <cidr>[,<cidr>]
 //!          --service-cluster-ip-range <cidr>[,<cidr>] --node-cidr-mask-size <n>
 //!          --node-cidr-mask-size-ipv4 <n> --node-cidr-mask-size-ipv6 <n>]
+//!         [--node-monitor-period <d> --node-monitor-grace-period <d>
+//!          --node-startup-grace-period <d> --node-eviction-rate <f>
+//!          --secondary-node-eviction-rate <f> --large-cluster-size-threshold <n>
+//!          --unhealthy-zone-threshold <f>]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
 
 use std::sync::Arc;
 use u7s_kcm::{
-    controllers::{self, node_ipam, Ctx},
+    controllers::{self, node_ipam, node_lifecycle, Ctx},
     registry::Registry,
 };
 
@@ -19,6 +23,7 @@ struct Args {
     names: Vec<String>,
     terminated_pod_gc_threshold: i32,
     node_ipam: node_ipam::Flags,
+    node_lifecycle: node_lifecycle::Flags,
 }
 
 fn mask_size(k: &str, v: &str) -> Result<Option<u8>, String> {
@@ -29,6 +34,7 @@ fn flags() -> Result<Args, String> {
     let (mut kubeconfig, mut root_ca, mut names) = (None, None, None);
     let mut threshold = controllers::pod_gc::DEFAULT_THRESHOLD;
     let mut ipam = node_ipam::Flags::default();
+    let mut nlc = node_lifecycle::Flags::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
@@ -45,6 +51,30 @@ fn flags() -> Result<Args, String> {
             "--node-cidr-mask-size" => ipam.node_cidr_mask_size = mask_size(&k, &v)?,
             "--node-cidr-mask-size-ipv4" => ipam.node_cidr_mask_size_ipv4 = mask_size(&k, &v)?,
             "--node-cidr-mask-size-ipv6" => ipam.node_cidr_mask_size_ipv6 = mask_size(&k, &v)?,
+            "--node-monitor-period" => {
+                nlc.node_monitor_period =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--node-monitor-grace-period" => {
+                nlc.node_monitor_grace_period =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--node-startup-grace-period" => {
+                nlc.node_startup_grace_period =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--node-eviction-rate" => {
+                nlc.node_eviction_rate = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--secondary-node-eviction-rate" => {
+                nlc.secondary_node_eviction_rate = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--large-cluster-size-threshold" => {
+                nlc.large_cluster_size_threshold = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--unhealthy-zone-threshold" => {
+                nlc.unhealthy_zone_threshold = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
             "--kubeconfig" => kubeconfig = Some(v),
             "--root-ca-file" => root_ca = Some(v),
             "--controllers" => {
@@ -72,6 +102,7 @@ fn flags() -> Result<Args, String> {
         names,
         terminated_pod_gc_threshold: threshold,
         node_ipam: ipam,
+        node_lifecycle: nlc,
     })
 }
 
@@ -105,6 +136,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         names,
         terminated_pod_gc_threshold,
         node_ipam,
+        node_lifecycle,
     } = flags().unwrap_or_else(|e| {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
@@ -122,6 +154,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         root_ca_file,
         terminated_pod_gc_threshold,
         node_ipam: Arc::new(node_ipam),
+        node_lifecycle: Arc::new(node_lifecycle),
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {
