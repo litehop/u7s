@@ -103,6 +103,29 @@ pub fn deletable(gv: &str, list: &Value) -> Result<Vec<Resource>, String> {
     Ok(out)
 }
 
+/// Upstream's `ServerPreferredResources` selection: one version per group resource. The
+/// preferred version wins; a resource served only by other versions keeps the first (highest
+/// priority) of them. `lists` are `(is the group's preferred version, resources)` in server
+/// order.
+pub fn preferred(lists: Vec<(bool, Vec<Resource>)>) -> Vec<Resource> {
+    let mut out: Vec<Resource> = Vec::new();
+    let mut at: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (is_preferred, resources) in lists {
+        for r in resources {
+            let key = (r.gvr.group.clone(), r.gvr.resource.clone());
+            match at.get(&key) {
+                Some(&i) if is_preferred => out[i] = r,
+                Some(_) => {}
+                None => {
+                    at.insert(key, out.len());
+                    out.push(r);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The message of the discovery condition when some group versions could not be read, in
 /// upstream's `ErrGroupDiscoveryFailed` wording.
 pub fn discovery_failed_message(failed: &BTreeMap<String, String>) -> String {
