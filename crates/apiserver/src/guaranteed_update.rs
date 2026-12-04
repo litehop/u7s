@@ -404,7 +404,7 @@ impl<S: Store> GuaranteedUpdate<S> {
                     Err(CreateNamespacedError::Store(e)) => Err(fail(e)),
                 };
             }
-            match store.put(&key, bytes, Some(expected)).await {
+            match store.put(key, bytes, Some(expected)).await {
                 Ok(rv) => Ok(rv),
                 // The store reports a missing key as a mismatch against revision 0.
                 Err(StoreError::RevisionMismatch { current: 0, .. }) if expected != 0 => Err(
