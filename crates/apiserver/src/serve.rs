@@ -64,15 +64,19 @@ impl Default for ServeLimits {
 /// connection); docs/apiserver-request-limits.md has the worst-case totals. Windows are
 /// pinned (not left to hyper's 1 MiB defaults, not adaptive). h2 flow control is enforced
 /// per connection too, and hyper returns stream and connection window together only as a
-/// handler reads, so stalled streams hold connection window. The connection window is one
-/// stream window per concurrent stream plus one, so siblings on a connection never starve;
-/// it is not a memory term, because `UnreadBudgetLayer` caps the unread bytes parked
-/// across all connections.
+/// handler reads, so stalled streams hold connection window.
+///
+/// The connection window is a memory term: it bounds the DATA a connection parks before any
+/// request-level admission, and h2 derives its small-DATA-frame overhead budget (what 1-byte
+/// frames cost beyond their payload, unreachable through hyper's builder) as half of it.
+/// Pre-admission memory per connection is therefore at most 1.5 x the window, 128
+/// connections x 384 KiB = 48 MiB. The price: four stalled full-window uploads on one
+/// connection leave its other body-carrying streams no credit until a handler reads or the
+/// body deadline fires; requests without a body are unaffected.
 pub(crate) const H1_MAX_BUF_BYTES: usize = 64 * 1024;
 pub(crate) const H2_STREAM_WINDOW_BYTES: u32 = 64 * 1024;
 pub(crate) const H2_MAX_CONCURRENT_STREAMS: u32 = 100;
-pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 =
-    H2_STREAM_WINDOW_BYTES * (H2_MAX_CONCURRENT_STREAMS + 1);
+pub(crate) const H2_CONNECTION_WINDOW_BYTES: u32 = 4 * H2_STREAM_WINDOW_BYTES;
 
 pub(crate) trait AcceptTcp {
     fn accept_tcp(&self) -> impl Future<Output = std::io::Result<(TcpStream, SocketAddr)>> + Send;
@@ -1256,9 +1260,9 @@ pub(crate) mod tests {
 
     /// h2 enforces the connection window too and returns it only when a handler reads, so
     /// streams whose handlers never read (a stalled upstream, up to the 60 s body deadline)
-    /// hold their share of it. With every other stream stalled, a connection window of only the streams' windows would
-    /// would leave the siblings on the connection no credit at all and every request on it
-    /// would hang; one extra stream window leaves a sibling its own.
+    /// hold their share of it. The window is deliberately small (it bounds pre-admission
+    /// memory), but with the other window-fillers stalled it must still leave a sibling its
+    /// own stream window, or every body-carrying request on the connection would hang.
     #[tokio::test]
     async fn stalled_uploads_do_not_starve_a_sibling_stream_on_the_same_h2_connection() {
         let tls = test_tls();
@@ -1284,7 +1288,7 @@ pub(crate) mod tests {
         start(listener, app, &tls, limits).await;
 
         let (sender, _closed) = h2_connect(&tls, addr).await;
-        for _ in 0..H2_MAX_CONCURRENT_STREAMS - 1 {
+        for _ in 0..H2_CONNECTION_WINDOW_BYTES / H2_STREAM_WINDOW_BYTES - 1 {
             let body = axum::body::Body::from_stream(futures_util::stream::repeat_with(|| {
                 Ok::<_, std::io::Error>(bytes::Bytes::from(vec![0u8; 16 * 1024]))
             }));
@@ -1305,13 +1309,84 @@ pub(crate) mod tests {
         let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
             .await
             .expect(
-                "a sibling stream hung behind stalled uploads: the h2 connection window is \
-                 smaller than one stream window per concurrent stream plus one",
+                "a sibling stream hung behind stalled uploads: the h2 connection window leaves \
+                 no stream window for it",
             )
             .unwrap();
         assert_eq!(resp.status(), 200);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&body[..], b"4096");
+    }
+
+    /// A flood of 1-byte DATA frames costs the server far more than their payload (one
+    /// buffered event each) and flow control does not see it. h2 drops the connection with
+    /// ENHANCE_YOUR_CALM once the overhead exceeds half the connection window, so the
+    /// window must stay small: at the old 6.4 MiB window ~13k frames (3 MiB) were parked per
+    /// connection before this fired, and 2000 frames pass unnoticed.
+    #[tokio::test]
+    async fn one_byte_data_frame_flood_gets_enhance_your_calm_at_the_small_window() {
+        fn frame(ty: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
+            let n = payload.len();
+            let mut f = vec![(n >> 16) as u8, (n >> 8) as u8, n as u8, ty, flags];
+            f.extend_from_slice(&sid.to_be_bytes());
+            f.extend_from_slice(payload);
+            f
+        }
+        let tls = test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/up",
+            axum::routing::post(|body: axum::body::Body| async move {
+                let _held = body;
+                std::future::pending::<()>().await;
+            }),
+        );
+        start(listener, app, &tls, test_limits()).await;
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let (mut r, mut w) = tokio::io::split(tls.h2_connector.connect(name, tcp).await.unwrap());
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend(frame(4, 0, 0, &[]));
+        let mut headers = vec![0x83, 0x87, 0x04, 3];
+        headers.extend_from_slice(b"/up");
+        headers.extend_from_slice(&[0x01, 9]);
+        headers.extend_from_slice(b"localhost");
+        out.extend(frame(1, 4, 1, &headers));
+        let one = frame(0, 0, 1, &[0]);
+        for _ in 0..2000 {
+            out.extend_from_slice(&one);
+        }
+        w.write_all(&out).await.unwrap();
+
+        let code = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut h = [0u8; 9];
+                r.read_exact(&mut h).await.expect("connection closed without GOAWAY");
+                let n = (h[0] as usize) << 16 | (h[1] as usize) << 8 | h[2] as usize;
+                let mut p = vec![0u8; n];
+                r.read_exact(&mut p).await.unwrap();
+                if h[3] == 7 {
+                    return u32::from_be_bytes([p[4], p[5], p[6], p[7]]);
+                }
+            }
+        })
+        .await
+        .expect("2000 one-byte frames were absorbed without GOAWAY: the connection window leaves too much small-frame overhead budget");
+        assert_eq!(code, 11, "GOAWAY must be ENHANCE_YOUR_CALM");
+    }
+
+    /// The window bounds what 128 connections can park before admission; if it grows back
+    /// toward one stream window per stream, the documented worst case no longer fits.
+    #[test]
+    fn h2_pre_admission_memory_fits_the_documented_bound() {
+        let per_conn = H2_CONNECTION_WINDOW_BYTES as u64 * 3 / 2;
+        assert!(
+            128 * per_conn <= 48 * 1024 * 1024,
+            "128 connections x 1.5 x connection window must stay within 48 MiB"
+        );
+        const { assert!(H2_CONNECTION_WINDOW_BYTES >= 2 * H2_STREAM_WINDOW_BYTES) };
     }
 
     /// A controller manager multiplexes every informer watch (~21 and growing) plus its
