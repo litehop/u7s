@@ -606,8 +606,8 @@ mod tests {
     /// must be well under the pool, or it bounds nothing.
     #[test]
     fn per_identity_cap_is_a_small_fraction_of_each_pool() {
-        assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 8 <= SHARED_BODY_BYTES / CHARGE_CAP);
-        assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 2 <= RESERVED_BODY_BYTES / CHARGE_CAP);
+        const { assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 8 <= SHARED_BODY_BYTES / CHARGE_CAP) };
+        const { assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 2 <= RESERVED_BODY_BYTES / CHARGE_CAP) };
     }
 
     #[test]
