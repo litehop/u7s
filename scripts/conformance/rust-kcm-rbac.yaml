@@ -169,6 +169,12 @@ rules:
     verbs: ["get"]
   # taint-eviction-controller (live pod read, DisruptionTarget by pods/status patch and the
   # delete are granted above)
+  # bootstrap-signer-controller (cluster-info: live read, then update with the signatures; the
+  # bootstrap token Secrets are read through the informer)
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["cluster-info"]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -26,6 +26,9 @@ RUST_CONTROLLERS="$(rust_unit /usr/local/bin/u7s-kcm "$PORTED" | grep -oE -- "--
 
 for n in ${PORTED//,/ }; do
   case ",$GO_CONTROLLERS," in
+    *",$n,"*) bad "Go KCM lists $n by name ahead of -$n, and Go enables on the first match" ;;
+  esac
+  case ",$GO_CONTROLLERS," in
     *",-$n,"*) ok "Go KCM excludes $n" ;;
     *) bad "Go KCM still runs $n, so both KCMs would reconcile it" ;;
   esac
@@ -36,7 +39,7 @@ for n in ${PORTED//,/ }; do
 done
 
 case "$GO_CONTROLLERS" in
-  --controllers=\*,bootstrap-signer-controller,-service-cidr-controller,*) ok "Go KCM keeps its original controller list" ;;
+  --controllers=\*,-service-cidr-controller,*) ok "Go KCM keeps its original controller list minus the ported names it listed explicitly" ;;
   *) bad "Go KCM controller list was mangled: $GO_CONTROLLERS" ;;
 esac
 grep -q -- '--leader-elect=false' <<<"$GO_OUT" && ok "rest of the Go unit line is preserved" || bad "text after --controllers was lost"

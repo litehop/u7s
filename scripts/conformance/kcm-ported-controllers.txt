@@ -19,3 +19,4 @@ garbage-collector-controller
 namespace-controller
 node-lifecycle-controller
 taint-eviction-controller
+bootstrap-signer-controller

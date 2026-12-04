@@ -34,6 +34,7 @@ macro_rules! controllers {
 }
 
 controllers![
+    bootstrap_signer,
     cronjob,
     daemonset,
     deployment,

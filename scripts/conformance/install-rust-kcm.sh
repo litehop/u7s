@@ -25,6 +25,9 @@ exclude_ported_from_go_unit() {
   for n in ${names//,/ }; do excl="$excl,-$n"; done
   unit="$(cat)"
   grep -q -- '--controllers=[^ ]*' <<<"$unit" || { echo "error: Go KCM unit has no --controllers flag" >&2; return 1; }
+  # Go enables a controller on the first of "name" or "-name" it meets, so an explicit "name"
+  # (install.sh enables bootstrap-signer-controller by name) must go, not just be followed by "-name".
+  for n in ${names//,/ }; do unit="$(sed -E "s#(--controllers=[^ ]*),$n(,| |\$)#\\1\\2#" <<<"$unit")"; done
   sed -E "s|(--controllers=[^ ]+)|\\1$excl|" <<<"$unit"
 }
 
