@@ -1623,6 +1623,10 @@ assert "...surfaces checkout-pull-blocked in queue_warnings so the mayor sees wh
   "$([ "$(jq -r '.queue_warnings[0].reason' "$TICK_STATE")" = "checkout-pull-blocked" ] && echo 1 || echo 0)"
 assert "...and still runs the rest of cleanup (merged PR recorded)" \
   "$([ "$(jq -c '.merged_prs' "$TICK_STATE")" = "[7777]" ] && echo 1 || echo 0)"
+assert "a blocked pull is recorded once per tick (main() and cleanup both sync): one queue warning" \
+  "$([ "$(jq '[.queue_warnings[]|select(.reason=="checkout-pull-blocked")]|length' "$TICK_STATE")" -eq 1 ] && echo 1 || echo 0)"
+assert "...and one gate exception, not a duplicate that inflates the exception count" \
+  "$([ "$(jq '[.gate_exceptions[]|select(.reason=="checkout-pull-blocked")]|length' "$TICK_STATE")" -eq 1 ] && echo 1 || echo 0)"
 
 # A failing .beads restore (here: a held index lock) is a blocked pull, not a
 # tick abort: set -e must not turn it into exit 1.

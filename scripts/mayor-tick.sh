@@ -624,6 +624,7 @@ PENDING_REVIEW_PRS=()
 PENDING_NON_PR_REVIEWS=()
 QUEUE_WARNINGS=()
 GATE_EXCEPTIONS=()
+CHECKOUT_PULL_BLOCKED=0
 MERGED_PRS=()
 BD_READY_IDS=()
 WORKTREE_ANOMALIES=()
@@ -770,6 +771,8 @@ gate_and_merge_prs() {
 # state, and again before worktree cleanup to pick up merges issued this tick.
 sync_checkout_to_main() {
   local dirty_beads pull_blocked=0
+  # A block already recorded this tick would only repeat on the second call.
+  [ "$CHECKOUT_PULL_BLOCKED" -eq 1 ] && return 0
   git -C "$REPO_ROOT" remote get-url origin >/dev/null 2>&1 || return 0
   # Explicit fetch+merge of ONLY main, not a bare `pull --ff-only`:
   # the wildcard fetch refspec populates FETCH_HEAD with every
@@ -793,6 +796,7 @@ sync_checkout_to_main() {
   fi
   if [ "$pull_blocked" -eq 1 ] \
     || ! run_cmd git -C "$REPO_ROOT" merge --ff-only origin/main; then
+    CHECKOUT_PULL_BLOCKED=1
     GATE_EXCEPTIONS+=("$(jq -nc '{reason:"checkout-pull-blocked"}')")
     QUEUE_WARNINGS+=("$(jq -nc --arg dirty "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=no | cut -c4- | tr '\n' ' ')" '{reason:"checkout-pull-blocked", dirty_paths:$dirty}')")
     return 0
