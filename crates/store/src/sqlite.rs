@@ -1152,10 +1152,24 @@ fn push_event_locked(
     // woken at all.
     if matched.is_empty() && event.value.is_none() {
         let shard = get_or_create_shard(shards, reclaimed_horizons, shard_key);
-        push_into_shard(shard_key, &shard, compaction_horizon, now_secs, &event);
+        push_into_live_shard(
+            shards,
+            shard_key,
+            &shard,
+            compaction_horizon,
+            now_secs,
+            &event,
+        );
     } else {
         for (matched_key, shard, ns_prefix) in &matched {
-            push_into_shard(matched_key, shard, compaction_horizon, now_secs, &event);
+            push_into_live_shard(
+                shards,
+                matched_key,
+                shard,
+                compaction_horizon,
+                now_secs,
+                &event,
+            );
             shard.publish(ns_prefix.as_deref(), &event);
         }
     }
@@ -1172,6 +1186,29 @@ fn push_event_locked(
     // watchers' last_replayed to N+1 before write-B's event(rv=N+1) is broadcast —
     // causing write-B's event to be dedup-skipped and silently dropped.
     bookmarks.record(event.revision);
+}
+
+/// `push_into_shard`, then drop the shard's metric series if its key has left `shards` in the
+/// meantime. The caller holds an `Arc` cloned before a concurrent teardown could remove the
+/// entry, so the push's gauge/histogram writes can re-mint series that teardown already removed;
+/// checking after the writes (teardown removes the entry before the series) closes the window.
+/// A key that was torn down and recreated is live again and keeps its series.
+fn push_into_live_shard(
+    shards: &RwLock<BTreeMap<String, Arc<RingShard>>>,
+    shard_key_label: &str,
+    shard: &RingShard,
+    compaction_horizon: &AtomicU64,
+    now_secs: u32,
+    event: &Arc<InternalEvent>,
+) {
+    push_into_shard(shard_key_label, shard, compaction_horizon, now_secs, event);
+    if !shards
+        .read()
+        .expect("shards poisoned")
+        .contains_key(shard_key_label)
+    {
+        crate::metrics::remove_shard_series(shard_key_label);
+    }
 }
 
 /// Look up `shard`'s `RingShard` in `shards`, creating it on first use. Read-locks first (the
@@ -8807,6 +8844,46 @@ mod tests {
             0,
             "per-shard series survived idle-GC reclaim: cardinality grows unbounded per \
              deleted CRD over a long run"
+        );
+    }
+
+    /// A push that cloned its shard `Arc` before a teardown removed the entry must not leave
+    /// per-shard series behind: push writes gauges after teardown's series removal, so without
+    /// the post-push liveness check every such race re-mints up to four dead series.
+    ///
+    /// Fails on revert: with `push_into_live_shard` reduced to `push_into_shard`, the four
+    /// series minted by the stale push remain.
+    #[tokio::test]
+    async fn push_racing_shard_teardown_leaves_no_per_shard_metric_series() {
+        let marker = "/registry/3wow5-race.example.com/";
+        let root = format!("{marker}w/");
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let stale = get_or_create_shard(&store.shards, &store.reclaimed_horizons, &root);
+        tear_down_shard(&store.shards, &store.reclaimed_horizons, &root);
+        assert_eq!(shard_series_count(marker), 0, "teardown starts clean");
+
+        for (revision, value) in [(5, Some(svc_value("w-a", 5))), (6, None)] {
+            push_into_live_shard(
+                &store.shards,
+                &root,
+                &stale,
+                &store.compaction_horizon,
+                0,
+                &Arc::new(InternalEvent {
+                    key: format!("{root}w-a"),
+                    revision,
+                    deleted_body: value.is_none().then(|| svc_value("w-a", 5)),
+                    is_create: value.is_some(),
+                    value,
+                }),
+            );
+        }
+
+        assert_eq!(
+            shard_series_count(marker),
+            0,
+            "a push that lost the race with shard teardown re-minted per-shard series for a \
+             shard that no longer exists"
         );
     }
 
