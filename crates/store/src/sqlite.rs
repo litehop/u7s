@@ -2148,39 +2148,38 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
             value,
             negated: false,
         }) if field == "spec.nodeName" && prefix.starts_with("/registry/pods/") => {
-            let like_prefix = format!("{}%", prefix);
             let raw = match (ck.is_empty(), fetch_limit) {
                 (true, None) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
                      ORDER BY key ASC",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql],
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql],
                 )?,
                 (true, Some(lim)) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     ORDER BY key ASC LIMIT ?3",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &lim],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     ORDER BY key ASC LIMIT ?4",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &lim],
                 )?,
                 (false, None) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     AND key > ?3 ORDER BY key ASC",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &ck],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     AND key > ?4 ORDER BY key ASC",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &ck],
                 )?,
                 (false, Some(lim)) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     AND key > ?3 ORDER BY key ASC LIMIT ?4",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &ck, &lim],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     AND key > ?4 ORDER BY key ASC LIMIT ?5",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &ck, &lim],
                 )?,
             };
             paginate_in_memory(raw, limit)
@@ -4628,6 +4627,48 @@ mod tests {
             "spec.nodeName=node-1 must match only the pod scheduled to node-1, not the \
              unscheduled pod; the empty-value OR clause must not widen the common (real value) \
              match path"
+        );
+    }
+
+    /// The nodeName fast-path must treat the key prefix literally: `_`/`%` are LIKE wildcards
+    /// and LIKE is ASCII case-insensitive, so a LIKE-built prefix would leak pods from other
+    /// namespaces into a namespaced LIST.
+    #[tokio::test]
+    async fn nodename_fast_path_prefix_is_literal_not_like_pattern() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        for key in [
+            "/registry/pods/a_b/p",
+            "/registry/pods/axb/p",
+            "/registry/pods/A_B/p",
+        ] {
+            store
+                .put(
+                    key,
+                    Bytes::from(r#"{"metadata":{"name":"p"},"spec":{"nodeName":"n"}}"#),
+                    None,
+                )
+                .await
+                .expect("put pod");
+        }
+        let resp = store
+            .list(
+                "/registry/pods/a_b/",
+                ListOptions {
+                    field_selector: Some(FieldSelector {
+                        field: "spec.nodeName".to_string(),
+                        value: "n".to_string(),
+                        negated: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list");
+        let keys: Vec<_> = resp.items.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["/registry/pods/a_b/p"],
+            "namespaced nodeName LIST must not match other namespaces via LIKE wildcards"
         );
     }
 
