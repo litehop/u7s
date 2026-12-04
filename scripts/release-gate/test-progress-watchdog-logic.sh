@@ -108,7 +108,7 @@ echo "$RUNNING" > "$FAKE_DIR/pods.0"
 echo "Initializing database files" > "$FAKE_DIR/logs.0"
 wait_mariadb 60
 assert "no signal changes for 3 s -> stalled (rc 1), not the rc 3 backstop at 60 s: a hung init must not burn the full fixed timeout" \
-  "$([ "$RC" = 1 ] && [ "$RG_WAIT_SECS" -lt 60 ] && echo 1 || echo 0)"
+  "$([ "$RC" = 1 ] && [ "$RG_WAIT_SECS" -le 10 ] && echo 1 || echo 0)"
 assert "stall reason names the workload and the last log line so the operator sees where it hung" \
   "$([[ "$RG_WAIT_REASON" == "mariadb stalled: no progress for"*"last log line: Initializing database files" ]] && echo 1 || echo 0)"
 assert "a stall without a catalogued signature carries no 'known incident' tag" \
@@ -294,7 +294,9 @@ assert "a lock held by install.sh's own apt-get is not progress: a hung apt of o
   "$([ "$RC" = 1 ] && echo 1 || echo 0)"
 install_reset
 RG_INSTALL_STALL_SECS=600
-install_writer log; wait_install 1; { kill "$WRITER"; wait "$WRITER"; } 2>/dev/null || true
+# The writer must outlive the wait on a starved runner (one probe took ~5 s in CI): a writer that
+# finishes and writes rc 0 mid-wait turns the backstop into a pass.
+install_writer log 1000; wait_install 1; { kill "$WRITER"; wait "$WRITER"; } 2>/dev/null || true
 RG_INSTALL_STALL_SECS=2
 assert "an install that keeps progressing but is not done at the backstop ends rc 3 (workload_fail), distinct from a stall" \
   "$([ "$RC" = 3 ] && [[ "$RG_WAIT_REASON" == *"still progressing"* ]] && echo 1 || echo 0)"
@@ -423,7 +425,7 @@ assert "burst-gate.sh stops on the first valid FAIL via rg_pass_reachable and ho
 
 line="$(rg_status_line "$TMP/status.log" "$(( $(date +%s) - 700 ))" mariadb Ready after 5s)"
 assert "status line carries T+Ns since run start and goes to the tail-able file too" \
-  "$([[ "$line" =~ ^T\+7[0-9][0-9]s\ mariadb\ Ready\ after\ 5s$ ]] && [ "$(cat "$TMP/status.log")" = "$line" ] && echo 1 || echo 0)"
+  "$([[ "$line" =~ ^T\+70[0-2]s\ mariadb\ Ready\ after\ 5s$ ]] && [ "$(cat "$TMP/status.log")" = "$line" ] && echo 1 || echo 0)"
 
 printf 'install_ok=1\nworkload_fail=mariadb stalled: no progress for 90s\nphase_secs_install=61\nphase_secs_coredns=12\n' > "$TMP/r.env"
 V="$(BURST_CAP_SECS=300 rg_verdict "$TMP/r.env")" || true
