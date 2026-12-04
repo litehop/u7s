@@ -963,22 +963,55 @@ reapable_worktree_scope() {
 # remote as a bundle) under temp/hygiene-salvage/ so it survives even if the
 # kept worktree is later deleted by hand.
 salvage_worktree() {
-  local path="$1" id="$2" dir stamp out rc=0
+  local path="$1" id="$2" dir stamp out tmp rc=0 ok
   dir="$REPO_ROOT/temp/hygiene-salvage"
   stamp="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo nohead)"
   mkdir -p "$dir" || return 1
   if [ -n "$(git -C "$path" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.patch"
-    if { [ ! -e "$out" ] && git -C "$path" diff --binary HEAD >"$out" 2>/dev/null; } || { [ -e "$out" ] && git -C "$path" diff --binary HEAD 2>/dev/null | cmp -s - "$out"; }; then
+    ok=0
+    if [ ! -e "$out" ]; then
+      if git -C "$path" diff --binary HEAD >"$out" 2>/dev/null; then ok=1; else rm -f "$out"; fi
+    else
+      tmp="$out.cmp.$$"
+      if git -C "$path" diff --binary HEAD >"$tmp" 2>/dev/null && cmp -s "$tmp" "$out"; then ok=1; fi
+      rm -f "$tmp"
+    fi
+    if [ "$ok" = 1 ]; then
       echo "worktree-hygiene: STEP G SALVAGE: $path has uncommitted changes; patch saved to $out; worktree kept" >&2
     else
       echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write patch $out for $path; worktree kept" >&2
       rc=1
     fi
   fi
+  if [ -n "$(git -C "$path" ls-files --others --exclude-standard 2>/dev/null)" ]; then
+    out="$dir/$id-$stamp-untracked.tar"
+    ok=0
+    if [ ! -e "$out" ]; then
+      if git -C "$path" ls-files --others --exclude-standard -z 2>/dev/null | tar -C "$path" --null -T - -cf "$out" 2>/dev/null; then
+        ok=1
+      else
+        rm -f "$out"
+      fi
+    fi
+    if [ "$ok" = 1 ]; then
+      echo "worktree-hygiene: STEP G SALVAGE: $path has untracked files; archive saved to $out; worktree kept" >&2
+    else
+      echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write untracked archive $out for $path; worktree kept" >&2
+      rc=1
+    fi
+  fi
   if [ -n "$(git -C "$path" rev-list HEAD --not --remotes 2>/dev/null)" ]; then
     out="$dir/$id-$stamp.bundle"
-    if [ -e "$out" ] || git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1; then
+    ok=0
+    if [ -e "$out" ]; then
+      git -C "$path" bundle verify "$out" >/dev/null 2>&1 && ok=1
+    elif git -C "$path" bundle create "$out" HEAD --not --remotes >/dev/null 2>&1; then
+      ok=1
+    else
+      rm -f "$out"
+    fi
+    if [ "$ok" = 1 ]; then
       echo "worktree-hygiene: STEP G SALVAGE: $path has commits on no remote; bundle saved to $out; worktree kept" >&2
     else
       echo "worktree-hygiene: STEP G SALVAGE FAILED: could not write bundle $out for $path; worktree kept" >&2
@@ -1017,6 +1050,14 @@ worktree_busy() {
     echo "a process has $hit open (cwd or file)"
     return 0
   fi
+  worktree_busy_cheap "$path"
+}
+
+# The ps + mtime half of worktree_busy, with no lsof: cheap enough to re-run
+# right before each destructive operation, after slow steps (a salvage copy)
+# have given a process time to start using the worktree.
+worktree_busy_cheap() {
+  local path="$1" hit
   # git reports the canonical /private/var/... on macOS while a command line
   # may carry the /var/... symlink form, so match both.
   hit=$(ps -axww -o pid=,command= 2>/dev/null | BUSY_PATH="$path" BUSY_ALT="${path#/private}" awk \
@@ -1043,6 +1084,14 @@ skip_if_busy() {
   return 0
 }
 
+# skip_if_busy for the moment just before a destructive operation.
+skip_if_busy_now() {
+  local why
+  why=$(worktree_busy_cheap "$1") || return 1
+  echo "worktree-hygiene: $2 BUSY: $1 became busy ($why) before $3; keeping it" >&2
+  return 0
+}
+
 # `git worktree remove` silently deletes gitignored files, and temp/* is
 # ignored. Everything under <path>/temp except temp/research (re-fetchable
 # upstream caches and *-target build output) is copied to
@@ -1050,10 +1099,18 @@ skip_if_busy() {
 # and are left to die with the worktree. Returns 1 if the copy failed; the
 # caller must then keep the worktree.
 salvage_ignored_temp() {
-  local path="$1" id="$2" dest stamp
+  local path="$1" id="$2" dest stamp need_kib avail_kib
   [ -d "$path/temp" ] || return 0
   [ -z "$(find "$path/temp" -path "$path/temp/research" -prune -o \( -type f -o -type l \) \
     ! -name '*.qcow2' ! -name '*.img' ! -name '*.raw' ! -name '*.vmdk' ! -name '*.iso' ! -name diffdisk ! -name basedisk -print -quit 2>/dev/null)" ] && return 0
+  need_kib=$(find "$path/temp" -path "$path/temp/research" -prune -o \( -type f -o -type l \) \
+    ! -name '*.qcow2' ! -name '*.img' ! -name '*.raw' ! -name '*.vmdk' ! -name '*.iso' ! -name diffdisk ! -name basedisk \
+    -exec du -sk {} + 2>/dev/null | awk '{s += $1} END {print s + 0}')
+  avail_kib=$(df -Pk "$REPO_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')
+  if ! [[ "$avail_kib" =~ ^[0-9]+$ ]] || [ $(( avail_kib - need_kib )) -lt $(( MIN_FREE_GIB * 1048576 )) ]; then
+    echo "worktree-hygiene: SALVAGE SKIPPED: copying $path/temp needs ${need_kib} KiB but ${avail_kib:-unknown} KiB is free on the volume of $REPO_ROOT, which would leave less than the ${MIN_FREE_GIB} GiB minimum; worktree kept" >&2
+    return 1
+  fi
   stamp="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo nohead)"
   dest="$REPO_ROOT/temp/hygiene-salvage/$id-$stamp-temp"
   if ! { mkdir -p "$REPO_ROOT/temp/hygiene-salvage" && mkdir "$dest"; } 2>/dev/null; then
@@ -1067,6 +1124,7 @@ salvage_ignored_temp() {
   ) 2>/dev/null; then
     echo "worktree-hygiene: SALVAGE: copied ignored files of $path/temp (all but research/ and VM disk images) to $dest" >&2
   else
+    rm -rf "$dest"
     echo "worktree-hygiene: SALVAGE FAILED: could not copy $path/temp to $dest; worktree kept" >&2
     return 1
   fi
@@ -1076,6 +1134,7 @@ reclaim_build_output() {
   local path="$1" dir
   for dir in "$path/target" "$path"/temp/research/*-target; do
     [ -d "$dir" ] || continue
+    skip_if_busy_now "$path" "STEP G" "reclaiming build output" && return 0
     echo "worktree-hygiene: STEP G: reclaiming build output $dir"
     run_cmd rm -rf "$dir"
   done
@@ -1115,6 +1174,8 @@ step_g_fix_round_worktrees() {
       echo "worktree-hygiene: STEP G: $path not removed (remote refs unverified); keeping it" >&2
     elif ! salvage_ignored_temp "$path" "$agent_id"; then
       rc=1
+    elif skip_if_busy_now "$path" "STEP G" "removal"; then
+      :
     else
       echo "worktree-hygiene: STEP G: removing worktree $path (branch ${branch:-detached}, HEAD $sha is on a remote or archive tag)"
       if run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
@@ -1192,6 +1253,7 @@ step_k_detached_verifier_worktrees() {
     head_reachable_from_main_or_open_pr "$sha" || continue
     skip_if_busy "$path" "STEP K" && continue
     salvage_ignored_temp "$path" "$agent_id" || { rc=1; continue; }
+    skip_if_busy_now "$path" "STEP K" "removal" && continue
     echo "worktree-hygiene: STEP K: removing detached-HEAD worktree $path (HEAD $sha reachable from origin/main or an open PR)"
     if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
       echo "worktree-hygiene: STEP K could not remove $path (locked or untracked files?); keeping it" >&2
@@ -1501,6 +1563,7 @@ step_l_merged_fix_round_worktrees() {
     has_open_pr "$tip" "$OPEN_PR_OIDS" && continue
     git -C "$REPO_ROOT" merge-base --is-ancestor "$tip" "$main_tip" 2>/dev/null || continue
     salvage_ignored_temp "$path" "$agent_id" || { rc=1; continue; }
+    skip_if_busy_now "$path" "STEP L" "removal" && continue
     echo "worktree-hygiene: STEP L: removing merged fix-round worktree $path (branch $branch is an ancestor of origin/main)"
     if ! run_cmd git -C "$REPO_ROOT" worktree remove "$path"; then
       echo "worktree-hygiene: STEP L could not remove $path (locked?); keeping it" >&2

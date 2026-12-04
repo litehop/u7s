@@ -58,6 +58,8 @@ new_sandbox() {
 # Sandbox worktrees are created seconds before each run; the mtime-busy guard
 # is off except in the tests that exercise it.
 export BUSY_MINUTES=0
+# Real free space on the test host must not decide whether a salvage runs.
+export MIN_FREE_GIB=0
 
 SANDBOX_ROOT=$(mktemp -d)
 trap 'rm -rf "$SANDBOX_ROOT"' EXIT
@@ -2151,6 +2153,45 @@ assert "STEP G keeps a worktree whose temp/ could not be salvaged and returns 1 
 rm -f "$B/temp/hygiene-salvage"
 mv "$B/temp/hygiene-salvage.real" "$B/temp/hygiene-salvage"
 
+# A salvage copy that would eat into the free-space floor is skipped and keeps the worktree.
+mk_b bspace
+mkdir -p "$B/ai/worktrees/agent-bspace/temp/e2e-big"
+echo evidence > "$B/ai/worktrees/agent-bspace/temp/e2e-big/result.txt"
+age_b "$B/ai/worktrees/agent-bspace"
+B_RC=0
+B_OUT=$(MIN_FREE_GIB=999999999 run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "STEP G keeps a worktree and skips the temp salvage when the copy would leave less than --min-free-gib free -- the copy itself must not fill the disk" \
+  "$([ -f "$B/ai/worktrees/agent-bspace/temp/e2e-big/result.txt" ] && [ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE SKIPPED' && ! ls -d "$B"/temp/hygiene-salvage/bspace-* >/dev/null 2>&1 && echo 1 || echo 0)"
+age_b "$B/ai/worktrees/agent-bspace"
+run_b step_g_fix_round_worktrees >/dev/null || true
+assert "...and salvages and removes it once the floor is satisfiable (the keep above was due to free space)" \
+  "$([ ! -d "$B/ai/worktrees/agent-bspace" ] && ls -d "$B"/temp/hygiene-salvage/bspace-*-temp >/dev/null 2>&1 && echo 1 || echo 0)"
+
+# A failed copy leaves no partial destination, and a worktree that turns busy
+# during the copy is neither removed nor stripped of target/.
+REAL_TAR=$(command -v tar)
+STUB_TAR="$SANDBOX_ROOT/stub-tar"
+mkdir -p "$STUB_TAR"
+printf '#!/usr/bin/env bash\nif [ "$1" = -C ] && [ "$3" = -xf ]; then touch "$2/partial"; cat >/dev/null; exit 1; fi\nexec %s "$@"\n' "$REAL_TAR" > "$STUB_TAR/tar"
+chmod +x "$STUB_TAR/tar"
+mk_b bpartial
+mkdir -p "$B/ai/worktrees/agent-bpartial/temp/e2e-p"
+echo evidence > "$B/ai/worktrees/agent-bpartial/temp/e2e-p/result.txt"
+age_b "$B/ai/worktrees/agent-bpartial"
+B_RC=0
+B_OUT=$(PATH="$STUB_TAR:$PATH" run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "STEP G removes the partial destination of a failed temp copy and keeps the worktree -- a half copy left in temp/hygiene-salvage looks like a complete archive" \
+  "$([ -d "$B/ai/worktrees/agent-bpartial" ] && [ "$B_RC" -eq 1 ] && ! ls -d "$B"/temp/hygiene-salvage/bpartial-* >/dev/null 2>&1 && echo 1 || echo 0)"
+
+mk_b brace
+mkdir -p "$B/ai/worktrees/agent-brace/temp/e2e-r"
+echo evidence > "$B/ai/worktrees/agent-brace/temp/e2e-r/result.txt"
+age_b "$B/ai/worktrees/agent-brace"
+printf '#!/usr/bin/env bash\ntouch %s/late-write\nexec %s "$@"\n' "$B/ai/worktrees/agent-brace" "$REAL_TAR" > "$STUB_TAR/tar"
+B_OUT=$(PATH="$STUB_TAR:$PATH" run_b step_g_fix_round_worktrees) || true
+assert "STEP G re-checks busy right before removal and keeps the worktree and its target/ when something wrote to it during the salvage copy -- the initial busy snapshot is stale by then" \
+  "$([ -d "$B/ai/worktrees/agent-brace" ] && [ -f "$B/ai/worktrees/agent-brace/target/blob" ] && printf '%s\n' "$B_OUT" | drain_grep -q 'became busy' && echo 1 || echo 0)"
+
 # A failed patch write must not claim "saved", and an existing patch is never overwritten.
 mk_b bdirty
 printf 'edit\n' > "$B/ai/worktrees/agent-bdirty/file.txt"
@@ -2170,6 +2211,24 @@ B_RC=0
 B_OUT=$(PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees) || B_RC=$?
 assert "a colliding salvage name is never overwritten, is reported as failed (no 'patch saved' line) and exits 1 -- a clobbered patch is lost work" \
   "$([ "$(cat "$B_PATCH")" = sentinel ] && [ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE FAILED' && ! printf '%s\n' "$B_OUT" | drain_grep -q 'patch saved' && echo 1 || echo 0)"
+
+# Bundle reuse must verify the bundle; untracked files are salvaged explicitly.
+mk_b bbundle
+git -C "$B/ai/worktrees/agent-bbundle" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m unpushed
+printf 'scratch\n' > "$B/ai/worktrees/agent-bbundle/untracked.txt"
+age_b "$B/ai/worktrees/agent-bbundle"
+PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees >/dev/null || true
+B_BUNDLE=$(ls "$B"/temp/hygiene-salvage/bbundle-20250101T000000Z-*.bundle 2>/dev/null | sed -n 1p || true)
+B_UNTR=$(ls "$B"/temp/hygiene-salvage/bbundle-20250101T000000Z-*-untracked.tar 2>/dev/null | sed -n 1p || true)
+assert "STEP G salvages untracked non-ignored files of a kept worktree into a tar -- the patch only covers tracked files" \
+  "$([ -n "$B_UNTR" ] && tar -tf "$B_UNTR" | grep -q 'untracked.txt' && echo 1 || echo 0)"
+: > "$B_BUNDLE"
+rm -f "$B_UNTR"
+age_b "$B/ai/worktrees/agent-bbundle"
+B_RC=0
+B_OUT=$(PATH="$STUB_DATE:$PATH" run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "a pre-existing truncated bundle is not accepted as the salvage -- an unverified bundle would let the unpushed commits be lost" \
+  "$([ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'could not write bundle' && ! printf '%s\n' "$B_OUT" | drain_grep -q 'bundle saved' && echo 1 || echo 0)"
 
 # Stale remote refs: a failed fetch must remove nothing.
 mk_b bstale
