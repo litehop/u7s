@@ -12,7 +12,9 @@
 //!   nor gets rewritten when an owner is orphaned.
 //! * Size is bounded. An object with more references than `MAX_OWNER_REFS`, an oversized
 //!   reference field, or one that would take the graph past `MAX_EDGES` is "unmanaged": it is
-//!   never deleted or rewritten, and is left out of the dependents index.
+//!   never deleted or rewritten, and is left out of the dependents index. The state is sticky
+//!   for the node's lifetime: its references were never all recorded, so an orphan or blocking
+//!   decision about its owner may have missed it.
 
 use crate::{informer::Object, narrow::intern};
 use serde::{de::IgnoredAny, Deserialize, Deserializer};
@@ -185,6 +187,10 @@ struct Node {
     kind: Arc<Kind>,
     /// Whether this node's references are in the dependents index.
     tracked: bool,
+    /// Never deleted or rewritten, for as long as the node lives. Sticky: references the graph
+    /// failed to record cannot be orphaned or block, so the object must not become collectable
+    /// when it later fits.
+    unmanaged: bool,
 }
 
 /// Identity of an owner a live lookup found absent, as upstream keys its `absentOwnerCache`:
@@ -253,6 +259,10 @@ impl Graph {
 
     pub fn edges(&self) -> usize {
         self.edges
+    }
+
+    pub fn is_unmanaged(&self, uid: &str) -> bool {
+        self.nodes.get(uid).is_some_and(|n| n.unmanaged)
     }
 
     pub fn get(&self, uid: &str) -> Option<(Arc<GcObject>, Arc<Kind>)> {
@@ -326,25 +336,30 @@ impl Graph {
         let is_new = existing.is_none();
 
         let m = &new.metadata;
-        let want_tracking = !m.unmanaged && !m.owners.is_empty();
-        let tracked = match (was_tracked, want_tracking) {
-            (true, true) => true,
-            (false, true) => self.edges + m.owners.len() <= self.max_edges,
-            _ => false,
-        };
-        if want_tracking && !tracked {
-            tracing::error!(
-                "owner graph holds {} references, the limit; {} {}/{} is left unmanaged",
-                self.edges,
-                kind.kind,
-                m.ns(),
-                m.name
-            );
+        let mut unmanaged = m.unmanaged || existing.as_ref().is_some_and(|n| n.unmanaged);
+        if !unmanaged && !m.owners.is_empty() {
+            let old: &[Arc<OwnerRef>] = match (&previous, was_tracked) {
+                (Some(p), true) => &p.metadata.owners,
+                _ => &[],
+            };
+            let new_edges = diff_refs(old, &m.owners).0.len();
+            if self.edges + new_edges > self.max_edges {
+                tracing::error!(
+                    "owner graph holds {} references, the limit; {} {}/{} is left unmanaged",
+                    self.edges,
+                    kind.kind,
+                    m.ns(),
+                    m.name
+                );
+                unmanaged = true;
+            }
         }
+        let tracked = !unmanaged && !m.owners.is_empty();
         let node = Node {
             obj: new.clone(),
             kind: existing.map_or_else(|| kind.clone(), |n| n.kind),
             tracked,
+            unmanaged,
         };
         let old_refs: &[Arc<OwnerRef>] = match (&previous, was_tracked) {
             (Some(p), true) => &p.metadata.owners,

@@ -361,7 +361,7 @@ impl Gc {
             };
             let m = &obj.metadata;
             let waiting = m.deleting_dependents();
-            let quick = m.unmanaged
+            let quick = g.is_unmanaged(uid)
                 || (m.deleting && !waiting)
                 || (!waiting && (m.owners.is_empty() || g.owners_all_present(uid)));
             (obj, kind, quick)

@@ -232,6 +232,46 @@ async fn a_reference_with_the_right_name_but_another_uid_is_collected_by_the_uid
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_patch_naming_another_uid_is_rejected_so_a_recreated_object_is_never_rewritten() {
+    let api = Apiserver::start("gc-patch-uid").await;
+    let admin = api.admin();
+    let uid = create_cm(
+        &admin,
+        "default",
+        "victim",
+        Some(owner_ref("o", "u", true)),
+        &[],
+    )
+    .await;
+    let path = format!("{}/victim", cms("default"));
+    let (st, b) = send(
+        &admin,
+        Method::PATCH,
+        &path,
+        Some(json!({"metadata": {"uid": "00000000-0000-0000-0000-00000000dead", "ownerReferences": []}})),
+        MERGE,
+    )
+    .await;
+    assert!(matches!(st, 409 | 422), "{st} {b}");
+    let live = get(&admin, "default", "victim").await.unwrap();
+    assert_eq!(
+        live["metadata"]["ownerReferences"].as_array().map(Vec::len),
+        Some(1),
+        "the collector's reference rewrite relies on the uid precondition; without it a patch \
+         computed for a deleted object would strip a recreated one"
+    );
+    let (st, b) = send(
+        &admin,
+        Method::PATCH,
+        &path,
+        Some(json!({"metadata": {"uid": uid, "ownerReferences": []}})),
+        MERGE,
+    )
+    .await;
+    assert_eq!(st, 200, "{b}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dependent_in_another_namespace_cannot_pin_the_owners_foreground_delete() {
     let api = Apiserver::start("gc-cross-namespace").await;
     let admin = api.admin();

@@ -244,6 +244,43 @@ fn past_the_edge_limit_new_dependents_are_unmanaged_instead_of_growing_the_graph
 }
 
 #[test]
+fn an_object_left_untracked_by_the_edge_limit_is_not_collected_once_edges_free_up() {
+    let mut g = Graph::with_edge_limit(1);
+    put(&mut g, &rs(), plain("uid-rs", "ns", "web", &[]));
+    let skipped = plain("uid-pod-1", "ns", "p1", &[RS_REF]);
+    put(&mut g, &pods(), plain("uid-pod-0", "ns", "p0", &[RS_REF]));
+    put(&mut g, &pods(), skipped.clone());
+    let rs_before = plain("uid-rs", "ns", "web", &[]);
+    let fx = g.upsert(&rs(), Some(&rs_before), object("uid-rs", "ns", "web", &[], &["orphan"], true));
+    assert_eq!(uids(&fx.orphan), ["uid-rs"]);
+    assert_eq!(
+        g.dependents_of("uid-rs").len(),
+        1,
+        "the skipped pod is invisible to the orphan pass, so its reference stays live"
+    );
+    g.remove("uid-rs");
+    g.remove("uid-pod-0");
+    let fx = g.upsert(&pods(), Some(&skipped), skipped.clone());
+    assert!(
+        fx.delete.is_empty() && g.is_unmanaged("uid-pod-1"),
+        "the owner was orphan-deleted while this pod was invisible to the graph; collecting it \
+         once edges free up would destroy a pod the user asked to keep"
+    );
+}
+
+#[test]
+fn growing_the_references_of_a_tracked_object_cannot_pass_the_edge_limit() {
+    let mut g = Graph::with_edge_limit(2);
+    let before = plain("uid-pod", "ns", "p", &[RS_REF]);
+    put(&mut g, &pods(), before.clone());
+    let more: Ref = ("apps/v1", "ReplicaSet", "web2", "uid-rs2", true);
+    let more2: Ref = ("apps/v1", "ReplicaSet", "web3", "uid-rs3", true);
+    g.upsert(&pods(), Some(&before), plain("uid-pod", "ns", "p", &[RS_REF, more, more2]));
+    assert!(g.edges() <= 2, "an update must not make the memory bound soft");
+    assert!(g.is_unmanaged("uid-pod"), "a partly recorded object must never be collected");
+}
+
+#[test]
 fn the_first_event_of_an_orphan_deletion_queues_the_orphan_work_once() {
     let mut g = Graph::default();
     let before = plain("uid-rs", "ns", "web", &[]);
