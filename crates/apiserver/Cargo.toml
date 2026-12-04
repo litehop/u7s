@@ -107,3 +107,7 @@ harness = false
 [[bench]]
 name    = "request_total_record"
 harness = false
+
+[[bench]]
+name    = "h2_preadmission"
+harness = false
