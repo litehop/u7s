@@ -150,7 +150,7 @@ pub(crate) const MAX_MUTATING_QUEUE_DEPTH: usize = 512;
 // Pool
 // ---------------------------------------------------------------------------
 
-enum Caller {
+pub(crate) enum Caller {
     /// The admin (system:masters): no seat accounting at all.
     Exempt,
     /// Control-plane identity: may use the reserved seats, capped per identity.
@@ -159,7 +159,7 @@ enum Caller {
 }
 
 impl Caller {
-    fn of(req: &Request<Body>) -> Self {
+    pub(crate) fn of(req: &Request<Body>) -> Self {
         match req.extensions().get::<UserInfo>() {
             Some(u) => match watch_class(&u.username) {
                 WatchClass::Exempt => Caller::Exempt,

@@ -89,11 +89,21 @@ unread-body budget below. The connection window is not a memory term.
 `UnreadBudgetLayer` sits in front of the inflight pools (inside
 authentication). Every request that carries a body is charged
 `min(Content-Length, 64 KiB)`, or 64 KiB when the length is unknown or the
-body is chunked, from one global budget. The charge is released when the body
+body is chunked, from the budget. The charge is released when the body
 ends, errors, or is dropped (an RAII guard, so a handler drop, client reset or
 body deadline cannot leak it). Requests without a body (GET, watches, DELETE
-without a body) and streamed exec/attach/portforward/log requests are never
-charged; a watch cannot hit this 429. Over budget the request is answered 429
+without a body, and the h1 upgrade requests of exec/attach/portforward and
+websocket log/proxy) are never charged; a watch cannot hit this 429. A
+body-carrying exec/attach/portforward/log request (an h2 POST) is charged like
+any other and holds its charge until its body ends, so those streams are inside
+the 728-request bound rather than a separate term.
+
+The budget mirrors the inflight partitions: the admin (`system:masters`) is
+exempt and never charged, control-plane identities (nodes, controller-manager,
+scheduler, controller service accounts) draw from a reserved 1/5 (145 x 64 KiB),
+and everyone else from the remaining 583 x 64 KiB. One tenant can exhaust only
+the shared part, so kubelet, KCM and scheduler writes are not 429'd by bulk
+bodies. The total, and so the worst case below, is unchanged by the split. Over budget the request is answered 429
 with `Retry-After: 1` and `retryAfterSeconds: 1`, the same shape the inflight
 pools use, counted as `INFLIGHT_REJECTED_TOTAL{kind="unread_body_bytes"}`.
 

@@ -5,9 +5,12 @@
 // connection window would starve sibling streams behind stalled ones. The connection
 // window is therefore sized for 100 full streams and this layer bounds what stalled
 // bodies can park instead: every body-carrying request is charged min(Content-Length,
-// CHARGE_CAP) bytes (CHARGE_CAP when the length is unknown or chunked) from one global
-// budget before it reaches the inflight pools, so requests queued there with unread
-// bodies are covered too. The charge returns when the body ends, errors, or is dropped.
+// CHARGE_CAP) bytes (CHARGE_CAP when the length is unknown or chunked) from a
+// budget split like the inflight pools (admin exempt, control-plane identities a
+// reserved part, everyone else the shared part) before it reaches them, so requests
+// queued there with unread bodies are covered too. Every body-carrying entry path
+// (proxy subresources, exec/attach/portforward/log) passes this one layer.
+// The charge returns when the body ends, errors, or is dropped.
 // Over budget the request is answered 429 + Retry-After like an inflight rejection.
 // Requests without a body (GET, watch, bodyless DELETE) are never charged.
 
@@ -24,8 +27,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower::Layer;
 use tower_service::Service;
 
-use crate::body_budget::{declared_length, is_metered};
-use crate::inflight::{MAX_INFLIGHT, MAX_MUTATING_QUEUE_DEPTH};
+use crate::body_budget::declared_length;
+use crate::inflight::{Caller, MAX_INFLIGHT, MAX_MUTATING_QUEUE_DEPTH};
 
 /// Most one request is charged: one h2 stream window / h1 read buffer, which is all a
 /// client can park per request before the handler reads.
@@ -40,19 +43,34 @@ const BUDGET_REQUESTS: usize =
 /// Unread request-body bytes admitted across the server: 728 x 64 KiB = 45.5 MiB.
 pub(crate) const UNREAD_BODY_BUDGET_BYTES: usize = BUDGET_REQUESTS * CHARGE_CAP;
 
+/// Part of the budget only control-plane identities may charge: the same 1/5 the inflight
+/// pools reserve, so a tenant that fills the shared part cannot stall kubelet, KCM or
+/// scheduler writes. The admin (system:masters) is exempt and never charged.
+const RESERVED_BODY_BYTES: usize = UNREAD_BODY_BUDGET_BYTES / 5 / CHARGE_CAP * CHARGE_CAP;
+const SHARED_BODY_BYTES: usize = UNREAD_BODY_BUDGET_BYTES - RESERVED_BODY_BYTES;
+
+#[derive(Clone)]
+struct Pools {
+    shared: Arc<Semaphore>,
+    reserved: Arc<Semaphore>,
+}
+
 #[derive(Clone)]
 pub struct UnreadBudgetLayer {
-    budget: Arc<Semaphore>,
+    pools: Pools,
 }
 
 impl UnreadBudgetLayer {
     pub fn new() -> Self {
-        Self::with_budget(UNREAD_BODY_BUDGET_BYTES)
+        Self::with_budget(SHARED_BODY_BYTES, RESERVED_BODY_BYTES)
     }
 
-    fn with_budget(bytes: usize) -> Self {
+    fn with_budget(shared: usize, reserved: usize) -> Self {
         UnreadBudgetLayer {
-            budget: Arc::new(Semaphore::new(bytes)),
+            pools: Pools {
+                shared: Arc::new(Semaphore::new(shared)),
+                reserved: Arc::new(Semaphore::new(reserved)),
+            },
         }
     }
 }
@@ -63,7 +81,7 @@ impl<S> Layer<S> for UnreadBudgetLayer {
     fn layer(&self, inner: S) -> Self::Service {
         UnreadBudgetService {
             inner,
-            budget: Arc::clone(&self.budget),
+            pools: self.pools.clone(),
         }
     }
 }
@@ -71,7 +89,7 @@ impl<S> Layer<S> for UnreadBudgetLayer {
 #[derive(Clone)]
 pub struct UnreadBudgetService<S> {
     inner: S,
-    budget: Arc<Semaphore>,
+    pools: Pools,
 }
 
 /// Holds the charge until the body ends, errors, or this value is dropped, whichever is
@@ -125,11 +143,16 @@ where
 
     fn call(&mut self, req: Request<Body>) -> Self::Future {
         let mut inner = self.inner.clone();
-        if req.body().is_end_stream() || !is_metered(&req) {
+        if req.body().is_end_stream() {
             return Box::pin(async move { inner.call(req).await });
         }
+        let pool = match Caller::of(&req) {
+            Caller::Exempt => return Box::pin(async move { inner.call(req).await }),
+            Caller::Reserved(..) => &self.pools.reserved,
+            Caller::Other(_) => &self.pools.shared,
+        };
         let bytes = declared_length(&req).map_or(CHARGE_CAP, |n| n.min(CHARGE_CAP));
-        let Ok(charge) = Arc::clone(&self.budget).try_acquire_many_owned(bytes as u32) else {
+        let Ok(charge) = Arc::clone(pool).try_acquire_many_owned(bytes as u32) else {
             let resp = crate::inflight::too_many_requests_response(&req, "unread_body_bytes");
             return Box::pin(async move { Ok(resp) });
         };
@@ -159,7 +182,7 @@ mod tests {
     const CM: &str = "/api/v1/namespaces/default/configmaps";
 
     fn charged(layer: &UnreadBudgetLayer, budget: usize) -> usize {
-        budget - layer.budget.available_permits()
+        budget - layer.pools.shared.available_permits()
     }
 
     async fn settle_until(layer: &UnreadBudgetLayer, budget: usize, want: usize) {
@@ -204,7 +227,7 @@ mod tests {
     #[tokio::test]
     async fn charge_is_declared_length_capped_and_full_cap_when_unknown() {
         let budget = 10 * CHARGE_CAP;
-        let layer = UnreadBudgetLayer::with_budget(budget);
+        let layer = UnreadBudgetLayer::with_budget(budget, 0);
         let app = stalled_app(&layer);
         for (declared, want) in [
             (Some(1024), 1024),
@@ -226,7 +249,7 @@ mod tests {
     #[tokio::test]
     async fn charge_returns_when_the_body_ends_not_when_the_handler_finishes() {
         let budget = 10 * CHARGE_CAP;
-        let layer = UnreadBudgetLayer::with_budget(budget);
+        let layer = UnreadBudgetLayer::with_budget(budget, 0);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let done_tx = Arc::new(std::sync::Mutex::new(Some(done_tx)));
         let app = Router::new()
@@ -257,7 +280,7 @@ mod tests {
     /// the budget is exhausted; a body-carrying request is the only thing refused.
     #[tokio::test]
     async fn bodyless_requests_pass_when_the_budget_is_exhausted() {
-        let layer = UnreadBudgetLayer::with_budget(CHARGE_CAP);
+        let layer = UnreadBudgetLayer::with_budget(CHARGE_CAP, 0);
         let app = stalled_app(&layer);
         let held = tokio::spawn(app.clone().oneshot(post_with(open_stream_body(), None)));
         settle_until(&layer, CHARGE_CAP, CHARGE_CAP).await;
@@ -296,7 +319,7 @@ mod tests {
     async fn saturating_connections_get_429_and_dropped_bodies_release_the_charge() {
         let slots = 8;
         let budget = slots * CHARGE_CAP;
-        let layer = UnreadBudgetLayer::with_budget(budget);
+        let layer = UnreadBudgetLayer::with_budget(budget, 0);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // Waits for the client's body, which never completes: a client reset surfaces as a
@@ -339,6 +362,110 @@ mod tests {
 
         drop(admitted);
         settle_until(&layer, budget, 0).await;
+    }
+
+    fn as_user(mut req: Request<Body>, name: &str) -> Request<Body> {
+        req.extensions_mut().insert(crate::auth::UserInfo {
+            username: name.to_owned(),
+            uid: String::new(),
+            groups: vec![],
+            extra: Default::default(),
+        });
+        req
+    }
+
+    /// A tenant that exhausts the shared part must not 429 the kubelet, and the admin
+    /// is never charged: otherwise bulk bodies would stall node status writes and the
+    /// operator's own recovery commands, which the inflight pools already protect.
+    #[tokio::test]
+    async fn tenants_cannot_starve_reserved_identities_or_the_admin() {
+        let layer = UnreadBudgetLayer::with_budget(CHARGE_CAP, 2 * CHARGE_CAP);
+        let app = stalled_app(&layer);
+        let held = tokio::spawn(
+            app.clone()
+                .oneshot(as_user(post_with(open_stream_body(), None), "tenant")),
+        );
+        settle_until(&layer, CHARGE_CAP, CHARGE_CAP).await;
+
+        let refused = app
+            .clone()
+            .oneshot(as_user(post_with(open_stream_body(), None), "tenant"))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let mut parked = Vec::new();
+        for name in ["system:node:n1", "system:kube-controller-manager"] {
+            let req = as_user(post_with(open_stream_body(), None), name);
+            parked.push(tokio::spawn(app.clone().oneshot(req)));
+        }
+        for _ in 0..200 {
+            if layer.pools.reserved.available_permits() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            layer.pools.reserved.available_permits(),
+            0,
+            "control-plane writes must draw from the reserved part while the shared part is full"
+        );
+        assert_eq!(layer.pools.shared.available_permits(), 0);
+
+        let admin = tokio::spawn(
+            app.clone()
+                .oneshot(as_user(post_with(open_stream_body(), None), "admin")),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !admin.is_finished(),
+            "the admin request must reach the handler, not a 429"
+        );
+        assert_eq!(layer.pools.reserved.available_permits(), 0);
+        held.abort();
+        admin.abort();
+        parked.into_iter().for_each(|t| t.abort());
+    }
+
+    /// Every proxied-body entry path crosses the one layer: the proxy subresources and
+    /// exec/attach/portforward/log with a body must each be charged, or a stalled body
+    /// on the uncharged path would park a stream window outside the budget.
+    #[tokio::test]
+    async fn every_body_carrying_subresource_is_charged() {
+        let budget = 4 * CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_budget(budget, 0);
+        let app = Router::new()
+            .fallback(|body: Body| async move {
+                let _held = body;
+                std::future::pending::<()>().await;
+            })
+            .layer(layer.clone());
+        let paths = [
+            "/api/v1/namespaces/d/pods/p/proxy/x",
+            "/api/v1/namespaces/d/services/s/proxy/x",
+            "/api/v1/nodes/n/proxy/x",
+            "/api/v1/namespaces/d/pods/p/exec?command=ls",
+            "/api/v1/namespaces/d/pods/p/attach",
+            "/api/v1/namespaces/d/pods/p/portforward",
+            "/api/v1/namespaces/d/pods/p/log",
+        ];
+        for path in paths {
+            let req = Request::post(path).body(open_stream_body()).unwrap();
+            let task = tokio::spawn(app.clone().oneshot(req));
+            settle_until(&layer, budget, CHARGE_CAP).await;
+            task.abort();
+            let _ = task.await;
+            settle_until(&layer, budget, 0).await;
+        }
+    }
+
+    #[test]
+    fn reserved_part_mirrors_the_inflight_fifth_without_changing_the_total() {
+        assert_eq!(RESERVED_BODY_BYTES / CHARGE_CAP, BUDGET_REQUESTS / 5);
+        assert_eq!(
+            RESERVED_BODY_BYTES + SHARED_BODY_BYTES,
+            UNREAD_BODY_BUDGET_BYTES
+        );
     }
 
     #[test]
