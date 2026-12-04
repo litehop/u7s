@@ -631,6 +631,8 @@ cat > "$STUB_EMPTY_BIN/gh" <<'EOF'
 # A successful --head lookup returning 0 is the one genuine "no PR" answer.
 if [[ " $* " == *" --head "* && " $* " == *" length"* ]]; then printf 0; exit 0; fi
 if [[ " $* " == *" headRefOid "* ]]; then printf '%s' "${STUB_OPEN_PR_OIDS:-}"; exit 0; fi
+# A PR with no reviews yet is a successful lookup returning [].
+if [[ " $* " == *" --json reviews "* ]]; then printf '[]'; exit 0; fi
 exit 1
 EOF
 printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_EMPTY_BIN/bd"
@@ -2073,6 +2075,24 @@ assert "an expired gh token must not page the mayor with a fake stalled worker: 
   "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
 assert "...and the skipped branch is logged so the mayor can see why it was not evaluated" \
   "$(printf '%s' "$TICK_OUT" | drain_grep -q 'WARNING gh pr list --head worker/agent-fm failed (rc=7)' && echo 1 || echo 0)"
+
+assert "...and reaches queue_warnings as gh-failure, so a persistent auth failure is visible in the state file" \
+  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-failure" and (.command | contains("--head worker/agent-fm")) and .rc == 7)] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
+
+# A non-timeout failure on the reviews lookups is unknown state: it must not
+# raise a false no-qualifying-review or synthesize a pending review.
+mk_failing_gh "$WORKDIR/stub-reviews-fail" " --json reviews " 'echo "HTTP 401" >&2; exit 7'
+run_full_tick "$WORKDIR/stub-reviews-fail" "" "" ""
+assert "a non-timeout reviews failure raises no false no-qualifying-review gate exception" \
+  "$([ "$(jq -r '.gate_exceptions | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+assert "...and synthesizes no pending review for a PR whose reviews are unknown" \
+  "$([ "$(jq -r '.pending_reviews | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
+assert "...and the failure is recorded in queue_warnings" \
+  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-failure" and (.command | contains("--json reviews")))] | length' "$TICK_STATE")" -ge 1 ] && echo 1 || echo 0)"
+
+mk_failing_gh "$WORKDIR/stub-list-fail" " pr list " 'exit 7'
+assert "dashboard Open PRs shows Unknown, not 'None open.', when gh fails for a non-timeout reason" \
+  "$([ "$(PATH="$WORKDIR/stub-list-fail:$PATH" call dashboard_open_prs)" = "Unknown (gh failed)." ] && echo 1 || echo 0)"
 
 # (3) A genuine gh exit of 124 is indistinguishable from a watchdog kill and
 # must surface the same way.

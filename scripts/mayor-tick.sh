@@ -120,6 +120,15 @@ report_gh_timeouts() {
   done < "$GH_TIMEOUT_LOG"
 }
 
+# A non-timeout gh failure (auth, rate limit, network) is unknown state, not
+# "no PR / no reviews": warn into the state file so a persistent failure is
+# visible, and let the caller skip the item. Timeouts (124) are reported by
+# report_gh_timeouts.
+warn_gh_failure() {  # $1=rc $2=command description
+  echo "mayor-tick: WARNING $2 failed (rc=$1); item skipped this tick" >&2
+  QUEUE_WARNINGS+=("$(jq -nc --arg cmd "$2" --argjson rc "$1" '{reason:"gh-failure", command:$cmd, rc:$rc}')")
+}
+
 # ---------------------------------------------------------------------------
 # Pure helpers (unit-tested directly via `__call`).
 # ---------------------------------------------------------------------------
@@ -554,7 +563,10 @@ dashboard_open_prs() {
     printf 'Unknown (gh timed out).'
     return
   fi
-  [ "$rc" -eq 0 ] || json='[]'
+  if [ "$rc" -ne 0 ]; then
+    printf 'Unknown (gh failed).'
+    return
+  fi
   count=$(printf '%s' "$json" | jq 'length' 2>/dev/null || echo 0)
   if [ "$count" -eq 0 ]; then
     printf 'None open.'
@@ -666,12 +678,12 @@ process_review_queue() {
         if [ -n "$prnum" ]; then
           rc=0
           reviews_json=$(gh pr view "$prnum" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-          if [ "$rc" -eq 124 ]; then
+          if [ "$rc" -ne 0 ]; then
             # Unknown review state: keep queued, don't surface a dispatch.
+            [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $prnum --json reviews"
             QUEUE_FILES_REMAINING+=("$f")
             continue
           fi
-          [ "$rc" -eq 0 ] || reviews_json='[]'
           latest=$(latest_reviewer_review "$reviews_json")
           submitted_at=$(printf '%s' "$latest" | jq -r '.submittedAt // empty' 2>/dev/null || true)
           if queue_is_drained "$queued_at" "$submitted_at"; then
@@ -734,8 +746,10 @@ gate_and_merge_prs() {
 
     rc=0
     reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-    [ "$rc" -ne 124 ] || continue
-    [ "$rc" -eq 0 ] || reviews_json='[]'
+    if [ "$rc" -ne 0 ]; then
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $n --json reviews"
+      continue
+    fi
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick: PR #$n not enqueued: no critical-reviewer review"
@@ -1024,7 +1038,7 @@ check_worktree_anomalies() {
     rc=0
     count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null) || rc=$?
     if [ "$rc" -ne 0 ]; then  # unknown (timeout, auth, rate limit), not "no PR"
-      echo "mayor-tick: WARNING gh pr list --head $branch failed (rc=$rc); branch skipped this tick" >&2
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr list --head $branch"
       continue
     fi
     if [ "${count:-0}" -eq 0 ]; then
@@ -1035,7 +1049,7 @@ check_worktree_anomalies() {
         branch_needs_no_action "$path" || rc=$?
         [ "$rc" -eq 0 ] && continue
         if [ "$rc" -eq 2 ]; then
-          echo "mayor-tick: WARNING gh pr list --state open failed; branch $branch skipped this tick" >&2
+          warn_gh_failure 1 "gh pr list --state open (branch $branch)"
           continue
         fi
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch"}')")
@@ -1131,8 +1145,10 @@ reconcile_missing_queue_entries() {
 
     rc=0
     reviews_json=$(gh pr view "$n" --json reviews --jq '.reviews' 2>/dev/null) || rc=$?
-    [ "$rc" -ne 124 ] || continue
-    [ "$rc" -eq 0 ] || reviews_json='[]'
+    if [ "$rc" -ne 0 ]; then
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr view $n --json reviews"
+      continue
+    fi
     latest=$(latest_reviewer_review "$reviews_json")
     if [ -z "$latest" ] || [ "$latest" = "null" ]; then
       echo "mayor-tick reconcile: PR #$n ($url) has no review-queue entry and no critical-reviewer review -- synthesizing pending_reviews entry" >&2
