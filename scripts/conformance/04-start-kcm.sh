@@ -57,7 +57,11 @@ kcm_controllers_for_mode "$KCM_MODE"
 kcm_ported_names() { grep -v '^[[:space:]]*\(#\|$\)' | paste -sd, -; }
 # $1 Go --controllers, $2 ported names (comma-joined). stdout: $1 with each ported name excluded.
 kcm_controllers_without_ported() {
-  local c="$1" n
+  local c=",$1," n
+  # Go enables a controller on the first of "name" or "-name" it meets, so a ported name the
+  # list enables explicitly must be removed, not just followed by "-name".
+  for n in ${2//,/ }; do c="${c//,$n,/,}"; done
+  c="${c#,}"; c="${c%,}"
   for n in ${2//,/ }; do c="$c,-$n"; done
   printf '%s' "$c"
 }
@@ -243,6 +247,9 @@ if [ -n "$RUST_KCM_BINARY" ]; then
     --kubeconfig="\$KUBECONFIG_FILE" \\
     --root-ca-file="\$WORKDIR/ca-bundle.pem" \\
     --controllers='${KCM_PORTED}' \\
+    --cluster-signing-cert-file="\$SIGNING_DIR/intermediate-cert.pem" \\
+    --cluster-signing-key-file="\$SIGNING_DIR/intermediate.key" \\
+    --cluster-signing-duration="${SIGNING_DURATION}" \\
     $KCM_CIDR_FLAGS \\
     $KCM_SERVICE_CIDR_FLAG \\
     --allocate-node-cidrs=true \\
