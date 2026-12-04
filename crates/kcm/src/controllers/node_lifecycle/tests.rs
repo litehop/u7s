@@ -409,15 +409,18 @@ async fn unreachable_monitor(grace: Duration, period: Duration) -> Unreachable {
             seen.fetch_add(1, SeqCst);
         }
     });
-    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/src/controllers/node_lifecycle/fixtures");
     let dir = std::env::temp_dir().join(format!("u7s-nlc-{}-{port}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+    std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+    std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
     let kubeconfig = dir.join("kubeconfig");
+    let d = dir.display();
     std::fs::write(
         &kubeconfig,
         format!(
-            "server: https://127.0.0.1:{port}\ncertificate-authority: {fixtures}/cert.pem\n\
-             client-certificate: {fixtures}/cert.pem\nclient-key: {fixtures}/key.pem\n"
+            "server: https://127.0.0.1:{port}\ncertificate-authority: {d}/cert.pem\n\
+             client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
         ),
     )
     .unwrap();
@@ -497,5 +500,50 @@ async fn the_run_loop_does_taint_a_dead_node_beside_a_live_one() {
     assert!(
         t.connections.load(SeqCst) > 0,
         "control for the test above: without it, 'no connection' could mean the loop never ran"
+    );
+}
+
+#[tokio::test]
+async fn a_node_stuck_unjudgeable_neither_blocks_entering_nor_leaving_full_disruption() {
+    let mut t = unreachable_monitor(Duration::from_millis(50), Duration::from_secs(5)).await;
+    t.nodes.apply(beating("dead", "False", T0 - 5));
+    t.nodes.apply(beating("stuck", "Unknown", T0 - 5));
+    t.monitor.monitor_node_health().await;
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    t.nodes.apply(beating("dead", "False", T0 + 1));
+    t.monitor.monitor_node_health().await;
+    assert!(t.connections.load(SeqCst) > 0, "the stuck node was never verified; the test proves nothing");
+    assert_eq!(
+        t.monitor.zones.state(""),
+        Some(ZoneState::FullDisruption),
+        "every node is last known not Ready: freezing on the unjudgeable one keeps evicting from a \
+         cluster whose nodes are all unreachable"
+    );
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    t.nodes.apply(beating("dead", "True", T0 + 2));
+    t.monitor.monitor_node_health().await;
+    assert_eq!(
+        t.monitor.zones.state(""),
+        Some(ZoneState::Normal),
+        "a Ready node is back: freezing on the unjudgeable one leaves the zone stuck in full \
+         disruption, so it never evicts again"
+    );
+}
+
+#[tokio::test]
+async fn a_single_zone_leaves_full_disruption_when_its_node_recovers() {
+    let mut t = unreachable_monitor(Duration::from_secs(60), Duration::from_secs(5)).await;
+    t.nodes.apply(beating("only", "Unknown", T0 - 5));
+    t.monitor.monitor_node_health().await;
+    assert_eq!(t.monitor.zones.state(""), Some(ZoneState::FullDisruption));
+
+    t.nodes.apply(beating("only", "True", T0 + 1));
+    t.monitor.monitor_node_health().await;
+    assert_eq!(
+        t.monitor.zones.state(""),
+        Some(ZoneState::Normal),
+        "a recovered node must end master disruption mode or evictions stay off forever"
     );
 }

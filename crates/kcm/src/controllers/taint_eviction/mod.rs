@@ -95,7 +95,6 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         });
     });
 
-
     let mut c = Controller {
         core: Core {
             nodes,

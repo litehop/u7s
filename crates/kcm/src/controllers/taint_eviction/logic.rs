@@ -242,7 +242,6 @@ impl Evictions {
         }
         due
     }
-
 }
 
 pub const REASON: &str = "DeletionByTaintManager";

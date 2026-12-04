@@ -3669,6 +3669,7 @@ dependencies = [
  "hyper",
  "jiff",
  "politeia",
+ "rcgen",
  "serde",
  "serde_json",
  "tokio",
