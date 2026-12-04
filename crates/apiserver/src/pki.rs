@@ -276,7 +276,7 @@ impl rcgen::SigningKey for PkiKey {
             Self::MlDsa65 { pair, .. } => {
                 let mut sig = vec![0; pair.algorithm().signature_len()];
                 pair.sign(msg, &mut sig)
-                    .map_err(|_| rcgen::Error::RingUnspecified)?;
+                    .map_err(|_| rcgen::Error::RemoteKeyError)?;
                 Ok(sig)
             }
         }
