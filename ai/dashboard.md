@@ -1,43 +1,36 @@
 ---
-updated: 2026-12-03T15:25 JST
+updated: 2026-12-04T13:49 JST
 ---
-# Dashboard — session closed 2026-12-03, main `a798a1a3`
-**Stance:** alpha (no compat); correctness > security > perf > features; upstream **1.37.3**; merge queue on green, never `--admin`; security/API PRs drafted for operator.
-**Resume:** paste `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-a3y76 mayor-x65t2`.
+# Dashboard — 2026-12-04, main `16ef855a`
+**Stance:** alpha; correctness (incl. conformance) > security > perf > features; upstream 1.37.3, test last two minors; queue on green, never `--admin`; security/API PRs drafted. KCM gates need `--rust-kcm`.
+**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd show mayor-lmmqf mayor-x65t2.9`.
 
-## 🎯 Operator first
-- **Tag politeia v0.5.0** on politeia main `16b8060f` (bump #41 merged; operator owns politeia tags — memory `politeia-release-operator-tags`).
+## 🎯 Operator
+- `82vn8` audit (`archive`: `worker/agent-a29f6974ec97215ce` @ `8571741f`): h2 pre-auth stream window missing from the 102 MiB worst case. `lmmqf` measures it (approved, next free VM); then `aixva`, `ujv4e`. Design decisions wait for the numbers.
+- `uen0i` smoke VM reprovision; `lima-node-4` rootfs read-only.
 
-## ▶ Next session, first
-- **#2449** (`a3y76`+`chjia`, draft, DIRTY vs main): after the tag — merge main, re-pin `crates/kcm/Cargo.toml` politeia to `tag = "v0.5.0"`, re-run gates, un-draft. Reviewed LGTM ×2; VM gate PASS (1 conn, reconnect OK). Then bump apiserver/scheduler/migrate off politeia v0.4.0.
-- Unblocked by #2449: `rq5k7.6` (burst re-measure, P3), GC port `x65t2.8` (upstream per-GVR metadata informers; measure cache + LIST first).
-- Phase 4 next: `x65t2.5` resourcequota (disruption PR2 landed).
-- P1: `0wvbv` hygiene salvage size bound (+ review notes on bead).
+## ▶ In flight
+- `x65t2.9` node-lifecycle port (lima-node-2+3).
+- `lstj4` uid/creationTimestamp on every stored object (lima-node).
+- `x65t2.20` KCM hybrid-kx test.
+- Renovate #2463/#2464 queue on green (memory `renovate-prs-merge-on-green`).
 
 ## Queue
-`87kue` `n459w` `36hiq` `2h7kd` `5unnn` `1qug1` `aq6ho` `992oo` `uc7i5` `50c05` `3vwxm` `ve5su` `gizwy` `830eh` `sxkij`; `rq5k7.5` needs operator design. ⚠ `lima-node-4` rootfs read-only.
+- KCM: `x65t2.10` gate; `x65t2.22`, `.21`, `.17`, `.18`, `.15`, `.16`, `.14`; `lcz8x`.
+- LOWs `bzjpv`, `emiw5`, `d10b3`. PQ: `9wdx6`, `l8xt6`; deferred `e9tfq`, `etprs`.
+- Parked: P1 `0wvbv`, `ge5do`, `50c05`; `rq5k7.5` needs design.
 
-## ✅ this session
-- Merged #2429–#2456 (KCM audits' HIGHs, disruption port, strict request metadata, THP off, CI profile, hygiene rewrite, hook-owned dashboard timestamps) + politeia #40/#41.
-- Decided: GC follows upstream per-GVR informers (#2435 closed, D2 revised); LTO gate = snapshot/rc + workflow_dispatch promotion (`b6c59.1`, follow-on `50c05`); operator tags politeia.
+## ✅ Merged
+#2422 bounded proxied bodies, caps 64/128 · #2465 Rust GC · #2469 TLS 1.3 hybrid-preferred · #2467 ML-DSA option · #2466 + #2461 namespace controller · #2468 conn gauges · #2470 flake fixes.
 
 <!-- BEGIN AUTO: open-prs -->
-- #2457 chore: bead snapshot and dashboard at session close (2026-12-03) (`chore/bead-snapshot-2026-12-03b`, BLOCKED)
-- #2449 feat(kcm): shared HTTP/2 connection via politeia; metadata-only informer mode (`worker/agent-a5a7d8bcec8cd8e43`, DIRTY)
-- #2422 fix(apiserver): stream proxied request bodies with bounded memory (mayor-qap3i.41) (`worker/agent-aafa50190c6ca09fc`, CLEAN)
 <!-- END AUTO: open-prs -->
 <!-- BEGIN AUTO: worktrees -->
-- `/Users/balint.erdos/litehop/u7s/ai/worktrees/agent-a5a7d8bcec8cd8e43` (`worker/agent-a5a7d8bcec8cd8e43`)
-- `/Users/balint.erdos/litehop/u7s/ai/worktrees/agent-ac7d8caaa931e2818` (`worker/agent-ac7d8caaa931e2818`)
-- `/Users/balint.erdos/litehop/u7s/ai/worktrees/agent-aecffe3c496423599` (`worker/agent-aecffe3c496423599`)
-- `/Users/balint.erdos/litehop/u7s/temp/review-scratch/snapshot-1203b` (`chore/bead-snapshot-2026-12-03b`)
 <!-- END AUTO: worktrees -->
 <!-- BEGIN AUTO: cron-loops -->
-15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
+15m mayor tick · 60m reread posture · 60m worktree hygiene
 <!-- END AUTO: cron-loops -->
 <!-- BEGIN AUTO: repo-state -->
-As of 2026-12-03T06:24:26Z (last tick) — Branch `main` @ `a798a1a3`, dirty, up to date with origin/main.
 <!-- END AUTO: repo-state -->
 <!-- BEGIN AUTO: review-queue -->
-0 pending review-queue entries.
 <!-- END AUTO: review-queue -->
