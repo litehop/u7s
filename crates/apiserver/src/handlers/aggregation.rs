@@ -2164,6 +2164,40 @@ mod tests {
         .await;
     }
 
+    /// The CONNECT hop to konnectivity-server carries the proxy-client identity and the tunnel
+    /// setup for every aggregated call; it must be hybrid-protected too, not just the
+    /// end-to-end TLS inside the tunnel.
+    #[tokio::test]
+    async fn konnectivity_connect_hop_negotiates_x25519mlkem768() {
+        use crate::service_resolver::test_support::put_loopback_service;
+
+        crate::tls::install_pq_provider().unwrap();
+        let proxy = crate::test_tls::pq_only_server("127.0.0.1").await;
+        let ca_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            proxy.cert_pem.as_bytes(),
+        );
+        let mut state = make_state();
+        state.konnectivity_proxy_addr = Some(format!("127.0.0.1:{}", proxy.port));
+        put_loopback_service(&*state.store, "wardle-ns", "api", proxy.port).await;
+        let client = build_backend_client(&state, &wardle_apiservice(&ca_b64, proxy.port))
+            .await
+            .unwrap();
+        // The stub answers CONNECT with a bare 200 and no tunnel, so the inner request fails;
+        // only the proxy hop's handshake is under test.
+        let _ = client
+            .get(format!("https://api.wardle-ns.svc:{}/", proxy.port))
+            .send()
+            .await;
+        assert_eq!(
+            proxy
+                .pq_handshakes
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "apiserver -> konnectivity CONNECT hop must negotiate X25519MLKEM768"
+        );
+    }
+
     /// An authenticated user must not be able to make the aggregator buffer an unbounded
     /// request body: the proxy read bypassed `DefaultBodyLimit`, so one large POST to an
     /// aggregated group could exhaust a ~1 GiB host. Oversized bodies get 413 before any dial.

@@ -3480,6 +3480,54 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
     }
 
+    /// A client that offers only the hybrid group, trusting `ca_der`.
+    fn client_offering(
+        ca_der: &[u8],
+        groups: &[rustls::NamedGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut provider = (*pq_provider()).clone();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn serving_config_and_ca() -> (Arc<ServerConfig>, Vec<u8>) {
+        let dir = test_temp_dir("serving-kx");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let tls = generate_tls(&args).expect("generate_tls must succeed");
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
+        (tls.server_config.get(), tls.ca_cert_der.clone())
+    }
+
+    /// kubelet/kubectl/KCM sessions are recorded today and decrypted later by a quantum
+    /// adversary unless the serving side actually completes the hybrid exchange with a client
+    /// that offers nothing else.
+    #[test]
+    fn serving_config_completes_a_hybrid_only_client_handshake() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
     /// Webhook, aggregated-API and service-resolver calls go through reqwest, which keys its
     /// TLS from the process-default provider. Against a server that accepts only the hybrid
     /// group, the call can only complete if that default is PQ-capable; a classical-only
