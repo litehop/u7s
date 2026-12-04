@@ -44,6 +44,40 @@ const INITIAL_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
 /// Smaller than the other informers' pages: the first list of every resource is in flight at
 /// once, and each page is held in full while it decodes.
 const PAGE_LIMIT: u32 = 200;
+/// The running monitors discovery no longer wants. A monitor of an unavailable (stale) group
+/// version keeps running: dropping it would forget the group's objects, and an owner then
+/// released from foreground or orphan handling without them would have its dependents collected
+/// when the group returns.
+fn stopped_monitors<'a>(
+    running: impl IntoIterator<Item = (&'a String, &'a Resource)>,
+    want: &HashMap<String, Resource>,
+    failed: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    running
+        .into_iter()
+        .filter(|(_, kind)| !failed.contains(&kind.api_version))
+        .filter(|(p, kind)| want.get(*p) != Some(*kind))
+        .map(|(p, _)| p.clone())
+        .collect()
+}
+
+/// The wanted monitors still to start: none for a path already monitored, nor for a resource a
+/// kept monitor (of a stale version) already covers at another version, which would list every
+/// object twice into the graph.
+fn new_monitors<'a>(
+    running: impl IntoIterator<Item = (&'a String, &'a Resource)>,
+    want: HashMap<String, Resource>,
+) -> HashMap<String, Resource> {
+    let running: Vec<_> = running.into_iter().collect();
+    want.into_iter()
+        .filter(|(p, w)| {
+            !running.iter().any(|(rp, r)| {
+                *rp == p || (r.group() == w.group() && r.resource == w.resource)
+            })
+        })
+        .collect()
+}
+
 const START_BATCH: usize = 8;
 const START_BATCH_WAIT: Duration = Duration::from_secs(30);
 /// Upstream's `absentOwnerCache` size.
@@ -195,17 +229,24 @@ impl Gc {
     ///
     /// New monitors start `START_BATCH` at a time: all of them listing at once is a spike of
     /// in-flight pages here and of requests the apiserver answers with 429.
-    async fn resync(&self, d: Discovered) {
-        *self.mapper.lock().unwrap() = d.mapper;
+    async fn resync(&self, mut d: Discovered) {
+        if let Some(why) = d.failure() {
+            tracing::info!("failed to discover some groups: {why}");
+        }
+        {
+            let mut mapper = self.mapper.lock().unwrap();
+            d.keep_failed(&mapper);
+            *mapper = std::mem::take(&mut d.mapper);
+        }
         let mut want: HashMap<String, Resource> =
             d.deletable.into_iter().map(|r| (r.path(), r)).collect();
         {
             let mut monitors = self.monitors.lock().unwrap();
-            let gone: Vec<String> = monitors
-                .iter()
-                .filter(|(p, m)| want.get(*p) != Some(&*m.kind))
-                .map(|(p, _)| p.clone())
-                .collect();
+            let gone = stopped_monitors(
+                monitors.iter().map(|(p, m)| (p, &*m.kind)),
+                &want,
+                &d.failed,
+            );
             for p in gone {
                 if let Some(m) = monitors.remove(&p) {
                     drop(m.informer);
@@ -213,7 +254,7 @@ impl Gc {
                     tracing::info!("stopped monitoring {p}");
                 }
             }
-            want.retain(|p, _| !monitors.contains_key(p));
+            want = new_monitors(monitors.iter().map(|(p, m)| (p, &*m.kind)), want);
         }
         let mut starting: Vec<(String, Resource)> = want.into_iter().collect();
         while !starting.is_empty() {
