@@ -21,3 +21,4 @@ node-lifecycle-controller
 taint-eviction-controller
 persistentvolume-protection-controller
 persistentvolumeclaim-protection-controller
+volumeattributesclass-protection-controller

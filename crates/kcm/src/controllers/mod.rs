@@ -57,6 +57,7 @@ controllers![
     statefulset,
     taint_eviction,
     ttl_after_finished,
+    volumeattributesclass_protection,
 ];
 #[cfg(test)]
 mod tests {
