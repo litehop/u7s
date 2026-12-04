@@ -20,6 +20,7 @@ mod cel_runtime;
 mod cert_expiry;
 mod certificates_gen_adapter;
 mod conn_identity;
+mod conn_stats;
 mod content_type;
 mod coord_gen_adapter;
 mod core_gen_adapter;
