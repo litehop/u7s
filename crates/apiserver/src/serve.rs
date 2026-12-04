@@ -30,6 +30,8 @@ pub(crate) struct ServeLimits {
     /// 127.0.0.1. Trade-off: nodes behind one NAT address (or in one IPv6 /64) share
     /// this budget; there is no override.
     pub max_connections_per_ip: usize,
+    /// Connections one authenticated identity may hold; see `conn_identity`.
+    pub max_connections_per_identity: usize,
     /// Upper bound on the TLS handshake (Go's net/http has no default; 10 s is
     /// generous for the slowest legitimate client).
     pub tls_handshake_timeout: Duration,
@@ -46,8 +48,9 @@ pub(crate) struct ServeLimits {
 impl Default for ServeLimits {
     fn default() -> Self {
         Self {
-            max_connections: 1024,
-            max_connections_per_ip: 256,
+            max_connections: 128,
+            max_connections_per_ip: 64,
+            max_connections_per_identity: crate::conn_identity::MAX_CONNECTIONS_PER_IDENTITY,
             tls_handshake_timeout: Duration::from_secs(10),
             header_read_timeout: Duration::from_secs(10),
             h2_idle_timeout: Duration::from_secs(90),
@@ -230,6 +233,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
     crate::log_limit::spawn_flush();
     let permits = Arc::new(Semaphore::new(limits.max_connections));
     let per_ip = PerIpLimiter::new(limits.max_connections_per_ip);
+    let identity_conns = Arc::new(crate::conn_identity::IdentityConns::default());
     let mut last_error_log: Option<Instant> = None;
     let mut last_ip_log: Option<Instant> = None;
 
@@ -269,6 +273,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
         let acceptor = TlsAcceptor::from(server_config.get());
         let app = app.clone();
         let conn_builder = conn_builder.clone();
+        let identity_conns = Arc::clone(&identity_conns);
 
         tokio::spawn(async move {
             let _permit = permit;
@@ -323,10 +328,16 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
             let seen = Arc::clone(&request_seen);
             let (in_flight_tx, in_flight_rx) = tokio::sync::watch::channel(0usize);
             let in_flight = Arc::new(InFlight(in_flight_tx));
+            let conn_identity = crate::conn_identity::ConnIdentity::new(
+                identity_conns,
+                limits.max_connections_per_identity,
+            );
+            let evict_handle = Arc::clone(&conn_identity);
             let service = hyper::service::service_fn(move |mut req: axum::http::Request<_>| {
                 seen.store(true, Ordering::Relaxed);
                 let guard = in_flight.start();
                 let peer_cert = Arc::clone(&peer_cert);
+                let conn_identity = Arc::clone(&conn_identity);
                 let mut app = app.clone();
                 async move {
                     if let Some(cert) = peer_cert.as_ref().as_ref() {
@@ -334,6 +345,7 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                     }
                     req.extensions_mut()
                         .insert(crate::auth::PeerAddr(peer_addr));
+                    req.extensions_mut().insert(conn_identity);
                     let (parts, body) = app.call(req).await.unwrap().into_parts();
                     // The guard lives as long as the response body, so a watch or log
                     // stream keeps the connection out of the idle window.
@@ -382,6 +394,11 @@ pub(crate) async fn serve_tls_with<L: AcceptTcp>(
                 () = first_request_deadline => {
                     tracing::debug!("no request received within header read timeout");
                 }
+                () = evict_handle.evict.notified() => {
+                    tracing::debug!("closing connection over its identity cap");
+                    conn.as_mut().graceful_shutdown();
+                    drain_after_goaway(&mut conn, drain_rx, limits.header_read_timeout).await;
+                }
                 () = idle_deadline => {
                     tracing::debug!("closing idle HTTP/2 connection");
                     conn.as_mut().graceful_shutdown();
@@ -404,6 +421,7 @@ pub(crate) mod tests {
         ServeLimits {
             max_connections: 1024,
             max_connections_per_ip: 1024,
+            max_connections_per_identity: 1024,
             tls_handshake_timeout: SHORT,
             header_read_timeout: SHORT,
             h2_idle_timeout: SHORT,
@@ -934,6 +952,27 @@ pub(crate) mod tests {
             served,
             "closing a connection must free its per-IP slot or the client is locked out for good"
         );
+    }
+
+    /// The global connection max is what bounds the h1 read buffers an attacker can fill
+    /// (one per connection); raising it silently breaks the 128 MiB worst case documented
+    /// in docs/apiserver-request-limits.md. Idle RSS and the 6 MiB body budget are the
+    /// measured and fixed terms of that table.
+    #[test]
+    fn default_connection_max_keeps_the_adversarial_worst_case_within_128_mib() {
+        const MIB: usize = 1024 * 1024;
+        let limits = ServeLimits::default();
+        let h1_buffers = limits.max_connections * H1_MAX_BUF_BYTES;
+        let uploads = crate::body_budget::MAX_STREAMED_UPLOADS * 552 * 1024;
+        let worst = 34 * MIB
+            + uploads
+            + 6 * MIB
+            + crate::unread_budget::UNREAD_BODY_BUDGET_BYTES
+            + h1_buffers;
+        assert!(worst <= 128 * MIB, "worst case {} KiB", worst / 1024);
+        assert!(limits.max_connections_per_ip <= limits.max_connections);
+        assert!(limits.max_connections_per_identity <= limits.max_connections);
+        const { assert!(crate::conn_identity::MAX_CONNECTIONS_PER_IDENTITY >= 38 * 3 / 2) };
     }
 
     #[test]

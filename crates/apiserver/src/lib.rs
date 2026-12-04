@@ -19,6 +19,7 @@ mod bootstrap_token;
 mod cel_runtime;
 mod cert_expiry;
 mod certificates_gen_adapter;
+mod conn_identity;
 mod content_type;
 mod coord_gen_adapter;
 mod core_gen_adapter;
@@ -821,6 +822,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         .layer(BodyBudgetLayer::new())
         .layer(InflightLayer::new())
         .layer(unread_budget::UnreadBudgetLayer::new())
+        .layer(conn_identity::ConnIdentityLayer)
         .layer(AuthLayer::new(
             Arc::clone(&state.rbac_index),
             (*state.token_map).clone(),

@@ -10,13 +10,16 @@
 // reserved part, everyone else the shared part) before it reaches them, so requests
 // queued there with unread bodies are covered too. Every body-carrying entry path
 // (proxy subresources, exec/attach/portforward/log) passes this one layer.
+// Each identity may also hold at most MAX_CHARGED_REQUESTS_PER_IDENTITY charges across
+// the pools, so one tenant (or one node) cannot fill a pool alone.
 // The charge returns when the body ends, errors, or is dropped.
 // Over budget the request is answered 429 + Retry-After like an inflight rejection.
 // Requests without a body (GET, watch, bodyless DELETE) are never charged.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use axum::body::Body;
@@ -49,10 +52,55 @@ pub(crate) const UNREAD_BODY_BUDGET_BYTES: usize = BUDGET_REQUESTS * CHARGE_CAP;
 const RESERVED_BODY_BYTES: usize = UNREAD_BODY_BUDGET_BYTES / 5 / CHARGE_CAP * CHARGE_CAP;
 const SHARED_BODY_BYTES: usize = UNREAD_BODY_BUDGET_BYTES - RESERVED_BODY_BYTES;
 
+/// Charged requests one identity may hold unread at once, in either pool: 64 x 64 KiB =
+/// 4 MiB. One tenant then needs 10 identities to fill the shared part, and 3 nodes to fill
+/// the reserved part.
+const MAX_CHARGED_REQUESTS_PER_IDENTITY: usize = 64;
+
 #[derive(Clone)]
 struct Pools {
     shared: Arc<Semaphore>,
     reserved: Arc<Semaphore>,
+    per_identity: usize,
+    identities: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// Bytes one identity has charged; returned on drop.
+struct IdentityCharge {
+    identities: Arc<Mutex<HashMap<String, usize>>>,
+    identity: String,
+    bytes: usize,
+}
+
+impl Drop for IdentityCharge {
+    fn drop(&mut self) {
+        let mut m = self.identities.lock().unwrap();
+        if let Some(n) = m.get_mut(&self.identity) {
+            *n -= self.bytes;
+            if *n == 0 {
+                m.remove(&self.identity);
+            }
+        }
+    }
+}
+
+impl Pools {
+    fn charge_identity(&self, identity: &str, bytes: usize) -> Option<IdentityCharge> {
+        let mut m = self.identities.lock().unwrap();
+        let n = m.entry(identity.to_owned()).or_insert(0);
+        if *n + bytes > self.per_identity {
+            if *n == 0 {
+                m.remove(identity);
+            }
+            return None;
+        }
+        *n += bytes;
+        Some(IdentityCharge {
+            identities: Arc::clone(&self.identities),
+            identity: identity.to_owned(),
+            bytes,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -62,16 +110,27 @@ pub struct UnreadBudgetLayer {
 
 impl UnreadBudgetLayer {
     pub fn new() -> Self {
-        Self::with_budget(SHARED_BODY_BYTES, RESERVED_BODY_BYTES)
+        Self::with_limits(
+            SHARED_BODY_BYTES,
+            RESERVED_BODY_BYTES,
+            MAX_CHARGED_REQUESTS_PER_IDENTITY * CHARGE_CAP,
+        )
     }
 
-    fn with_budget(shared: usize, reserved: usize) -> Self {
+    fn with_limits(shared: usize, reserved: usize, per_identity: usize) -> Self {
         UnreadBudgetLayer {
             pools: Pools {
                 shared: Arc::new(Semaphore::new(shared)),
                 reserved: Arc::new(Semaphore::new(reserved)),
+                per_identity,
+                identities: Arc::default(),
             },
         }
+    }
+
+    #[cfg(test)]
+    fn with_budget(shared: usize, reserved: usize) -> Self {
+        Self::with_limits(shared, reserved, usize::MAX)
     }
 }
 
@@ -96,7 +155,7 @@ pub struct UnreadBudgetService<S> {
 /// first, so no path (handler drop, client reset, timeout) can leak it.
 struct Charged {
     inner: Body,
-    charge: Option<OwnedSemaphorePermit>,
+    charge: Option<(OwnedSemaphorePermit, IdentityCharge)>,
 }
 
 impl hyper::body::Body for Charged {
@@ -146,13 +205,19 @@ where
         if req.body().is_end_stream() {
             return Box::pin(async move { inner.call(req).await });
         }
-        let pool = match Caller::of(&req) {
+        let (pool, identity) = match Caller::of(&req) {
             Caller::Exempt => return Box::pin(async move { inner.call(req).await }),
-            Caller::Reserved(..) => &self.pools.reserved,
-            Caller::Other(_) => &self.pools.shared,
+            Caller::Reserved(name, _) => (&self.pools.reserved, name),
+            Caller::Other(name) => (&self.pools.shared, name),
         };
         let bytes = declared_length(&req).map_or(CHARGE_CAP, |n| n.min(CHARGE_CAP));
-        let Ok(charge) = Arc::clone(pool).try_acquire_many_owned(bytes as u32) else {
+        let charge = self.pools.charge_identity(&identity, bytes).and_then(|id| {
+            Arc::clone(pool)
+                .try_acquire_many_owned(bytes as u32)
+                .ok()
+                .map(|permit| (permit, id))
+        });
+        let Some(charge) = charge else {
             let resp = crate::inflight::too_many_requests_response(&req, "unread_body_bytes");
             return Box::pin(async move { Ok(resp) });
         };
@@ -457,6 +522,92 @@ mod tests {
             let _ = task.await;
             settle_until(&layer, budget, 0).await;
         }
+    }
+
+    /// One credential parking bodies must hit its own cap before it can fill the pool:
+    /// otherwise a single tenant 429s every other tenant, and one node the other nodes.
+    #[tokio::test]
+    async fn identity_at_its_cap_gets_429_while_another_identity_still_succeeds() {
+        let budget = 10 * CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_limits(budget, budget, 2 * CHARGE_CAP);
+        let app = stalled_app(&layer);
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let req = as_user(post_with(open_stream_body(), None), "tenant-a");
+            held.push(tokio::spawn(app.clone().oneshot(req)));
+        }
+        settle_until(&layer, budget, 2 * CHARGE_CAP).await;
+
+        let refused = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.clone()
+                .oneshot(as_user(post_with(open_stream_body(), None), "tenant-a")),
+        )
+        .await
+        .expect("a capped identity must be answered, not admitted to the handler")
+        .unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            layer.pools.shared.available_permits() > 0,
+            "the pool still has room, so the 429 must come from the per-identity cap"
+        );
+
+        let other = tokio::spawn(
+            app.clone()
+                .oneshot(as_user(post_with(open_stream_body(), None), "tenant-b")),
+        );
+        settle_until(&layer, budget, 3 * CHARGE_CAP).await;
+        assert!(
+            !other.is_finished(),
+            "another identity must reach the handler while tenant-a is capped"
+        );
+
+        held.into_iter().for_each(|t| t.abort());
+        other.abort();
+        settle_until(&layer, budget, 0).await;
+        let again =
+            tokio::spawn(app.oneshot(as_user(post_with(open_stream_body(), None), "tenant-a")));
+        settle_until(&layer, budget, CHARGE_CAP).await;
+        again.abort();
+    }
+
+    /// An upgrade-style request (exec/attach/portforward over h1, websocket log) has no
+    /// request body: it must not be charged, or every idle interactive session would hold
+    /// pool bytes for its whole lifetime and 429 other users.
+    #[tokio::test]
+    async fn bodyless_upgrade_request_is_not_charged() {
+        let budget = CHARGE_CAP;
+        let layer = UnreadBudgetLayer::with_budget(budget, 0);
+        let app = Router::new()
+            .fallback(|body: Body| async move {
+                let _held = body;
+                std::future::pending::<()>().await;
+            })
+            .layer(layer.clone());
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let req = Request::post("/api/v1/namespaces/d/pods/p/exec?command=sh")
+                .header("connection", "Upgrade")
+                .header("upgrade", "SPDY/3.1")
+                .body(Body::empty())
+                .unwrap();
+            tasks.push(tokio::spawn(app.clone().oneshot(req)));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(charged(&layer, budget), 0);
+        assert!(
+            tasks.iter().all(|t| !t.is_finished()),
+            "all four must reach the handler"
+        );
+        tasks.into_iter().for_each(|t| t.abort());
+    }
+
+    /// A tenant needs several identities to fill the shared part: the per-identity cap
+    /// must be well under the pool, or it bounds nothing.
+    #[test]
+    fn per_identity_cap_is_a_small_fraction_of_each_pool() {
+        assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 8 <= SHARED_BODY_BYTES / CHARGE_CAP);
+        assert!(MAX_CHARGED_REQUESTS_PER_IDENTITY * 2 <= RESERVED_BODY_BYTES / CHARGE_CAP);
     }
 
     #[test]

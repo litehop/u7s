@@ -12,7 +12,7 @@ upstream kube-apiserver.
 | Concurrent streamed proxy uploads (divergence: upstream has no cap) | 16 across the apiserver; bodyless proxy requests take no slot | 429 with `Retry-After: 1` |
 | HTTP/2 stream receive window (divergence: upstream 256 KiB) | 64 KiB for every request | slower large writes over high-latency links: one window per round trip, so a 1 MiB body takes ~0.8 s at 50 ms RTT instead of ~0.2 s |
 | HTTP/2 streams per connection | 100 (same as upstream) | clients open a further connection above it; one controller-manager connection carries ~21 watches plus requests |
-| Connections | 1024 total, 256 per source IP (loopback exempt) | only a flood past the cap queues in the accept backlog; control-plane components use a few hundred at most |
+| Connections (divergence: upstream has no connection cap) | 128 total, 64 per source IP (loopback exempt), 64 per authenticated identity (the admin is exempt); the identity cap counts a connection against the identity of its latest request | past the total only a flood queues in the accept backlog; a request that takes an identity over 64 is answered 429 with `Retry-After: 1` and its connection is closed after the response |
 | Proxy response-header timeout | 60 s from the last body progress (a chunk received from the client) to upstream headers; also bounds dialing on direct paths; the tunnel path has two 60 s waits (CONNECT answer, then the pod request) | 504 `Timeout` Status |
 
 The body budget is taken as bytes arrive, not from `Content-Length`, so a slow
@@ -98,7 +98,7 @@ body-carrying exec/attach/portforward/log request (an h2 POST) is charged like
 any other and holds its charge until its body ends, so those streams are inside
 the 728-request bound rather than a separate term.
 
-The budget mirrors the inflight partitions: the admin (`system:masters`) is
+The budget mirrors the inflight partitions, and each identity may hold at most 64 charged requests (4 MiB) in either pool, so a tenant needs 10 identities to fill the shared part and 3 nodes to fill the reserved part (over its share: 429, counted as `kind="unread_body_bytes"`). The admin (`system:masters`) is
 exempt and never charged, control-plane identities (nodes, controller-manager,
 scheduler, controller service accounts) draw from a reserved 1/5 (145 x 64 KiB),
 and everyone else from the remaining 583 x 64 KiB. One tenant can exhaust only
@@ -123,21 +123,41 @@ and `--max-mutating-requests-inflight`, which answer 429 with `Retry-After`.
 
 Worst case against the 128 MiB control-plane target, everything at once:
 
-| Term | Arithmetic | Size |
-|---|---|---|
-| idle apiserver RSS | measured | ~34 MiB |
-| streamed upload pipelines (incl. their stream windows) | 16 x 552 KiB | ~8.6 MiB |
-| shared in-flight body budget | fixed | 6 MiB |
-| unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB |
-| h1 read buffers, adversarial | 1024 connections x 64 KiB, each filled with an unfinished request head | 64 MiB |
-| total, no overlap | | ~158 MiB |
+| Term | Arithmetic | Before | After |
+|---|---|---|---|
+| idle apiserver RSS | measured | ~34 MiB | ~34 MiB |
+| streamed upload pipelines (incl. their stream windows) | 16 x 552 KiB | ~8.6 MiB | ~8.6 MiB |
+| shared in-flight body budget | fixed | 6 MiB | 6 MiB |
+| unread-body budget (h2 windows, queued bodies) | 728 x 64 KiB | 45.5 MiB | 45.5 MiB |
+| h1 read buffers, adversarial | connections x 64 KiB, each filled with an unfinished request head | 1024 x 64 KiB = 64 MiB | 128 x 64 KiB = 8 MiB |
+| total, no overlap | | ~158 MiB | ~102 MiB |
+
+The worst case now fits 128 MiB with ~26 MiB of headroom. Only the connection
+max changed: it bounds the h1 buffers, the one term that scaled with
+connections. The caps are sized from one full 1-node conformance run (peak 54
+total connections; the e2e service account, 16 ginkgo processes, peaked 38;
+system identities at most 2 each; unauthenticated peaked 9). Source-IP spread
+could not be measured (loopback only).
+
+| Cap | Value | Measured peak | Headroom and why |
+|---|---|---|---|
+| total connections | 128 | 54 | 2.4x; the 74 spare connections cover rolling client restarts and bursts above one full run |
+| per identity | 64 | 38 (e2e SA), 2 (system) | 1.7x the busiest identity, 32x a system identity; 2 identities cannot take the 128 |
+| per source IP | 64 | not measurable | equals the per-identity cap: a NAT address fronting one node's clients holds at most one identity's worth, and it is at most half the total |
+| charged requests per identity, per pool | 64 (4 MiB) | not measured | equals the connection cap; 10 identities to fill the shared pool, 3 nodes the reserved pool |
 
 An h1 connection's 64 KiB read buffer is the same memory its request is
 charged for, so the unread and h1 terms overlap on h1 connections; they add
-only where an attacker mixes h1 connections with h2 streams. The sum is above
-128 MiB only if every adversarial term is hit at once. A warm rig with real
-traffic sits near 49 MiB (idle plus the upload and body-budget terms). None of
-the terms grows with the number of requests in flight beyond the budget.
+only where an attacker mixes h1 connections with h2 streams. A warm rig with
+real traffic sits near 49 MiB (idle plus the upload and body-budget terms).
+None of the terms grows with the number of requests in flight beyond the
+budget.
+
+Exec and attach over h1 upgrade, and websocket logs, carry no request body and
+are never charged, so an idle interactive session holds no budget; a
+body-carrying request (an h2 POST) is charged `min(Content-Length, 64 KiB)`
+for the life of its body, because the unread bytes of an h2 stream are not
+observable above hyper.
 
 The same 3 MiB cap stays on aggregated-API request bodies (they are not a
 `/proxy` subresource and are buffered before being forwarded).
