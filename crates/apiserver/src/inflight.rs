@@ -48,7 +48,7 @@ use crate::auth::{is_long_running_request, is_proxy_request, PeerAddr, UserInfo}
 use crate::state::{watch_class, WatchClass};
 use crate::status::Status;
 
-const MAX_INFLIGHT: usize = 200;
+pub(crate) const MAX_INFLIGHT: usize = 200;
 const MAX_MUTATING: usize = 100;
 
 /// Seats only control-plane identities may take: 20% of each pool. Kubelet lease and
@@ -107,7 +107,7 @@ const MUTATING_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Max time a request may take to deliver its body once admitted. Matches the 60s default
 /// of kube-apiserver's timeout filter (`filters/timeout.go`), which is what ends a stalled
 /// upstream body read. Only the body read is bounded here, not the handler. Applies to
-/// mutating requests and to proxy requests (whose handlers buffer the body); the
+/// mutating requests and to proxy requests (whose handlers forward the body as it arrives); the
 /// exec/attach/portforward streams stay unbounded.
 pub(crate) const MUTATING_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -144,13 +144,13 @@ pub(crate) fn is_body_timeout(err: &(dyn std::error::Error + 'static)) -> bool {
 /// cheap instant-429 for a slow memory-DoS. 512 clears the known 300-DELETE
 /// storm with headroom while staying small enough to bound worst-case
 /// memory use.
-const MAX_MUTATING_QUEUE_DEPTH: usize = 512;
+pub(crate) const MAX_MUTATING_QUEUE_DEPTH: usize = 512;
 
 // ---------------------------------------------------------------------------
 // Pool
 // ---------------------------------------------------------------------------
 
-enum Caller {
+pub(crate) enum Caller {
     /// The admin (system:masters): no seat accounting at all.
     Exempt,
     /// Control-plane identity: may use the reserved seats, capped per identity.
@@ -159,7 +159,7 @@ enum Caller {
 }
 
 impl Caller {
-    fn of(req: &Request<Body>) -> Self {
+    pub(crate) fn of(req: &Request<Body>) -> Self {
         match req.extensions().get::<UserInfo>() {
             Some(u) => match watch_class(&u.username) {
                 WatchClass::Exempt => Caller::Exempt,
@@ -387,6 +387,9 @@ impl Drop for WaiterGuard {
 fn with_body_deadline(req: Request<Body>) -> Request<Body> {
     let deadline = tokio::time::Instant::now() + MUTATING_BODY_TIMEOUT;
     req.map(|body| {
+        if hyper::body::Body::is_end_stream(&body) {
+            return body;
+        }
         let frames =
             futures_util::stream::unfold(body.into_data_stream(), move |mut s| async move {
                 match tokio::time::timeout_at(deadline, s.next()).await {
@@ -399,7 +402,7 @@ fn with_body_deadline(req: Request<Body>) -> Request<Body> {
     })
 }
 
-fn too_many_requests_response(req: &Request<Body>, limit_kind: &str) -> Response<Body> {
+pub(crate) fn too_many_requests_response(req: &Request<Body>, limit_kind: &str) -> Response<Body> {
     let user_agent = req
         .headers()
         .get(header::USER_AGENT)
@@ -452,7 +455,7 @@ where
             return Box::pin(async move { inner.call(req).await });
         }
         if is_long_running_request(req.method(), req.uri().path(), req.uri().query()) {
-            // No seat, but a buffered proxy body must still arrive in time or one
+            // No seat, but a proxy body must still arrive in time or one
             // principal could hold body budget indefinitely.
             let req = if is_proxy_request(req.uri().path()) {
                 with_body_deadline(req)

@@ -151,219 +151,131 @@ fn cached_namespace_with_a_full_condition_set_stays_small() {
     );
 }
 
-/// Prototype of the garbage collector's owner graph over the metadata the apiserver feed would
-/// carry. It is a measurement fixture, not the controller's implementation.
-mod gc_graph {
-    use std::collections::HashMap;
+mod gc {
+    use super::*;
+    use serde_json::{json, Value};
     use std::sync::Arc;
+    use u7s_kcm::controllers::garbage_collector::{
+        discovery::Resource,
+        graph::{GcObject, Graph},
+    };
 
-    pub struct Projected {
-        pub gvr: &'static str,
-        pub namespace: &'static str,
-        pub name: String,
-        pub uid: u128,
-        pub owners: Vec<(u128, &'static str, String, bool)>,
+    fn kind(group: &str, resource: &str, kind: &str) -> Arc<Resource> {
+        let (base, api_version) = match group {
+            "" => ("/api/v1".to_owned(), "v1".to_owned()),
+            g => (format!("/apis/{g}/v1"), format!("{g}/v1")),
+        };
+        Arc::new(Resource {
+            base,
+            resource: resource.into(),
+            api_version,
+            kind: kind.into(),
+            namespaced: true,
+        })
     }
 
-    struct Edge {
-        uid: u128,
-        kind: u16,
-        name: Box<str>,
-        controller: bool,
+    /// A metadata-only item as the apiserver serves it, `managedFields` included.
+    fn item(uid: &str, ns: &str, name: &str, owner: Option<(&str, &str, &str, &str)>) -> Value {
+        let mut m = json!({
+            "name": name, "uid": uid, "namespace": ns, "resourceVersion": "123456",
+            "creationTimestamp": "2026-12-01T00:00:00Z",
+            "labels": {"app": "web", "pod-template-hash": "6f7d8c9b5"},
+            "annotations": {"deployment.kubernetes.io/revision": "1"},
+            "managedFields": [{"manager": "kube-controller-manager", "operation": "Update",
+                "apiVersion": "v1", "fieldsType": "FieldsV1",
+                "fieldsV1": {"f:metadata": {"f:ownerReferences": {}}}}]
+        });
+        if let Some((api, k, n, u)) = owner {
+            m["ownerReferences"] = json!([{"apiVersion": api, "kind": k, "name": n, "uid": u,
+                "controller": true, "blockOwnerDeletion": true}]);
+        }
+        json!({"metadata": m})
     }
 
-    struct Node {
-        uid: u128,
-        namespace: u16,
-        gvr: u16,
-        name: Box<str>,
-        owners: Box<[Edge]>,
-        dependents: Vec<u32>,
-        observed: bool,
-    }
-
-    #[derive(Default)]
-    pub struct Graph {
-        index: HashMap<u128, u32>,
-        nodes: Vec<Node>,
-        ids: HashMap<Arc<str>, u16>,
-    }
-
-    impl Graph {
-        fn id(&mut self, s: &str) -> u16 {
-            if let Some(i) = self.ids.get(s) {
-                return *i;
-            }
-            let i = self.ids.len() as u16;
-            self.ids.insert(s.into(), i);
-            i
-        }
-
-        fn slot(&mut self, uid: u128) -> u32 {
-            if let Some(i) = self.index.get(&uid) {
-                return *i;
-            }
-            let i = self.nodes.len() as u32;
-            self.nodes.push(Node {
-                uid,
-                namespace: 0,
-                gvr: 0,
-                name: "".into(),
-                owners: Box::new([]),
-                dependents: Vec::new(),
-                observed: false,
-            });
-            self.index.insert(uid, i);
-            i
-        }
-
-        /// Upstream's add path: fill in the node, give each owner a (possibly virtual) node and
-        /// append this node to the owner's dependents.
-        pub fn add(&mut self, o: &Projected) {
-            let me = self.slot(o.uid);
-            let (namespace, gvr) = (self.id(o.namespace), self.id(o.gvr));
-            let mut edges = Vec::with_capacity(o.owners.len());
-            for (uid, kind, name, controller) in &o.owners {
-                let owner = self.slot(*uid);
-                self.nodes[owner as usize].dependents.push(me);
-                edges.push(Edge {
-                    uid: *uid,
-                    kind: self.id(kind),
-                    name: name.as_str().into(),
-                    controller: *controller,
-                });
-            }
-            let n = &mut self.nodes[me as usize];
-            n.namespace = namespace;
-            n.gvr = gvr;
-            n.name = o.name.as_str().into();
-            n.owners = edges.into_boxed_slice();
-            n.observed = true;
-        }
-
-        pub fn len(&self) -> usize {
-            self.nodes.iter().filter(|n| n.observed).count()
-        }
-
-        pub fn dependents_of(&self, uid: u128) -> usize {
-            self.index
-                .get(&uid)
-                .map_or(0, |i| self.nodes[*i as usize].dependents.len())
-        }
-
-        /// Reads every field so none is optimised away from the measured layout.
-        pub fn checksum(&self) -> usize {
-            self.nodes
-                .iter()
-                .map(|n| {
-                    n.uid as usize
-                        + usize::from(n.namespace)
-                        + usize::from(n.gvr)
-                        + n.name.len()
-                        + n.owners
-                            .iter()
-                            .map(|e| {
-                                e.uid as usize
-                                    + usize::from(e.kind)
-                                    + e.name.len()
-                                    + usize::from(e.controller)
-                            })
-                            .sum::<usize>()
-                })
-                .sum()
-        }
-    }
-
-    fn uid(kind: u128, i: usize) -> u128 {
-        (kind << 100) | (i as u128 + 1)
-    }
-
-    pub const DEPLOYMENT_0: u128 = (1 << 100) | 1;
-
-    /// `pods` pods (10 per ReplicaSet and Deployment, spread over 10 namespaces) plus the fixed
-    /// objects of a fresh u7s cluster (RBAC, ConfigMaps, ServiceAccounts, flow-control).
-    pub fn cluster(pods: usize) -> Vec<Projected> {
-        let ns = [
-            "bench-0", "bench-1", "bench-2", "bench-3", "bench-4", "bench-5", "bench-6", "bench-7",
-            "bench-8", "bench-9",
-        ];
-        let mut v = Vec::new();
+    /// Allocator bytes one informer cache entry plus its graph node cost per object, for a
+    /// cluster of `pods` pods (10 per ReplicaSet and Deployment, over 10 namespaces) plus 270
+    /// fixed objects of a fresh cluster.
+    pub fn bytes_per_object(pods: usize) -> (usize, usize) {
+        let ns = |i: usize| format!("bench-{}", i % 10);
+        let (mut deployments, mut replicasets, mut pod_items, mut config_maps) =
+            (vec![], vec![], vec![], vec![]);
         for d in 0..pods / 10 {
-            let (n, rs_name) = (ns[d % 10], format!("web-{d}-6f7d8c9b5"));
-            v.push(Projected {
-                gvr: "apps/v1/deployments",
-                namespace: n,
-                name: format!("web-{d}"),
-                uid: uid(1, d),
-                owners: vec![],
-            });
-            v.push(Projected {
-                gvr: "apps/v1/replicasets",
-                namespace: n,
-                name: rs_name.clone(),
-                uid: uid(2, d),
-                owners: vec![(uid(1, d), "Deployment", format!("web-{d}"), true)],
-            });
+            let rs_name = format!("web-{d}-6f7d8c9b5");
+            let d_uid = format!("1000-{d:08}-0000-0000-000000000000");
+            let rs_uid = format!("2000-{d:08}-0000-0000-000000000000");
+            let d_name = format!("web-{d}");
+            deployments.push(item(&d_uid, &ns(d), &d_name, None));
+            replicasets.push(item(
+                &rs_uid,
+                &ns(d),
+                &rs_name,
+                Some(("apps/v1", "Deployment", &d_name, &d_uid)),
+            ));
             for r in 0..10 {
-                let suffix = ["x7k2p", "m4q9z", "b8w3t", "c2n6v", "h5j1r"][r % 5];
-                v.push(Projected {
-                    gvr: "v1/pods",
-                    namespace: n,
-                    name: format!("{rs_name}-{suffix}{r}"),
-                    uid: uid(3, d * 10 + r),
-                    owners: vec![(uid(2, d), "ReplicaSet", rs_name.clone(), true)],
-                });
+                let uid = format!("3000-{:08}-0000-0000-000000000000", d * 10 + r);
+                let name = format!("{rs_name}-x{r}k2p");
+                pod_items.push(item(
+                    &uid,
+                    &ns(d),
+                    &name,
+                    Some(("apps/v1", "ReplicaSet", &rs_name, &rs_uid)),
+                ));
             }
         }
-        let fixed = [
-            "rbac.authorization.k8s.io/v1/clusterroles",
-            "v1/configmaps",
-            "v1/serviceaccounts",
-            "flowcontrol.apiserver.k8s.io/v1/prioritylevelconfigurations",
-        ];
         for i in 0..270 {
-            v.push(Projected {
-                gvr: fixed[i % 4],
-                namespace: if i % 4 == 0 { "" } else { ns[i % 10] },
-                name: format!("system:controller:bootstrap-object-{i}"),
-                uid: uid(4, i),
-                owners: vec![],
-            });
+            let uid = format!("4000-{i:08}-0000-0000-000000000000");
+            config_maps.push(item(&uid, &ns(i), &format!("bootstrap-object-{i}"), None));
         }
-        v
+        let sets = [
+            (kind("apps", "deployments", "Deployment"), deployments),
+            (kind("apps", "replicasets", "ReplicaSet"), replicasets),
+            (kind("", "pods", "Pod"), pod_items),
+            (kind("", "configmaps", "ConfigMap"), config_maps),
+        ];
+        let bodies: Vec<String> = sets
+            .iter()
+            .map(|(_, items)| {
+                json!({"metadata": {"resourceVersion": "9"}, "items": items}).to_string()
+            })
+            .collect();
+        let total: usize = sets.iter().map(|(_, i)| i.len()).sum();
+
+        let before = LIVE.with(Cell::get);
+        let mut stores = Vec::new();
+        let mut graph = Graph::default();
+        for ((k, _), body) in sets.iter().zip(&bodies) {
+            let mut store: Store<GcObject> = Store::new();
+            decode_page(body, &mut store).unwrap();
+            for o in store.iter_arc() {
+                graph.upsert(k, None, o.clone());
+            }
+            stores.push(store);
+        }
+        let bytes = (LIVE.with(Cell::get) - before).max(0) as usize;
+        assert_eq!(graph.len(), total);
+        assert_eq!(
+            graph.edges(),
+            pods + pods / 10,
+            "every pod and ReplicaSet has one tracked owner"
+        );
+        drop(stores);
+        (total, bytes / total)
     }
 }
 
-fn graph_bytes(pods: usize) -> (usize, usize) {
-    let objs = gc_graph::cluster(pods);
-    let before = LIVE.with(Cell::get);
-    let mut g = gc_graph::Graph::default();
-    for o in &objs {
-        g.add(o);
-    }
-    let bytes = (LIVE.with(Cell::get) - before).max(0) as usize;
-    assert_eq!(g.len(), objs.len());
-    assert!(g.checksum() > 0);
-    assert_eq!(
-        g.dependents_of(gc_graph::DEPLOYMENT_0),
-        1,
-        "a Deployment's only dependent is its ReplicaSet"
-    );
-    (objs.len(), bytes / objs.len())
-}
-
-/// N from measurement times 1.25. Over it, the 0.14 MiB graph at 100 pods that makes the
-/// apiserver-feed design fit the memory target stops being noise.
-const MAX_BYTES_PER_GRAPH_OBJECT: usize = 300;
+/// N = 1.25 x 357 B (measured at 1470 objects; 327 at 390) rounded up to 64: the informer's
+/// cache entry and the graph node together, per object. Over it, the owner graph at 100 pods
+/// stops being noise against the 8 MiB target.
+const MAX_BYTES_PER_GC_OBJECT: usize = 448;
 
 #[test]
-fn gc_graph_bytes_per_object_stay_under_budget_at_both_fixture_sizes() {
+fn gc_cache_and_graph_bytes_per_object_stay_under_budget_at_both_fixture_sizes() {
     for pods in [100, 1000] {
-        let (objects, per) = graph_bytes(pods);
-        eprintln!("GC_GRAPH pods={pods} objects={objects} bytes_per_object={per} limit={MAX_BYTES_PER_GRAPH_OBJECT}");
+        let (objects, per) = gc::bytes_per_object(pods);
+        eprintln!("GC_GRAPH pods={pods} objects={objects} bytes_per_object={per} limit={MAX_BYTES_PER_GC_OBJECT}");
         assert!(
-            per < MAX_BYTES_PER_GRAPH_OBJECT,
-            "{per} B/object at {objects} objects: the owner graph no longer fits the 0.14 MiB modeled at 100 pods"
+            per < MAX_BYTES_PER_GC_OBJECT,
+            "{per} B/object at {objects} objects: the metadata cache plus owner graph no longer fits the budget"
         );
     }
 }

@@ -12,6 +12,13 @@ COUNTS=(100 1000 5000)
 NAMESPACE="bench-list-throughput"
 SERVER_PID=""
 
+# The apiserver requires TLS 1.3; a curl built on SecureTransport (macOS /usr/bin/curl) cannot speak it.
+curl_version="$(curl --version)"
+if [[ $curl_version == *SecureTransport* ]]; then
+    echo "ERROR: curl must support TLS 1.3 (not SecureTransport); found: ${curl_version%%$'\n'*}" >&2
+    exit 1
+fi
+
 TMPDIR="$(mktemp -d /tmp/u7s-bench-list-throughput-XXXXXX)"
 trap 'if [ -n "$SERVER_PID" ]; then kill "$SERVER_PID" 2>/dev/null || true; fi; rm -rf "$TMPDIR"' EXIT
 

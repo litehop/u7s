@@ -33,7 +33,7 @@ thiserror       = "2"
 
 [dev-dependencies]
 criterion       = "0.8"
-rcgen           = "0.14"
+rcgen           = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 
 [[bench]]
 name    = "predicates"

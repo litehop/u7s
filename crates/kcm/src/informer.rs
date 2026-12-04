@@ -266,6 +266,10 @@ impl<T: Object> Informer<T> {
         }
     }
 
+    pub fn is_synced(&self) -> bool {
+        *self.synced.borrow()
+    }
+
     /// Errs when the informer task died before its first sync completed.
     pub async fn wait_synced(&self) -> Result<(), String> {
         let mut rx = self.synced.clone();

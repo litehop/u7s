@@ -2502,26 +2502,100 @@ pub async fn resolve_node_proxy_target<S: Store>(
     Ok((url, client))
 }
 
-/// Buffer a proxied request body, capped at `MAX_BODY_BYTES`. Proxy subresources are
-/// long-running and skip `DefaultBodyLimit`, so the cap must be enforced here or one
-/// request can hold unbounded memory before the upstream dial. The inflight body-read
-/// deadline still applies and surfaces as a read error that the body-budget layer turns
-/// into 504.
-async fn read_proxy_request_body(body: Body) -> Result<bytes::Bytes, crate::status::StatusError> {
-    axum::body::to_bytes(body, crate::MAX_BODY_BYTES)
-        .await
-        .map_err(|e| {
-            if std::error::Error::source(&e)
-                .is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
-            {
-                Status::request_entity_too_large(format!(
-                    "request body exceeds the {} byte limit",
-                    crate::MAX_BODY_BYTES
-                ))
-            } else {
-                Status::internal(format!("failed to read request body: {e}"))
+/// When a proxied request body was last handed to the upstream. The response-header wait
+/// is measured from here, not from the start of the send, so a large upload is not
+/// charged against the time the backend has to answer.
+#[derive(Clone)]
+struct BodyProgress(std::sync::Arc<std::sync::Mutex<tokio::time::Instant>>);
+
+impl BodyProgress {
+    fn new() -> Self {
+        BodyProgress(std::sync::Arc::new(std::sync::Mutex::new(
+            tokio::time::Instant::now(),
+        )))
+    }
+
+    fn touch(&self) {
+        *self.0.lock().unwrap() = tokio::time::Instant::now();
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        *self.0.lock().unwrap()
+    }
+}
+
+/// Run `fut`, giving up once `timeout` passes with no request-body progress.
+async fn within_idle<T>(
+    progress: &BodyProgress,
+    timeout: std::time::Duration,
+    fut: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    progress.touch();
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            v = &mut fut => return Some(v),
+            _ = tokio::time::sleep_until(progress.last() + timeout) => {
+                if progress.last() + timeout <= tokio::time::Instant::now() {
+                    return None;
+                }
             }
-        })
+        }
+    }
+}
+
+/// A proxied request body, forwarded to the upstream as it arrives. Nothing buffers it:
+/// the upstream's reads drive the client's, so memory is one chunk per request however
+/// large the body. Proxy subresources are long-running and have no size cap, as upstream;
+/// the inflight body deadline still bounds how long the body may take, and surfaces as a
+/// read error that the body-budget layer turns into 504.
+struct ForwardBody {
+    body: Option<Body>,
+    content_length: Option<axum::http::HeaderValue>,
+    progress: BodyProgress,
+}
+
+impl ForwardBody {
+    fn new(headers: &axum::http::HeaderMap, body: Body) -> Self {
+        use futures_util::StreamExt as _;
+        let progress = BodyProgress::new();
+        let content_length = headers.get(axum::http::header::CONTENT_LENGTH).cloned();
+        if hyper::body::Body::is_end_stream(&body) {
+            return ForwardBody {
+                body: None,
+                content_length: None,
+                progress,
+            };
+        }
+        let seen = progress.clone();
+        let frames = futures_util::stream::unfold(body.into_data_stream(), move |mut s| {
+            let seen = seen.clone();
+            async move {
+                let item = s.next().await;
+                seen.touch();
+                item.map(|i| (i, s))
+            }
+        });
+        ForwardBody {
+            body: Some(Body::from_stream(frames)),
+            content_length,
+            progress,
+        }
+    }
+
+    fn into_reqwest(self, rb: reqwest::RequestBuilder) -> (reqwest::RequestBuilder, BodyProgress) {
+        let rb = match self.body {
+            Some(body) => {
+                let rb = rb.body(reqwest::Body::wrap_stream(body.into_data_stream()));
+                match self.content_length {
+                    Some(cl) => rb.header(axum::http::header::CONTENT_LENGTH, cl),
+                    None => rb,
+                }
+            }
+            None => rb,
+        };
+        (rb, self.progress)
+    }
 }
 
 /// Proxy a request to the kubelet node proxy endpoint.
@@ -2543,13 +2617,14 @@ pub async fn node_proxy<S: Store>(
         .extensions()
         .get::<crate::body_budget::BodyBudgetRelease>()
         .cloned();
-    let body_bytes = read_proxy_request_body(req.into_body()).await?;
+    let (parts, body) = req.into_parts();
+    let body = ForwardBody::new(&parts.headers, body);
 
     forward_to_kubelet(
         &client,
         method,
         &kubelet_url,
-        body_bytes,
+        body,
         PROXY_RESPONSE_HEADER_TIMEOUT,
         budget.as_ref(),
     )
@@ -2562,14 +2637,15 @@ async fn forward_to_kubelet(
     client: &reqwest::Client,
     method: reqwest::Method,
     kubelet_url: &str,
-    body_bytes: bytes::Bytes,
+    body: ForwardBody,
     header_timeout_after: std::time::Duration,
     budget: Option<&crate::body_budget::BodyBudgetRelease>,
 ) -> Result<Response, crate::status::StatusError> {
-    let kubelet_resp = send_with_header_timeout(
+    let kubelet_resp = send_forwarding(
         "kubelet",
         header_timeout_after,
-        client.request(method, kubelet_url).body(body_bytes).send(),
+        client.request(method, kubelet_url),
+        body,
     )
     .await?;
     if let Some(budget) = budget {
@@ -3033,17 +3109,20 @@ fn upstream_unreachable(
     )
 }
 
-/// Await an upstream request that resolves once response headers are in. The single place
-/// that bounds the wait and maps it to 504 (timeout) or 502 (failure).
-async fn send_with_header_timeout<T, E: std::fmt::Display>(
+/// Send a request whose body streams from the client and await its response headers. The
+/// single place that bounds the wait (measured from the last body progress) and maps it to
+/// 504 (timeout) or 502 (failure).
+async fn send_forwarding(
     upstream: &str,
     timeout: std::time::Duration,
-    send: impl std::future::Future<Output = Result<T, E>>,
-) -> Result<T, crate::status::StatusError> {
-    match tokio::time::timeout(timeout, send).await {
-        Ok(Ok(v)) => Ok(v),
-        Ok(Err(e)) => Err(upstream_unreachable(upstream, false, e)),
-        Err(_) => Err(header_timeout(upstream, timeout)),
+    rb: reqwest::RequestBuilder,
+    body: ForwardBody,
+) -> Result<reqwest::Response, crate::status::StatusError> {
+    let (rb, progress) = body.into_reqwest(rb);
+    match within_idle(&progress, timeout, rb.send()).await {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) => Err(upstream_unreachable(upstream, false, e)),
+        None => Err(header_timeout(upstream, timeout)),
     }
 }
 
@@ -3160,7 +3239,7 @@ async fn pod_proxy_via_connect_tunnel(
     port: u16,
     path: &str,
     method: axum::http::Method,
-    body_bytes: bytes::Bytes,
+    body: ForwardBody,
     ca_ders: Option<&[Vec<u8>]>,
     client_identity_pem: Option<&[u8]>,
     is_https: bool,
@@ -3276,18 +3355,32 @@ async fn pod_proxy_via_connect_tunnel(
         format!("/{path}")
     };
 
-    let hyper_req = hyper::Request::builder()
+    let ForwardBody {
+        body,
+        content_length,
+        progress,
+    } = body;
+    let mut hyper_req = hyper::Request::builder()
         .method(method.as_str())
         .uri(&uri)
-        .header("Host", host_port(pod_ip, port))
-        .body(axum::body::Body::from(body_bytes))
+        .header("Host", host_port(pod_ip, port));
+    if let Some(cl) = content_length {
+        hyper_req = hyper_req.header(axum::http::header::CONTENT_LENGTH, cl);
+    }
+    let hyper_req = hyper_req
+        .body(body.unwrap_or_else(Body::empty))
         .map_err(|e| format!("build pod request: {e}"))?;
 
-    let hyper_resp =
-        match tokio::time::timeout(header_timeout_after, sender.send_request(hyper_req)).await {
-            Ok(r) => r.map_err(|e| format!("pod request over tunnel: {e}"))?,
-            Err(_) => return Err(TunnelError::HeaderTimeout(header_timeout_after)),
-        };
+    let hyper_resp = match within_idle(
+        &progress,
+        header_timeout_after,
+        sender.send_request(hyper_req),
+    )
+    .await
+    {
+        Some(r) => r.map_err(|e| format!("pod request over tunnel: {e}"))?,
+        None => return Err(TunnelError::HeaderTimeout(header_timeout_after)),
+    };
 
     let status = hyper_resp.status().as_u16();
     let headers = hyper_resp.headers().clone();
@@ -3443,7 +3536,8 @@ async fn pod_proxy_dispatch<S: Store>(
         .extensions()
         .get::<crate::body_budget::BodyBudgetRelease>()
         .cloned();
-    let body_bytes = read_proxy_request_body(req.into_body()).await?;
+    let (parts, body) = req.into_parts();
+    let body = ForwardBody::new(&parts.headers, body);
     let path_with_query = append_query(&encode_proxy_tail(path_suffix)?, query.as_deref());
 
     if let Some(addr) = proxy_addr.as_deref() {
@@ -3455,7 +3549,7 @@ async fn pod_proxy_dispatch<S: Store>(
             port,
             &path_with_query,
             method,
-            body_bytes,
+            body,
             state.cluster_ca_ders.get().as_deref().map(|v| v.as_slice()),
             state
                 .kubelet_client_identity_pem
@@ -3498,13 +3592,11 @@ async fn pod_proxy_dispatch<S: Store>(
         is_https,
     );
 
-    let pod_resp = send_with_header_timeout(
+    let pod_resp = send_forwarding(
         "pod",
         header_timeout_after,
-        client
-            .request(reqwest_method, &target_url)
-            .body(body_bytes)
-            .send(),
+        client.request(reqwest_method, &target_url),
+        body,
     )
     .await?;
 
@@ -3796,7 +3888,8 @@ async fn service_proxy_dispatch<S: Store>(
         .extensions()
         .get::<crate::body_budget::BodyBudgetRelease>()
         .cloned();
-    let body_bytes = read_proxy_request_body(req.into_body()).await?;
+    let (parts, body) = req.into_parts();
+    let body = ForwardBody::new(&parts.headers, body);
     let path_with_query = append_query(&encode_proxy_tail(path_suffix)?, query.as_deref());
 
     if let Some(addr) = proxy_addr.as_deref() {
@@ -3806,7 +3899,7 @@ async fn service_proxy_dispatch<S: Store>(
             port,
             &path_with_query,
             method,
-            body_bytes,
+            body,
             state.cluster_ca_ders.get().as_deref().map(|v| v.as_slice()),
             state
                 .kubelet_client_identity_pem
@@ -3848,13 +3941,11 @@ async fn service_proxy_dispatch<S: Store>(
         is_https,
     );
 
-    let ep_resp = send_with_header_timeout(
+    let ep_resp = send_forwarding(
         "service endpoint",
         header_timeout_after,
-        client
-            .request(reqwest_method, &target_url)
-            .body(body_bytes)
-            .send(),
+        client.request(reqwest_method, &target_url),
+        body,
     )
     .await?;
 
@@ -10275,7 +10366,7 @@ mod tests {
             80,
             "/metrics",
             axum::http::Method::GET,
-            bytes::Bytes::new(),
+            ForwardBody::new(&axum::http::HeaderMap::new(), Body::empty()),
             Some(std::slice::from_ref(&cert_der)),
             None,
             false,
@@ -10394,7 +10485,7 @@ mod tests {
                 443,
                 "/tls-check",
                 axum::http::Method::GET,
-                bytes::Bytes::new(),
+                ForwardBody::new(&axum::http::HeaderMap::new(), Body::empty()),
                 Some(std::slice::from_ref(&outer_cert_der)),
                 None,
                 true,
@@ -10977,7 +11068,7 @@ mod tests {
             &reqwest::Client::new(),
             reqwest::Method::GET,
             &format!("http://127.0.0.1:{port}/pods"),
-            bytes::Bytes::new(),
+            ForwardBody::new(&axum::http::HeaderMap::new(), Body::empty()),
             PROXY_RESPONSE_HEADER_TIMEOUT,
             None,
         )
@@ -11004,11 +11095,20 @@ mod tests {
     // answer every other write 429.
     // -----------------------------------------------------------------------
 
+    use std::sync::atomic::AtomicU64;
+
     const MIB: usize = 1024 * 1024;
     const STALL_PROXY_URI: &str = "/api/v1/namespaces/default/pods/p/proxy/x";
 
     #[derive(Clone, Copy)]
     enum Upstream {
+        /// Read the request body, publishing the running byte count, then answer 200.
+        Count(&'static std::sync::atomic::AtomicU64),
+        /// Like `Count`, but reading 64 KiB per 5 ms and adding to the counter across
+        /// connections, so the sender is the fast side and the proxy's buffers fill.
+        Throttled(&'static std::sync::atomic::AtomicU64),
+        /// Like `Count`, additionally keeping the lower-cased request head.
+        CaptureHead(&'static std::sync::Mutex<String>),
         /// Accept the request and never answer.
         Silent,
         /// Answer 200 with a huge declared body once the request has arrived, send none of it.
@@ -11024,6 +11124,8 @@ mod tests {
         let (mut seen, mut answered) = (0usize, false);
         let mut head = Vec::new();
         let mut expected: Option<usize> = None;
+        let mut body_start = 0usize;
+        let mut counted = 0usize;
         loop {
             match stream.read(&mut buf).await {
                 Ok(n) if n > 0 => {
@@ -11038,10 +11140,45 @@ mod tests {
                                 .and_then(|v| v.trim().parse::<usize>().ok())
                                 .unwrap_or(0);
                             expected = Some(end + 4 + len);
+                            body_start = end + 4;
+                            if let Upstream::CaptureHead(head_out) = mode {
+                                *head_out.lock().unwrap() = text.clone();
+                            }
                         }
                     }
                 }
                 _ => return,
+            }
+            if let Upstream::Throttled(consumed) = mode {
+                let body_seen = if expected.is_some() {
+                    seen.saturating_sub(body_start)
+                } else {
+                    0
+                };
+                consumed.fetch_add(
+                    (body_seen - counted) as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+                counted = body_seen;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            if let Upstream::Count(consumed) = mode {
+                consumed.store(
+                    seen.saturating_sub(body_start) as u64,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            if matches!(
+                mode,
+                Upstream::Count(_) | Upstream::Throttled(_) | Upstream::CaptureHead(_)
+            ) && !answered
+                && expected.is_some_and(|e| seen >= e)
+            {
+                answered = true;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
             }
             if let Upstream::HeadersThenStall(content_type) = mode {
                 if !answered && expected.is_some_and(|e| seen >= e) {
@@ -11056,7 +11193,13 @@ mod tests {
     }
 
     async fn spawn_plain_upstream(ip: std::net::IpAddr, mode: Upstream) -> u16 {
-        let listener = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if matches!(mode, Upstream::Throttled(_)) {
+            // Keep the sink's own kernel buffer from hiding what the proxy holds.
+            socket.set_recv_buffer_size(4096).unwrap();
+        }
+        socket.bind((ip, 0).into()).unwrap();
+        let listener = socket.listen(128).unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {
@@ -11083,7 +11226,12 @@ mod tests {
             )
             .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        if matches!(mode, Upstream::Throttled(_)) {
+            socket.set_recv_buffer_size(4096).unwrap();
+        }
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let listener = socket.listen(128).unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         tokio::spawn(async move {
             loop {
@@ -11136,9 +11284,10 @@ mod tests {
             .route(
                 "/api/v1/configmaps",
                 post(|req: axum::http::Request<Body>| async move {
-                    read_proxy_request_body(req.into_body())
+                    axum::body::to_bytes(req.into_body(), crate::MAX_BODY_BYTES)
                         .await
                         .map(|_| StatusCode::OK)
+                        .map_err(|e| Status::internal(e.to_string()))
                 }),
             )
             .layer(crate::body_budget::BodyBudgetLayer::new())
@@ -11250,6 +11399,55 @@ mod tests {
         state
     }
 
+    fn service_proxy_fn(state: AppState, header_timeout_after: std::time::Duration) -> ProxyFn {
+        Arc::new(move |req| {
+            let state = state.clone();
+            Box::pin(async move {
+                service_proxy_dispatch(&state, "default", "my-svc", "x", req, header_timeout_after)
+                    .await
+            })
+        })
+    }
+
+    async fn seed_my_svc(state: &AppState, ep_ip: &str, port: u16) {
+        let svc = serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "my-svc", "namespace": "default", "resourceVersion": "1"},
+            "spec": {"ports": [{"port": 80}]}
+        });
+        state
+            .store
+            .put(
+                &crate::keys::object_key("services", "default", "my-svc"),
+                bytes::Bytes::from(svc.to_string()),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let eps = serde_json::json!({
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {"name": "my-svc-abc", "namespace": "default", "resourceVersion": "1",
+                         "labels": {"kubernetes.io/service-name": "my-svc"}},
+            "addressType": "IPv4",
+            "endpoints": [endpoint_for_pod(state, ep_ip).await],
+            "ports": [{"name": "", "port": port, "protocol": "TCP"}]
+        });
+        state
+            .store
+            .put(
+                &crate::keys::group_object_key(
+                    "discovery.k8s.io",
+                    "endpointslices",
+                    Some("default"),
+                    "my-svc-abc",
+                ),
+                bytes::Bytes::from(eps.to_string()),
+                Some(0),
+            )
+            .await
+            .unwrap();
+    }
+
     fn pod_proxy_fn(state: AppState, header_timeout_after: std::time::Duration) -> ProxyFn {
         Arc::new(move |req| {
             let state = state.clone();
@@ -11324,50 +11522,562 @@ mod tests {
         let (ip, _upstream_guard) = test_backend_ip().await;
         let port = spawn_plain_upstream(ip, Upstream::Silent).await;
         let state = make_state();
-        let svc = serde_json::json!({
-            "apiVersion": "v1", "kind": "Service",
-            "metadata": {"name": "my-svc", "namespace": "default", "resourceVersion": "1"},
-            "spec": {"ports": [{"port": 80}]}
-        });
-        state
-            .store
-            .put(
-                &crate::keys::object_key("services", "default", "my-svc"),
-                bytes::Bytes::from(svc.to_string()),
-                Some(0),
-            )
-            .await
-            .unwrap();
-        let eps = serde_json::json!({
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
-            "metadata": {"name": "my-svc-abc", "namespace": "default", "resourceVersion": "1",
-                         "labels": {"kubernetes.io/service-name": "my-svc"}},
-            "addressType": "IPv4",
-            "endpoints": [endpoint_for_pod(&state, &ip.to_string()).await],
-            "ports": [{"name": "", "port": port, "protocol": "TCP"}]
-        });
-        state
-            .store
-            .put(
-                &crate::keys::group_object_key(
-                    "discovery.k8s.io",
-                    "endpointslices",
-                    Some("default"),
-                    "my-svc-abc",
-                ),
-                bytes::Bytes::from(eps.to_string()),
-                Some(0),
-            )
-            .await
-            .unwrap();
-        let proxy: ProxyFn = Arc::new(move |req| {
-            let state = state.clone();
-            Box::pin(async move {
-                service_proxy_dispatch(&state, "default", "my-svc", "x", req, STALL_HEADER_TIMEOUT)
-                    .await
-            })
-        });
+        seed_my_svc(&state, &ip.to_string(), port).await;
+        let proxy = service_proxy_fn(state, STALL_HEADER_TIMEOUT);
         assert_silent_upstream_gets_504_and_frees_budget(budgeted_router(proxy), 1).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Streamed request bodies: no size cap, memory independent of body size
+    // -----------------------------------------------------------------------
+
+    const STREAMED_BODY_BYTES: u64 = 64 * MIB as u64;
+
+    /// Push a 64 MiB body, generated on the fly, through `proxy` to a sink that counts what
+    /// it receives. Nothing holds the body: the sink's progress trails the generator's by
+    /// only the bytes in flight. A proxy that buffered would show the whole 64 MiB in
+    /// flight (and be shed with 429 by the 6 MiB budget long before).
+    /// One 64 MiB transfer at a time: several concurrent ones over a LAN address stall in
+    /// the macOS kernel path (a plain reqwest streaming POST reproduces it), which would make
+    /// these tests flaky on developer machines.
+    async fn assert_streams_large_body(proxy: ProxyFn, consumed: &'static AtomicU64) {
+        static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _one = ONE_AT_A_TIME.lock().await;
+        use std::sync::atomic::Ordering::SeqCst;
+        use tower::ServiceExt as _;
+
+        let layer = crate::body_budget::BodyBudgetLayer::new();
+        let router = axum::Router::new()
+            .route(
+                STALL_PROXY_URI,
+                axum::routing::post(move |req: axum::http::Request<Body>| {
+                    let proxy = proxy.clone();
+                    async move { proxy(req).await }
+                }),
+            )
+            .layer(layer.clone())
+            .layer(crate::inflight::InflightLayer::new());
+
+        static CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
+        let produced = Arc::new(AtomicU64::new(0));
+        let body = {
+            let produced = Arc::clone(&produced);
+            Body::from_stream(futures_util::stream::unfold(0u64, move |sent| {
+                let produced = Arc::clone(&produced);
+                async move {
+                    if sent >= STREAMED_BODY_BYTES {
+                        return None;
+                    }
+                    produced.fetch_add(CHUNK.len() as u64, SeqCst);
+                    Some((
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(&CHUNK)),
+                        sent + CHUNK.len() as u64,
+                    ))
+                }
+            }))
+        };
+
+        let max_in_flight = Arc::new(AtomicU64::new(0));
+        let max_reserved = Arc::new(AtomicU64::new(0));
+        let sampler = {
+            let (produced, max_in_flight, max_reserved, layer) = (
+                Arc::clone(&produced),
+                Arc::clone(&max_in_flight),
+                Arc::clone(&max_reserved),
+                layer.clone(),
+            );
+            tokio::spawn(async move {
+                loop {
+                    let c = consumed.load(SeqCst);
+                    let p = produced.load(SeqCst);
+                    max_in_flight.fetch_max(p.saturating_sub(c), SeqCst);
+                    max_reserved.fetch_max(layer.reserved() as u64, SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+        };
+
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(STALL_PROXY_URI)
+            .header(axum::http::header::CONTENT_LENGTH, STREAMED_BODY_BYTES)
+            .body(body)
+            .unwrap();
+        let Ok(resp) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), router.oneshot(req)).await
+        else {
+            panic!(
+                "streaming a 64 MiB body did not finish in 60 s: generator produced {}, backend \
+                 consumed {}",
+                produced.load(SeqCst),
+                consumed.load(SeqCst)
+            );
+        };
+        let resp = resp.unwrap();
+        sampler.abort();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "a body over the old 3 MiB cap must be forwarded, as upstream does"
+        );
+        assert_eq!(
+            consumed.load(SeqCst),
+            STREAMED_BODY_BYTES,
+            "every byte of the body must reach the backend"
+        );
+        let in_flight = max_in_flight.load(SeqCst);
+        // Not the memory bound (that is asserted over real connections below): this counts
+        // loopback kernel buffers too. It only separates "streams" from "buffers it all".
+        assert!(
+            in_flight < STREAMED_BODY_BYTES / 4,
+            "{in_flight} bytes were in flight between client and backend: the proxy is \
+             buffering the body, so memory grows with upload size"
+        );
+        let reserved = max_reserved.load(SeqCst);
+        assert!(
+            reserved <= MIB as u64,
+            "a streamed body reserved {reserved} budget bytes; it must reserve only the \
+             chunk in flight, or two large uploads would starve every other write"
+        );
+        assert_eq!(
+            layer.reserved(),
+            0,
+            "the budget must be fully returned once the request ends"
+        );
+    }
+
+    /// The header wait runs from the last body progress: a long upload must not use up the
+    /// time the backend has to answer, while a backend that never answers is still cut.
+    #[tokio::test(start_paused = true)]
+    async fn header_wait_is_measured_from_last_body_progress() {
+        use std::time::Duration;
+        let limit = Duration::from_secs(60);
+
+        let progress = BodyProgress::new();
+        let seen = progress.clone();
+        let slow_upload_then_answer = async move {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            seen.touch();
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            7
+        };
+        assert_eq!(
+            within_idle(&progress, limit, slow_upload_then_answer).await,
+            Some(7),
+            "a 100 s exchange with body progress at 50 s was cut although no 60 s passed idle"
+        );
+
+        let silent = tokio::time::sleep(Duration::from_secs(3600));
+        assert!(
+            within_idle(&BodyProgress::new(), limit, silent)
+                .await
+                .is_none(),
+            "a backend that never answers must still be cut after the header timeout"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_direct_streams_large_body_in_constant_memory() {
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let (ip, _guard) = test_backend_ip().await;
+        let port = spawn_plain_upstream(ip, Upstream::Count(&CONSUMED)).await;
+        let state = pod_state_for(ip, port).await;
+        assert_streams_large_body(
+            pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT),
+            &CONSUMED,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_tunnel_streams_large_body_in_constant_memory() {
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let (addr, cert_der) = spawn_konnectivity_mock(Upstream::Count(&CONSUMED), true).await;
+        let state = tunnel_state(addr, cert_der).await;
+        assert_streams_large_body(
+            pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT),
+            &CONSUMED,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn service_proxy_direct_streams_large_body_in_constant_memory() {
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let (ip, _guard) = test_backend_ip().await;
+        let port = spawn_plain_upstream(ip, Upstream::Count(&CONSUMED)).await;
+        let state = make_state();
+        seed_my_svc(&state, &ip.to_string(), port).await;
+        assert_streams_large_body(
+            service_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT),
+            &CONSUMED,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn service_proxy_tunnel_streams_large_body_in_constant_memory() {
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let (addr, cert_der) = spawn_konnectivity_mock(Upstream::Count(&CONSUMED), true).await;
+        let state = tunnel_state(addr, cert_der).await;
+        seed_my_svc(&state, "10.0.0.1", 80).await;
+        assert_streams_large_body(
+            service_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT),
+            &CONSUMED,
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn node_proxy_streams_large_body_in_constant_memory() {
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let port =
+            spawn_plain_upstream("127.0.0.1".parse().unwrap(), Upstream::Count(&CONSUMED)).await;
+        assert_streams_large_body(
+            node_proxy_fn(port, PROXY_RESPONSE_HEADER_TIMEOUT),
+            &CONSUMED,
+        )
+        .await;
+    }
+
+    /// Backends such as nginx reject or buffer chunked uploads, so a client that declared a
+    /// length must reach the backend with that length and no `Transfer-Encoding`; one that
+    /// did not must be sent chunked.
+    async fn assert_framing_reaches_backend(
+        proxy: ProxyFn,
+        head: &'static std::sync::Mutex<String>,
+    ) {
+        use tower::ServiceExt as _;
+        let router = budgeted_router(proxy);
+        let post = |len: Option<usize>| {
+            let mut b = axum::http::Request::builder()
+                .method("POST")
+                .uri(STALL_PROXY_URI);
+            if let Some(n) = len {
+                b = b.header(axum::http::header::CONTENT_LENGTH, n);
+            }
+            b.body(Body::from_stream(futures_util::stream::iter([Ok::<
+                _,
+                std::io::Error,
+            >(
+                bytes::Bytes::from(vec![b'a'; 4096]),
+            )])))
+            .unwrap()
+        };
+
+        let resp = router.clone().oneshot(post(Some(4096))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent = head.lock().unwrap().clone();
+        assert!(
+            sent.contains("content-length: 4096") && !sent.contains("transfer-encoding"),
+            "a client-declared Content-Length must reach the backend as Content-Length, got:\n{sent}"
+        );
+
+        let resp = router.oneshot(post(None)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let sent = head.lock().unwrap().clone();
+        assert!(
+            sent.contains("transfer-encoding: chunked") && !sent.contains("content-length"),
+            "a body without a declared length must be sent chunked, got:\n{sent}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_direct_forwards_client_content_length_not_chunked() {
+        static HEAD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let (ip, _guard) = test_backend_ip().await;
+        let port = spawn_plain_upstream(ip, Upstream::CaptureHead(&HEAD)).await;
+        let state = pod_state_for(ip, port).await;
+        assert_framing_reaches_backend(pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT), &HEAD)
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_tunnel_forwards_client_content_length_not_chunked() {
+        static HEAD: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+        let (addr, cert_der) = spawn_konnectivity_mock(Upstream::CaptureHead(&HEAD), true).await;
+        let state = tunnel_state(addr, cert_der).await;
+        assert_framing_reaches_backend(pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT), &HEAD)
+            .await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Streamed uploads over real client connections: bounded in-flight bytes
+    //
+    // Measured: `entered` counts body bytes the application has pulled out of hyper (the
+    // outermost layer), `sink` counts bytes the slow upstream has read. `entered - sink`
+    // is everything between hyper's body and the upstream's read: the body-budget and
+    // deadline wrappers, reqwest/hyper-client queue, TLS writer, and the sender-side
+    // socket buffer (the sink's receive buffer is pinned to 4 KiB). Bytes hyper has
+    // received but the application has not yet pulled are at most the h2 stream window
+    // (or the h1 read buffer), which flow control caps and `entered` cannot see, so that
+    // constant is added. A proxy that buffered would grow `entered - sink` with the body.
+    // -----------------------------------------------------------------------
+
+    const REAL_CONN_UPLOAD_BYTES: u64 = 16 * MIB as u64;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Wire {
+        H1,
+        H2,
+    }
+
+    async fn upload_over_real_connection(
+        tls: &crate::serve::tests::TestTls,
+        addr: std::net::SocketAddr,
+        wire: Wire,
+        bytes: u64,
+        sent: Arc<AtomicU64>,
+    ) -> StatusCode {
+        use http_body_util::BodyExt as _;
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let connector = match wire {
+            Wire::H1 => &tls.connector,
+            Wire::H2 => &tls.h2_connector,
+        };
+        let io = hyper_util::rt::TokioIo::new(connector.connect(name, tcp).await.unwrap());
+        static CHUNK: [u8; 16 * 1024] = [0u8; 16 * 1024];
+        let body = Body::from_stream(futures_util::stream::unfold(0u64, move |done| {
+            let sent = Arc::clone(&sent);
+            async move {
+                if done >= bytes {
+                    return None;
+                }
+                sent.fetch_add(CHUNK.len() as u64, std::sync::atomic::Ordering::SeqCst);
+                Some((
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(&CHUNK)),
+                    done + CHUNK.len() as u64,
+                ))
+            }
+        }));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("https://localhost{STALL_PROXY_URI}"))
+            .header(axum::http::header::CONTENT_LENGTH, bytes)
+            .body(body)
+            .unwrap();
+        let resp = match wire {
+            Wire::H1 => {
+                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
+                tokio::spawn(conn);
+                sender.send_request(req).await.unwrap()
+            }
+            Wire::H2 => {
+                let (mut sender, conn) =
+                    hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                        .await
+                        .unwrap();
+                tokio::spawn(conn);
+                sender.send_request(req).await.unwrap()
+            }
+        };
+        let status = resp.status();
+        let _ = resp.into_body().collect().await;
+        status
+    }
+
+    /// Run `uploads` concurrent `REAL_CONN_UPLOAD_BYTES` uploads through `proxy`, each on its
+    /// own TLS connection, to a sink reading 13 MB/s, and return (peak bytes held, client
+    /// bytes produced at that peak). Asserts every byte arrived and nothing was shed.
+    async fn drive_real_uploads(
+        proxy: ProxyFn,
+        sink: &'static AtomicU64,
+        wire: Wire,
+        uploads: usize,
+    ) -> (u64, u64) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let tls = crate::serve::tests::test_tls();
+        let entered = Arc::new(AtomicU64::new(0));
+        let app = {
+            let entered = Arc::clone(&entered);
+            axum::Router::new()
+                .route(
+                    STALL_PROXY_URI,
+                    axum::routing::post(move |req: axum::http::Request<Body>| {
+                        let proxy = proxy.clone();
+                        async move { proxy(req).await }
+                    }),
+                )
+                .layer(crate::body_budget::BodyBudgetLayer::new())
+                .layer(crate::inflight::InflightLayer::new())
+                .layer(axum::middleware::from_fn(
+                    move |req: axum::http::Request<Body>, next: axum::middleware::Next| {
+                        use futures_util::StreamExt as _;
+                        let entered = Arc::clone(&entered);
+                        async move {
+                            let req = req.map(|b| {
+                                Body::from_stream(b.into_data_stream().inspect(move |c| {
+                                    if let Ok(c) = c {
+                                        entered.fetch_add(c.len() as u64, SeqCst);
+                                    }
+                                }))
+                            });
+                            next.run(req).await
+                        }
+                    },
+                ))
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::serve::serve_tls_with(
+            listener,
+            app,
+            crate::pki::Swap::new(tls.server.clone()),
+            crate::serve::tests::test_limits(),
+        ));
+
+        sink.store(0, SeqCst);
+        let sent = Arc::new(AtomicU64::new(0));
+        let tls = Arc::new(tls);
+        let tasks: Vec<_> = (0..uploads)
+            .map(|_| {
+                let (tls, sent) = (Arc::clone(&tls), Arc::clone(&sent));
+                tokio::spawn(async move {
+                    upload_over_real_connection(&tls, addr, wire, REAL_CONN_UPLOAD_BYTES, sent)
+                        .await
+                })
+            })
+            .collect();
+        let peak = Arc::new(AtomicU64::new(0));
+        let peak_sent = Arc::new(AtomicU64::new(0));
+        let sampler = {
+            let (entered, sent, peak, peak_sent) = (
+                Arc::clone(&entered),
+                Arc::clone(&sent),
+                Arc::clone(&peak),
+                Arc::clone(&peak_sent),
+            );
+            tokio::spawn(async move {
+                loop {
+                    let s = sink.load(SeqCst);
+                    let held = entered.load(SeqCst).saturating_sub(s);
+                    if peak.fetch_max(held, SeqCst) < held {
+                        peak_sent.store(sent.load(SeqCst).saturating_sub(s), SeqCst);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+        };
+        for t in tasks {
+            let status = tokio::time::timeout(std::time::Duration::from_secs(60), t)
+                .await
+                .expect("upload did not finish in 60 s")
+                .unwrap();
+            assert_eq!(status, StatusCode::OK, "{wire:?} upload was refused");
+        }
+        sampler.abort();
+        assert_eq!(
+            sink.load(SeqCst),
+            uploads as u64 * REAL_CONN_UPLOAD_BYTES,
+            "every byte of every {wire:?} upload must reach the backend"
+        );
+        (peak.load(SeqCst), peak_sent.load(SeqCst))
+    }
+
+    /// What a plain reqwest streaming POST holds between its body generator and the same
+    /// throttled sink, with no apiserver involved: the upstream client's write queue plus
+    /// the sender-side socket buffer. The proxy cannot do better than this, so it is the
+    /// yardstick for what the apiserver's own layers add.
+    async fn plain_reqwest_peak(url: String, sink: &'static AtomicU64) -> u64 {
+        use std::sync::atomic::Ordering::SeqCst;
+        sink.store(0, SeqCst);
+        static CHUNK: [u8; 16 * 1024] = [0u8; 16 * 1024];
+        let produced = Arc::new(AtomicU64::new(0));
+        let total = 8 * MIB as u64;
+        let body = {
+            let produced = Arc::clone(&produced);
+            reqwest::Body::wrap_stream(futures_util::stream::unfold(0u64, move |done| {
+                let produced = Arc::clone(&produced);
+                async move {
+                    if done >= total {
+                        return None;
+                    }
+                    produced.fetch_add(CHUNK.len() as u64, SeqCst);
+                    Some((
+                        Ok::<_, std::io::Error>(bytes::Bytes::from_static(&CHUNK)),
+                        done + CHUNK.len() as u64,
+                    ))
+                }
+            }))
+        };
+        let peak = Arc::new(AtomicU64::new(0));
+        let sampler = {
+            let (produced, peak) = (Arc::clone(&produced), Arc::clone(&peak));
+            tokio::spawn(async move {
+                loop {
+                    peak.fetch_max(
+                        produced.load(SeqCst).saturating_sub(sink.load(SeqCst)),
+                        SeqCst,
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+        };
+        reqwest::Client::new()
+            .post(url)
+            .header(axum::http::header::CONTENT_LENGTH, total)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        sampler.abort();
+        peak.load(SeqCst)
+    }
+
+    /// The apiserver's own stages between hyper's body and reqwest (budget meter, body
+    /// deadline, `ForwardBody`, the stream handed to the client) each hold at most one chunk
+    /// (<= 64 KiB, the h1 buffer cap).
+    const WRAPPER_ALLOWANCE_BYTES: u64 = 5 * 64 * 1024;
+
+    fn assert_within_pipeline_bound(wire: Wire, uploads: usize, peak: u64, baseline: u64) {
+        let bound = uploads as u64 * (baseline + WRAPPER_ALLOWANCE_BYTES);
+        eprintln!(
+            "{wire:?} x{uploads}: apiserver held {peak} B past hyper's body; the yardstick holds \
+             {baseline} B per upload; allowed {bound} B"
+        );
+        assert!(
+            peak <= bound,
+            "{wire:?}: {uploads} streamed uploads of {REAL_CONN_UPLOAD_BYTES} B held {peak} B past \
+             hyper, more than {bound} B ({baseline} B per upload that a plain upstream client \
+             holds, plus the wrappers' chunks): the proxy is buffering, so memory grows with \
+             the body"
+        );
+    }
+
+    async fn pod_upload_peak_vs_baseline(wire: Wire, uploads: usize) {
+        static SINK: AtomicU64 = AtomicU64::new(0);
+        let (ip, _guard) = test_backend_ip().await;
+        let port = spawn_plain_upstream(ip, Upstream::Throttled(&SINK)).await;
+        let baseline = plain_reqwest_peak(format!("http://{ip}:{port}/"), &SINK).await;
+        let state = pod_state_for(ip, port).await;
+        let proxy = pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT);
+        let (peak, _) = drive_real_uploads(proxy, &SINK, wire, uploads).await;
+        assert_within_pipeline_bound(wire, uploads, peak, baseline);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_upload_over_real_h2_holds_at_most_the_pipeline_bound() {
+        pod_upload_peak_vs_baseline(Wire::H2, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pod_proxy_upload_over_real_h1_holds_at_most_the_pipeline_bound() {
+        pod_upload_peak_vs_baseline(Wire::H1, 1).await;
+    }
+
+    /// Several uploads at once must cost the sum of bounded pipelines, not more: the cap on
+    /// concurrent uploads in docs/apiserver-request-limits.md is the sum of these.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_tunnel_uploads_over_real_h2_stay_within_the_summed_bound() {
+        static SINK: AtomicU64 = AtomicU64::new(0);
+        let (addr, cert_der) = spawn_konnectivity_mock(Upstream::Throttled(&SINK), true).await;
+        let state = tunnel_state(addr, cert_der).await;
+        let proxy = pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT);
+        let (single, _) = drive_real_uploads(proxy.clone(), &SINK, Wire::H2, 1).await;
+        let (peak, _) = drive_real_uploads(proxy, &SINK, Wire::H2, 8).await;
+        assert_within_pipeline_bound(Wire::H2, 8, peak, single);
     }
 
     fn node_proxy_fn(port: u16, header_timeout_after: std::time::Duration) -> ProxyFn {
@@ -11377,7 +12087,8 @@ mod tests {
                     .extensions()
                     .get::<crate::body_budget::BodyBudgetRelease>()
                     .cloned();
-                let body = read_proxy_request_body(req.into_body()).await?;
+                let (parts, body) = req.into_parts();
+                let body = ForwardBody::new(&parts.headers, body);
                 forward_to_kubelet(
                     &reqwest::Client::new(),
                     reqwest::Method::POST,
@@ -11443,7 +12154,7 @@ mod tests {
                 80,
                 "/",
                 axum::http::Method::GET,
-                bytes::Bytes::new(),
+                ForwardBody::new(&axum::http::HeaderMap::new(), Body::empty()),
                 Some(std::slice::from_ref(&cert_der)),
                 None,
                 false,
@@ -11489,14 +12200,13 @@ mod tests {
                     .extensions()
                     .get::<crate::body_budget::BodyBudgetRelease>()
                     .cloned();
-                let body = read_proxy_request_body(req.into_body()).await?;
-                let resp = send_with_header_timeout(
+                let (parts, body) = req.into_parts();
+                let body = ForwardBody::new(&parts.headers, body);
+                let resp = send_forwarding(
                     "pod",
                     PROXY_RESPONSE_HEADER_TIMEOUT,
-                    reqwest::Client::new()
-                        .post(format!("http://127.0.0.1:{port}/"))
-                        .body(body)
-                        .send(),
+                    reqwest::Client::new().post(format!("http://127.0.0.1:{port}/")),
+                    body,
                 )
                 .await?;
                 let (status, headers) = (resp.status(), resp.headers().clone());
@@ -14296,13 +15006,12 @@ mod tests {
         state
     }
 
-    /// Every proxy entry point must reject a request body over `MAX_BODY_BYTES` with 413
-    /// before dialing the backend. Proxy subresources are long-running requests that skip
-    /// `DefaultBodyLimit`, so without a cap in the handler
-    /// any user with pods/proxy, services/proxy or nodes/proxy can force the apiserver to
-    /// buffer an unbounded body in RAM.
+    /// No proxy entry point may answer 413 for a body over `MAX_BODY_BYTES`: upstream does
+    /// not cap proxied bodies, and u7s streams them, so a large upload to a pod, service or
+    /// node would be refused for no memory reason. The backends here are unreachable, so a
+    /// request that passed the size check is still dialing when the wait ends.
     #[tokio::test]
-    async fn proxy_routes_reject_oversized_request_bodies_with_413() {
+    async fn proxy_routes_do_not_cap_request_bodies() {
         let state = make_state_with_ca().await;
         state
             .kubelet_client
@@ -14376,20 +15085,34 @@ mod tests {
             "/api/v1/namespaces/default/services/my-svc/proxy/",
             "/api/v1/namespaces/default/services/my-svc/proxy/x",
         ];
-        let mut router = make_router(state);
-        for uri in uris {
-            for method in ["POST", "PUT", "DELETE"] {
+        use tower::ServiceExt as _;
+        let router = make_router(state)
+            .layer(crate::body_budget::BodyBudgetLayer::new())
+            .layer(crate::inflight::InflightLayer::new());
+        let calls = uris.into_iter().map(|uri| {
+            let router = router.clone();
+            async move {
                 let req = axum::http::Request::builder()
-                    .method(method)
+                    .method("POST")
                     .uri(uri)
+                    .header(
+                        axum::http::header::CONTENT_LENGTH,
+                        crate::MAX_BODY_BYTES + 1,
+                    )
                     .body(axum::body::Body::from(vec![0u8; crate::MAX_BODY_BYTES + 1]))
                     .unwrap();
-                let resp = router.call(req).await.unwrap();
-                assert_eq!(
-                    resp.status(),
+                let resp =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), router.oneshot(req))
+                        .await;
+                (uri, resp)
+            }
+        });
+        for (uri, resp) in futures_util::future::join_all(calls).await {
+            if let Ok(resp) = resp {
+                assert_ne!(
+                    resp.unwrap().status(),
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    "{method} {uri}: oversized proxy body must be rejected with 413 before \
-                     any upstream dial, or one request can hold unbounded apiserver memory"
+                    "{uri}: a proxied body over the 3 MiB write cap was refused"
                 );
             }
         }

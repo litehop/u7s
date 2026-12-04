@@ -1,7 +1,7 @@
-use super::{logic::*, parse_group_version, types::*};
+use super::{logic::*, parse_group_version, stale_recheck_delay, types::*};
 use crate::narrow::Pod;
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 const NOW: &str = "2026-12-03T10:00:00Z";
 const NOW_MS: i64 = 1_796_292_000_000;
@@ -322,4 +322,35 @@ fn an_absent_selector_selects_nothing_while_an_empty_one_selects_everything() {
     assert!(none.selector.is_none());
     let all = budget(json!({"minAvailable": 1, "selector": {}}), json!({}));
     assert!(all.selector.unwrap().is_empty());
+}
+
+fn kube_pod(phase: &str, cond: Value, deleting: bool) -> Pod {
+    let mut p = pod_json(phase, cond, deleting);
+    p["metadata"]["namespace"] = json!("ns");
+    serde_json::from_value(p).unwrap()
+}
+
+#[test]
+fn a_condition_that_turns_stale_via_update_is_rechecked_after_the_window_not_before() {
+    let p = kube_pod("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:59:00Z"), false);
+    assert_eq!(
+        stale_recheck_delay(&p, false),
+        Some(Duration::from_secs(STALE_DISRUPTION_SECS as u64)),
+        "an update that sets the condition may be an eviction about to delete the pod; resetting at \
+         once would race that delete"
+    );
+    assert_eq!(
+        stale_recheck_delay(&p, true),
+        Some(Duration::ZERO),
+        "a pod first seen with the condition (controller restart) has unknown age and must be examined at once"
+    );
+}
+
+#[test]
+fn no_stale_recheck_is_scheduled_without_a_live_disruption_target() {
+    let at = "2026-12-03T09:59:00Z";
+    let none = |p| stale_recheck_delay(&p, false);
+    assert_eq!(none(kube_pod("Running", target("False", "X", at), false)), None);
+    assert_eq!(none(kube_pod("Running", target("True", "X", at), true)), None);
+    assert_eq!(none(kube_pod("Failed", target("True", "X", at), false)), None);
 }

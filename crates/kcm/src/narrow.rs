@@ -160,7 +160,7 @@ struct Interner {
 /// One shared allocation per distinct value: pods of a ReplicaSet repeat their namespace, node,
 /// labels and owner. Entries nobody holds are dropped when the set doubles, so churned values
 /// (every rollout's `pod-template-hash`) do not accumulate.
-fn intern(s: &str) -> Arc<str> {
+pub(crate) fn intern(s: &str) -> Arc<str> {
     INTERNED.with(|i| {
         let mut i = i.borrow_mut();
         if let Some(a) = i.set.get(s) {

@@ -1,10 +1,10 @@
 use crate::pki::{
-    cert_validity, ensure_ca_cert, CertInventory, CertRole, CertSpec, Pki, Swap,
+    cert_validity, ensure_ca_cert, CertInventory, CertRole, CertSpec, Pki, PkiKey, Swap,
     CLIENT_CERT_LIFETIME, INTERMEDIATE_CA_LIFETIME, RENEW_FRACTION, ROOT_CA_LIFETIME,
     SERVING_CERT_LIFETIME,
 };
 use crate::rotation::{CaKind, CaSigner, LeafPlan, Rotator, SERVING_LEAF};
-use rcgen::{CertificateParams, Issuer, KeyPair, SanType};
+use rcgen::{CertificateParams, Issuer, SanType};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, UnixTime},
@@ -98,7 +98,7 @@ fn load_or_generate_ca(
     name: &'static str,
     ca_key_path: &str,
     ca_cert_path: &str,
-) -> anyhow::Result<(KeyPair, CertificateParams, Vec<u8>)> {
+) -> anyhow::Result<(PkiKey, CertificateParams, Vec<u8>)> {
     let key_exists = std::path::Path::new(ca_key_path).exists();
     let cert_exists = std::path::Path::new(ca_cert_path).exists();
     let key_tmp = format!("{ca_key_path}.tmp");
@@ -135,7 +135,7 @@ fn load_or_generate_ca(
         let key_pem =
             std::fs::read_to_string(validate_cli_path(std::path::Path::new(ca_key_path))?)
                 .map_err(|e| anyhow::anyhow!("read CA key {ca_key_path}: {e}"))?;
-        let ca_key = KeyPair::from_pem(&key_pem).map_err(|e| {
+        let ca_key = PkiKey::from_pem(&key_pem).map_err(|e| {
             anyhow::anyhow!("parse CA key {ca_key_path} (cert {ca_cert_path}): {e}; {CA_REMEDY}")
         })?;
 
@@ -248,7 +248,7 @@ fn roll_forward_key_tmp(cert_path: &str, key_tmp: &str, key_path: &str) -> anyho
     let Ok(key_pem) = std::fs::read_to_string(key_tmp) else {
         return Ok(false);
     };
-    let Ok(key) = KeyPair::from_pem(&key_pem) else {
+    let Ok(key) = PkiKey::from_pem(&key_pem) else {
         return Ok(false);
     };
     if ca_key_matches_cert(&key, &cert_der).is_err() {
@@ -265,7 +265,7 @@ fn roll_forward_key_tmp(cert_path: &str, key_tmp: &str, key_path: &str) -> anyho
 }
 
 /// Err unless `cert_der` parses as X.509 and its public key is `key`'s public key.
-pub(crate) fn ca_key_matches_cert(key: &KeyPair, cert_der: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn ca_key_matches_cert(key: &PkiKey, cert_der: &[u8]) -> anyhow::Result<()> {
     use x509_cert::der::Decode as _;
     let cert = x509_cert::Certificate::from_der(cert_der)
         .map_err(|e| anyhow::anyhow!("cert is not valid DER X.509: {e}"))?;
@@ -351,7 +351,7 @@ fn key_file_matches_cert_file(key_path: &std::path::Path, cert_path: &std::path:
     else {
         return false;
     };
-    KeyPair::from_pem(&key_pem).is_ok_and(|k| ca_key_matches_cert(&k, &cert_der).is_ok())
+    PkiKey::from_pem(&key_pem).is_ok_and(|k| ca_key_matches_cert(&k, &cert_der).is_ok())
 }
 
 /// Read a persisted leaf, finishing an interrupted write first. Ok(None) when there is
@@ -406,7 +406,7 @@ pub(crate) fn load_persisted_leaf(
 
     let key_pem = std::fs::read_to_string(validate_cli_path(key_path)?)
         .map_err(|e| anyhow::anyhow!("read {label} key {}: {e}", key_path.display()))?;
-    let key = KeyPair::from_pem(&key_pem)
+    let key = PkiKey::from_pem(&key_pem)
         .map_err(|e| anyhow::anyhow!("parse {label} key {}: {e}", key_path.display()))?;
     let cert_der = std::fs::read(validate_cli_path(cert_path)?)
         .map_err(|e| anyhow::anyhow!("read {label} cert {}: {e}", cert_path.display()))?;
@@ -679,10 +679,12 @@ pub(crate) fn build_server_config(
         .into_iter()
         .map(CertificateDer::from)
         .collect();
-    let server_key = KeyPair::from_pem(&String::from_utf8_lossy(&server.key_pem))
-        .map_err(|e| anyhow::anyhow!("serving key: {e}"))?;
-    let server_key_der = PrivateKeyDer::try_from(server_key.serialize_der())
-        .map_err(|e| anyhow::anyhow!("key error: {e}"))?;
+    // rcgen cannot reload an ML-DSA key, so hand the PEM straight to rustls.
+    let server_key_der = {
+        use rustls::pki_types::pem::PemObject as _;
+        PrivateKeyDer::from_pem_slice(&server.key_pem)
+            .map_err(|e| anyhow::anyhow!("serving key: {e}"))?
+    };
 
     // Enable mTLS: request (but don't require) client certs.
     // Clients that present a cert signed by our CA will be authenticated via x509.
@@ -703,8 +705,10 @@ pub(crate) fn build_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
+    // TLS 1.3 only, hybrid group preferred. Classical groups stay as fallback because
+    // pre-Go-1.24 clients (e.g. the conformance sample-apiserver) cannot offer ML-KEM.
     let mut server_config = ServerConfig::builder_with_provider(pq_provider())
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(client_verifier)
         .with_single_cert(server_cert_chain, server_key_der)?;
     // h2 first so clients that support both (kubelet, kubectl, controllers) prefer
@@ -736,7 +740,11 @@ pub(crate) fn client_plan(
 }
 
 pub fn generate_tls(args: &Args) -> anyhow::Result<TlsMaterial> {
-    generate_tls_with(args, &Pki::default(), SERVING_CERT_LIFETIME, RENEW_FRACTION)
+    let pki = Pki {
+        algorithm: args.pki_key_algorithm,
+        ..Pki::default()
+    };
+    generate_tls_with(args, &pki, SERVING_CERT_LIFETIME, RENEW_FRACTION)
 }
 
 fn generate_tls_with(
@@ -1316,6 +1324,7 @@ mod tests {
             manifest_dir: dir.join("manifests").to_string_lossy().into_owned(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         }
     }
 
@@ -1651,6 +1660,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
 
         // First call: generates and writes CA files.
@@ -1740,14 +1750,16 @@ mod tests {
         let first = generate_tls(&args).expect("first boot");
 
         // A DIFFERENT, unrelated CA signs the "stale" admin cert.
-        let other_ca_key = KeyPair::generate().expect("generate other CA key");
+        let other_ca_key =
+            PkiKey::generate(crate::pki::KeyAlgorithm::default()).expect("generate other CA key");
         let mut other_ca_params = CertificateParams::default();
         other_ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         other_ca_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "some-other-ca");
         let other_ca_issuer = Issuer::new(other_ca_params, other_ca_key);
-        let stale_admin_key = KeyPair::generate().expect("generate stale admin key");
+        let stale_admin_key = PkiKey::generate(crate::pki::KeyAlgorithm::default())
+            .expect("generate stale admin key");
         let mut stale_admin_params = CertificateParams::default();
         stale_admin_params
             .distinguished_name
@@ -1871,7 +1883,7 @@ mod tests {
             load_or_generate_ca(&Pki::default(), "ca", &args.ca_key, &args.ca_cert)
                 .expect("reload CA");
         let ca_issuer = Issuer::new(ca_params, ca_key);
-        let legacy_key = KeyPair::generate().unwrap();
+        let legacy_key = PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap();
         let mut legacy_params = CertificateParams::default();
         legacy_params
             .distinguished_name
@@ -2016,7 +2028,7 @@ mod tests {
     /// Helper: call load_or_generate_ca with paths inside `dir`.
     fn run_load_or_generate_ca(
         dir: &std::path::Path,
-    ) -> anyhow::Result<(KeyPair, CertificateParams, Vec<u8>)> {
+    ) -> anyhow::Result<(PkiKey, CertificateParams, Vec<u8>)> {
         let ca_key_path = dir.join("ca.key").to_string_lossy().into_owned();
         let ca_cert_path = dir.join("ca.crt").to_string_lossy().into_owned();
         load_or_generate_ca(&Pki::default(), "ca", &ca_key_path, &ca_cert_path)
@@ -2340,6 +2352,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
 
         generate_tls(&args).expect("generate_tls must succeed");
@@ -2426,6 +2439,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         let result = generate_tls(&args);
         assert!(
@@ -2493,6 +2507,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         generate_tls(&args).expect("generate_tls must succeed");
         let server_url = "https://127.0.0.1:6443";
@@ -2620,8 +2635,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
     }
 
-    fn extra_ca(cn: &str) -> (Issuer<'static, KeyPair>, Vec<u8>) {
-        let key = KeyPair::generate().unwrap();
+    fn extra_ca(cn: &str) -> (Issuer<'static, PkiKey>, Vec<u8>) {
+        let key = PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         params
@@ -2633,9 +2648,9 @@ mod tests {
 
     fn client_config_with_identity_from(
         trusted_server_ca: &[u8],
-        issuer: &Issuer<'static, KeyPair>,
+        issuer: &Issuer<'static, PkiKey>,
     ) -> Arc<rustls::ClientConfig> {
-        let key = KeyPair::generate().unwrap();
+        let key = PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap();
         let mut params = CertificateParams::new(vec![]).unwrap();
         params
             .distinguished_name
@@ -2727,7 +2742,7 @@ mod tests {
     /// apiserver accepts.
     #[test]
     fn bundle_rejects_certs_that_are_not_signing_cas() {
-        let key = KeyPair::generate().unwrap();
+        let key = PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap();
         let leaf = CertificateParams::new(vec!["leaf".to_string()])
             .unwrap()
             .self_signed(&key)
@@ -2943,7 +2958,7 @@ mod tests {
         assert_eq!(inode(&ca_bundle_path(&args.ca_cert)), before);
 
         let other = CertificateParams::default()
-            .self_signed(&KeyPair::generate().unwrap())
+            .self_signed(&PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap())
             .unwrap();
         write_ca_bundle(&args.ca_cert, &[other.der().to_vec()]).unwrap();
         assert_ne!(
@@ -2973,7 +2988,7 @@ mod tests {
         let identity = leaf_files(&args, "kcm").pem();
         let before_pem = std::fs::read(&identity).unwrap(); // lgtm[rust/path-injection]
 
-        let new_key = KeyPair::generate().unwrap();
+        let new_key = PkiKey::generate(crate::pki::KeyAlgorithm::default()).unwrap();
         let new_cert = CertificateParams::default().self_signed(&new_key).unwrap();
         let rotated = crate::rotation::Leaf {
             cert_der: new_cert.der().to_vec(),
@@ -3205,6 +3220,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         generate_tls(&args).expect("generate_tls must succeed");
         write_kubeconfig(&kubeconfig_path.to_string_lossy(), &args)
@@ -3264,6 +3280,7 @@ mod tests {
             manifest_dir: "/etc/u7s/manifests".into(),
             embedded_scheduler: false,
             admission_control_config_file: None,
+            pki_key_algorithm: Default::default(),
         };
         let tls = generate_tls(&args).expect("generate_tls must succeed");
 
@@ -3480,6 +3497,97 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
     }
 
+    /// A client that offers only the hybrid group, trusting `ca_der`.
+    fn client_offering(
+        ca_der: &[u8],
+        groups: &[rustls::NamedGroup],
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> Arc<rustls::ClientConfig> {
+        let mut provider = (*pq_provider()).clone();
+        provider.kx_groups.retain(|g| groups.contains(&g.name()));
+        let mut roots = RootCertStore::empty();
+        roots.add(CertificateDer::from(ca_der.to_vec())).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    }
+
+    fn serving_config_and_ca() -> (Arc<ServerConfig>, Vec<u8>) {
+        let dir = test_temp_dir("serving-kx");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let tls = generate_tls(&args).expect("generate_tls must succeed");
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
+        (tls.server_config.get(), tls.ca_cert_der.clone())
+    }
+
+    /// A TLS 1.2 handshake would let an on-path attacker strip the hybrid exchange by
+    /// downgrading, so the recorded session could be decrypted by a quantum adversary.
+    #[test]
+    fn serving_config_rejects_a_tls12_client_so_the_hybrid_cannot_be_downgraded_away() {
+        let (server, ca) = serving_config_and_ca();
+        let all_groups: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all_groups, &[&rustls::version::TLS12]);
+        assert!(
+            !crate::test_tls::handshake_completes(client, server),
+            "TLS 1.2 must be refused on the serving listener"
+        );
+    }
+
+    /// Pre-Go-1.24 clients (the conformance sample-apiserver image) cannot offer ML-KEM; if
+    /// they were refused, the aggregated-API conformance spec would fail.
+    #[test]
+    fn serving_config_serves_a_classical_only_x25519_client() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519],
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519)
+        );
+    }
+
+    /// A client offering every group the provider supports must end up on the hybrid, otherwise
+    /// kubelet/kubectl sessions would be silently recorded under a classical exchange. (rustls
+    /// follows the client's group order, so this pins the provider order the serving side offers.)
+    #[test]
+    fn serving_config_negotiates_hybrid_with_a_client_offering_every_group() {
+        let (server, ca) = serving_config_and_ca();
+        let all: Vec<_> = pq_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let client = client_offering(&ca, &all, &[&rustls::version::TLS13]);
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
+    /// kubelet/kubectl/KCM sessions are recorded today and decrypted later by a quantum
+    /// adversary unless the serving side actually completes the hybrid exchange with a client
+    /// that offers nothing else.
+    #[test]
+    fn serving_config_completes_a_hybrid_only_client_handshake() {
+        let (server, ca) = serving_config_and_ca();
+        let client = client_offering(
+            &ca,
+            &[rustls::NamedGroup::X25519MLKEM768],
+            &[&rustls::version::TLS13],
+        );
+        assert_eq!(
+            crate::test_tls::negotiated_group(client, server),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
+
     /// Webhook, aggregated-API and service-resolver calls go through reqwest, which keys its
     /// TLS from the process-default provider. Against a server that accepts only the hybrid
     /// group, the call can only complete if that default is PQ-capable; a classical-only
@@ -3687,7 +3795,8 @@ mod tests {
         let ca_cert_path = dir.join("ca.crt");
 
         // Hand-build a CA the way pre-fix code did: literal CN="u7s-ca".
-        let legacy_key = KeyPair::generate().expect("generate legacy CA key");
+        let legacy_key =
+            PkiKey::generate(crate::pki::KeyAlgorithm::default()).expect("generate legacy CA key");
         let mut legacy_params = CertificateParams::default();
         legacy_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         legacy_params
@@ -3723,7 +3832,8 @@ mod tests {
         leaf_params
             .distinguished_name
             .push(rcgen::DnType::CommonName, "leaf");
-        let leaf_key = KeyPair::generate().expect("generate leaf key");
+        let leaf_key =
+            PkiKey::generate(crate::pki::KeyAlgorithm::default()).expect("generate leaf key");
         let leaf_der = leaf_params
             .signed_by(&leaf_key, &ca_issuer)
             .expect("sign leaf with reconstructed CA issuer")
@@ -3932,7 +4042,7 @@ mod tests {
             };
             let issued = pki.issue(&ca_spec("ca", "alg-ca"), None).unwrap();
             assert!(
-                issued.key.is_compatible(alg.signature_algorithm()),
+                rcgen::PublicKeyData::algorithm(&issued.key) == alg.signature_algorithm(),
                 "key must be of the requested algorithm"
             );
             let cert = x509_cert::Certificate::from_der(issued.cert.der()).unwrap();
@@ -3946,6 +4056,97 @@ mod tests {
             );
             assert_eq!(cert.signature_algorithm().oid.to_string(), ECDSA_SHA256);
         }
+    }
+
+    #[test]
+    fn ml_dsa_chain_completes_handshakes_on_serving_and_kubelet_configs() {
+        use crate::handlers::proxy::build_kubelet_tls_config_for;
+        let dir = test_temp_dir("ml-dsa");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let pki = Pki {
+            algorithm: crate::pki::KeyAlgorithm::MlDsa65,
+            ..Pki::default()
+        };
+        let tls = generate_tls_with(&args, &pki, SERVING_CERT_LIFETIME, RENEW_FRACTION)
+            .expect("ML-DSA root/intermediate/leaf chain must be issued and loadable");
+        {
+            use x509_cert::der::Decode as _;
+            let root = x509_cert::Certificate::from_der(&tls.ca_cert_der).unwrap();
+            assert_eq!(
+                root.signature_algorithm().oid.to_string(),
+                "2.16.840.1.101.3.4.3.18",
+                "the root must really be ML-DSA-65, or this test proves nothing about it"
+            );
+        }
+        let client =
+            build_kubelet_tls_config_for(Some(std::slice::from_ref(&tls.ca_cert_der)), None, None)
+                .unwrap();
+        assert!(
+            crate::test_tls::negotiated_group(client, tls.server_config.get()).is_some(),
+            "a client trusting the ML-DSA root must complete a handshake against the serving config"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
+    }
+
+    #[test]
+    fn restart_reuses_persisted_ml_dsa_keys_so_a_pq_cluster_survives_an_apiserver_restart() {
+        let dir = test_temp_dir("ml-dsa-restart");
+        let args = Args {
+            ca_key: dir.join("ca.key").to_string_lossy().into_owned(),
+            ca_cert: dir.join("ca.crt").to_string_lossy().into_owned(),
+            ..args_with(None)
+        };
+        let pq = Pki {
+            algorithm: crate::pki::KeyAlgorithm::MlDsa65,
+            ..Pki::default()
+        };
+        let first = generate_tls_with(&args, &pq, SERVING_CERT_LIFETIME, RENEW_FRACTION)
+            .expect("first boot");
+        // A default (ECDSA) Pki on the second boot: reloading must follow the persisted key's
+        // own algorithm, not the configured one.
+        let second = generate_tls_with(
+            &args,
+            &Pki::default(),
+            SERVING_CERT_LIFETIME,
+            RENEW_FRACTION,
+        )
+        .expect("restart must reload the persisted ML-DSA CA, intermediate and leaf keys");
+        assert_eq!(
+            first.ca_cert_der, second.ca_cert_der,
+            "a restart must keep the same CA or every kubelet's trust breaks"
+        );
+        assert_eq!(first.admin_cert_der, second.admin_cert_der);
+        assert!(
+            crate::test_tls::negotiated_group(
+                crate::handlers::proxy::build_kubelet_tls_config_for(
+                    Some(std::slice::from_ref(&second.ca_cert_der)),
+                    None,
+                    None,
+                )
+                .unwrap(),
+                second.server_config.get()
+            )
+            .is_some(),
+            "the reloaded ML-DSA serving key must still complete a handshake"
+        );
+
+        let (key, params, ca_der) =
+            load_or_generate_ca(&Pki::default(), "ca", &args.ca_key, &args.ca_cert)
+                .expect("reload CA");
+        let issuer = Issuer::new(params, key);
+        let leaf_key = PkiKey::generate(crate::pki::KeyAlgorithm::MlDsa65).unwrap();
+        let leaf = CertificateParams::default()
+            .signed_by(&leaf_key, &issuer)
+            .expect("a reloaded ML-DSA CA key must still sign");
+        assert!(
+            leaf_cert_chain_validates_at(leaf.der(), &ca_der, &[], time::OffsetDateTime::now_utc()),
+            "a leaf signed by the reloaded ML-DSA CA must verify against the persisted cert"
+        );
+        let _ = std::fs::remove_dir_all(&dir); // lgtm[rust/path-injection]
     }
 
     fn assert_admin_refuses_and_preserves(present: &str, remove: &str, tag: &str) {

@@ -135,6 +135,23 @@ fn is_kind(r: &ControllerRef, kind: &str, groups: &[&str]) -> Result<bool, Strin
     Ok(r.kind() == kind && groups.contains(&group))
 }
 
+/// How long to wait before re-examining a pod that carries a live `DisruptionTarget` condition;
+/// `None` when there is nothing to watch.
+fn stale_recheck_delay(pod: &Pod, first_seen: bool) -> Option<Duration> {
+    let status = pod.status.as_ref()?;
+    if pod.metadata.deletion_timestamp.is_some()
+        || matches!(status.phase, Phase::Succeeded | Phase::Failed)
+        || !status.conditions.is_true("DisruptionTarget")
+    {
+        return None;
+    }
+    Some(if first_seen {
+        Duration::ZERO
+    } else {
+        Duration::from_secs(logic::STALE_DISRUPTION_SECS as u64)
+    })
+}
+
 impl Controller {
     fn subscribe(self: &Arc<Self>) {
         let c = self.clone();
@@ -190,25 +207,13 @@ impl Controller {
     /// again once the condition has had time to turn into a deletion. A pod first seen with the
     /// condition (a restart) is looked at at once, as its age is unknown.
     fn watch_disruption_target(&self, pod: &Pod, first_seen: bool) {
-        let Some(status) = &pod.status else { return };
-        if pod.metadata.deletion_timestamp.is_some()
-            || matches!(status.phase, Phase::Succeeded | Phase::Failed)
-            || !status.conditions.is_true("DisruptionTarget")
-        {
-            return;
-        }
-        let key = format!(
-            "{}/{}",
-            pod.metadata.namespace.as_deref().unwrap_or(""),
-            pod.metadata.name
-        );
-        if first_seen {
-            self.stale.add(key);
-        } else {
-            self.stale.add_after(
-                key,
-                Duration::from_secs(logic::STALE_DISRUPTION_SECS as u64),
+        if let Some(delay) = stale_recheck_delay(pod, first_seen) {
+            let key = format!(
+                "{}/{}",
+                pod.metadata.namespace.as_deref().unwrap_or(""),
+                pod.metadata.name
             );
+            self.stale.add_after(key, delay);
         }
     }
 

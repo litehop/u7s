@@ -277,7 +277,7 @@ provision:
 
       # Install sonobuoy — static binary, used for local conformance runs against u7s on host.
       # Detect VM arch: aarch64 → arm64, x86_64 → amd64.
-      SONOBUOY_VERSION="0.57.3"
+      SONOBUOY_VERSION="0.57.5"
       case "$(uname -m)" in
         aarch64) SONOBUOY_ARCH="arm64" ;;
         x86_64)  SONOBUOY_ARCH="amd64" ;;

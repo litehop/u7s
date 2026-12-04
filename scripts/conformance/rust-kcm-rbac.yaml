@@ -141,6 +141,20 @@ rules:
   - apiGroups: [""]
     resources: ["resourcequotas/status"]
     verbs: ["update"]
+  # garbage-collector-controller (any resource: live read of an object and of its owners, patch to
+  # drop owner references and the orphan and foregroundDeletion finalizers, delete)
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["get", "patch", "delete"]
+  # namespace-controller (status conditions and the finalizer through the namespace's
+  # subresources; every namespaced kind, custom resources included, is emptied by collection
+  # delete, or by listing and deleting one by one)
+  - apiGroups: [""]
+    resources: ["namespaces/status", "namespaces/finalize"]
+    verbs: ["update"]
+  - apiGroups: ["*"]
+    resources: ["*"]
+    verbs: ["delete", "deletecollection"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
