@@ -97,11 +97,11 @@ BULK_SHA_FIXED=9a9d51d71548adf01a4cdfcc6ed472bfeacb6396b8fca69bc03dfef7d50f81a6
 VPC_MTU=1460
 EV_SCRIPT=/tmp/real-cloud-evidence.sh
 EV_DIR=/tmp/beep-evidence
-# Digests from sonobuoy_0.57.3_checksums.txt; the version and digests must equal
+# Digests from sonobuoy_0.57.5_checksums.txt; the version and digests must equal
 # .github/actions/e2e-focus-run/action.yml (scripts/e2e-install/test-sonobuoy-pins-logic.sh).
-SONOBUOY_VERSION=0.57.3
-SONOBUOY_SHA256_AMD64=6728e04f62068465c56e2d317f4a5392520bf00c836aeaba970ae913f943718c
-SONOBUOY_SHA256_ARM64=958edd774ff6a23f8eaefc2ea2c361b05caa8d7980ab8443e552e7f7bf100ab1
+SONOBUOY_VERSION=0.57.5
+SONOBUOY_SHA256_AMD64=7c5c2250e5103c98f4dad2bcab86baf954e319c57c419c113f28f5060e62f129
+SONOBUOY_SHA256_ARM64=ec482b5d1ec237f4c94b6fd7be5a69f95678a4331001b3edcb6ad7835ec40695
 SONOBUOY_FOCUS='IPv6DualStack|dual-stack|DualStack|ipFamilyPolicy'
 SONOBUOY_POLLS="${U7S_E2E_SONOBUOY_POLLS:-360}"
 SB="sudo sonobuoy --kubeconfig /var/lib/u7s/kubeconfig"

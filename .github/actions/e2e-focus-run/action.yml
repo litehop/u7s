@@ -125,9 +125,9 @@ runs:
       id: sonobuoy-pin
       env:
         RUNNER_ARCH_NAME: ${{ runner.arch }}
-        # From sonobuoy_0.57.3_checksums.txt in the v0.57.3 release.
-        SONOBUOY_SHA256_AMD64: 6728e04f62068465c56e2d317f4a5392520bf00c836aeaba970ae913f943718c
-        SONOBUOY_SHA256_ARM64: 958edd774ff6a23f8eaefc2ea2c361b05caa8d7980ab8443e552e7f7bf100ab1
+        # From sonobuoy_0.57.5_checksums.txt in the v0.57.5 release.
+        SONOBUOY_SHA256_AMD64: 7c5c2250e5103c98f4dad2bcab86baf954e319c57c419c113f28f5060e62f129
+        SONOBUOY_SHA256_ARM64: ec482b5d1ec237f4c94b6fd7be5a69f95678a4331001b3edcb6ad7835ec40695
       shell: bash
       run: |
         case "$RUNNER_ARCH_NAME" in
@@ -148,7 +148,7 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/bin/sonobuoy
-        key: sonobuoy-0.57.3-${{ steps.sonobuoy-pin.outputs.arch }}-${{ steps.sonobuoy-pin.outputs.sha256 }}
+        key: sonobuoy-0.57.5-${{ steps.sonobuoy-pin.outputs.arch }}-${{ steps.sonobuoy-pin.outputs.sha256 }}
 
     - name: Install sonobuoy CLI
       if: steps.cache-sonobuoy.outputs.cache-hit != 'true'
@@ -164,7 +164,7 @@ runs:
         mkdir -p ~/bin
         tgz="$(mktemp)"
         trap 'rm -f "$tgz"' EXIT
-        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.3/sonobuoy_0.57.3_linux_${arch}.tar.gz"
+        curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-connrefused --retry-all-errors -o "$tgz" "https://github.com/vmware-tanzu/sonobuoy/releases/download/v0.57.5/sonobuoy_0.57.5_linux_${arch}.tar.gz"
         got="$(sha256_of "$tgz")"
         if [ "$got" != "$want" ]; then
           echo "error: sonobuoy tarball sha256 mismatch (got $got, want $want)" >&2
