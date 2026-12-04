@@ -27,14 +27,14 @@ pub struct Selector {
     exprs: Vec<Requirement>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct RawExpr {
     key: String,
     operator: String,
     values: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LabelSelector {
     match_labels: Option<BTreeMap<String, String>>,

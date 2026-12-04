@@ -41,11 +41,16 @@ controllers![
     endpoint,
     endpointslice,
     endpointslice_mirroring,
+    ephemeral_volume,
     garbage_collector,
     job,
     namespace,
     node_ipam,
     node_lifecycle,
+    persistentvolume_attach_detach,
+    persistentvolume_binder,
+    persistentvolume_protection,
+    persistentvolumeclaim_protection,
     pod_gc,
     replicaset,
     replicationcontroller,
@@ -55,6 +60,7 @@ controllers![
     statefulset,
     taint_eviction,
     ttl_after_finished,
+    volumeattributesclass_protection,
 ];
 #[cfg(test)]
 mod tests {

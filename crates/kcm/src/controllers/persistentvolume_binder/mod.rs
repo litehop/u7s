@@ -1,0 +1,566 @@
+//! Binds PersistentVolumeClaims to PersistentVolumes and tracks volume phases. u7s serves CSI
+//! storage: without this no claim ever binds, whether to a static volume or to one an external
+//! provisioner created for it.
+//!
+//! Matches upstream's `persistentvolume` controller for what u7s runs: static matching and
+//! pre-binding, binding a volume the provisioner reserved for a claim, handing unmatched claims
+//! of an out-of-tree class to their provisioner, delayed binding, Lost and Released handling.
+//! Not ported: in-tree provisioners, deleters and recyclers, CSI migration and
+//! `PersistentVolumeClaimUnusedSinceTime`; a request for one of those is reported, never ignored.
+
+pub mod plan;
+
+use super::Ctx;
+use crate::{
+    api::MERGE_PATCH,
+    events::{Kind, Recorder, Subject},
+    informer::{Config, Event, Informer, Object},
+    narrow::{Pv, Pvc, StorageClass},
+    workqueue::{self, Queue},
+};
+use hyper::{Method, StatusCode};
+use plan::*;
+use politeia::HyperApiClient;
+use serde_json::{json, Value};
+use std::{sync::Arc, time::Duration};
+
+pub const NAME: &str = "persistentvolume-binder-controller";
+const COMPONENT: &str = "persistentvolume-controller";
+/// Upstream's `--pvclaimbinder-sync-period`.
+const RESYNC: Duration = Duration::from_secs(15);
+const PV_KEY: &str = "pv:";
+const PVC_KEY: &str = "pvc:";
+
+/// The status patch that moves `claim` to `phase` for `pv`, `None` if nothing changes. Without a
+/// volume the claim forgets what it learned from one, as upstream's `updateClaimStatus`.
+pub fn claim_status_patch(claim: &Claim, phase: &str, pv: Option<&Pv>) -> Option<Value> {
+    let mut status = serde_json::Map::new();
+    let phase_changes = claim.phase() != phase;
+    if phase_changes {
+        status.insert("phase".into(), json!(phase));
+    }
+    match pv {
+        None => {
+            if !claim.status.access_modes.is_empty() {
+                status.insert("accessModes".into(), Value::Null);
+            }
+            if !claim.status.capacity.is_empty() {
+                status.insert("capacity".into(), Value::Null);
+            }
+            if claim.status.current_volume_attributes_class_name.is_some() {
+                status.insert("currentVolumeAttributesClassName".into(), Value::Null);
+            }
+        }
+        Some(pv) => {
+            if claim.status.access_modes != pv.spec.access_modes {
+                status.insert("accessModes".into(), json!(pv.spec.access_modes));
+            }
+            if phase_changes && claim.status.capacity != pv.spec.capacity {
+                status.insert("capacity".into(), json!(pv.spec.capacity));
+            }
+            if claim.phase() == "Pending"
+                && phase == "Bound"
+                && claim.status.current_volume_attributes_class_name
+                    != pv.spec.volume_attributes_class_name
+            {
+                status.insert(
+                    "currentVolumeAttributesClassName".into(),
+                    json!(pv.spec.volume_attributes_class_name),
+                );
+            }
+        }
+    }
+    (!status.is_empty()).then(|| json!({"status": status}))
+}
+
+fn claim_ref(claim: &Claim) -> Value {
+    json!({"kind": "PersistentVolumeClaim", "apiVersion": "v1",
+        "namespace": claim.metadata.namespace, "name": claim.metadata.name,
+        "uid": claim.metadata.uid, "resourceVersion": claim.metadata.resource_version})
+}
+
+/// The patch reserving `pv` for `claim`, `None` if it already is. `bound_by_controller` marks a
+/// reservation the controller made, so it knows to undo it when the claim goes away.
+pub fn reserve_patch(pv: &Pv, claim: &Claim) -> Option<Value> {
+    let current = pv.spec.claim_ref.as_ref();
+    let ref_ok = current.is_some_and(|r| {
+        r.name == claim.metadata.name
+            && r.namespace == claim.metadata.namespace
+            && r.uid == claim.metadata.uid
+    });
+    let mark = !is_bound_to(pv, claim) && !pv.metadata.annotations.contains_key(ANN_BOUND_BY_CONTROLLER);
+    if ref_ok && !mark {
+        return None;
+    }
+    let mut meta = json!({"resourceVersion": pv.metadata.resource_version});
+    if mark {
+        meta["annotations"] = json!({ANN_BOUND_BY_CONTROLLER: "yes"});
+    }
+    let mut body = json!({"metadata": meta});
+    if !ref_ok {
+        body["spec"] = json!({"claimRef": claim_ref(claim)});
+    }
+    Some(body)
+}
+
+/// The patch recording the binding on the claim, `None` if it is recorded.
+pub fn claim_bind_patch(claim: &Claim, pv_name: &str) -> Option<Value> {
+    let set_volume = claim.spec.volume_name != pv_name;
+    let complete = !claim.metadata.annotations.contains_key(ANN_BIND_COMPLETED);
+    if !set_volume && !complete {
+        return None;
+    }
+    let mut ann = serde_json::Map::new();
+    if set_volume && !claim.metadata.annotations.contains_key(ANN_BOUND_BY_CONTROLLER) {
+        ann.insert(ANN_BOUND_BY_CONTROLLER.into(), json!("yes"));
+    }
+    if complete {
+        ann.insert(ANN_BIND_COMPLETED.into(), json!("yes"));
+    }
+    let mut body = json!({"metadata": {
+        "resourceVersion": claim.metadata.resource_version, "annotations": ann}});
+    if set_volume {
+        body["spec"] = json!({"volumeName": pv_name});
+    }
+    Some(body)
+}
+
+struct Binder<'a> {
+    client: &'a HyperApiClient,
+    recorder: &'a Recorder,
+    pvs: &'a Informer<Pv>,
+    classes: &'a Informer<StorageClass>,
+    queue: &'a Queue,
+}
+
+async fn send(
+    client: &HyperApiClient,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<(StatusCode, String), String> {
+    client
+        .request_with_content_type(method, path, body.map(Value::to_string), MERGE_PATCH)
+        .await
+        .map_err(|e| format!("{e:#}"))
+}
+
+async fn patch(client: &HyperApiClient, path: &str, body: &Value) -> Result<(), String> {
+    let (st, resp) = send(client, Method::PATCH, path, Some(body)).await?;
+    if st.is_success() {
+        Ok(())
+    } else {
+        Err(format!("PATCH {path}: HTTP {st}: {resp}"))
+    }
+}
+
+fn pv_path(name: &str) -> String {
+    format!("/api/v1/persistentvolumes/{name}")
+}
+
+fn claim_path(ns: &str, name: &str) -> String {
+    format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{name}")
+}
+
+impl Binder<'_> {
+    async fn live_claim(&self, ns: &str, name: &str) -> Result<Option<Claim>, String> {
+        let path = claim_path(ns, name);
+        let (st, body) = send(self.client, Method::GET, &path, None).await?;
+        if st == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !st.is_success() {
+            return Err(format!("GET {path}: HTTP {st}: {body}"));
+        }
+        serde_json::from_str(&body)
+            .map(Some)
+            .map_err(|e| format!("GET {path}: {e}"))
+    }
+
+    fn claim_event(&self, c: &Claim, warning: bool, reason: &str, message: String) {
+        self.recorder.emit(
+            &Subject {
+                api_version: "v1",
+                kind: "PersistentVolumeClaim",
+                namespace: &c.metadata.namespace,
+                name: &c.metadata.name,
+                uid: &c.metadata.uid,
+            },
+            if warning { Kind::Warning } else { Kind::Normal },
+            reason,
+            message,
+        );
+    }
+
+    fn volume_event(&self, pv: &Pv, warning: bool, reason: &str, message: String) {
+        self.recorder.emit(
+            &Subject {
+                api_version: "v1",
+                kind: "PersistentVolume",
+                namespace: "",
+                name: &pv.metadata.name,
+                uid: pv.metadata.uid.as_deref().unwrap_or(""),
+            },
+            if warning { Kind::Warning } else { Kind::Normal },
+            reason,
+            message,
+        );
+    }
+
+    async fn set_claim_phase(&self, c: &Claim, phase: &str, pv: Option<&Pv>) -> Result<(), String> {
+        match claim_status_patch(c, phase, pv) {
+            Some(p) => {
+                patch(
+                    self.client,
+                    &format!("{}/status", claim_path(&c.metadata.namespace, &c.metadata.name)),
+                    &p,
+                )
+                .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    async fn set_volume_phase(&self, pv: &Pv, phase: &str, message: &str) -> Result<(), String> {
+        if pv.status.phase.as_deref() == Some(phase) {
+            return Ok(());
+        }
+        patch(
+            self.client,
+            &format!("{}/status", pv_path(&pv.metadata.name)),
+            &json!({"status": {"phase": phase, "message": message}}),
+        )
+        .await
+    }
+
+    async fn bind(&self, pv: &Pv, claim: &Claim) -> Result<(), String> {
+        if let Some(p) = reserve_patch(pv, claim) {
+            patch(self.client, &pv_path(&pv.metadata.name), &p).await?;
+        }
+        self.set_volume_phase(pv, "Bound", "").await?;
+        if let Some(p) = claim_bind_patch(claim, &pv.metadata.name) {
+            patch(
+                self.client,
+                &claim_path(&claim.metadata.namespace, &claim.metadata.name),
+                &p,
+            )
+            .await?;
+        }
+        self.set_claim_phase(claim, "Bound", Some(pv)).await
+    }
+
+    async fn sync_claim(&self, ns: &str, name: &str) -> Result<(), String> {
+        let Some(claim) = self.live_claim(ns, name).await? else {
+            return Ok(());
+        };
+        let pvs: Vec<Arc<Pv>> = self.pvs.with(|s| s.iter_arc().cloned().collect());
+        let classes: Vec<Arc<StorageClass>> =
+            self.classes.with(|s| s.iter_arc().cloned().collect());
+        match plan_claim(&claim, &pvs, &classes)? {
+            ClaimPlan::Bind(v) => {
+                let pv = pvs
+                    .iter()
+                    .find(|p| p.metadata.name == v)
+                    .ok_or_else(|| format!("volume {v} vanished from the cache"))?;
+                self.bind(pv, &claim).await
+            }
+            ClaimPlan::AssignClass(class) => {
+                patch(
+                    self.client,
+                    &claim_path(ns, name),
+                    &json!({"metadata": {"resourceVersion": claim.metadata.resource_version},
+                            "spec": {"storageClassName": class}}),
+                )
+                .await
+            }
+            ClaimPlan::Pending(event) => {
+                if let Some((warning, reason, message)) = event {
+                    self.claim_event(&claim, warning, reason, message);
+                }
+                self.set_claim_phase(&claim, "Pending", None).await
+            }
+            ClaimPlan::Provision { provisioner } => {
+                if !claim.metadata.annotations.contains_key(ANN_STORAGE_PROVISIONER) {
+                    patch(
+                        self.client,
+                        &claim_path(ns, name),
+                        &json!({"metadata": {
+                            "resourceVersion": claim.metadata.resource_version,
+                            "annotations": {ANN_BETA_STORAGE_PROVISIONER: provisioner,
+                                            ANN_STORAGE_PROVISIONER: provisioner}}}),
+                    )
+                    .await?;
+                }
+                self.claim_event(
+                    &claim,
+                    false,
+                    "ExternalProvisioning",
+                    format!(
+                        "Waiting for a volume to be created either by the external provisioner '{provisioner}' or manually by the system administrator. If volume creation is delayed, please verify that the provisioner is running and correctly registered."
+                    ),
+                );
+                Ok(())
+            }
+            ClaimPlan::Lost(reason, message) => {
+                if claim.phase() != "Lost" {
+                    self.set_claim_phase(&claim, "Lost", None).await?;
+                    self.claim_event(&claim, true, reason, message.into());
+                }
+                Ok(())
+            }
+            ClaimPlan::Fail { reason, message } => {
+                self.claim_event(&claim, true, reason, message);
+                Ok(())
+            }
+        }
+    }
+
+    async fn sync_volume(&self, name: &str) -> Result<(), String> {
+        let Some(pv) = self.pvs.get("", name) else {
+            return Ok(());
+        };
+        let claim = match pv.spec.claim_ref.as_ref().filter(|r| !r.uid.is_empty()) {
+            Some(r) => self
+                .live_claim(&r.namespace, &r.name)
+                .await?
+                .filter(|c| c.metadata.uid == r.uid),
+            None => None,
+        };
+        match plan_volume(&pv, claim.as_ref()) {
+            VolumePlan::SetPhase(p) => self.set_volume_phase(&pv, p, "").await,
+            VolumePlan::Release => {
+                if !matches!(pv.status.phase.as_deref(), Some("Released" | "Failed")) {
+                    self.set_volume_phase(&pv, "Released", "").await?;
+                }
+                match reclaim(&pv) {
+                    Reclaim::Nothing => Ok(()),
+                    Reclaim::Fail { reason, message } => {
+                        if pv.status.phase.as_deref() != Some("Failed") {
+                            patch(
+                                self.client,
+                                &format!("{}/status", pv_path(name)),
+                                &json!({"status": {"phase": "Failed", "message": message}}),
+                            )
+                            .await?;
+                            self.volume_event(&pv, true, reason, message);
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            VolumePlan::KickClaim => {
+                if let Some(r) = &pv.spec.claim_ref {
+                    self.queue.add(format!("{PVC_KEY}{}/{}", r.namespace, r.name));
+                }
+                Ok(())
+            }
+            VolumePlan::ModeMismatch => {
+                if let (Some(c), Some(r)) = (&claim, &pv.spec.claim_ref) {
+                    self.volume_event(
+                        &pv,
+                        true,
+                        "VolumeMismatch",
+                        format!("Cannot bind PersistentVolume to requested PersistentVolumeClaim {:?} due to incompatible volumeMode.", r.name),
+                    );
+                    self.claim_event(
+                        c,
+                        true,
+                        "VolumeMismatch",
+                        format!("Cannot bind PersistentVolume {name:?} to requested PersistentVolumeClaim due to incompatible volumeMode."),
+                    );
+                }
+                Ok(())
+            }
+            VolumePlan::Unbind => {
+                let body = if pv.metadata.annotations.contains_key(ANN_BOUND_BY_CONTROLLER) {
+                    json!({"metadata": {"resourceVersion": pv.metadata.resource_version,
+                                        "annotations": {ANN_BOUND_BY_CONTROLLER: null}},
+                           "spec": {"claimRef": null}})
+                } else {
+                    json!({"metadata": {"resourceVersion": pv.metadata.resource_version},
+                           "spec": {"claimRef": {"uid": ""}}})
+                };
+                patch(self.client, &pv_path(name), &body).await?;
+                patch(
+                    self.client,
+                    &format!("{}/status", pv_path(name)),
+                    &json!({"status": {"phase": "Available", "message": ""}}),
+                )
+                .await
+            }
+        }
+    }
+}
+
+pub async fn run(ctx: Ctx) -> Result<(), String> {
+    let q = workqueue::queue();
+    let pvs = ctx
+        .informers
+        .informer::<Pv>(Config::new("/api/v1/persistentvolumes"));
+    let pvcs = ctx
+        .informers
+        .informer::<Pvc>(Config::new("/api/v1/persistentvolumeclaims"));
+    let classes = ctx.informers.informer::<StorageClass>(Config::new(
+        "/apis/storage.k8s.io/v1/storageclasses",
+    ));
+
+    let enqueue_unbound_claims = {
+        let (q, pvcs) = (q.clone(), pvcs.clone());
+        move || {
+            pvcs.with(|s| {
+                for c in s.iter().filter(|c| !c.status.bound) {
+                    q.add(format!("{PVC_KEY}{}/{}", c.namespace(), c.name()));
+                }
+            })
+        }
+    };
+
+    let (q_pv, wake) = (q.clone(), enqueue_unbound_claims.clone());
+    pvs.subscribe(move |ev| match ev {
+        Event::Applied { new, .. } => {
+            q_pv.add(format!("{PV_KEY}{}", new.metadata.name));
+            if new.spec.claim_ref.is_none() {
+                wake();
+            }
+        }
+        Event::Deleted(pv) => {
+            if let Some(r) = &pv.spec.claim_ref {
+                q_pv.add(format!("{PVC_KEY}{}/{}", r.namespace, r.name));
+            }
+        }
+    });
+    let (q_pvc, pvs_pvc) = (q.clone(), pvs.clone());
+    pvcs.subscribe(move |ev| match ev {
+        Event::Applied { new, .. } => q_pvc.add(format!("{PVC_KEY}{}/{}", new.namespace(), new.name())),
+        Event::Deleted(c) => pvs_pvc.with(|s| {
+            for pv in s.iter().filter(|pv| {
+                pv.spec
+                    .claim_ref
+                    .as_ref()
+                    .is_some_and(|r| r.namespace == c.namespace() && r.name == c.name())
+            }) {
+                q_pvc.add(format!("{PV_KEY}{}", pv.metadata.name));
+            }
+        }),
+    });
+    pvs.wait_synced().await?;
+    pvcs.wait_synced().await?;
+    classes.wait_synced().await?;
+
+    let recorder = Recorder::new(ctx.client.clone(), COMPONENT);
+    let binder = Binder {
+        client: &ctx.client,
+        recorder: &recorder,
+        pvs: &pvs,
+        classes: &classes,
+        queue: &q,
+    };
+    let binder = &binder;
+    let resync = {
+        let (q, pvs) = (q.clone(), pvs.clone());
+        async move {
+            let mut tick = tokio::time::interval(RESYNC);
+            loop {
+                tick.tick().await;
+                enqueue_unbound_claims();
+                pvs.with(|s| {
+                    for pv in s.iter().filter(|p| p.status.phase.as_deref() != Some("Bound")) {
+                        q.add(format!("{PV_KEY}{}", pv.metadata.name));
+                    }
+                });
+            }
+        }
+    };
+    // One worker: a claim sync and a volume sync of the same pair must never interleave.
+    let serve = workqueue::serve(NAME, q.clone(), 1, workqueue::RETRY, |key| async move {
+        if let Some(name) = key.strip_prefix(PV_KEY) {
+            binder.sync_volume(name).await
+        } else if let Some(k) = key.strip_prefix(PVC_KEY) {
+            let (ns, name) = k.split_once('/').ok_or(format!("bad key {key:?}"))?;
+            binder.sync_claim(ns, name).await
+        } else {
+            Err(format!("bad key {key:?}"))
+        }
+    });
+    tokio::select! {
+        r = serve => r,
+        () = resync => Err("resync ended".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(v: Value) -> Claim {
+        let mut base = json!({"metadata": {"name": "c", "namespace": "n", "uid": "cu",
+            "resourceVersion": "5"}, "spec": {}, "status": {"phase": "Pending"}});
+        for (k, val) in v.as_object().unwrap() {
+            base[k] = val.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn pv(v: Value) -> Pv {
+        let mut base = json!({"metadata": {"name": "v", "resourceVersion": "9"},
+            "spec": {"capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"]}});
+        for (k, val) in v.as_object().unwrap() {
+            base[k] = val.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn binding_a_free_volume_reserves_it_and_marks_the_controller_as_owner_of_the_reservation() {
+        let p = reserve_patch(&pv(json!({})), &claim(json!({}))).unwrap();
+        assert_eq!(p["spec"]["claimRef"]["uid"], "cu");
+        assert_eq!(
+            p["metadata"]["annotations"][ANN_BOUND_BY_CONTROLLER], "yes",
+            "without the mark an unbind would keep the reservation forever"
+        );
+        assert_eq!(p["metadata"]["resourceVersion"], "9", "two claims racing for one volume must conflict");
+    }
+
+    #[test]
+    fn volume_the_provisioner_reserved_is_not_marked_and_not_rewritten() {
+        let reserved = pv(json!({"spec": {"capacity": {"storage": "1Gi"},
+            "accessModes": ["ReadWriteOnce"],
+            "claimRef": {"namespace": "n", "name": "c", "uid": "cu"}}}));
+        assert!(reserve_patch(&reserved, &claim(json!({}))).is_none());
+    }
+
+    #[test]
+    fn claim_is_stamped_bind_completed_and_never_re_stamped() {
+        let p = claim_bind_patch(&claim(json!({})), "v").unwrap();
+        assert_eq!(p["spec"]["volumeName"], "v");
+        assert_eq!(p["metadata"]["annotations"][ANN_BIND_COMPLETED], "yes");
+        let done = claim(json!({"spec": {"volumeName": "v"},
+            "metadata": {"name": "c", "namespace": "n", "uid": "cu",
+                         "annotations": {ANN_BIND_COMPLETED: "yes"}}}));
+        assert!(claim_bind_patch(&done, "v").is_none());
+    }
+
+    #[test]
+    fn bound_status_copies_capacity_and_access_modes_from_the_volume() {
+        let p = claim_status_patch(&claim(json!({})), "Bound", Some(&pv(json!({})))).unwrap();
+        assert_eq!(p["status"]["phase"], "Bound");
+        assert_eq!(p["status"]["capacity"]["storage"], "1Gi");
+        assert_eq!(p["status"]["accessModes"][0], "ReadWriteOnce");
+    }
+
+    #[test]
+    fn settled_claim_status_is_not_rewritten() {
+        let bound = claim(json!({"status": {"phase": "Bound", "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": "1Gi"}}}));
+        assert!(claim_status_patch(&bound, "Bound", Some(&pv(json!({})))).is_none());
+    }
+
+    #[test]
+    fn pending_clears_what_a_previous_volume_taught_the_claim() {
+        let lost = claim(json!({"status": {"phase": "Bound", "accessModes": ["ReadWriteOnce"],
+            "capacity": {"storage": "1Gi"}}}));
+        let p = claim_status_patch(&lost, "Lost", None).unwrap();
+        assert_eq!(p["status"]["phase"], "Lost");
+        assert!(p["status"]["capacity"].is_null() && p["status"]["accessModes"].is_null());
+    }
+}
