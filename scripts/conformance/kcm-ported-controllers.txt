@@ -17,3 +17,5 @@ disruption-controller
 resourcequota-controller
 garbage-collector-controller
 namespace-controller
+node-lifecycle-controller
+taint-eviction-controller

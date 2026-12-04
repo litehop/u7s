@@ -13,6 +13,7 @@ pub struct Ctx {
     pub root_ca_file: String,
     pub terminated_pod_gc_threshold: i32,
     pub node_ipam: Arc<node_ipam::Flags>,
+    pub node_lifecycle: Arc<node_lifecycle::Flags>,
 }
 
 macro_rules! controllers {
@@ -44,6 +45,7 @@ controllers![
     job,
     namespace,
     node_ipam,
+    node_lifecycle,
     pod_gc,
     replicaset,
     replicationcontroller,
@@ -51,6 +53,7 @@ controllers![
     root_ca_cert_publisher,
     serviceaccount,
     statefulset,
+    taint_eviction,
     ttl_after_finished,
 ];
 #[cfg(test)]
