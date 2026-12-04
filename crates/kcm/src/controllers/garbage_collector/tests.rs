@@ -583,3 +583,75 @@ fn uid_less_objects_in_different_namespaces_are_never_merged_or_deleted() {
     );
 }
 
+fn with_stale_group() -> (Value, Value) {
+    let all = ["get", "list", "watch", "delete"];
+    let r = |name: &str, kind: &str| json!({"resource": name, "responseKind": {"kind": kind},
+        "scope": "Namespaced", "verbs": all});
+    let core = json!({"items": [{"metadata": {"name": ""},
+        "versions": [{"version": "v1", "resources": [r("pods", "Pod")]}]}]});
+    let apis = json!({"items": [
+        {"metadata": {"name": "broken.example.com"}, "versions": [
+            {"version": "v1alpha1", "freshness": "Stale", "resources": []}]},
+        {"metadata": {"name": "example.com"}, "versions": [
+            {"version": "v1", "freshness": "Current", "resources": [r("widgets", "Widget")]}]}]});
+    (core, apis)
+}
+
+#[test]
+fn stale_version_is_a_failure_with_clientgo_message_and_never_an_empty_group() {
+    let (core, apis) = with_stale_group();
+    let d = discovery::parse(&core, &apis);
+    assert_eq!(
+        d.failure().as_deref(),
+        Some(
+            "unable to retrieve the complete list of server APIs: broken.example.com/v1alpha1: \
+             stale GroupVersion discovery: broken.example.com/v1alpha1"
+        ),
+        "a backend that is down must read as failed, not as a group with no resources"
+    );
+    let paths: Vec<String> = d.deletable.iter().map(|r| r.path()).collect();
+    assert_eq!(paths, ["/api/v1/pods", "/apis/example.com/v1/widgets"], "other groups are unaffected");
+}
+
+#[test]
+fn owner_in_a_stale_group_keeps_resolving_so_it_is_never_judged_absent() {
+    let mut old = discovery::parse(&json!({"items": []}), &json!({"items": [
+        {"metadata": {"name": "broken.example.com"}, "versions": [{"version": "v1alpha1",
+            "resources": [{"resource": "things", "responseKind": {"kind": "Thing"},
+                "scope": "Namespaced", "verbs": ["get", "list", "watch", "delete"]}]}]}]}));
+    let (core, apis) = with_stale_group();
+    let mut now = discovery::parse(&core, &apis);
+    now.keep_failed(&old.mapper);
+    assert!(
+        now.mapper
+            .contains_key(&("broken.example.com/v1alpha1".to_owned(), "Thing".to_owned())),
+        "an unmappable owner kind is treated as an error and retried; losing it must not turn \
+         into a not-found that deletes the dependents"
+    );
+    old.failed.clear();
+    let mut other = discovery::parse(&core, &apis);
+    other.failed.clear();
+    other.keep_failed(&old.mapper);
+    assert!(other.mapper.len() < now.mapper.len(), "only failed versions are carried over");
+}
+
+#[test]
+fn monitor_of_a_stale_group_keeps_running_so_its_objects_stay_in_the_graph() {
+    let thing = res("broken.example.com", "things", "Thing", true);
+    let mut thing = Arc::try_unwrap(thing).unwrap();
+    thing.api_version = "broken.example.com/v1alpha1".into();
+    let path = "/apis/broken.example.com/v1alpha1/things".to_owned();
+    let running = [(&path, &thing)];
+    let want = std::collections::HashMap::new();
+    let failed = std::collections::BTreeSet::from(["broken.example.com/v1alpha1".to_owned()]);
+    assert!(
+        super::stopped_monitors(running, &want, &failed).is_empty(),
+        "forgetting the group's objects would let an owner be orphaned/finalized without its dependents"
+    );
+    assert_eq!(
+        super::stopped_monitors(running, &want, &Default::default()),
+        [path],
+        "a group that is genuinely gone is still unmonitored"
+    );
+}
+

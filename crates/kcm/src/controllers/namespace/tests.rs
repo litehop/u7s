@@ -29,6 +29,8 @@ struct Fake {
     /// `(group, version, resources)` in the order the server lists the versions.
     served: Mutex<Vec<(String, String, Vec<Value>)>>,
     discovery_status: Mutex<Option<u16>>,
+    /// `group/version`s served `freshness: Stale`, as an unavailable aggregated backend is.
+    stale: Mutex<Vec<String>>,
     colls: Mutex<BTreeMap<String, Coll>>,
     log: Mutex<Vec<String>>,
 }
@@ -54,10 +56,12 @@ fn entries(resources: &[(&str, &[&str])], scope: &str) -> Vec<Value> {
         .collect()
 }
 
-fn aggregated(served: &[(String, String, Vec<Value>)], core: bool) -> Value {
+fn aggregated(served: &[(String, String, Vec<Value>)], stale: &[String], core: bool) -> Value {
     let mut groups: Vec<(&str, Vec<Value>)> = Vec::new();
     for (g, v, rs) in served.iter().filter(|(g, ..)| g.is_empty() == core) {
-        let version = json!({"version": v, "resources": rs});
+        let gv = if g.is_empty() { v.clone() } else { format!("{g}/{v}") };
+        let freshness = if stale.contains(&gv) { "Stale" } else { "Current" };
+        let version = json!({"version": v, "resources": rs, "freshness": freshness});
         match groups.iter_mut().find(|(name, _)| name == g) {
             Some((_, versions)) => versions.push(version),
             None => groups.push((g, vec![version])),
@@ -72,6 +76,11 @@ const ALL: &[&str] = &["list", "delete", "deletecollection"];
 impl Fake {
     fn serve(&self, gv: &str, resources: &[(&str, &[&str])]) {
         self.serve_entries(gv, entries(resources, "Namespaced"));
+    }
+
+    fn serve_stale(&self, gv: &str) {
+        self.serve_entries(gv, Vec::new());
+        self.stale.lock().unwrap().push(gv.to_owned());
     }
 
     fn serve_cluster(&self, gv: &str, resources: &[(&str, &[&str])]) {
@@ -137,9 +146,10 @@ impl Backend for &Fake {
                 return status(code);
             }
             let served = self.served.lock().unwrap();
+            let stale = self.stale.lock().unwrap();
             return match bare {
-                "/api" => ok(aggregated(&served, true)),
-                "/apis" => ok(aggregated(&served, false)),
+                "/api" => ok(aggregated(&served, &stale, true)),
+                "/apis" => ok(aggregated(&served, &stale, false)),
                 _ => status(404),
             };
         }
@@ -468,5 +478,33 @@ async fn cluster_scoped_and_undeletable_entries_are_not_namespace_content() {
         deletes(&f),
         [format!("DELETE /api/v1/namespaces/{NS}/configmaps")],
         "nodes are cluster-scoped and bindings cannot be deleted"
+    );
+}
+
+#[tokio::test]
+async fn stale_group_blocks_release_and_is_reported_while_other_groups_are_still_drained() {
+    let f = core(&[("configmaps", ALL)]);
+    f.serve("example.com/v1", &[("widgets", ALL)]);
+    f.serve_stale("broken.example.com/v1alpha1");
+    f.collection("v1", "configmaps", vec![obj("c", &[], false)], Collection::Works);
+    f.collection("example.com/v1", "widgets", vec![obj("w", &[], false)], Collection::Works);
+    let d = drain(&f, 60).await;
+    assert_eq!(
+        f.left(&format!("/api/v1/namespaces/{NS}/configmaps")),
+        0,
+        "groups that could be read are still emptied"
+    );
+    assert_eq!(f.left(&format!("/apis/example.com/v1/namespaces/{NS}/widgets")), 0);
+    let c = failing(&d, DISCOVERY_FAILURE).expect("an unavailable group is a discovery failure");
+    assert_eq!(c.reason, "DiscoveryFailed");
+    assert_eq!(
+        c.message,
+        "Discovery failed for some groups, 1 failing: unable to retrieve the complete list of \
+         server APIs: broken.example.com/v1alpha1: stale GroupVersion discovery: \
+         broken.example.com/v1alpha1"
+    );
+    assert!(
+        matches!(next(&d.errors, d.estimate), Next::Retry(_)),
+        "an unavailable group may still hold content, so releasing the namespace would orphan it"
     );
 }

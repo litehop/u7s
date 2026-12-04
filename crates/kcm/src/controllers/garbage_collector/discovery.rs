@@ -5,7 +5,10 @@ use crate::informer::enc;
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde_json::Value;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+};
 
 pub const ACCEPT_AGGREGATED: &str =
     "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json";
@@ -67,6 +70,36 @@ pub struct Discovered {
     pub deletable: Vec<Resource>,
     /// Every served `(apiVersion, kind)`, for resolving ownerReferences.
     pub mapper: HashMap<(String, String), Arc<Resource>>,
+    /// Versions the apiserver served `freshness: Stale` (an unavailable aggregated backend):
+    /// their resources are unknown, not absent, so none are listed above, as client-go drops
+    /// stale versions into `ErrGroupDiscoveryFailed`.
+    pub failed: BTreeSet<String>,
+}
+
+impl Discovered {
+    /// Carries over what `old` knew of the failed versions: an owner in an unavailable group
+    /// must still resolve (and then fail its live read) rather than look unmappable or absent.
+    pub fn keep_failed(&mut self, old: &HashMap<(String, String), Arc<Resource>>) {
+        for (k, r) in old.iter().filter(|((gv, _), _)| self.failed.contains(gv)) {
+            self.mapper.insert(k.clone(), r.clone());
+        }
+    }
+
+    /// client-go's `ErrGroupDiscoveryFailed` text for `failed`.
+    pub fn failure(&self) -> Option<String> {
+        if self.failed.is_empty() {
+            return None;
+        }
+        let each: Vec<String> = self
+            .failed
+            .iter()
+            .map(|gv| format!("{gv}: stale GroupVersion discovery: {gv}"))
+            .collect();
+        Some(format!(
+            "unable to retrieve the complete list of server APIs: {}",
+            each.join(", ")
+        ))
+    }
 }
 
 /// Events change constantly and own nothing, so the collector never watches them.
@@ -90,6 +123,10 @@ pub fn parse(core: &Value, apis: &Value) -> Discovered {
                     "" => (format!("/api/{version}"), version.to_owned()),
                     _ => (format!("/apis/{group}/{version}"), format!("{group}/{version}")),
                 };
+                if v["freshness"] == "Stale" {
+                    d.failed.insert(api_version);
+                    continue;
+                }
                 for r in v["resources"].as_array().into_iter().flatten() {
                     let (Some(resource), Some(kind)) =
                         (r["resource"].as_str(), r["responseKind"]["kind"].as_str())

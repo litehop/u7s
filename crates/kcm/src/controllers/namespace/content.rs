@@ -56,7 +56,8 @@ pub struct Drained {
 #[derive(Debug, Default)]
 pub struct Discovery {
     pub resources: Vec<Resource>,
-    /// Discovery could not be read.
+    /// Discovery could not be read, or not for every group; `resources` is then what was
+    /// readable, and the namespace must not be released.
     pub fatal: Option<String>,
 }
 
@@ -162,12 +163,17 @@ impl<B: Backend> Content<B> {
             .await
         {
             Ok(d) => Discovery {
+                fatal: d.failure().map(|e| {
+                    format!(
+                        "Discovery failed for some groups, {} failing: {e}",
+                        d.failed.len()
+                    )
+                }),
                 resources: d
                     .preferred
                     .into_iter()
                     .filter(|r| r.namespaced && r.has("delete"))
                     .collect(),
-                fatal: None,
             },
             Err(e) => Discovery {
                 resources: Vec::new(),
