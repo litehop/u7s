@@ -867,6 +867,21 @@ INPROGRESS_BEADS_JSON='[]'
 BEAD_LIST_OK=1
 BEAD_CLOSE_HOLD=0
 BEAD_HOLD_FLOOR=""
+BEAD_SHOW_JSON='[]'
+
+# One `bd show` for every bead any scanned PR could close (title IDs plus
+# in_progress beads carrying a "PR #N opened" note); ids bd does not know are
+# simply absent, which close_merged_pr_beads reports as not found.
+load_bead_show() {  # $1=PR rows JSON
+  local ids
+  ids=$({ printf '%s' "$1" | jq -r '.[]?.title // empty' 2>/dev/null | while IFS= read -r t; do extract_bead_ids "$t"; done
+    printf '%s' "$INPROGRESS_BEADS_JSON" | jq -r '.[]? | select((.notes // "") | test("PR #[0-9]+ opened")) | .id' 2>/dev/null || true; } | sort -u)
+  BEAD_SHOW_JSON='[]'
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086
+  BEAD_SHOW_JSON=$(bd show $ids --json 2>/dev/null) || BEAD_SHOW_JSON='[]'
+  printf '%s' "$BEAD_SHOW_JSON" | jq -e 'type=="array"' >/dev/null 2>&1 || BEAD_SHOW_JSON='[]'
+}
 
 # Flags a retryable skip: the cursor holds so the PR is rescanned, but only while
 # it is inside the lookback window, so one stale PR cannot pin the cursor.
@@ -885,7 +900,7 @@ close_merged_pr_beads() {
     return 0
   fi
   for id in $ids; do
-    show=$(bd show "$id" --json 2>/dev/null || true)
+    show=$(printf '%s' "$BEAD_SHOW_JSON" | jq -c --arg id "$id" '[.[]? | select(.id == $id)]' 2>/dev/null || true)
     status=$(printf '%s' "$show" | jq -r '.[0].status // empty' 2>/dev/null || true)
     case "$status" in
       closed) continue ;;
@@ -959,6 +974,7 @@ close_beads_of_merged_prs() {
   INPROGRESS_BEADS_JSON=$(bd list --status in_progress --limit 0 --json 2>/dev/null) || BEAD_LIST_OK=0
   printf '%s' "$INPROGRESS_BEADS_JSON" | jq -e 'type=="array"' >/dev/null 2>&1 || BEAD_LIST_OK=0
   [ "$BEAD_LIST_OK" -eq 1 ] || INPROGRESS_BEADS_JSON='[]'
+  load_bead_show "$prs_json"
   while IFS= read -r row; do
     [ -n "$row" ] || continue
     close_merged_pr_beads \
@@ -977,6 +993,33 @@ close_beads_of_merged_prs() {
   if [ -n "$newest" ] && [[ "$newest" > "$prior" ]]; then BEAD_CLOSE_CURSOR="$newest"; fi
 }
 
+# Newest PR for a branch as {number,state}, in BRANCH_PR (empty = none). One
+# `gh pr list` answers every branch; a branch absent from it (older than the
+# page) is confirmed with a per-branch lookup so a PR is never reported missing
+# just for falling off the page. A failed batch is remembered (BRANCH_PRS_RC) so
+# every later branch skips instead of repeating the failing call. Not callable
+# from a subshell: the cache lives in this shell.
+BRANCH_PRS_JSON=""
+BRANCH_PRS_LOADED=0
+BRANCH_PRS_RC=0
+BRANCH_PR=""
+lookup_branch_pr() {  # $1=branch; rc = gh's on failure
+  local rc=0
+  BRANCH_PR=""
+  if [ "$BRANCH_PRS_LOADED" -eq 0 ]; then
+    BRANCH_PRS_LOADED=1
+    BRANCH_PRS_JSON=$(gh pr list --state all --limit 1000 --json number,state,headRefName 2>/dev/null) || BRANCH_PRS_RC=$?
+  fi
+  [ "$BRANCH_PRS_RC" -eq 0 ] || return "$BRANCH_PRS_RC"
+  BRANCH_PR=$(printf '%s' "$BRANCH_PRS_JSON" | jq -c --arg b "$1" '[.[]? | select(.headRefName == $b) | {number,state}] | .[0] // empty' 2>/dev/null || true)
+  [ -z "$BRANCH_PR" ] || return 0
+  BRANCH_PR=$(gh pr list --head "$1" --state all --json number,state --jq '.[0] // empty' 2>/dev/null) || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$BRANCH_PR" ]; then
+    BRANCH_PRS_JSON=$(printf '%s' "$BRANCH_PRS_JSON" | jq -c --arg b "$1" --argjson pr "$BRANCH_PR" '. + [$pr + {headRefName:$b}]')
+  fi
+  return "$rc"
+}
+
 cleanup_merged_worktrees() {
   local path branch pr_state st num
   sync_checkout_to_main
@@ -988,7 +1031,8 @@ cleanup_merged_worktrees() {
       worker/agent-*) ;;
       *) continue ;;
     esac
-    pr_state=$(gh pr list --head "$branch" --state all --json number,state --jq '.[0] // empty' 2>/dev/null || true)
+    lookup_branch_pr "$branch" || continue
+    pr_state="$BRANCH_PR"
     [ -z "$pr_state" ] && continue
     st=$(printf '%s' "$pr_state" | jq -r '.state')
     num=$(printf '%s' "$pr_state" | jq -r '.number')
@@ -1057,7 +1101,7 @@ branch_needs_no_action() {  # $1=worktree path
 # fail-toward-surfacing bias elsewhere (e.g. is_valid_queued_at), rather
 # than silently assuming an unknown worker is fine.
 check_worktree_anomalies() {
-  local path branch count rc
+  local path branch rc
   while IFS= read -r path; do
     [ -n "$path" ] || continue
     [ "$path" = "$REPO_ROOT" ] && continue
@@ -1067,12 +1111,12 @@ check_worktree_anomalies() {
       *) continue ;;
     esac
     rc=0
-    count=$(gh pr list --head "$branch" --state all --json number --jq 'length' 2>/dev/null) || rc=$?
+    lookup_branch_pr "$branch" || rc=$?
     if [ "$rc" -ne 0 ]; then  # unknown (timeout, auth, rate limit), not "no PR"
-      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr list --head $branch"
+      [ "$rc" -eq 124 ] || warn_gh_failure "$rc" "gh pr list --state all (branch $branch)"
       continue
     fi
-    if [ "${count:-0}" -eq 0 ]; then
+    if [ -z "$BRANCH_PR" ]; then
       if is_live_agent_branch "$branch" "$LIVE_AGENTS"; then
         WORKTREE_ANOMALIES+=("$(jq -nc --arg path "$path" --arg branch "$branch" '{path:$path, branch:$branch, reason:"no-pr-for-branch-in-flight"}')")
       else

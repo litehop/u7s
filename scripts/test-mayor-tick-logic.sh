@@ -629,7 +629,8 @@ mkdir -p "$STUB_EMPTY_BIN"
 cat > "$STUB_EMPTY_BIN/gh" <<'EOF'
 #!/usr/bin/env bash
 # A successful --head lookup returning 0 is the one genuine "no PR" answer.
-if [[ " $* " == *" --head "* && " $* " == *" length"* ]]; then printf 0; exit 0; fi
+if [[ " $* " == *" --head "* ]]; then exit 0; fi
+if [[ " $* " == *" --state all "* ]]; then printf '[]'; exit 0; fi
 if [[ " $* " == *" headRefOid "* ]]; then printf '%s' "${STUB_OPEN_PR_OIDS:-}"; exit 0; fi
 # A PR with no reviews yet is a successful lookup returning [].
 if [[ " $* " == *" --json reviews "* ]]; then printf '[]'; exit 0; fi
@@ -1483,6 +1484,8 @@ cat > "$STUB_MERGED_BIN/gh" <<'EOF'
 #!/usr/bin/env bash
 if [[ " $* " == *" --head "* ]]; then
   printf '{"number":7777,"state":"MERGED"}'
+elif [[ " $* " == *" --state all "* ]]; then
+  printf '[{"number":7777,"state":"MERGED","headRefName":"worker/agent-merged-ff"}]'
 else
   printf '[]'
 fi
@@ -1733,11 +1736,16 @@ EOF
   cat > "$BEAD_BIN/bd" <<EOF
 #!/usr/bin/env bash
 case "\$1" in
-  show) [ -f "$BEAD_DB/\$2" ] || exit 1
-        jq -nc --arg id "\$2" --arg st "\$(cat "$BEAD_DB/\$2")" \\
-          --arg notes "\$(cat "$BEAD_DB/\$2.notes" 2>/dev/null)" \\
-          --arg type "\$(cat "$BEAD_DB/\$2.type" 2>/dev/null || echo task)" \\
-          '[{id:\$id,status:\$st,notes:\$notes,issue_type:\$type}]' ;;
+  show) shift
+        printf 'x\n' >> "$BEAD_DB/show-calls"
+        for id in "\$@"; do
+          [ "\$id" = "--json" ] && continue
+          [ -f "$BEAD_DB/\$id" ] || continue
+          jq -nc --arg id "\$id" --arg st "\$(cat "$BEAD_DB/\$id")" \\
+            --arg notes "\$(cat "$BEAD_DB/\$id.notes" 2>/dev/null)" \\
+            --arg type "\$(cat "$BEAD_DB/\$id.type" 2>/dev/null || echo task)" \\
+            '{id:\$id,status:\$st,notes:\$notes,issue_type:\$type}'
+        done | jq -sc '.' ;;
   children) n=\$(cat "$BEAD_DB/\$2.children" 2>/dev/null || echo 0)
             jq -nc --argjson n "\$n" '[range(\$n) | {status:"open"}] + [{status:"closed"}]' ;;
   list) [ -f "$BEAD_DB/FAILLIST" ] && exit 1
@@ -1945,6 +1953,8 @@ assert "a skipped bead logs 'bead <id> not closed: <reason>'" \
   "$(printf '%s' "$TICK_OUT" | drain_grep -q "mayor-tick: bead ${B}par61 not closed: has open children" && echo 1 || echo 0)"
 assert "a merged PR with no discoverable bead logs a reason line instead of staying silent" \
   "$(printf '%s' "$TICK_OUT" | drain_grep -q 'mayor-tick: PR #64 has no bead to close' && echo 1 || echo 0)"
+assert "bead lookups for every scanned PR cost ONE bd show, not one per bead (serial bd show made ticks run 30+ min)" \
+  "$([ "$(wc -l < "$BEAD_DB/show-calls" | tr -d ' ')" = "1" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 25. The review gate enqueues (bare `gh pr merge N`) a CLEAN PR whose latest
@@ -2067,7 +2077,7 @@ mk_failing_gh() {
 #!/usr/bin/env bash
 if [[ " \$* " == *"$pattern"* ]]; then $action; fi
 if [[ " \$* " == *" pr merge "* ]]; then echo "\$*" >> "$dir/merge-calls"; exit 0; fi
-if [[ " \$* " == *" --head "* ]]; then printf 1; exit 0; fi
+if [[ " \$* " == *" --head "* ]]; then printf '{"number":4444,"state":"OPEN"}'; exit 0; fi
 if [[ " \$* " == *" --state merged "* ]]; then
   printf '[{"number":81,"title":"fix: a (${B}tm81)","mergeCommit":{"oid":"5656565656"},"mergedAt":"2030-01-01T00:00:00Z"}]'; exit 0
 fi
@@ -2086,15 +2096,15 @@ EOF
 
 # (1) A non-timeout gh failure (expired token, rate limit) on the --head
 # lookup must skip the branch, not read as "no PR".
-mk_failing_gh "$WORKDIR/stub-head-fail" " --head " 'echo "HTTP 401" >&2; exit 7'
+mk_failing_gh "$WORKDIR/stub-head-fail" " --state all " 'echo "HTTP 401" >&2; exit 7'
 run_full_tick "$WORKDIR/stub-head-fail" "" "fm" ""
 assert "an expired gh token must not page the mayor with a fake stalled worker: a non-timeout --head failure raises no anomaly and no exit 30" \
   "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
 assert "...and the skipped branch is logged so the mayor can see why it was not evaluated" \
-  "$(printf '%s' "$TICK_OUT" | drain_grep -q 'WARNING gh pr list --head worker/agent-fm failed (rc=7)' && echo 1 || echo 0)"
+  "$(printf '%s' "$TICK_OUT" | drain_grep -q 'WARNING gh pr list --state all (branch worker/agent-fm) failed (rc=7)' && echo 1 || echo 0)"
 
 assert "...and reaches queue_warnings as gh-failure, so a persistent auth failure is visible in the state file" \
-  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-failure" and (.command | contains("--head worker/agent-fm")) and .rc == 7)] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
+  "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-failure" and (.command | contains("(branch worker/agent-fm)")) and .rc == 7)] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
 
 # A non-timeout failure on the reviews lookups is unknown state: it must not
 # raise a false no-qualifying-review or synthesize a pending review.
@@ -2113,7 +2123,7 @@ assert "dashboard Open PRs shows Unknown, not 'None open.', when gh fails for a 
 
 # (3) A genuine gh exit of 124 is indistinguishable from a watchdog kill and
 # must surface the same way.
-mk_failing_gh "$WORKDIR/stub-head-124" " --head " 'exit 124'
+mk_failing_gh "$WORKDIR/stub-head-124" " --state all " 'exit 124'
 run_full_tick "$WORKDIR/stub-head-124" "" "fm" ""
 assert "a genuine gh exit 124 lands in queue_warnings like a timeout, so a skipped item is never silent" \
   "$([ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout")] | length' "$TICK_STATE")" -ge 1 ] && [ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
@@ -2173,6 +2183,45 @@ MAYOR_TICK_GH_TIMEOUT=1 invoke_tick "$WORKDIR/stub-merge-hang" "$SCRATCH_REPO" 0
 popd >/dev/null
 assert "gh pr merge: a hung merge records no merge, is reported as a gh-timeout, and does not abort the tick" \
   "$([ ! -s "$WORKDIR/stub-merge-hang/merge-calls" ] && [ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout" and (.command | contains("pr merge")))] | length' "$TICK_STATE" 2>/dev/null)" = "1" ] && [ "$TICK_RC" -ne 124 ] && echo 1 || echo 0)"
+
+# Per-branch PR lookups are batched: one `gh pr list --state all` answers every
+# worker branch (serial `--head` calls dominated tick runtime). A branch absent
+# from the batch is confirmed with its own lookup, so a PR that fell off the
+# page is never reported as missing.
+mk_batch_gh() {  # $1=dir $2=JSON array the batch call returns $3=reply to a --head lookup
+  mkdir -p "$1"
+  : > "$1/calls"
+  cat > "$1/gh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$1/calls"
+if [[ " \$* " == *" --head "* ]]; then printf '%s' '$3'; exit 0; fi
+if [[ " \$* " == *" --state all "* ]]; then printf '%s' '$2'; exit 0; fi
+if [[ " \$* " == *" headRefOid "* ]]; then exit 0; fi
+printf '[]'
+EOF
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$1/bd"
+  chmod +x "$1/gh" "$1/bd"
+}
+
+mk_batch_gh "$WORKDIR/stub-batch-all" \
+  '[{"number":1,"state":"OPEN","headRefName":"worker/agent-b1"},{"number":2,"state":"OPEN","headRefName":"worker/agent-b2"}]' ''
+build_scratch_repo "b1"
+git -C "$SCRATCH_REPO" worktree add -q -b worker/agent-b2 "$(dirname "$SCRATCH_REPO")/worker-b2"
+invoke_tick "$WORKDIR/stub-batch-all" "$SCRATCH_REPO" 1 "" ""
+assert "two worker branches with open PRs are resolved by one batched gh pr list and no per-branch --head call" \
+  "$([ "$(grep -c -- ' --head ' "$WORKDIR/stub-batch-all/calls")" = "0" ] && [ "$(grep -c -- '--state all' "$WORKDIR/stub-batch-all/calls")" = "1" ] && echo 1 || echo 0)"
+assert "...and batched answers still mean no false no-pr-for-branch anomaly" \
+  "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && [ "$TICK_RC" -ne 30 ] && echo 1 || echo 0)"
+
+mk_batch_gh "$WORKDIR/stub-batch-miss" \
+  '[{"number":1,"state":"OPEN","headRefName":"worker/agent-b1"}]' '{"number":2,"state":"OPEN"}'
+build_scratch_repo "b1"
+git -C "$SCRATCH_REPO" worktree add -q -b worker/agent-b2 "$(dirname "$SCRATCH_REPO")/worker-b2"
+invoke_tick "$WORKDIR/stub-batch-miss" "$SCRATCH_REPO" 1 "" ""
+assert "a branch missing from the batch gets exactly one per-branch confirmation (a PR beyond the page must not read as no PR)" \
+  "$([ "$(grep -c -- ' --head worker/agent-b2 ' "$WORKDIR/stub-batch-miss/calls")" = "1" ] && [ "$(grep -c -- ' --head ' "$WORKDIR/stub-batch-miss/calls")" = "1" ] && echo 1 || echo 0)"
+assert "...and the confirmed PR keeps the branch out of worktree_anomalies" \
+  "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Summary
