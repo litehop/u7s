@@ -48,6 +48,17 @@ fn node_name(p: &Pod) -> &str {
         .unwrap_or("")
 }
 
+/// Whether a pod update can change what the taints mean for it. A replaced pod (new uid, same
+/// name and node) is a different pod whose eviction was never scheduled.
+fn pod_needs_attention(old: &Pod, new: &Pod) -> bool {
+    let same_tolerations = match (&old.spec, &new.spec) {
+        (Some(a), Some(b)) => a.tolerations == b.tolerations,
+        (None, None) => true,
+        _ => false,
+    };
+    old.metadata.uid != new.metadata.uid || node_name(old) != node_name(new) || !same_tolerations
+}
+
 fn noexecute_taints(n: &Node) -> Vec<Taint> {
     let taints = n.spec.as_ref().and_then(|s| s.taints.as_deref());
     logic::no_execute_taints(taints.unwrap_or(&[]))
@@ -72,12 +83,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     pods.subscribe(move |ev| {
         if let Event::Applied { old: Some(old), new } = ev {
-            let same_tolerations = |a: &Pod, b: &Pod| match (&a.spec, &b.spec) {
-                (Some(a), Some(b)) => a.tolerations == b.tolerations,
-                (None, None) => true,
-                _ => false,
-            };
-            if node_name(old) == node_name(new) && same_tolerations(old, new) {
+            if !pod_needs_attention(old, new) {
                 return;
             }
         }
@@ -340,7 +346,7 @@ impl Controller {
 
 /// Records the disruption on the live pod, then deletes it, both pinned to `uid`. A pod that is
 /// gone or has been replaced needs nothing.
-async fn delete_pod(
+pub async fn delete_pod(
     client: &HyperApiClient,
     namespace: &str,
     name: &str,
@@ -376,9 +382,15 @@ async fn delete_pod(
         .request(Method::DELETE, &path, Some(opts.to_string()))
         .await
         .map_err(|e| format!("DELETE {path}: {e:#}"))?;
-    if st.is_success() || st == StatusCode::NOT_FOUND || st == StatusCode::CONFLICT {
+    if delete_settled(st) {
         Ok(())
     } else {
         Err(api_error(&format!("DELETE {path}"), st, &body))
     }
+}
+
+/// A DELETE needs no retry when the pod went (404) or the uid precondition failed (409): either
+/// way the pod this eviction was for is gone.
+fn delete_settled(st: StatusCode) -> bool {
+    st.is_success() || st == StatusCode::NOT_FOUND || st == StatusCode::CONFLICT
 }

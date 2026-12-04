@@ -87,11 +87,7 @@ impl Flags {
     fn validate(&self) -> Result<(), String> {
         if self.node_monitor_period.is_zero() {
             return Err("--node-monitor-period must be positive".into());
-        }
-        if self.node_monitor_grace_period <= self.node_monitor_period {
-            return Err("--node-monitor-grace-period must exceed --node-monitor-period".into());
-        }
-        Ok(())
+        }        Ok(())
     }
 }
 
@@ -522,14 +518,20 @@ impl Monitor {
         self.retry.retain(|n| present.contains(n.as_str()));
 
         let mut zone_ready: BTreeMap<String, Vec<Option<Arc<str>>>> = BTreeMap::new();
+        let mut unjudged = false;
         for node in &nodes {
-            self.check_node(node, &mut zone_ready).await;
+            unjudged |= !self.check_node(node, &mut zone_ready).await;
         }
         let zone_ready: BTreeMap<String, Vec<Option<&str>>> = zone_ready
             .iter()
             .map(|(z, v)| (z.clone(), v.iter().map(|s| s.as_deref()).collect()))
             .collect();
-        match self.zones.handle_disruption(&zone_ready, now_ms()) {
+        let disruption = if unjudged {
+            Disruption::None
+        } else {
+            self.zones.handle_disruption(&zone_ready, now_ms())
+        };
+        match disruption {
             Disruption::None => {}
             Disruption::EnteredFull => {
                 tracing::warn!("all nodes are not Ready: entering master disruption mode, no evictions");
@@ -554,13 +556,13 @@ impl Monitor {
         &mut self,
         node: &Arc<Node>,
         zone_ready: &mut BTreeMap<String, Vec<Option<Arc<str>>>>,
-    ) {
+    ) -> bool {
         let name = node.metadata.name.as_str();
         let verdict = match self.try_update_node_health(node).await {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("health of node {name} not updated, no pods will be evicted: {e}");
-                return;
+                return false;
             }
         };
         let current_status = verdict.current.as_ref().map(|c| c.status.clone());
@@ -572,7 +574,7 @@ impl Monitor {
         }
         let Some(current) = verdict.current else {
             self.retry.remove(name);
-            return;
+            return true;
         };
         self.process_taint_base_eviction(node, &current).await;
         let sh = self.shared.clone();
@@ -591,10 +593,11 @@ impl Monitor {
             if let Err(e) = sh.mark_pods_not_ready(name).await {
                 tracing::warn!("unable to mark all pods NotReady on node {name}; will retry: {e}");
                 self.retry.insert(name.to_owned());
-                return;
+                return true;
             }
         }
         self.retry.remove(name);
+        true
     }
 
     /// Upstream's `tryUpdateNodeHealth`.

@@ -295,3 +295,22 @@ fn identical_toleration_lists_share_one_allocation() {
     );
     assert_eq!(ta.len(), 2);
 }
+
+#[test]
+fn a_pod_replaced_under_the_same_name_on_the_same_node_is_looked_at_again() {
+    let old = pod("p", "u1", "n1", default_tolerations());
+    let new = pod("p", "u2", "n1", default_tolerations());
+    assert!(
+        pod_needs_attention(&old, &new),
+        "a relist that swaps the pod for a new uid emits only an update; skipping it leaves the new pod on a tainted node with no timer"
+    );
+    assert!(!pod_needs_attention(&old, &old), "an unrelated update must not re-queue the pod");
+}
+
+#[test]
+fn a_delete_that_lost_the_uid_race_or_found_the_pod_gone_is_not_retried() {
+    use hyper::StatusCode;
+    assert!(delete_settled(StatusCode::CONFLICT), "409 means a different pod now has the name");
+    assert!(delete_settled(StatusCode::NOT_FOUND));
+    assert!(!delete_settled(StatusCode::INTERNAL_SERVER_ERROR), "a failed delete leaves the pod on a dead node");
+}

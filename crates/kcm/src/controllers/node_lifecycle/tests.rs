@@ -1,7 +1,18 @@
-use super::{logic::*, parse_duration};
-use crate::narrow::{Lease, Node};
+use super::{logic::*, parse_duration, Flags, Monitor, Shared, COMPONENT};
+use crate::{
+    events::Recorder,
+    informer::Informer,
+    narrow::{Lease, Node, Pod},
+};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
+    time::Duration,
+};
 
 const T0: i64 = 1_800_000_000;
 const GRACE: i64 = 50_000;
@@ -358,4 +369,133 @@ fn go_durations_parse() {
     assert!(parse_duration("5").is_err());
     assert!(parse_duration("").is_err());
     assert!(parse_duration("5x").is_err());
+}
+
+#[test]
+fn a_grace_period_not_longer_than_the_monitor_period_is_accepted_as_upstream_does() {
+    let flags = Flags {
+        node_monitor_grace_period: Duration::from_secs(1),
+        node_monitor_period: Duration::from_secs(5),
+        ..Flags::default()
+    };
+    assert_eq!(
+        flags.validate(),
+        Ok(()),
+        "a config the stock kube-controller-manager runs must not crash-loop this one"
+    );
+    let zero = Flags {
+        node_monitor_period: Duration::ZERO,
+        ..Flags::default()
+    };
+    assert!(zero.validate().is_err(), "a zero period would spin the monitor loop");
+}
+
+/// A client whose every request is a TCP connection to a listener that hangs up, so tests can
+/// tell whether the controller tried to reach the apiserver.
+struct Unreachable {
+    monitor: Monitor,
+    nodes: Arc<Informer<Node>>,
+    connections: Arc<AtomicUsize>,
+    _dir: std::path::PathBuf,
+}
+
+async fn unreachable_monitor(grace: Duration, period: Duration) -> Unreachable {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let seen = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((_s, _)) = listener.accept().await {
+            seen.fetch_add(1, SeqCst);
+        }
+    });
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/src/controllers/node_lifecycle/fixtures");
+    let dir = std::env::temp_dir().join(format!("u7s-nlc-{}-{port}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kubeconfig = dir.join("kubeconfig");
+    std::fs::write(
+        &kubeconfig,
+        format!(
+            "server: https://127.0.0.1:{port}\ncertificate-authority: {fixtures}/cert.pem\n\
+             client-certificate: {fixtures}/cert.pem\nclient-key: {fixtures}/key.pem\n"
+        ),
+    )
+    .unwrap();
+    let client = Arc::new(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+    // Events go to a dead port so only the controller's own reads and writes are counted.
+    let mut events = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
+    events.server = "https://127.0.0.1:1".into();
+    let events = Arc::new(events);
+    let nodes = Arc::new(Informer::<Node>::detached());
+    let shared = Arc::new(Shared {
+        client,
+        recorder: Recorder::new(events, COMPONENT),
+        nodes: nodes.clone(),
+        pods: Arc::new(Informer::<Pod>::detached()),
+        leases: Arc::new(Informer::<Lease>::detached()),
+        flags: Flags {
+            node_monitor_period: period,
+            node_monitor_grace_period: grace,
+            node_startup_grace_period: grace,
+            ..Flags::default()
+        },
+    });
+    Unreachable {
+        monitor: Monitor::new(shared, ReadyView::default()),
+        nodes,
+        connections,
+        _dir: dir,
+    }
+}
+
+fn beating(name: &str, status: &str, beat: i64) -> Node {
+    reporting(name, status, beat)
+}
+
+#[tokio::test]
+async fn a_node_that_could_not_be_judged_does_not_make_its_zone_look_fully_disrupted() {
+    let mut t = unreachable_monitor(Duration::from_millis(50), Duration::from_secs(5)).await;
+    t.nodes.apply(beating("dead", "False", T0 - 5));
+    t.nodes.apply(beating("live", "True", T0 - 5));
+    t.monitor.monitor_node_health().await;
+    assert_eq!(t.monitor.zones.state(""), Some(ZoneState::Normal));
+
+    // `live` now goes silent past grace and its verification read fails, as the stale-lease
+    // deferral does; only `dead` (still reporting) gets judged.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    t.nodes.apply(beating("dead", "False", T0 + 1));
+    t.monitor.monitor_node_health().await;
+
+    assert!(t.connections.load(SeqCst) > 0, "the silent node was never verified; the test proves nothing");
+    assert_eq!(
+        t.monitor.zones.state(""),
+        Some(ZoneState::Normal),
+        "judging only the dead node reads as 'every node is NotReady': entering full disruption \
+         strips every NoExecute taint of a cluster that still has a live node"
+    );
+}
+
+#[tokio::test]
+async fn a_cluster_whose_only_node_is_not_ready_is_never_tainted_by_the_run_loop() {
+    let mut t = unreachable_monitor(Duration::from_secs(60), Duration::from_millis(10)).await;
+    t.nodes.apply(beating("only", "Unknown", T0 - 5));
+    let _ = tokio::time::timeout(Duration::from_millis(450), t.monitor.run()).await;
+    assert_eq!(
+        t.connections.load(SeqCst),
+        0,
+        "a taint write was attempted in a fully disrupted zone: the tainting pass ran between the \
+         node being queued and the disruption check that cancels it, so evictions would flap"
+    );
+}
+
+#[tokio::test]
+async fn the_run_loop_does_taint_a_dead_node_beside_a_live_one() {
+    let mut t = unreachable_monitor(Duration::from_secs(60), Duration::from_millis(10)).await;
+    t.nodes.apply(beating("dead", "Unknown", T0 - 5));
+    t.nodes.apply(beating("live", "True", T0 - 5));
+    let _ = tokio::time::timeout(Duration::from_millis(450), t.monitor.run()).await;
+    assert!(
+        t.connections.load(SeqCst) > 0,
+        "control for the test above: without it, 'no connection' could mean the loop never ran"
+    );
 }
