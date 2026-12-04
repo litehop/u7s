@@ -629,6 +629,8 @@ pub struct SqliteStore {
     /// selector scan only ever occupies one of `READ_POOL_SIZE` slots. A long read
     /// transaction also pins WAL checkpoints (`wal_autocheckpoint`) until it ends.
     read_pool: Arc<ReadPool>,
+    /// Wall-clock budget for one LIST scan (`list_budgeted`).
+    list_scan_budget: std::time::Duration,
     /// Coalesced global-bookmark signal — see `BookmarkPump`'s doc. Live events themselves fan
     /// out through each `RingShard`'s own channels.
     bookmarks: Arc<BookmarkPump>,
@@ -708,6 +710,7 @@ impl SqliteStore {
         Ok(Self {
             write_conn,
             read_pool,
+            list_scan_budget: DEFAULT_LIST_SCAN_BUDGET,
             bookmarks: BookmarkPump::new(),
             shards,
             reclaimed_horizons,
@@ -1989,7 +1992,57 @@ fn query_all(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Result
     Ok(rows)
 }
 
+/// Upstream's default `--request-timeout`: a LIST that has not finished by then would be a 504
+/// at the HTTP layer anyway, so the scan stops spending a read connection on it.
+pub(crate) const DEFAULT_LIST_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// SQLite VM instructions between deadline checks; small enough to bound the overshoot to
+/// well under a millisecond, large enough that the callback cost is noise.
+const SCAN_PROGRESS_INTERVAL_OPS: std::os::raw::c_int = 10_000;
+
+/// `list_scan` under a wall-clock budget. The progress handler interrupts a statement mid-scan
+/// (so one huge `json_extract` or row-materializing query cannot outlive the budget), and
+/// `list_scan` itself checks the deadline between Rust-side filter steps that SQLite cannot see.
+/// The handler is removed before returning: pooled connections are reused by unbudgeted `get`s.
+fn list_budgeted(
+    conn: &mut Connection,
+    prefix: &str,
+    opts: &ListOptions,
+    budget: std::time::Duration,
+) -> Result<ListResponse> {
+    let deadline = Instant::now() + budget;
+    conn.progress_handler(
+        SCAN_PROGRESS_INTERVAL_OPS,
+        Some(move || Instant::now() >= deadline),
+    )?;
+    let result = list_scan(conn, prefix, opts, deadline);
+    conn.progress_handler(SCAN_PROGRESS_INTERVAL_OPS, None::<fn() -> bool>)?;
+    match result {
+        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            Err(StoreError::ScanBudgetExceeded)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
 fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<ListResponse> {
+    list_scan(
+        conn,
+        prefix,
+        opts,
+        Instant::now() + std::time::Duration::from_secs(3600),
+    )
+}
+
+fn list_scan(
+    conn: &Connection,
+    prefix: &str,
+    opts: &ListOptions,
+    deadline: Instant,
+) -> Result<ListResponse> {
     // Transaction guard: any `?` early-return below rolls back automatically on drop
     // (rusqlite::Transaction defaults to DropBehavior::Rollback), so the many fallible
     // queries in this function can't abandon the connection mid-transaction the way a
@@ -2271,7 +2324,12 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
             };
 
             // Walk the dot-separated path in the parsed JSON and compare to expected value.
+            let expired = std::cell::Cell::new(false);
             let matches_selector = |obj: &StoreObject| -> bool {
+                if expired.get() || Instant::now() >= deadline {
+                    expired.set(true);
+                    return false;
+                }
                 let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&obj.value) else {
                     return false;
                 };
@@ -2300,13 +2358,16 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
                         }
                         survivors.extend(chunk.into_iter().filter(matches_selector));
                         let exhausted = (chunk_len as i64) < chunk_size;
-                        if exhausted || survivors.len() as u64 > page_limit {
+                        if exhausted || expired.get() || survivors.len() as u64 > page_limit {
                             break;
                         }
                     }
                     survivors
                 }
             };
+            if expired.get() {
+                return Err(StoreError::ScanBudgetExceeded);
+            }
             paginate_in_memory(filtered, opts.limit)
         }
 
@@ -2464,11 +2525,12 @@ impl Store for SqliteStore {
         opts: ListOptions,
     ) -> Result<ListResponse> {
         let pool = self.read_pool.clone();
+        let budget = self.list_scan_budget;
         let prefix: String = prefix.into();
         let (resp, prefix, opts) = tokio::task::spawn_blocking(move || {
             let slot = pool.checkout();
-            let conn = slot.conn().blocking_lock();
-            list_sync(&conn, &prefix, &opts).map(|resp| (resp, prefix, opts))
+            let mut conn = slot.conn().blocking_lock();
+            list_budgeted(&mut conn, &prefix, &opts, budget).map(|resp| (resp, prefix, opts))
         })
         .await??;
 
@@ -2482,8 +2544,8 @@ impl Store for SqliteStore {
             let pool = self.read_pool.clone();
             return tokio::task::spawn_blocking(move || {
                 let slot = pool.checkout();
-                let conn = slot.conn().blocking_lock();
-                list_sync(&conn, &prefix, &opts)
+                let mut conn = slot.conn().blocking_lock();
+                list_budgeted(&mut conn, &prefix, &opts, budget)
             })
             .await?;
         }
@@ -4272,6 +4334,7 @@ mod tests {
         let store = SqliteStore {
             write_conn,
             read_pool: ReadPool::new(vec![read_conn]),
+            list_scan_budget: DEFAULT_LIST_SCAN_BUDGET,
             bookmarks: BookmarkPump::new(),
             shards: Arc::new(RwLock::new(BTreeMap::new())),
             reclaimed_horizons: Arc::new(RwLock::new(ReclaimedHorizons::default())),
@@ -4643,6 +4706,81 @@ mod tests {
             "spec.nodeName=node-1 must match only the pod scheduled to node-1, not the \
              unscheduled pod; the empty-value OR clause must not widen the common (real value) \
              match path"
+        );
+    }
+
+    async fn seed_pods(store: &SqliteStore, n: usize) {
+        let mut conn = store.write_conn.lock().await;
+        let tx = conn.transaction().expect("tx");
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO objects (key, value, revision, ns, obj_name) VALUES (?1, ?2, 1, 'd', ?3)",
+                )
+                .expect("prepare");
+            for i in 0..n {
+                let name = format!("p{i:06}");
+                stmt.execute(params![
+                    format!("/registry/pods/d/{name}"),
+                    br#"{"status":{"phase":"Running"}}"#.as_slice(),
+                    name
+                ])
+                .expect("insert");
+            }
+        }
+        tx.commit().expect("commit");
+    }
+
+    /// A LIST scan past its budget must fail with `ScanBudgetExceeded`, never return the rows it
+    /// had gathered, and must leave the pooled connection usable. Covers both interrupt paths:
+    /// the SQLite progress handler (plain scan, no selector) and the Rust-side filter check
+    /// (generic selector), because a silently truncated list makes a controller act on a
+    /// partial world.
+    ///
+    /// Fails on revert: without the budget, both lists succeed with all 20k items.
+    #[tokio::test]
+    async fn list_scan_over_budget_fails_loudly_and_connection_stays_usable() {
+        let mut store = SqliteStore::new(":memory:").expect("in-memory store");
+        seed_pods(&store, 20_000).await;
+        store.list_scan_budget = Duration::ZERO;
+
+        let plain = store.list("/registry/pods/", ListOptions::default()).await;
+        assert!(
+            matches!(plain, Err(StoreError::ScanBudgetExceeded)),
+            "plain scan over budget must be interrupted, got {plain:?}"
+        );
+
+        let selected = store
+            .list(
+                "/registry/pods/",
+                ListOptions {
+                    field_selector: Some(FieldSelector {
+                        field: "status.phase".to_string(),
+                        value: "Running".to_string(),
+                        negated: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(selected, Err(StoreError::ScanBudgetExceeded)),
+            "non-indexed selector scan over budget must fail, not return a truncated page: {selected:?}"
+        );
+
+        store.list_scan_budget = DEFAULT_LIST_SCAN_BUDGET;
+        let ok = store
+            .list("/registry/pods/", ListOptions::default())
+            .await
+            .expect("an interrupted scan must roll back and release the connection");
+        assert_eq!(ok.items.len(), 20_000);
+        assert!(
+            store
+                .get("/registry/pods/d/p000000")
+                .await
+                .expect("get")
+                .is_some(),
+            "the budget's progress handler must not outlive the scan"
         );
     }
 

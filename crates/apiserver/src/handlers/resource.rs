@@ -4844,7 +4844,7 @@ pub(crate) async fn delete_collection_resource<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector
@@ -5043,7 +5043,7 @@ pub(crate) async fn delete_collection_namespaced_resource<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector

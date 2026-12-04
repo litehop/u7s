@@ -596,6 +596,17 @@ impl Status {
         )
     }
 
+    /// Maps a failed store LIST. A scan that ran out of its time budget is upstream's
+    /// request-timeout response (504, reason `Timeout`); anything else is an internal error.
+    pub fn list_failure(e: &u7s_store::StoreError) -> StatusError {
+        match e {
+            u7s_store::StoreError::ScanBudgetExceeded => Status::gateway_timeout(
+                "Timeout: request did not complete within requested timeout 1m0s".to_string(),
+            ),
+            other => Status::internal(other.to_string()),
+        }
+    }
+
     pub fn gateway_timeout(message: String) -> StatusError {
         StatusError(
             StatusCode::GATEWAY_TIMEOUT,
@@ -672,6 +683,16 @@ mod tests {
             .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         v["message"].as_str().unwrap().to_owned()
+    }
+
+    // A LIST that exhausted its scan budget must surface as upstream's 504 Timeout so clients
+    // retry/back off, not as a 500 that looks like an apiserver bug.
+    #[test]
+    fn list_failure_maps_scan_budget_to_504_timeout() {
+        let e = Status::list_failure(&u7s_store::StoreError::ScanBudgetExceeded);
+        assert_eq!(e.0, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(e.1.reason, "Timeout");
+        assert_eq!(e.1.code, 504);
     }
 
     // A 500 built from a store/sqlite error must not reach the client (key layout, SQL
