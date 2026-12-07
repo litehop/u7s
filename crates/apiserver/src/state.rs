@@ -1669,42 +1669,27 @@ impl<S: Store> AppState<S> {
         tracing::info!("rbac init: index populated from store");
     }
 
-    /// Populate the node-authorization graph from pods already persisted in the store.
+    /// Populate the node-authorization graph from the store and keep it current.
     ///
     /// Must be called once at startup before serving requests, mirroring `init()` for the
     /// RBAC index — without this, every scheduled pod that existed before an apiserver
     /// restart is invisible to the Node authorizer until it's next written, so its node's
-    /// kubelet would 403 on secrets/configmaps/tokens it legitimately needs.
+    /// kubelet would 403 on secrets/configmaps/tokens it legitimately needs. Each synced kind
+    /// is listed once here and then watched by a supervised task.
     pub async fn init_node_graph(&self) {
-        let prefix = "/registry/pods/";
-        match self.store.list(prefix, ListOptions::default()).await {
-            Err(e) => tracing::warn!("node graph init: list {prefix} failed: {e}"),
-            Ok(resp) => {
-                for obj in resp.items {
-                    // Store key: /registry/pods/<namespace>/<name>
-                    let rest = obj.key.strip_prefix(prefix).unwrap_or(&obj.key);
-                    let Some((namespace, name)) = rest.split_once('/') else {
-                        tracing::warn!("node graph init: unexpected key format: {}", obj.key);
-                        continue;
-                    };
-                    match serde_json::from_slice::<serde_json::Value>(&obj.value) {
-                        Ok(val) => self.node_graph.apply_pod(namespace, name, &val),
-                        Err(e) => {
-                            tracing::warn!("node graph init: parse error for {}: {e}", obj.key)
-                        }
-                    }
-                }
+        use crate::node_authz::Synced;
+        for kind in Synced::ALL {
+            if let Err(e) = crate::node_authz::resync(&*self.store, &self.node_graph, kind).await {
+                tracing::warn!("node graph init: {kind:?} list failed: {e}");
             }
+            let store = Arc::clone(&self.store);
+            let graph = Arc::clone(&self.node_graph);
+            tokio::spawn(crate::node_authz::supervise_sync(
+                Arc::clone(&graph),
+                kind,
+                move || crate::node_authz::run_sync(Arc::clone(&store), Arc::clone(&graph), kind),
+            ));
         }
-        if let Err(e) = crate::node_authz::resync_pvs(&*self.store, &self.node_graph).await {
-            tracing::warn!("node graph init: pv list failed: {e}");
-        }
-        let store = Arc::clone(&self.store);
-        let graph = Arc::clone(&self.node_graph);
-        tokio::spawn(crate::node_authz::supervise_pv_sync(
-            Arc::clone(&graph),
-            move || crate::node_authz::run_pv_sync(Arc::clone(&store), Arc::clone(&graph)),
-        ));
         tracing::info!("node graph init: populated from store");
     }
 
