@@ -278,38 +278,30 @@ impl Controller {
         Ok(Some(base))
     }
 
-    /// Writes the status onto the live quota: a GET first, because the cache holds only what the
-    /// controller reads. The write is made against the version the usage was measured at, so a
-    /// status the apiserver changed meanwhile (it counts every pod it admits) is a conflict and
-    /// the queue measures again, rather than being overwritten with stale usage.
+    /// Writes the status built from the cached quota, as upstream does from its lister. The
+    /// write is made against the version the usage was measured at, so a status the apiserver
+    /// changed meanwhile (it counts every pod it admits) is a conflict and the queue measures
+    /// again, rather than being overwritten with stale usage.
     async fn write_status(
         &self,
         quota: &Quota,
         measured: &BTreeMap<String, String>,
     ) -> Result<(), String> {
-        let path = format!(
-            "/api/v1/namespaces/{}/resourcequotas/{}",
+        let mut body = quota.doc.clone();
+        body["status"] = logic::status_of(&quota.doc, measured);
+        let url = format!(
+            "/api/v1/namespaces/{}/resourcequotas/{}/status",
             quota.namespace, quota.name
         );
-        let url = format!("{path}/status");
-        let (client, url_ref) = (&self.client, &url);
-        api::put_status(
-            &url,
-            quota.uid(),
-            1,
-            || get_json(client, &path),
-            |live| async move {
-                client
-                    .request(Method::PUT, url_ref, Some(live.to_string()))
-                    .await
-                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
-            },
-            |live| {
-                live["status"] = logic::status_of(live, measured);
-                live["metadata"]["resourceVersion"] = quota.resource_version().into();
-            },
-        )
-        .await
+        let (st, resp) = self
+            .client
+            .request(Method::PUT, &url, Some(body.to_string()))
+            .await
+            .map_err(|e| format!("PUT {url}: {e:#}"))?;
+        match st.is_success() || st == hyper::StatusCode::NOT_FOUND {
+            true => Ok(()),
+            false => Err(api::api_error(&format!("PUT {url}"), st, &resp)),
+        }
     }
 }
 

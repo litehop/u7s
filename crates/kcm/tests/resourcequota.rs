@@ -22,7 +22,11 @@ const QUOTAS: &str = "/api/v1/namespaces/default/resourcequotas";
 /// while the process is still booting would be passing on the controller's first sync, which
 /// reads the final state whatever the replenishment triggers do.
 async fn controller_running(api: &Apiserver) -> Kcm {
-    let kcm = Kcm::start_logged(api, &[NAME]);
+    controller_running_with(api, &[]).await
+}
+
+async fn controller_running_with(api: &Apiserver, extra_args: &[&str]) -> Kcm {
+    let kcm = Kcm::start_logged_with(api, &[NAME], extra_args);
     eventually_true(
         "resourcequota controller started",
         Duration::from_secs(30),
@@ -123,6 +127,30 @@ async fn finished_pod_is_released_in_status_used_end_to_end() {
         "end to end, with the apiserver's own recompute also firing (so this does not isolate the \
          controller's pod-release trigger, which `pod_released` unit tests cover): a Succeeded pod must free its CPU and its slot but still be counted as an object: \
          a Job namespace otherwise stays full after every run"
+    );
+}
+
+/// Under its own `system:controller:resourcequota-controller` role (no `get resourcequotas`), the
+/// status must still be written, from the cache; a live GET would be refused and every quota's
+/// status would stay empty in a hardened cluster.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_is_written_under_the_upstream_role_without_a_live_get() {
+    let api = Apiserver::start("rq-own-role").await;
+    let admin = api.admin();
+    let kcm = controller_running_with(&api, &["--use-service-account-credentials"]).await;
+    create_pod(&admin, "a", "1").await;
+    create_pod(&admin, "b", "500m").await;
+    create_quota(&admin, "q", json!({"pods": "2", "requests.cpu": "2"})).await;
+    used_where(&admin, "q", "both pods charged", |u| u["pods"] == "2").await;
+    set_phase(&admin, "a", "Succeeded").await;
+    used_where(&admin, "q", "finished pod released", |u| {
+        u["pods"] == "1" && u["requests.cpu"] == "500m"
+    })
+    .await;
+    let log = kcm.log();
+    assert!(
+        !log.contains("is not allowed") && !log.contains("403"),
+        "the controller must not need a verb its upstream role lacks:\n{log}"
     );
 }
 
