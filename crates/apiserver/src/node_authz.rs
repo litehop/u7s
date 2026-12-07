@@ -75,12 +75,11 @@ struct PvEdges {
     secrets: HashSet<PodKey>,
 }
 
-/// Max tombstones (and their `versions` entries) per kind before a relist is forced. A stale
-/// handler apply races the delete only for the handler's own latency, which the store does
-/// not bound (no revision window applies to an in-flight handler), so a fixed cap is used:
-/// far above any realistic burst of deletes inside that latency, small enough (a few MiB)
-/// for a 1 GiB host. Relisting is the existing safe reset.
-const TOMBSTONE_CAP: usize = 16_384;
+/// Max tombstones (and their `versions` entries) per kind before a relist is forced. They
+/// only need to cover deletes since the last relist (the per-kind revision floor rejects
+/// stale applies for anything older), so the cap is small: 512 deletes between relists is
+/// far above normal churn, costs ~128 KiB per kind at worst, and a relist past it is cheap.
+const TOMBSTONE_CAP: usize = 512;
 
 #[derive(Default)]
 struct NodeGraphInner {
@@ -98,22 +97,39 @@ struct NodeGraphInner {
     /// Objects whose watch delete is recorded in `versions`; a write at or below that
     /// version is a late stale apply and must not resurrect edges. Dropped per kind on relist.
     tombstones: HashSet<(Synced, PodKey)>,
+    /// Per-kind tombstone count, so the cap check is O(1) under the write lock.
+    tombstone_counts: HashMap<Synced, usize>,
+    /// Store revision of each kind's last full list. An object with no `versions` entry was
+    /// neither in that snapshot nor applied since, so a write at or below the floor predates
+    /// the list (a late apply for an object deleted before it) and must not create edges.
+    floors: HashMap<Synced, u64>,
 }
 
 impl NodeGraphInner {
     /// False when `rv` is older than the version already applied for this object (or not
-    /// newer than its delete).
+    /// newer than its delete, or not newer than the kind's relist floor when unseen).
     fn admit(&mut self, kind: Synced, key: &PodKey, rv: Option<u64>) -> bool {
         let Some(rv) = rv else {
             return true;
         };
         let id = (kind, key.clone());
-        let slot = self.versions.entry(id.clone()).or_insert(rv);
-        if rv < *slot || (rv == *slot && self.tombstones.contains(&id)) {
-            return false;
+        match self.versions.get_mut(&id) {
+            Some(slot) => {
+                if rv < *slot || (rv == *slot && self.tombstones.contains(&id)) {
+                    return false;
+                }
+                *slot = rv;
+            }
+            None => {
+                if rv <= self.floors.get(&kind).copied().unwrap_or(0) {
+                    return false;
+                }
+                self.versions.insert(id.clone(), rv);
+            }
         }
-        *slot = rv;
-        self.tombstones.remove(&id);
+        if self.tombstones.remove(&id) {
+            *self.tombstone_counts.entry(kind).or_default() -= 1;
+        }
         true
     }
 }
@@ -366,9 +382,10 @@ impl NodeGraph {
             let id = (kind, (ns.to_owned(), name.to_owned()));
             let slot = inner.versions.entry(id.clone()).or_insert(rv);
             *slot = (*slot).max(rv);
-            inner.tombstones.insert(id);
-            inner.tombstones.len() > TOMBSTONE_CAP
-                && inner.tombstones.iter().filter(|(k, _)| *k == kind).count() > TOMBSTONE_CAP
+            if inner.tombstones.insert(id) {
+                *inner.tombstone_counts.entry(kind).or_default() += 1;
+            }
+            inner.tombstone_counts[&kind] > TOMBSTONE_CAP
         };
         match kind {
             Synced::Pods => self.remove_pod(ns, name),
@@ -382,10 +399,19 @@ impl NodeGraph {
     /// Atomically replace every edge of `kind` (used on resync so a relist never opens a
     /// window where live objects briefly look unreferenced). An empty `objects` drops them
     /// all, which is how a dead or failing sync fails closed.
-    fn replace_synced(&self, kind: Synced, objects: Vec<(String, u64, serde_json::Value)>) {
+    /// `floor` is the store revision of the list `objects` came from (0 when dropping).
+    fn replace_synced(
+        &self,
+        kind: Synced,
+        floor: u64,
+        objects: Vec<(String, u64, serde_json::Value)>,
+    ) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        let slot = inner.floors.entry(kind).or_default();
+        *slot = (*slot).max(floor);
         inner.versions.retain(|(k, _), _| *k != kind);
         inner.tombstones.retain(|(k, _)| *k != kind);
+        inner.tombstone_counts.remove(&kind);
         for (key, rv, _) in &objects {
             if let Some((ns, name)) = kind.parse_key(key) {
                 inner
@@ -1474,7 +1500,7 @@ pub async fn resync<S: u7s_store::Store>(
             Some((obj.key.clone(), obj.revision, body))
         })
         .collect();
-    graph.replace_synced(kind, objects);
+    graph.replace_synced(kind, resp.revision, objects);
     Ok(resp.revision)
 }
 
@@ -1497,7 +1523,7 @@ pub async fn run_sync<S: u7s_store::Store>(
             match resync(&*store, &graph, kind).await {
                 Ok(rv) => break rv,
                 Err(e) => {
-                    graph.replace_synced(kind, Vec::new());
+                    graph.replace_synced(kind, 0, Vec::new());
                     tracing::warn!("node graph {kind:?} sync: resync failed: {e}");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -1547,7 +1573,7 @@ where
 {
     loop {
         let result = tokio::spawn(start()).await;
-        graph.replace_synced(kind, Vec::new());
+        graph.replace_synced(kind, 0, Vec::new());
         tracing::error!("node graph {kind:?} sync exited ({result:?}); grants cleared, restarting");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
@@ -3225,6 +3251,7 @@ mod tests {
         let graph = pv_graph();
         graph.replace_synced(
             Synced::Pvs,
+            1,
             vec![(
                 "/registry/persistentvolumes/pv-new".to_owned(),
                 1,
@@ -3533,7 +3560,7 @@ mod tests {
     fn relist_drops_tombstones() {
         let graph = NodeGraph::new();
         graph.remove_synced(Synced::Pods, "/registry/pods/default/p", 20);
-        graph.replace_synced(Synced::Pods, Vec::new());
+        graph.replace_synced(Synced::Pods, 0, Vec::new());
         assert!(graph.inner.read().unwrap().tombstones.is_empty());
     }
 
@@ -4464,7 +4491,7 @@ mod tests {
                 "only the delete past the cap may ask for a relist"
             );
         }
-        graph.replace_synced(Synced::Pods, Vec::new());
+        graph.replace_synced(Synced::Pods, 0, Vec::new());
         assert_eq!(tombstones_of(&graph, Synced::Pods), (0, 0));
     }
 
@@ -4499,6 +4526,80 @@ mod tests {
         );
         graph.apply_pod("default", "p", &pod("600"));
         assert!(graph.pvc_referenced("node-a", "default", "c"));
+    }
+
+    fn rv_pod(rv: &str) -> serde_json::Value {
+        let mut b = pod_with_claim("node-a", "c");
+        b["metadata"] = serde_json::json!({"resourceVersion": rv});
+        b
+    }
+
+    #[test]
+    fn stale_apply_for_an_object_deleted_before_a_relist_is_rejected() {
+        let graph = NodeGraph::new();
+        graph.remove_synced(Synced::Pods, "/registry/pods/default/p", 50);
+        graph.replace_synced(Synced::Pods, 100, Vec::new());
+        graph.apply_pod("default", "p", &rv_pod("40"));
+        assert!(
+            !graph.pvc_referenced("node-a", "default", "c"),
+            "a late handler apply from before the relist must not recreate a ghost edge"
+        );
+        graph.apply_pod("default", "p", &rv_pod("100"));
+        assert!(!graph.pvc_referenced("node-a", "default", "c"));
+    }
+
+    #[test]
+    fn recreate_after_a_relist_applies() {
+        let graph = NodeGraph::new();
+        graph.replace_synced(Synced::Pods, 100, Vec::new());
+        graph.apply_pod("default", "p", &rv_pod("101"));
+        assert!(
+            graph.pvc_referenced("node-a", "default", "c"),
+            "objects created after the relist must still grant"
+        );
+    }
+
+    #[test]
+    fn snapshot_objects_keep_applying_updates_after_a_relist() {
+        let graph = NodeGraph::new();
+        graph.replace_synced(
+            Synced::Pods,
+            100,
+            vec![("/registry/pods/default/p".to_owned(), 90, rv_pod("90"))],
+        );
+        graph.apply_pod("default", "p", &rv_pod("95"));
+        assert!(
+            graph.pvc_referenced("node-a", "default", "c"),
+            "a snapshot object's own version entry must not be shadowed by the floor"
+        );
+    }
+
+    #[test]
+    fn tombstone_counter_matches_the_set_after_churn_and_relist() {
+        let graph = NodeGraph::new();
+        for i in 0..10u64 {
+            graph.remove_synced(Synced::Pods, &format!("/registry/pods/default/p{i}"), i + 1);
+        }
+        graph.remove_synced(Synced::Pods, "/registry/pods/default/p0", 20);
+        graph.apply_pod("default", "p1", &rv_pod("30"));
+        let count = |g: &NodeGraph| {
+            let inner = g.inner.read().unwrap();
+            (
+                inner
+                    .tombstone_counts
+                    .get(&Synced::Pods)
+                    .copied()
+                    .unwrap_or(0),
+                inner
+                    .tombstones
+                    .iter()
+                    .filter(|(k, _)| *k == Synced::Pods)
+                    .count(),
+            )
+        };
+        assert_eq!(count(&graph), (9, 9));
+        graph.replace_synced(Synced::Pods, 100, Vec::new());
+        assert_eq!(count(&graph), (0, 0));
     }
 
     #[tokio::test]
