@@ -1,6 +1,6 @@
 //! Finalizer arithmetic shared by the PV, PVC and VolumeAttributesClass protection controllers.
 
-use crate::api::get_json;
+use crate::api::update_live;
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde::Deserialize;
@@ -71,20 +71,12 @@ pub async fn apply(
     if step == Step::None {
         return Ok(());
     }
-    let Some(mut obj) = get_json(client, path).await? else {
-        return Ok(());
-    };
-    obj["metadata"]["finalizers"] = json!(finalizers_after(&step, finalizers, finalizer));
-    obj["metadata"]["resourceVersion"] = json!(rv);
-    let (st, resp) = client
-        .request(Method::PUT, path, Some(obj.to_string()))
-        .await
-        .map_err(|e| format!("PUT {path}: {e:#}"))?;
-    if st.is_success() || st == StatusCode::NOT_FOUND {
-        Ok(())
-    } else {
-        Err(format!("PUT {path}: HTTP {st}: {resp}"))
-    }
+    update_live(client, path, path, |obj| {
+        obj["metadata"]["finalizers"] = json!(finalizers_after(&step, finalizers, finalizer));
+        obj["metadata"]["resourceVersion"] = json!(rv);
+    })
+    .await
+    .map(|_| ())
 }
 
 /// The fields a finalizer write is decided on, read live because a cached shape need not keep them.

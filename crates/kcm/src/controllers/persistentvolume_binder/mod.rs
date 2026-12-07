@@ -12,7 +12,7 @@ pub mod plan;
 
 use super::Ctx;
 use crate::{
-    api::MERGE_PATCH,
+    api::{merge_patch, update_live, MERGE_PATCH},
     events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer, Object},
     narrow::{Pv, Pvc, StorageClass},
@@ -145,13 +145,16 @@ async fn send(
         .map_err(|e| format!("{e:#}"))
 }
 
-async fn patch(client: &HyperApiClient, path: &str, body: &Value) -> Result<(), String> {
-    let (st, resp) = send(client, Method::PATCH, path, Some(body)).await?;
-    if st.is_success() {
-        Ok(())
-    } else {
-        Err(format!("PATCH {path}: HTTP {st}: {resp}"))
-    }
+/// Upstream's `Update` and `UpdateStatus`: GET the object, apply `change` as a merge patch and PUT
+/// it to `path` (a `/status` path updates the subresource). A `resourceVersion` in `change` pins
+/// the write to the version the decision was made on, so a concurrent writer makes the PUT answer
+/// 409, which is returned for the work queue's rate-limited requeue, exactly as upstream returns
+/// the conflict from its sync.
+async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<(), String> {
+    let object = path.strip_suffix("/status").unwrap_or(path);
+    update_live(client, object, path, |live| merge_patch(live, change))
+        .await?
+        .ok_or_else(|| format!("{path}: not found"))
 }
 
 fn pv_path(name: &str) -> String {
@@ -210,7 +213,7 @@ impl Binder<'_> {
     async fn set_claim_phase(&self, c: &Claim, phase: &str, pv: Option<&Pv>) -> Result<(), String> {
         match claim_status_patch(c, phase, pv) {
             Some(p) => {
-                patch(
+                update(
                     self.client,
                     &format!("{}/status", claim_path(&c.metadata.namespace, &c.metadata.name)),
                     &p,
@@ -225,7 +228,7 @@ impl Binder<'_> {
         if pv.status.phase.as_deref() == Some(phase) {
             return Ok(());
         }
-        patch(
+        update(
             self.client,
             &format!("{}/status", pv_path(&pv.metadata.name)),
             &json!({"status": {"phase": phase, "message": message}}),
@@ -235,11 +238,11 @@ impl Binder<'_> {
 
     async fn bind(&self, pv: &Pv, claim: &Claim) -> Result<(), String> {
         if let Some(p) = reserve_patch(pv, claim) {
-            patch(self.client, &pv_path(&pv.metadata.name), &p).await?;
+            update(self.client, &pv_path(&pv.metadata.name), &p).await?;
         }
         self.set_volume_phase(pv, "Bound", "").await?;
         if let Some(p) = claim_bind_patch(claim, &pv.metadata.name) {
-            patch(
+            update(
                 self.client,
                 &claim_path(&claim.metadata.namespace, &claim.metadata.name),
                 &p,
@@ -265,7 +268,7 @@ impl Binder<'_> {
                 self.bind(pv, &claim).await
             }
             ClaimPlan::AssignClass(class) => {
-                patch(
+                update(
                     self.client,
                     &claim_path(ns, name),
                     &json!({"metadata": {"resourceVersion": claim.metadata.resource_version},
@@ -281,7 +284,7 @@ impl Binder<'_> {
             }
             ClaimPlan::Provision { provisioner } => {
                 if !claim.metadata.annotations.contains_key(ANN_STORAGE_PROVISIONER) {
-                    patch(
+                    update(
                         self.client,
                         &claim_path(ns, name),
                         &json!({"metadata": {
@@ -336,7 +339,7 @@ impl Binder<'_> {
                     Reclaim::Nothing => Ok(()),
                     Reclaim::Fail { reason, message } => {
                         if pv.status.phase.as_deref() != Some("Failed") {
-                            patch(
+                            update(
                                 self.client,
                                 &format!("{}/status", pv_path(name)),
                                 &json!({"status": {"phase": "Failed", "message": message}}),
@@ -380,8 +383,8 @@ impl Binder<'_> {
                     json!({"metadata": {"resourceVersion": pv.metadata.resource_version},
                            "spec": {"claimRef": {"uid": ""}}})
                 };
-                patch(self.client, &pv_path(name), &body).await?;
-                patch(
+                update(self.client, &pv_path(name), &body).await?;
+                update(
                     self.client,
                     &format!("{}/status", pv_path(name)),
                     &json!({"status": {"phase": "Available", "message": ""}}),

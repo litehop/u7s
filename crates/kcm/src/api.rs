@@ -237,6 +237,50 @@ pub(crate) async fn delete_pod(
     }
 }
 
+/// Upstream's Update for controllers whose cache keeps only the fields they read: GETs the object
+/// at `path`, applies `mutate` (which pins `metadata.resourceVersion` when the decision was made
+/// on a cached copy) and PUTs it to `put_path`, which is `path` or its `/status`. There is no
+/// retry here: a 409 is returned as an error for the caller's requeue. `None`: the object is gone.
+pub(crate) async fn update_live(
+    client: &HyperApiClient,
+    path: &str,
+    put_path: &str,
+    mutate: impl FnOnce(&mut Value),
+) -> Result<Option<()>, String> {
+    let Some(mut obj) = get_json(client, path).await? else {
+        return Ok(None);
+    };
+    mutate(&mut obj);
+    let (st, body) = client
+        .request(Method::PUT, put_path, Some(obj.to_string()))
+        .await
+        .map_err(|e| format!("PUT {put_path}: {e:#}"))?;
+    match st {
+        s if s.is_success() => Ok(Some(())),
+        StatusCode::NOT_FOUND => Ok(None),
+        s => Err(format!("PUT {put_path}: HTTP {s}: {body}")),
+    }
+}
+
+/// RFC 7386: objects merge key by key, null deletes, anything else replaces.
+pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
+    let Some(p) = patch.as_object() else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Default::default());
+    }
+    let t = target.as_object_mut().unwrap();
+    for (k, v) in p {
+        if v.is_null() {
+            t.remove(k);
+        } else {
+            merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+        }
+    }
+}
+
 pub(crate) async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<Value>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
@@ -258,6 +302,26 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn merge_patch_keeps_foreign_fields_and_null_deletes_so_an_update_equals_the_patch_it_replaces()
+    {
+        let mut live = json!({"metadata": {"labels": {"a": "1"}, "annotations": {"x": "y", "z": "w"}},
+            "spec": {"claimRef": {"name": "c", "uid": "u"}, "capacity": {"storage": "1Gi"}}});
+        merge_patch(
+            &mut live,
+            &json!({"metadata": {"annotations": {"x": null}, "resourceVersion": "9"},
+                    "spec": {"claimRef": {"uid": ""}}}),
+        );
+        assert_eq!(
+            live,
+            json!({"metadata": {"labels": {"a": "1"}, "annotations": {"z": "w"},
+                                "resourceVersion": "9"},
+                   "spec": {"claimRef": {"name": "c", "uid": ""}, "capacity": {"storage": "1Gi"}}})
+        );
+        merge_patch(&mut live, &json!({"spec": {"claimRef": null}}));
+        assert!(live["spec"].get("claimRef").is_none());
+    }
 
     #[test]
     fn namespace_terminating_reads_the_cause_not_the_message() {

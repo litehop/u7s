@@ -110,6 +110,81 @@ async fn claim_binds_the_smallest_fitting_static_volume_and_release_follows_clai
     .await;
 }
 
+const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
+
+/// The role grants update on persistentvolumes, persistentvolumes/status, persistentvolumeclaims
+/// and persistentvolumeclaims/status, not patch; any other write verb is a 403 and no claim binds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_identity_binds_and_releases_with_update_verbs() {
+    let api = Apiserver::start("binder-sa").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create_pv(&admin, "vol", "2Gi", json!({})).await;
+    create_pvc(&admin, "data", "1Gi", "").await;
+    wait_for(&admin, &format!("{PVCS}/data"), "claim never bound", |c| {
+        c["status"]["phase"] == "Bound" && c["spec"]["volumeName"] == "vol"
+    })
+    .await;
+    wait_for(&admin, &format!("{PVS}/vol"), "volume never Bound", |p| {
+        p["status"]["phase"] == "Bound"
+    })
+    .await;
+    call(&admin, Method::DELETE, &format!("{PVCS}/data"), None).await;
+    wait_for(
+        &admin,
+        &format!("{PVS}/vol"),
+        "volume never Released",
+        |p| p["status"]["phase"] == "Released",
+    )
+    .await;
+}
+
+async fn label(admin: &Admin, path: &str, gen: usize) {
+    let (st, b) = admin
+        .0
+        .request_with_content_type(
+            Method::PATCH,
+            path,
+            Some(json!({"metadata": {"labels": {"gen": gen.to_string()}}}).to_string()),
+            "application/merge-patch+json",
+        )
+        .await
+        .unwrap();
+    assert!(st.is_success(), "{path}: {st} {b}");
+}
+
+/// Writers racing the binder make its pinned PUTs answer 409; the binder must requeue on fresh
+/// state and still bind, without overwriting the writers' labels.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_conflict_with_binding_but_the_claim_still_binds() {
+    let api = Apiserver::start("binder-conflict").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create_pv(&admin, "vol", "2Gi", json!({})).await;
+    create_pvc(&admin, "data", "1Gi", "").await;
+    for i in 0..40 {
+        label(&admin, &format!("{PVS}/vol"), i).await;
+        label(&admin, &format!("{PVCS}/data"), i).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let claim = wait_for(&admin, &format!("{PVCS}/data"), "claim never bound", |c| {
+        c["status"]["phase"] == "Bound" && c["spec"]["volumeName"] == "vol"
+    })
+    .await;
+    let pv = wait_for(&admin, &format!("{PVS}/vol"), "volume never Bound", |p| {
+        p["status"]["phase"] == "Bound"
+    })
+    .await;
+    assert_eq!(claim["metadata"]["labels"]["gen"], "39");
+    assert_eq!(
+        pv["metadata"]["labels"]["gen"], "39",
+        "a binder update overwrote a newer concurrent write"
+    );
+    assert_eq!(pv["spec"]["claimRef"]["uid"], claim["metadata"]["uid"]);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_the_provisioner_reserved_for_a_claim_is_bound_to_it() {
     let api = Apiserver::start("binder-provisioned").await;

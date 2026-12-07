@@ -734,21 +734,12 @@ impl Controller {
         rv: Option<&str>,
         refs: Vec<Value>,
     ) -> Result<(), String> {
-        let mut live = get_json(&self.client, path)
-            .await?
-            .ok_or_else(|| format!("{path}: not found"))?;
-        live["metadata"]["ownerReferences"] = json!(refs);
-        live["metadata"]["resourceVersion"] = json!(rv);
-        let (st, body) = self
-            .client
-            .request(Method::PUT, path, Some(live.to_string()))
-            .await
-            .map_err(|e| format!("PUT {path}: {e:#}"))?;
-        if st.is_success() {
-            Ok(())
-        } else {
-            Err(api_error(&format!("PUT {path}"), st, &body))
-        }
+        api::update_live(&self.client, path, path, |live| {
+            live["metadata"]["ownerReferences"] = json!(refs);
+            live["metadata"]["resourceVersion"] = json!(rv);
+        })
+        .await?
+        .ok_or_else(|| format!("{path}: not found"))
     }
 
     async fn patch(&self, path: &str, patch: &Value, content_type: &str) -> Result<(), String> {
