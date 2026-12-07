@@ -7,8 +7,8 @@ kind: initiative-state
 
 **AS OF 2026-12-04.** Decision record:
 `docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 4 memory and
-conformance gates passed (gate below); projection P was not evaluated (no
-`kcm-memory-projection.sh`), so the gates doc's continue-condition is pending. Finished-phase measurements and per-controller deviations:
+conformance gates passed (gate below); projection P not evaluated, so the gates
+doc's continue-condition is pending. Finished-phase measurements and per-controller deviations:
 `kcm-rust-port-history.md`. Decision table D1-D8, memory gate, verification
 protocol and trim validation: `kcm-rust-port-gates.md`.
 
@@ -51,7 +51,7 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
 | 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job, statefulset (done) | core workload; owns the Pod cache decision |
 | 4 | node-ipam, disruption, resourcequota, namespace, garbage-collector, node-lifecycle + taint-eviction (epic `mayor-x65t2`) | race-sensitive, mostly integration-only coverage |
-| 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner, resource-claim, HPA if kept | storage and security, thin single-node e2e; CSR signing is on the join path |
+| 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner (these four done: the join path), resource-claim, HPA if kept | storage and security, thin single-node e2e |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
 ## Phase 4 (operator decisions 2026-12-02, epic `mayor-x65t2`)

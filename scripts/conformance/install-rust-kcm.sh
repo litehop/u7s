@@ -25,6 +25,9 @@ exclude_ported_from_go_unit() {
   for n in ${names//,/ }; do excl="$excl,-$n"; done
   unit="$(cat)"
   grep -q -- '--controllers=[^ ]*' <<<"$unit" || { echo "error: Go KCM unit has no --controllers flag" >&2; return 1; }
+  # Go enables a controller on the first of "name" or "-name" it meets, so an explicit "name"
+  # (install.sh enables bootstrap-signer-controller by name) must go, not just be followed by "-name".
+  for n in ${names//,/ }; do unit="$(sed -E "s#(--controllers=[^ ]*),$n(,| |\$)#\\1\\2#" <<<"$unit")"; done
   sed -E "s|(--controllers=[^ ]+)|\\1$excl|" <<<"$unit"
 }
 
@@ -32,6 +35,12 @@ exclude_ported_from_go_unit() {
 # --service-cluster-ip-range, --node-cidr-mask-size[-ipv4|-ipv6]), for the Rust unit to share.
 node_ipam_flags() {
   grep -oE -- '--(allocate-node-cidrs|cluster-cidr|service-cluster-ip-range|node-cidr-mask-size(-ipv4|-ipv6)?)=[^ ]+' | paste -sd' ' -
+}
+
+# stdin: the Go unit. stdout: its --cluster-signing-{cert-file,key-file,duration}, which the Rust CSR signer
+# needs; empty when the unit has none.
+cluster_signing_flags() {
+  { grep -oE -- '--cluster-signing-(cert-file|key-file|duration)=[^ ]+' || true; } | paste -sd' ' -
 }
 
 # $1 binary path, $2 ported names, $3 extra flags (node-ipam). stdout: the Rust KCM unit.
@@ -149,9 +158,15 @@ main() {
   local ipam_flags
   ipam_flags="$(node_ipam_flags < "$GO_UNIT")"
   [ -n "$ipam_flags" ] || { echo "error: Go KCM unit has no node-ipam flags to hand to the Rust KCM" >&2; exit 1; }
+  local signing_flags
+  signing_flags="$(cluster_signing_flags < "$GO_UNIT")"
+  case "$signing_flags" in
+    *--cluster-signing-cert-file=*--cluster-signing-key-file=*|*--cluster-signing-key-file=*--cluster-signing-cert-file=*) ;;
+    *) echo "error: Go KCM unit has no --cluster-signing-cert-file/--cluster-signing-key-file to hand to the Rust KCM" >&2; exit 1 ;;
+  esac
   exclude_ported_from_go_unit "$ported" < "$GO_UNIT" > "$GO_UNIT.new"
   mv "$GO_UNIT.new" "$GO_UNIT"
-  rust_unit /usr/local/bin/u7s-kcm "$ported" "$ipam_flags" > "$RUST_UNIT"
+  rust_unit /usr/local/bin/u7s-kcm "$ported" "$ipam_flags $signing_flags" > "$RUST_UNIT"
   systemctl daemon-reload
   systemctl enable u7s-kcm-rust.service
   systemctl restart u7s-kcm.service u7s-kcm-rust.service
