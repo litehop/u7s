@@ -85,6 +85,28 @@ struct NodeGraphInner {
     volume_attachments: HashMap<String, String>,
     /// PodCertificateRequest (namespace, name) -> `spec.nodeName`.
     pod_certificate_requests: HashMap<PodKey, String>,
+    /// Highest resourceVersion applied per mirrored object, so an older write (a handler
+    /// racing the watch) can never overwrite newer edges.
+    versions: HashMap<(Synced, PodKey), u64>,
+}
+
+impl NodeGraphInner {
+    /// False when `rv` is older than the version already applied for this object.
+    fn admit(&mut self, kind: Synced, key: &PodKey, rv: Option<u64>) -> bool {
+        let Some(rv) = rv else {
+            return true;
+        };
+        let slot = self.versions.entry((kind, key.clone())).or_insert(rv);
+        if rv < *slot {
+            return false;
+        }
+        *slot = rv;
+        true
+    }
+}
+
+fn body_rv(body: &serde_json::Value) -> Option<u64> {
+    body["metadata"]["resourceVersion"].as_str()?.parse().ok()
 }
 
 fn pv_claim(claim_ref: &serde_json::Value) -> Option<PodKey> {
@@ -174,10 +196,17 @@ impl NodeGraph {
     /// does. Safe to call more than once for the same pod; re-applying refreshes edges that
     /// change after binding (ephemeral containers, resourceClaim statuses).
     pub fn apply_pod(&self, namespace: &str, name: &str, body: &serde_json::Value) {
+        self.apply_pod_at(namespace, name, body, body_rv(body));
+    }
+
+    fn apply_pod_at(&self, namespace: &str, name: &str, body: &serde_json::Value, rv: Option<u64>) {
         let Some((key, node_name, edges)) = pod_entry(namespace, name, body) else {
             return;
         };
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.admit(Synced::Pods, &key, rv) {
+            return;
+        }
         inner
             .by_node
             .entry(node_name.clone())
@@ -203,7 +232,14 @@ impl NodeGraph {
     /// edge source, not the PVC's mutable `spec.volumeName`, so a tenant cannot point a claim
     /// at someone else's PV.
     pub fn apply_pv(&self, name: &str, body: &serde_json::Value) {
+        self.apply_pv_at(name, body, body_rv(body));
+    }
+
+    fn apply_pv_at(&self, name: &str, body: &serde_json::Value, rv: Option<u64>) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.admit(Synced::Pvs, &(String::new(), name.to_owned()), rv) {
+            return;
+        }
         match pv_edges(body) {
             Some(edges) => {
                 inner.pvs.insert(name.to_owned(), edges);
@@ -222,7 +258,18 @@ impl NodeGraph {
 
     /// Record (or clear, when `spec.nodeName` is empty) the node a VolumeAttachment is for.
     pub fn apply_volume_attachment(&self, name: &str, body: &serde_json::Value) {
+        self.apply_volume_attachment_at(name, body, body_rv(body));
+    }
+
+    fn apply_volume_attachment_at(&self, name: &str, body: &serde_json::Value, rv: Option<u64>) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.admit(
+            Synced::VolumeAttachments,
+            &(String::new(), name.to_owned()),
+            rv,
+        ) {
+            return;
+        }
         match body["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()) {
             Some(node) => {
                 inner
@@ -247,8 +294,21 @@ impl NodeGraph {
         name: &str,
         body: &serde_json::Value,
     ) {
+        self.apply_pod_certificate_request_at(namespace, name, body, body_rv(body));
+    }
+
+    fn apply_pod_certificate_request_at(
+        &self,
+        namespace: &str,
+        name: &str,
+        body: &serde_json::Value,
+        rv: Option<u64>,
+    ) {
         let key = (namespace.to_owned(), name.to_owned());
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        if !inner.admit(Synced::PodCertificateRequests, &key, rv) {
+            return;
+        }
         match body["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()) {
             Some(node) => {
                 inner.pod_certificate_requests.insert(key, node.to_owned());
@@ -267,15 +327,18 @@ impl NodeGraph {
     }
 
     /// Apply one store object of `kind` (`key` is its store key).
-    fn apply_synced(&self, kind: Synced, key: &str, body: &serde_json::Value) {
+    fn apply_synced(&self, kind: Synced, key: &str, rv: u64, body: &serde_json::Value) {
         let Some((ns, name)) = kind.parse_key(key) else {
             return;
         };
+        let rv = Some(rv);
         match kind {
-            Synced::Pods => self.apply_pod(ns, name, body),
-            Synced::Pvs => self.apply_pv(name, body),
-            Synced::VolumeAttachments => self.apply_volume_attachment(name, body),
-            Synced::PodCertificateRequests => self.apply_pod_certificate_request(ns, name, body),
+            Synced::Pods => self.apply_pod_at(ns, name, body, rv),
+            Synced::Pvs => self.apply_pv_at(name, body, rv),
+            Synced::VolumeAttachments => self.apply_volume_attachment_at(name, body, rv),
+            Synced::PodCertificateRequests => {
+                self.apply_pod_certificate_request_at(ns, name, body, rv)
+            }
         }
     }
 
@@ -283,6 +346,11 @@ impl NodeGraph {
         let Some((ns, name)) = kind.parse_key(key) else {
             return;
         };
+        self.inner
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .versions
+            .remove(&(kind, (ns.to_owned(), name.to_owned())));
         match kind {
             Synced::Pods => self.remove_pod(ns, name),
             Synced::Pvs => self.remove_pv(name),
@@ -294,13 +362,21 @@ impl NodeGraph {
     /// Atomically replace every edge of `kind` (used on resync so a relist never opens a
     /// window where live objects briefly look unreferenced). An empty `objects` drops them
     /// all, which is how a dead or failing sync fails closed.
-    fn replace_synced(&self, kind: Synced, objects: Vec<(String, serde_json::Value)>) {
+    fn replace_synced(&self, kind: Synced, objects: Vec<(String, u64, serde_json::Value)>) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.versions.retain(|(k, _), _| *k != kind);
+        for (key, rv, _) in &objects {
+            if let Some((ns, name)) = kind.parse_key(key) {
+                inner
+                    .versions
+                    .insert((kind, (ns.to_owned(), name.to_owned())), *rv);
+            }
+        }
         match kind {
             Synced::Pods => {
                 inner.pods.clear();
                 inner.by_node.clear();
-                for (key, body) in &objects {
+                for (key, _, body) in &objects {
                     let Some((ns, name)) = kind.parse_key(key) else {
                         continue;
                     };
@@ -317,7 +393,7 @@ impl NodeGraph {
             Synced::Pvs => {
                 inner.pvs = objects
                     .iter()
-                    .filter_map(|(key, body)| {
+                    .filter_map(|(key, _, body)| {
                         let (_, name) = kind.parse_key(key)?;
                         Some((name.to_owned(), pv_edges(body)?))
                     })
@@ -326,7 +402,7 @@ impl NodeGraph {
             Synced::VolumeAttachments => {
                 inner.volume_attachments = objects
                     .iter()
-                    .filter_map(|(key, body)| {
+                    .filter_map(|(key, _, body)| {
                         let (_, name) = kind.parse_key(key)?;
                         let node = body["spec"]["nodeName"]
                             .as_str()
@@ -338,7 +414,7 @@ impl NodeGraph {
             Synced::PodCertificateRequests => {
                 inner.pod_certificate_requests = objects
                     .iter()
-                    .filter_map(|(key, body)| {
+                    .filter_map(|(key, _, body)| {
                         let (ns, name) = kind.parse_key(key)?;
                         let node = body["spec"]["nodeName"]
                             .as_str()
@@ -471,7 +547,7 @@ impl NodeGraphInner {
 
 /// The store-backed object kinds the graph mirrors by watching the store (see `run_sync`),
 /// so no individual write handler can forget to update an edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Synced {
     Pods,
     Pvs,
@@ -1372,7 +1448,7 @@ pub async fn resync<S: u7s_store::Store>(
         .iter()
         .filter_map(|obj| {
             let body = serde_json::from_slice(&obj.value).ok()?;
-            Some((obj.key.clone(), body))
+            Some((obj.key.clone(), obj.revision, body))
         })
         .collect();
     graph.replace_synced(kind, objects);
@@ -1380,8 +1456,11 @@ pub async fn resync<S: u7s_store::Store>(
 }
 
 /// Mirror every write of `kind` (from any API path) into the graph by watching the store.
-/// Always starts from a fresh list and relists whenever the watch ends or its history is
-/// compacted; while the list or watch is failing the kind's edges are dropped.
+/// Always starts from a fresh list and relists immediately, swapping the edges atomically,
+/// whenever the watch ends or its history is compacted, like upstream's informer-backed
+/// graph. Deliberate fail-closed deviation from upstream: while the relist itself is failing
+/// the kind's edges are dropped (and again by `supervise_sync` if this task dies), because
+/// serving grants from an unrefreshable graph could outlive a revocation.
 pub async fn run_sync<S: u7s_store::Store>(
     store: std::sync::Arc<S>,
     graph: std::sync::Arc<NodeGraph>,
@@ -1409,7 +1488,7 @@ pub async fn run_sync<S: u7s_store::Store>(
                             rv = rv.max(o.revision);
                             if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&o.value)
                             {
-                                graph.apply_synced(kind, &o.key, &body);
+                                graph.apply_synced(kind, &o.key, o.revision, &body);
                             }
                         }
                         WatchEvent::Deleted { key, revision, .. } => {
@@ -1421,10 +1500,11 @@ pub async fn run_sync<S: u7s_store::Store>(
                     }
                 }
             }
-            Err(e) => tracing::warn!("node graph {kind:?} sync: watch failed: {e}"),
+            Err(e) => {
+                tracing::warn!("node graph {kind:?} sync: watch failed: {e}");
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         }
-        graph.replace_synced(kind, Vec::new());
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -3094,6 +3174,7 @@ mod tests {
             Synced::Pvs,
             vec![(
                 "/registry/persistentvolumes/pv-new".to_owned(),
+                1,
                 pv_claimed_by("default", "claim-a"),
             )],
         );
@@ -3178,17 +3259,23 @@ mod tests {
         fail_list: std::sync::atomic::AtomicBool,
         list_calls: std::sync::atomic::AtomicUsize,
         watch_calls: std::sync::atomic::AtomicUsize,
-        fail_after_watch: bool,
+        fail_relist_after_end: bool,
+        end_first_watch: bool,
     }
 
     impl FlakyPvStore {
-        fn new(fail_list: bool, fail_after_watch: bool) -> std::sync::Arc<Self> {
+        fn new(
+            fail_list: bool,
+            end_first_watch: bool,
+            fail_relist_after_end: bool,
+        ) -> std::sync::Arc<Self> {
             std::sync::Arc::new(Self {
                 inner: u7s_store::SqliteStore::new(":memory:").unwrap(),
                 fail_list: fail_list.into(),
                 list_calls: 0.into(),
                 watch_calls: 0.into(),
-                fail_after_watch,
+                fail_relist_after_end,
+                end_first_watch,
             })
         }
     }
@@ -3251,8 +3338,8 @@ mod tests {
             >,
         > + Send {
             use std::sync::atomic::Ordering::SeqCst;
-            let first = self.watch_calls.fetch_add(1, SeqCst) == 0 && self.fail_after_watch;
-            if first {
+            let first = self.watch_calls.fetch_add(1, SeqCst) == 0 && self.end_first_watch;
+            if first && self.fail_relist_after_end {
                 self.fail_list.store(true, SeqCst);
             }
             std::future::ready(Ok(futures_util::stream::unfold((), move |()| async move {
@@ -3309,7 +3396,7 @@ mod tests {
     #[tokio::test]
     async fn failed_pv_resync_denies_previously_granted_pv_until_a_relist_succeeds() {
         use std::sync::atomic::Ordering::SeqCst;
-        let store = FlakyPvStore::new(true, false);
+        let store = FlakyPvStore::new(true, false, false);
         put_pv_a(&store).await;
         let graph = std::sync::Arc::new(pv_graph());
         assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
@@ -3322,9 +3409,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ended_pv_watch_denies_previously_granted_pv_until_a_relist_succeeds() {
+    async fn ended_pv_watch_relists_without_ever_denying_a_live_grant() {
         use std::sync::atomic::Ordering::SeqCst;
-        let store = FlakyPvStore::new(false, true);
+        let store = FlakyPvStore::new(false, true, false);
+        put_pv_a(&store).await;
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pvs));
+        wait_for(|| store.watch_calls.load(SeqCst) >= 1).await;
+        for _ in 0..200 {
+            assert!(
+                node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
+                "a normal watch end must not open a window where kubelets get 403 for live PVs"
+            );
+            if store.watch_calls.load(SeqCst) >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            store.list_calls.load(SeqCst) >= 2,
+            "the ended watch must be followed by an immediate relist"
+        );
+        sync.abort();
+    }
+
+    #[tokio::test]
+    async fn failed_relist_after_ended_watch_denies_until_a_relist_succeeds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = FlakyPvStore::new(false, true, true);
         put_pv_a(&store).await;
         let graph = std::sync::Arc::new(NodeGraph::new());
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
@@ -3334,6 +3447,35 @@ mod tests {
         store.fail_list.store(false, SeqCst);
         wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
         sync.abort();
+    }
+
+    #[test]
+    fn older_apply_cannot_overwrite_newer_edges() {
+        let rv = |body: serde_json::Value, rv: &str| {
+            let mut b = body;
+            b["metadata"] = serde_json::json!({"resourceVersion": rv});
+            b
+        };
+        let graph = NodeGraph::new();
+        graph.apply_pod(
+            "default",
+            "p",
+            &rv(pod_with_claim("node-a", "new-claim"), "20"),
+        );
+        graph.apply_pod(
+            "default",
+            "p",
+            &rv(pod_with_claim("node-a", "old-claim"), "10"),
+        );
+        assert!(
+            graph.pvc_referenced("node-a", "default", "new-claim"),
+            "a stale handler write must not drop edges the watch already applied"
+        );
+        assert!(!graph.pvc_referenced("node-a", "default", "old-claim"));
+
+        graph.apply_pv("pv", &rv(pv_claimed_by("default", "c2"), "20"));
+        graph.apply_pv("pv", &rv(pv_claimed_by("default", "c1"), "10"));
+        assert_eq!(graph.inner.read().unwrap().pvs["pv"].claim.1, "c2");
     }
 
     // -----------------------------------------------------------------------
