@@ -201,6 +201,11 @@ pub enum StoreError {
 
     #[error("no migration from store format {from} to {}", from + 1)]
     MissingMigration { from: i64 },
+
+    /// A LIST scan ran past its time budget and was interrupted. The partial result is
+    /// discarded: callers must fail the request, never return a truncated list.
+    #[error("list scan exceeded its time budget")]
+    ScanBudgetExceeded,
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

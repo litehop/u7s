@@ -45,7 +45,7 @@ case "\$1" in
       *) cat "$TMP/status-\${@: -1}" 2>/dev/null || echo Running ;;
     esac ;;
   start) echo Running > "$TMP/status-\$2" ;;
-  template) echo '[]' ;;
+  template) echo '$(lima_pin_stamp "$DIR/../../lima/kubelet.yaml")' ;;
   shell)
     if [ "\$3" = sh ]; then
       [ ! -e "$TMP/probe-fails" ] || exit 255
@@ -155,7 +155,7 @@ reset_fixture
 teardown_if_install_state "$DIR" "$TMP/wd" vm-a=$PORT 2>"$TMP/err.log" && rc=0 || rc=$?
 check "unexpected probe output (e.g. a shell error) is an error, not 'clean VM' (rc)" "1" "$rc"
 
-# Stopped VM: a bare `limactl start` skips lima-start.sh's port check and provision sync.
+# Stopped VM: a bare `limactl start` skips lima-start.sh's port check and pin-stamp check.
 reset_fixture
 echo vm-a > "$TMP/install-state"
 echo Stopped > "$TMP/status-vm-a"
@@ -168,7 +168,7 @@ echo vm-a > "$TMP/install-state"
 echo Stopped > "$TMP/status-vm-a"
 teardown_if_install_state "$DIR" "$TMP/wd" vm-a=$PORT 2>/dev/null && rc=0 || rc=$?
 check "a stopped install-state VM is started, then torn down (rc)" "0" "$rc"
-check "a stopped VM is provision-synced before it is started (stale golden provision otherwise)" \
+check "a stopped VM's pin stamp is checked before it is started (a stale VM must not boot)" \
   "template|start" "$(grep -o -e '^limactl template' -e '^limactl start' "$TMP/calls.log" | awk '{print $2}' | uniq | paste -sd'|' -)"
 check "teardown runs after the stopped VM is up" "1" "$(teardowns)"
 
@@ -265,7 +265,7 @@ reset_fixture
 echo vm-a > "$TMP/rig-state"
 echo Stopped > "$TMP/status-vm-a"
 clear_rig_state_if_present "$DIR" vm-a=$PORT 2>/dev/null && rc=0 || rc=$?
-check "a stopped rig-state VM is provision-synced, started, then unrigged" \
+check "a stopped rig-state VM is stamp-checked, started, then unrigged" \
   "0|template|start|1" "$rc|$(grep -o -e '^limactl template' -e '^limactl start' "$TMP/calls.log" | awk '{print $2}' | uniq | paste -sd'|' -)|$(unrigs)"
 
 # End to end through run-all.sh --install.

@@ -36,7 +36,7 @@ immediate continuation round. See "Final step — reap your host processes" in
 `ai/prompts/mayor-dispatch-template.md`.
 
 **Bumping a VM's memory** has two traps: `run-all.sh --reset` silently reverts `limactl edit --memory` because
-`--reset` reprovisions from `lima/kubelet.yaml` (4GiB default, no `--memory`
+`--reset` re-clones from `lima-golden` (8GiB default, no `--memory`
 override in `lima-start.sh`); and `limactl stop`/`start` kills
 kubelet (its systemd unit is disabled in the base image) — restarting KCM alone
 won't bring it back. Safe sequence:
@@ -46,9 +46,14 @@ scripts/conformance/run-all.sh --vm <VM> --stack-only --workdir <same-workdir>
 ```
 `--stack-only` (no `--reset`) reconnects kubelet without reprovisioning or
 touching the new memory setting. Only `limactl delete` + `run-all.sh --reset`
-gives a clean reprovision from `lima/kubelet.yaml`; use `limactl edit` instead
+gives a clean re-clone from `lima-golden`; use `limactl edit` instead
 when you want to keep disk state (certs, cached images). After any stop, the next
 `run-all.sh` restarts the VM and reconnects kubelet.
+
+**Pin bump in `lima/kubelet.yaml`** (kubelet, CRI-O, CNI, sonobuoy, pre-pulled images): the golden
+is the only place software is installed, and `lima-start.sh` refuses a golden or slot VM whose pin
+stamp differs ("lima-golden is stale"). Rebake by hand, then `run-all.sh --reset` each slot:
+`scripts/conformance/lima-golden-bake.sh --force`.
 
 ---
 

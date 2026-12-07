@@ -24,15 +24,15 @@ code_of() { grep -vE '^[[:space:]]*#' "$1"; }
 
 for f in lima-start.sh install-bringup.sh; do
   code_of "$DIR/$f" | drain_grep -qxF 'rig_apply_vm_rig_setup "$VM_NAME"' \
-    && ok "$f applies the shared VM rig setup -- else that topology lacks nfs-common / journal retention" \
+    && ok "$f applies the shared VM rig setup -- else that topology lacks journal retention" \
     || bad "$f does not call rig_apply_vm_rig_setup: its VM drifts from the other topology"
 done
 
 for f in lima-start.sh install-bringup.sh lima-golden-bake.sh; do
   if code_of "$DIR/$f" | drain_grep -q 'nfs-common'; then
-    bad "$f installs nfs-common itself instead of via rig_apply_vm_rig_setup"
+    bad "$f installs nfs-common itself instead of leaving it to the golden bake"
   else
-    ok "$f leaves nfs-common to the shared step"
+    ok "$f leaves nfs-common to the golden bake"
   fi
 done
 
@@ -46,9 +46,12 @@ chmod +x "$TMP/bin/limactl"
 : > "$TMP/log"
 LIMA_LOG="$TMP/log" PATH="$TMP/bin:$PATH" rig_apply_vm_rig_setup stubvm </dev/null >/dev/null 2>&1 && rc=0 || rc=$?
 [ "$rc" = 0 ] && ok "shared step succeeds against a stubbed VM" || bad "shared step failed (rc=$rc)"
-grep -qE 'apt-get .* install -y nfs-common' "$TMP/log" \
-  && ok "nfs-common is installed -- nfs storage specs need /sbin/mount.nfs" \
-  || bad "nfs-common is not installed by the shared step"
+grep -qE 'apt' "$TMP/log" \
+  && bad "the shared step runs a package manager on a clone (packages belong to the golden bake)" \
+  || ok "the shared step installs no packages on a clone"
+grep -qE 'apt-get install -y .*nfs-common' "$DIR/../../lima/kubelet.yaml" \
+  && ok "the golden bake installs nfs-common -- nfs storage specs need /sbin/mount.nfs" \
+  || bad "lima/kubelet.yaml does not install nfs-common: every nfs storage spec fails on a clone"
 grep -q 'journalctl --vacuum-size' "$TMP/log" && grep -q 'systemctl restart logrotate.timer' "$TMP/log" \
   && ok "journald retention and logrotate timer are applied" \
   || bad "journald/logrotate setup missing from the shared step"

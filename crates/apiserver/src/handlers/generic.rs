@@ -1060,7 +1060,7 @@ pub(crate) async fn list_page<S: Store>(
                 },
             )
             .await
-            .map_err(|e| Status::internal(e.to_string()))?;
+            .map_err(|e| Status::list_failure(&e))?;
         let Some((keep, limit)) = fill else {
             break resp;
         };

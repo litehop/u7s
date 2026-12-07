@@ -150,7 +150,7 @@ pub(crate) async fn create_committing<S: Store>(
 > {
     commit_on_task(txn, async move {
         store
-            .create_if_namespace_active(ns_key.as_deref(), &key, value)
+            .create_if_namespace_active(ns_key.as_deref(), key, value)
             .await
     })
     .await
@@ -165,7 +165,7 @@ pub(crate) async fn put_committing<S: Store>(
     txn: Option<ServiceAllocTxn<S>>,
 ) -> Result<(Result<u64, StoreError>, Option<ServiceAllocTxn<S>>), StatusError> {
     commit_on_task(txn, async move {
-        store.put(&key, value, expected_revision).await
+        store.put(key, value, expected_revision).await
     })
     .await
 }
