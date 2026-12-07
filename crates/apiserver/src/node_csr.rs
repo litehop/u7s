@@ -22,7 +22,7 @@ pub struct NodeCsrArgs {
 
 /// Returns `(private key PKCS#8 PEM, CSR PEM)`.
 fn generate(node_name: &str) -> anyhow::Result<(String, String)> {
-    let key = KeyPair::generate()?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)?;
     let mut params = CertificateParams::default();
     params.distinguished_name = DistinguishedName::new();
     params
@@ -111,6 +111,30 @@ mod tests {
                 panic!("{len}-char name: client-CSR subject check rejected it")
             });
         }
+    }
+
+    #[test]
+    fn node_key_is_ecdsa_p256_so_joining_nodes_do_not_depend_on_the_rcgen_default() {
+        let (key_pem, csr_pem) = generate("n1").unwrap();
+        let req = crate::handlers::csr::parse_csr_pem(csr_pem.as_bytes()).unwrap();
+        let spki = &req.info.public_key;
+        let curve = spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.decode_as::<x509_cert::der::asn1::ObjectIdentifier>().ok())
+            .map(|o| o.to_string());
+        assert_eq!(
+            (spki.algorithm.oid.to_string().as_str(), curve.as_deref()),
+            ("1.2.840.10045.2.1", Some("1.2.840.10045.3.1.7")),
+            "node client key must be ECDSA P-256; a different default curve would give nodes \
+             keys the cluster's signing policy does not expect"
+        );
+        let key = rcgen::KeyPair::from_pem(&key_pem).unwrap();
+        assert!(
+            key.is_compatible(&rcgen::PKCS_ECDSA_P256_SHA256),
+            "serialized key must be P-256"
+        );
     }
 
     #[test]
