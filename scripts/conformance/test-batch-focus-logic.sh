@@ -204,6 +204,37 @@ assert "batch-focus.sh forces BATCH_EXIT nonzero on a count mismatch" \
   "$(grep -qF -- 'BATCH_EXIT=1' "$SCRIPT" && grep -qF -- 'COUNT_MISMATCH' "$SCRIPT" && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# kcm-storage family: the Rust-KCM storage gate must select exactly the
+# csi-hostpath Generic Ephemeral-volume specs (none are [Conformance], so a
+# missing/loosened family means the ephemeral-volume controller is never
+# exercised) and must not drag in cloud/nfs drivers that only skip on the rig.
+# ---------------------------------------------------------------------------
+FAMILY_FILE="$REPO/scripts/conformance/kcm-storage-focus.txt"
+FAMILY_RE=$(grep -vE '^[[:space:]]*(#|$)' "$FAMILY_FILE" 2>/dev/null || true)
+GEV='[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Generic Ephemeral-volume (default fs) (late-binding)] ephemeral should create read/write inline ephemeral volume'
+GEV_BLOCK='[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Generic Ephemeral-volume (block volmode) (late-binding)] ephemeral should support multiple inline ephemeral volumes'
+GEV_NFS='[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Generic Ephemeral-volume (default fs) (late-binding)] ephemeral should create read/write inline ephemeral volume'
+GEV_GCE='[sig-storage] CSI Volumes [Driver: pd.csi.storage.gke.io] [Provider:gce] [Testpattern: Generic Ephemeral-volume (default fs) (late-binding)] ephemeral should create read/write inline ephemeral volume'
+assert "kcm-storage-focus.txt exists with exactly one regex line" \
+  "$([ -n "$FAMILY_RE" ] && [ "$(printf '%s\n' "$FAMILY_RE" | wc -l | tr -d ' ')" = "1" ] && echo 1 || echo 0)"
+assert "kcm-storage family selects csi-hostpath Generic Ephemeral-volume (fs)" \
+  "$(printf '%s\n' "$GEV" | drain_grep -qE -- "$FAMILY_RE" && echo 1 || echo 0)"
+assert "kcm-storage family selects csi-hostpath Generic Ephemeral-volume (block volmode)" \
+  "$(printf '%s\n' "$GEV_BLOCK" | drain_grep -qE -- "$FAMILY_RE" && echo 1 || echo 0)"
+assert "kcm-storage family excludes nfs Generic Ephemeral-volume" \
+  "$(printf '%s\n' "$GEV_NFS" | drain_grep -qE -- "$FAMILY_RE" && echo 0 || echo 1)"
+assert "kcm-storage family excludes cloud-driver Generic Ephemeral-volume" \
+  "$(printf '%s\n' "$GEV_GCE" | drain_grep -qE -- "$FAMILY_RE" && echo 0 || echo 1)"
+assert "batch-focus.sh wires --family to <family>-focus.txt" \
+  "$(grep -qF -- '--family) FAMILY=' "$SCRIPT" && grep -qF -- '-focus.txt' "$SCRIPT" && echo 1 || echo 0)"
+set +e
+BAD_FAMILY_OUT="$(bash "$SCRIPT" --family no-such-family 2>&1)"
+BAD_FAMILY_EXIT=$?
+set -e
+assert "batch-focus.sh rejects an unknown --family" \
+  "$([ "$BAD_FAMILY_EXIT" -ne 0 ] && printf '%s' "$BAD_FAMILY_OUT" | drain_grep -qF -- '--family' && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Real end-to-end invocation: arg validation runs before any limactl/kubectl
 # call, so a missing --focus or malformed --batch-size is fast and safe to
 # exercise for real (mirrors run-all.sh's own --procs validation test).

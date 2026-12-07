@@ -62,6 +62,7 @@ VM_NAME="${U7S_VM_NAME:-lima-node}"
 PORT="${U7S_PORT:-6443}"
 WORKDIR="$PWD/temp/u7s"
 FOCUS=""
+FAMILY=""
 SKIP=""
 BATCH_SIZE=12
 TIMEOUT="5m"
@@ -84,6 +85,9 @@ Required:
                          e.g. --focus csi-hostpath or --focus '\[Conformance\]'
 
 Options:
+  --family kcm-storage  use the focus regex in kcm-storage-focus.txt (the Rust-KCM
+                         storage gate's csi-hostpath Generic Ephemeral-volume specs)
+                         instead of --focus
   --skip <regex>        grep -E pattern excluding specs from the pool
   --batch-size <N>      specs per batch (default: 12)
   --timeout <duration>  per-batch ginkgo timeout, e.g. 5m (default: 5m)
@@ -99,6 +103,7 @@ EOF
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --focus) FOCUS="$2"; shift 2 ;;
+    --family) FAMILY="$2"; shift 2 ;;
     --skip) SKIP="$2"; shift 2 ;;
     --batch-size) BATCH_SIZE="$2"; shift 2 ;;
     --timeout) TIMEOUT="$2"; shift 2 ;;
@@ -114,6 +119,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 echo "=== Batch-bisection focus runner ==="
+
+if [ -n "$FAMILY" ]; then
+  FAMILY_FILE="$(dirname "${BASH_SOURCE[0]}")/${FAMILY}-focus.txt"
+  if [ -n "$FOCUS" ] || [ ! -f "$FAMILY_FILE" ]; then
+    echo "error: --family takes a known family (kcm-storage) and excludes --focus" >&2
+    exit 1
+  fi
+  FOCUS=$(grep -vE '^[[:space:]]*(#|$)' "$FAMILY_FILE")
+fi
 
 if [ -z "$FOCUS" ]; then
   echo "error: --focus is required" >&2
