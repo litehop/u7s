@@ -2582,6 +2582,23 @@ mod tests {
     }
 
     #[test]
+    fn node_can_get_the_pv_of_its_pods_generic_ephemeral_claim() {
+        let graph = NodeGraph::new();
+        graph.apply_pod(
+            "default",
+            "eph",
+            &serde_json::json!({"spec": {"nodeName": "node-a", "volumes": [
+                {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {}}}]}}),
+        );
+        graph.apply_pvc("default", "eph-scratch", &bound_pvc("pv-eph"));
+        assert!(
+            node_pv_verb(&graph, "node-a", "get", Some("pv-eph")),
+            "the PV behind a `<pod>-<volume>` ephemeral claim must be readable or the pod never starts"
+        );
+        assert!(!node_pv_verb(&graph, "node-b", "get", Some("pv-eph")));
+    }
+
+    #[test]
     fn node_cannot_get_a_pv_no_pod_on_it_claims() {
         let graph = pv_graph();
         assert!(
