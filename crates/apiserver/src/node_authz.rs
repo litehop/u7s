@@ -88,19 +88,25 @@ struct NodeGraphInner {
     /// Highest resourceVersion applied per mirrored object, so an older write (a handler
     /// racing the watch) can never overwrite newer edges.
     versions: HashMap<(Synced, PodKey), u64>,
+    /// Objects whose watch delete is recorded in `versions`; a write at or below that
+    /// version is a late stale apply and must not resurrect edges. Dropped per kind on relist.
+    tombstones: HashSet<(Synced, PodKey)>,
 }
 
 impl NodeGraphInner {
-    /// False when `rv` is older than the version already applied for this object.
+    /// False when `rv` is older than the version already applied for this object (or not
+    /// newer than its delete).
     fn admit(&mut self, kind: Synced, key: &PodKey, rv: Option<u64>) -> bool {
         let Some(rv) = rv else {
             return true;
         };
-        let slot = self.versions.entry((kind, key.clone())).or_insert(rv);
-        if rv < *slot {
+        let id = (kind, key.clone());
+        let slot = self.versions.entry(id.clone()).or_insert(rv);
+        if rv < *slot || (rv == *slot && self.tombstones.contains(&id)) {
             return false;
         }
         *slot = rv;
+        self.tombstones.remove(&id);
         true
     }
 }
@@ -342,15 +348,17 @@ impl NodeGraph {
         }
     }
 
-    fn remove_synced(&self, kind: Synced, key: &str) {
+    fn remove_synced(&self, kind: Synced, key: &str, rv: u64) {
         let Some((ns, name)) = kind.parse_key(key) else {
             return;
         };
-        self.inner
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .versions
-            .remove(&(kind, (ns.to_owned(), name.to_owned())));
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+            let id = (kind, (ns.to_owned(), name.to_owned()));
+            let slot = inner.versions.entry(id.clone()).or_insert(rv);
+            *slot = (*slot).max(rv);
+            inner.tombstones.insert(id);
+        }
         match kind {
             Synced::Pods => self.remove_pod(ns, name),
             Synced::Pvs => self.remove_pv(name),
@@ -365,6 +373,7 @@ impl NodeGraph {
     fn replace_synced(&self, kind: Synced, objects: Vec<(String, u64, serde_json::Value)>) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner.versions.retain(|(k, _), _| *k != kind);
+        inner.tombstones.retain(|(k, _)| *k != kind);
         for (key, rv, _) in &objects {
             if let Some((ns, name)) = kind.parse_key(key) {
                 inner
@@ -1456,7 +1465,8 @@ pub async fn resync<S: u7s_store::Store>(
 }
 
 /// Mirror every write of `kind` (from any API path) into the graph by watching the store.
-/// Always starts from a fresh list and relists immediately, swapping the edges atomically,
+/// Always starts from a fresh list and relists (after a 1s pause when the watch lived under
+/// 5s, so an instantly-ending watch can't spin), swapping the edges atomically,
 /// whenever the watch ends or its history is compacted, like upstream's informer-backed
 /// graph. Deliberate fail-closed deviation from upstream: while the relist itself is failing
 /// the kind's edges are dropped (and again by `supervise_sync` if this task dies), because
@@ -1479,6 +1489,7 @@ pub async fn run_sync<S: u7s_store::Store>(
                 }
             }
         };
+        let started = tokio::time::Instant::now();
         match store.watch(kind.prefix(), rv).await {
             Ok(stream) => {
                 let mut stream = std::pin::pin!(stream);
@@ -1493,7 +1504,7 @@ pub async fn run_sync<S: u7s_store::Store>(
                         }
                         WatchEvent::Deleted { key, revision, .. } => {
                             rv = rv.max(revision);
-                            graph.remove_synced(kind, &key);
+                            graph.remove_synced(kind, &key, revision);
                         }
                         WatchEvent::Bookmark { revision } => rv = rv.max(revision),
                         WatchEvent::Compacted { .. } => break,
@@ -1502,8 +1513,10 @@ pub async fn run_sync<S: u7s_store::Store>(
             }
             Err(e) => {
                 tracing::warn!("node graph {kind:?} sync: watch failed: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
+        }
+        if started.elapsed() < std::time::Duration::from_secs(5) {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     }
 }
@@ -3261,6 +3274,7 @@ mod tests {
         watch_calls: std::sync::atomic::AtomicUsize,
         fail_relist_after_end: bool,
         end_first_watch: bool,
+        end_every_watch: bool,
     }
 
     impl FlakyPvStore {
@@ -3276,6 +3290,7 @@ mod tests {
                 watch_calls: 0.into(),
                 fail_relist_after_end,
                 end_first_watch,
+                end_every_watch: false,
             })
         }
     }
@@ -3338,7 +3353,8 @@ mod tests {
             >,
         > + Send {
             use std::sync::atomic::Ordering::SeqCst;
-            let first = self.watch_calls.fetch_add(1, SeqCst) == 0 && self.end_first_watch;
+            let first = (self.watch_calls.fetch_add(1, SeqCst) == 0 && self.end_first_watch)
+                || self.end_every_watch;
             if first && self.fail_relist_after_end {
                 self.fail_list.store(true, SeqCst);
             }
@@ -3417,7 +3433,7 @@ mod tests {
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
         let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pvs));
         wait_for(|| store.watch_calls.load(SeqCst) >= 1).await;
-        for _ in 0..200 {
+        for _ in 0..400 {
             assert!(
                 node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
                 "a normal watch end must not open a window where kubelets get 403 for live PVs"
@@ -3429,9 +3445,56 @@ mod tests {
         }
         assert!(
             store.list_calls.load(SeqCst) >= 2,
-            "the ended watch must be followed by an immediate relist"
+            "the ended watch must be followed by a relist"
         );
         sync.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn instantly_ending_watch_cannot_spin_list_and_watch() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let mut store = FlakyPvStore::new(false, false, false);
+        std::sync::Arc::get_mut(&mut store).unwrap().end_every_watch = true;
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        let sync = tokio::spawn(run_sync(store.clone(), graph, Synced::Pvs));
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let lists = store.list_calls.load(SeqCst);
+        assert!(
+            (5..=15).contains(&lists),
+            "a store whose watch ends at once must be relisted about once a second, got {lists} in 10s"
+        );
+        sync.abort();
+    }
+
+    #[test]
+    fn deleted_object_ignores_late_stale_apply_but_accepts_recreate() {
+        let with_rv = |mut b: serde_json::Value, rv: &str| {
+            b["metadata"] = serde_json::json!({"resourceVersion": rv});
+            b
+        };
+        let graph = NodeGraph::new();
+        let pod = |rv| with_rv(pod_with_claim("node-a", "c"), rv);
+        graph.apply_synced(Synced::Pods, "/registry/pods/default/p", 10, &pod("10"));
+        graph.remove_synced(Synced::Pods, "/registry/pods/default/p", 20);
+        graph.apply_pod("default", "p", &pod("10"));
+        graph.apply_pod("default", "p", &pod("20"));
+        assert!(
+            !graph.pvc_referenced("node-a", "default", "c"),
+            "a handler apply racing the delete must not leave a ghost edge until the next relist"
+        );
+        graph.apply_pod("default", "p", &pod("30"));
+        assert!(
+            graph.pvc_referenced("node-a", "default", "c"),
+            "re-creating the object after the delete must grant again"
+        );
+    }
+
+    #[test]
+    fn relist_drops_tombstones() {
+        let graph = NodeGraph::new();
+        graph.remove_synced(Synced::Pods, "/registry/pods/default/p", 20);
+        graph.replace_synced(Synced::Pods, Vec::new());
+        assert!(graph.inner.read().unwrap().tombstones.is_empty());
     }
 
     #[tokio::test]
