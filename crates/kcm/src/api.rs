@@ -240,13 +240,14 @@ pub(crate) async fn delete_pod(
 /// Upstream's Update for controllers whose cache keeps only the fields they read: GETs the object
 /// at `path`, applies `mutate` (which pins `metadata.resourceVersion` when the decision was made
 /// on a cached copy) and PUTs it to `put_path`, which is `path` or its `/status`. There is no
-/// retry here: a 409 is returned as an error for the caller's requeue. `None`: the object is gone.
+/// retry here: a 409 is returned as an error for the caller's requeue. `None`: the object is gone;
+/// `Some` is the written object, whose resourceVersion a follow-up write must pin.
 pub(crate) async fn update_live(
     client: &HyperApiClient,
     path: &str,
     put_path: &str,
     mutate: impl FnOnce(&mut Value),
-) -> Result<Option<()>, String> {
+) -> Result<Option<Value>, String> {
     let Some(mut obj) = get_json(client, path).await? else {
         return Ok(None);
     };
@@ -256,10 +257,16 @@ pub(crate) async fn update_live(
         .await
         .map_err(|e| format!("PUT {put_path}: {e:#}"))?;
     match st {
-        s if s.is_success() => Ok(Some(())),
+        s if s.is_success() => Ok(Some(serde_json::from_str(&body).unwrap_or(Value::Null))),
         StatusCode::NOT_FOUND => Ok(None),
         s => Err(format!("PUT {put_path}: HTTP {s}: {body}")),
     }
+}
+
+/// The resourceVersion a decision was made on. Without one the write could not be pinned and
+/// would silently overwrite newer state, so the sync fails and requeues instead.
+pub(crate) fn require_rv<'a>(what: &str, rv: Option<&'a str>) -> Result<&'a str, String> {
+    rv.ok_or_else(|| format!("{what}: cached object has no resourceVersion"))
 }
 
 /// RFC 7386: objects merge key by key, null deletes, anything else replaces.
@@ -321,6 +328,12 @@ mod tests {
         );
         merge_patch(&mut live, &json!({"spec": {"claimRef": null}}));
         assert!(live["spec"].get("claimRef").is_none());
+    }
+
+    #[test]
+    fn a_write_without_a_cached_resource_version_is_refused_not_sent_unpinned() {
+        assert_eq!(require_rv("claim", Some("7")), Ok("7"));
+        assert!(require_rv("claim", None).is_err());
     }
 
     #[test]

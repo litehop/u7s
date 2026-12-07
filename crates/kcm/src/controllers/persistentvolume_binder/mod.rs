@@ -12,7 +12,7 @@ pub mod plan;
 
 use super::Ctx;
 use crate::{
-    api::{merge_patch, update_live, MERGE_PATCH},
+    api::{merge_patch, require_rv, update_live, MERGE_PATCH},
     events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer, Object},
     narrow::{Pv, Pvc, StorageClass},
@@ -149,12 +149,32 @@ async fn send(
 /// it to `path` (a `/status` path updates the subresource). A `resourceVersion` in `change` pins
 /// the write to the version the decision was made on, so a concurrent writer makes the PUT answer
 /// 409, which is returned for the work queue's rate-limited requeue, exactly as upstream returns
-/// the conflict from its sync.
-async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<(), String> {
+/// the conflict from its sync. Returns the written object's resourceVersion, which the next write to
+/// the same object must pin: the cached copy is stale after it.
+async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<String, String> {
     let object = path.strip_suffix("/status").unwrap_or(path);
     update_live(client, object, path, |live| merge_patch(live, change))
         .await?
-        .ok_or_else(|| format!("{path}: not found"))
+        .and_then(|o| o["metadata"]["resourceVersion"].as_str().map(str::to_owned))
+        .ok_or_else(|| format!("{path}: not found or written without a resourceVersion"))
+}
+
+fn claim_rv(c: &Claim) -> String {
+    c.metadata.resource_version.as_deref().unwrap_or_default().to_owned()
+}
+
+fn cached_rv(pv: &Pv) -> Result<String, String> {
+    require_rv(&pv.metadata.name, pv.metadata.resource_version.as_deref()).map(str::to_owned)
+}
+
+/// Pins a status write to the resourceVersion its decision was made on.
+fn pin(mut patch: Value, rv: &str) -> Value {
+    patch["metadata"] = json!({"resourceVersion": rv});
+    patch
+}
+
+fn volume_phase_patch(phase: &str, message: &str, rv: &str) -> Value {
+    pin(json!({"status": {"phase": phase, "message": message}}), rv)
 }
 
 fn pv_path(name: &str) -> String {
@@ -210,46 +230,64 @@ impl Binder<'_> {
         );
     }
 
-    async fn set_claim_phase(&self, c: &Claim, phase: &str, pv: Option<&Pv>) -> Result<(), String> {
+    /// `rv` is the claim's latest resourceVersion: the live read, or what our own earlier write returned.
+    async fn set_claim_phase(
+        &self,
+        c: &Claim,
+        phase: &str,
+        pv: Option<&Pv>,
+        rv: &str,
+    ) -> Result<(), String> {
         match claim_status_patch(c, phase, pv) {
             Some(p) => {
                 update(
                     self.client,
                     &format!("{}/status", claim_path(&c.metadata.namespace, &c.metadata.name)),
-                    &p,
+                    &pin(p, rv),
                 )
                 .await
+                .map(|_| ())
             }
             None => Ok(()),
         }
     }
 
-    async fn set_volume_phase(&self, pv: &Pv, phase: &str, message: &str) -> Result<(), String> {
+    /// Writes the phase pinned to `rv`, the volume's latest resourceVersion (the cached one, or what
+    /// our own earlier write returned), and returns the version a follow-up write must pin.
+    async fn set_volume_phase(
+        &self,
+        pv: &Pv,
+        phase: &str,
+        message: &str,
+        rv: String,
+    ) -> Result<String, String> {
         if pv.status.phase.as_deref() == Some(phase) {
-            return Ok(());
+            return Ok(rv);
         }
         update(
             self.client,
             &format!("{}/status", pv_path(&pv.metadata.name)),
-            &json!({"status": {"phase": phase, "message": message}}),
+            &volume_phase_patch(phase, message, &rv),
         )
         .await
     }
 
     async fn bind(&self, pv: &Pv, claim: &Claim) -> Result<(), String> {
+        let mut pv_rv = cached_rv(pv)?;
         if let Some(p) = reserve_patch(pv, claim) {
-            update(self.client, &pv_path(&pv.metadata.name), &p).await?;
+            pv_rv = update(self.client, &pv_path(&pv.metadata.name), &p).await?;
         }
-        self.set_volume_phase(pv, "Bound", "").await?;
+        self.set_volume_phase(pv, "Bound", "", pv_rv).await?;
+        let mut claim_rv = claim_rv(claim);
         if let Some(p) = claim_bind_patch(claim, &pv.metadata.name) {
-            update(
+            claim_rv = update(
                 self.client,
                 &claim_path(&claim.metadata.namespace, &claim.metadata.name),
                 &p,
             )
             .await?;
         }
-        self.set_claim_phase(claim, "Bound", Some(pv)).await
+        self.set_claim_phase(claim, "Bound", Some(pv), &claim_rv).await
     }
 
     async fn sync_claim(&self, ns: &str, name: &str) -> Result<(), String> {
@@ -275,12 +313,13 @@ impl Binder<'_> {
                             "spec": {"storageClassName": class}}),
                 )
                 .await
+                .map(|_| ())
             }
             ClaimPlan::Pending(event) => {
                 if let Some((warning, reason, message)) = event {
                     self.claim_event(&claim, warning, reason, message);
                 }
-                self.set_claim_phase(&claim, "Pending", None).await
+                self.set_claim_phase(&claim, "Pending", None, &claim_rv(&claim)).await
             }
             ClaimPlan::Provision { provisioner } => {
                 if !claim.metadata.annotations.contains_key(ANN_STORAGE_PROVISIONER) {
@@ -306,7 +345,7 @@ impl Binder<'_> {
             }
             ClaimPlan::Lost(reason, message) => {
                 if claim.phase() != "Lost" {
-                    self.set_claim_phase(&claim, "Lost", None).await?;
+                    self.set_claim_phase(&claim, "Lost", None, &claim_rv(&claim)).await?;
                     self.claim_event(&claim, true, reason, message.into());
                 }
                 Ok(())
@@ -330,10 +369,13 @@ impl Binder<'_> {
             None => None,
         };
         match plan_volume(&pv, claim.as_ref()) {
-            VolumePlan::SetPhase(p) => self.set_volume_phase(&pv, p, "").await,
+            VolumePlan::SetPhase(p) => {
+                self.set_volume_phase(&pv, p, "", cached_rv(&pv)?).await.map(|_| ())
+            }
             VolumePlan::Release => {
+                let mut pv_rv = cached_rv(&pv)?;
                 if !matches!(pv.status.phase.as_deref(), Some("Released" | "Failed")) {
-                    self.set_volume_phase(&pv, "Released", "").await?;
+                    pv_rv = self.set_volume_phase(&pv, "Released", "", pv_rv).await?;
                 }
                 match reclaim(&pv) {
                     Reclaim::Nothing => Ok(()),
@@ -342,7 +384,7 @@ impl Binder<'_> {
                             update(
                                 self.client,
                                 &format!("{}/status", pv_path(name)),
-                                &json!({"status": {"phase": "Failed", "message": message}}),
+                                &volume_phase_patch("Failed", &message, &pv_rv),
                             )
                             .await?;
                             self.volume_event(&pv, true, reason, message);
@@ -383,13 +425,14 @@ impl Binder<'_> {
                     json!({"metadata": {"resourceVersion": pv.metadata.resource_version},
                            "spec": {"claimRef": {"uid": ""}}})
                 };
-                update(self.client, &pv_path(name), &body).await?;
+                let rv = update(self.client, &pv_path(name), &body).await?;
                 update(
                     self.client,
                     &format!("{}/status", pv_path(name)),
-                    &json!({"status": {"phase": "Available", "message": ""}}),
+                    &volume_phase_patch("Available", "", &rv),
                 )
                 .await
+                .map(|_| ())
             }
         }
     }
@@ -511,6 +554,29 @@ mod tests {
             base[k] = val.clone();
         }
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn a_status_write_decided_on_a_stale_cache_carries_the_cached_version_so_the_apiserver_rejects_it()
+    {
+        let live_after_another_writer = json!({"metadata": {"name": "v", "resourceVersion": "12"},
+            "spec": {"claimRef": {"uid": "someone-else"}}, "status": {"phase": "Bound"}});
+        for patch in [
+            volume_phase_patch("Released", "", "9"),
+            volume_phase_patch("Failed", "no recycler", "9"),
+            volume_phase_patch("Available", "", "9"),
+            pin(
+                claim_status_patch(&claim(json!({})), "Bound", Some(&pv(json!({})))).unwrap(),
+                "9",
+            ),
+        ] {
+            let mut put = live_after_another_writer.clone();
+            merge_patch(&mut put, &patch);
+            assert_eq!(
+                put["metadata"]["resourceVersion"], "9",
+                "the PUT carried the live version, so a stale decision overwrote newer state: {patch}"
+            );
+        }
     }
 
     #[test]

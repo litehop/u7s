@@ -4,7 +4,7 @@ use crate::api::update_live;
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
 pub const PV_FINALIZER: &str = "kubernetes.io/pv-protection";
 pub const PVC_FINALIZER: &str = "kubernetes.io/pvc-protection";
@@ -72,11 +72,15 @@ pub async fn apply(
         return Ok(());
     }
     update_live(client, path, path, |obj| {
-        obj["metadata"]["finalizers"] = json!(finalizers_after(&step, finalizers, finalizer));
-        obj["metadata"]["resourceVersion"] = json!(rv);
+        decided(obj, &step, finalizers, finalizer, rv)
     })
     .await
     .map(|_| ())
+}
+
+fn decided(obj: &mut Value, step: &Step, finalizers: &[String], finalizer: &str, rv: &str) {
+    obj["metadata"]["finalizers"] = json!(finalizers_after(step, finalizers, finalizer));
+    obj["metadata"]["resourceVersion"] = json!(rv);
 }
 
 /// The fields a finalizer write is decided on, read live because a cached shape need not keep them.
@@ -117,6 +121,25 @@ mod tests {
 
     fn fins(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_removal_decided_on_a_stale_cache_is_pinned_to_it_so_a_newly_in_use_object_keeps_its_finalizer(
+    ) {
+        let mut live = serde_json::json!({"metadata": {"resourceVersion": "12",
+            "finalizers": [PVC_FINALIZER, "other"]}});
+        decided(
+            &mut live,
+            &Step::Remove,
+            &fins(&[PVC_FINALIZER]),
+            PVC_FINALIZER,
+            "9",
+        );
+        assert_eq!(
+            live["metadata"]["resourceVersion"], "9",
+            "the removal carried the live version, so it was applied although the object changed"
+        );
+        assert_eq!(live["metadata"]["finalizers"], serde_json::json!([]));
     }
 
     #[test]

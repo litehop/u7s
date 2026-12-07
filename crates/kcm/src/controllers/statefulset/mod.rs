@@ -734,11 +734,13 @@ impl Controller {
         rv: Option<&str>,
         refs: Vec<Value>,
     ) -> Result<(), String> {
+        let rv = api::require_rv(path, rv)?;
         api::update_live(&self.client, path, path, |live| {
             live["metadata"]["ownerReferences"] = json!(refs);
             live["metadata"]["resourceVersion"] = json!(rv);
         })
         .await?
+        .map(|_| ())
         .ok_or_else(|| format!("{path}: not found"))
     }
 
