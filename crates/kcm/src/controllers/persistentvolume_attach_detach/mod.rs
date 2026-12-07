@@ -16,13 +16,12 @@ use crate::{
     api::MERGE_PATCH,
     events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer, Object},
-    narrow::{CsiDriver, Pod, Pv, Va as VaObj},
+    narrow::{ClaimVolume, CsiDriver, Pod, Pv, Va as VaObj},
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
 use plan::*;
 use politeia::HyperApiClient;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -42,45 +41,15 @@ const VA_PATH: &str = "/apis/storage.k8s.io/v1/volumeattachments";
 const SETTLE: Duration = Duration::from_secs(1);
 const RECHECK: Duration = Duration::from_secs(5);
 
-#[derive(Deserialize)]
-struct LivePod {
-    #[serde(default)]
-    spec: LiveSpec,
-}
-
-#[derive(Default, Deserialize)]
-struct LiveSpec {
-    #[serde(default)]
-    volumes: Vec<LiveVolume>,
-}
-
-#[derive(Deserialize)]
-struct LiveVolume {
-    name: String,
-    #[serde(rename = "persistentVolumeClaim")]
-    claim: Option<ClaimName>,
-    ephemeral: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct ClaimName {
-    #[serde(rename = "claimName")]
-    claim_name: String,
-}
-
 /// The PVC names a pod mounts, a generic ephemeral volume's being `<pod>-<volume>`.
-pub fn claims_of(pod_name: &str, pod_json: &str) -> Result<Vec<String>, String> {
-    let pod: LivePod = serde_json::from_str(pod_json).map_err(|e| format!("pod: {e}"))?;
-    Ok(pod
-        .spec
-        .volumes
-        .into_iter()
-        .filter_map(|v| match (v.claim, v.ephemeral) {
-            (Some(c), _) => Some(c.claim_name),
-            (None, Some(_)) => Some(format!("{pod_name}-{}", v.name)),
-            _ => None,
+pub fn claims_of(pod_name: &str, volumes: &[ClaimVolume]) -> Vec<String> {
+    volumes
+        .iter()
+        .map(|v| match v {
+            ClaimVolume::Claim(c) => c.to_string(),
+            ClaimVolume::Ephemeral(vol) => format!("{pod_name}-{vol}"),
         })
-        .collect())
+        .collect()
 }
 
 struct PodEntry {
@@ -136,12 +105,11 @@ impl Controller<'_> {
         self.dsw.lock().unwrap().get(key).map(|e| e.node.clone())
     }
 
-    /// Records what a pod needs, fetching its volumes only when the pod is new to the desired
-    /// state or moved: status churn of a running pod costs nothing.
-    async fn sync_pod(&self, key: &str) -> Result<(), String> {
+    /// Records what a pod needs from the pod cache, redoing it only when the pod is new to the
+    /// desired state or moved: status churn of a running pod costs nothing.
+    fn sync_pod(&self, key: &str) -> Result<(), String> {
         let (ns, name) = key.split_once('/').ok_or(format!("bad key {key:?}"))?;
-        let cached = self.pods.get(ns, name);
-        let live = cached.as_ref().filter(|p| {
+        let cached = self.pods.get(ns, name);        let live = cached.as_ref().filter(|p| {
             let spec = p.spec.as_ref();
             let finished = matches!(
                 p.status.as_ref().map(|s| s.phase),
@@ -172,14 +140,10 @@ impl Controller<'_> {
                 if same {
                     return Ok(());
                 }
-                let Some(body) = get_json(self.client, &format!("/api/v1/namespaces/{ns}/pods/{name}")).await?
-                else {
-                    return Ok(());
-                };
                 Some(PodEntry {
                     uid,
                     node,
-                    claims: claims_of(name, &body)?,
+                    claims: claims_of(name, p.spec.as_ref().map_or(&[], |s| &s.claim_volumes)),
                 })
             }
         };
@@ -511,7 +475,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             .collect()
     });
     for key in &existing {
-        c.sync_pod(key).await?;
+        if let Err(e) = c.sync_pod(key) {
+            tracing::warn!("recording pod {key}: {e}");
+        }
     }
     c.populated.store(true, Ordering::Release);
 
@@ -529,7 +495,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     };
     let serve = workqueue::serve(NAME, q.clone(), 1, workqueue::RETRY, |key| async move {
         if let Some(k) = key.strip_prefix(POD_KEY) {
-            c.sync_pod(k).await
+            c.sync_pod(k)
         } else if let Some(n) = key.strip_prefix(NODE_KEY) {
             c.sync_node(n).await
         } else {
@@ -548,12 +514,15 @@ mod tests {
 
     #[test]
     fn pod_volumes_resolve_to_claim_names_including_generic_ephemeral() {
-        let pod = r#"{"spec": {"volumes": [
+        let pod: Pod = serde_json::from_str(
+            r#"{"metadata": {"name": "web"}, "spec": {"volumes": [
             {"name": "a", "persistentVolumeClaim": {"claimName": "data"}},
             {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {}}},
-            {"name": "cfg", "emptyDir": {}}]}}"#;
+            {"name": "cfg", "emptyDir": {}}]}}"#,
+        )
+        .unwrap();
         assert_eq!(
-            claims_of("web", pod).unwrap(),
+            claims_of("web", &pod.spec.unwrap().claim_volumes),
             ["data", "web-scratch"],
             "an ephemeral volume's claim is named <pod>-<volume>; missing it leaves the volume unattached"
         );

@@ -495,9 +495,25 @@ fn intern_tolerations(list: Vec<Toleration>) -> Tolerations {
 
 #[derive(Deserialize)]
 struct RawVolume {
+    name: Option<Box<str>>,
     ephemeral: Option<serde::de::IgnoredAny>,
     #[serde(rename = "persistentVolumeClaim")]
-    persistent_volume_claim: Option<serde::de::IgnoredAny>,
+    persistent_volume_claim: Option<RawClaimVolume>,
+}
+
+#[derive(Deserialize)]
+struct RawClaimVolume {
+    #[serde(rename = "claimName")]
+    claim_name: Option<Box<str>>,
+}
+
+/// A volume of a pod that is backed by a PersistentVolumeClaim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimVolume {
+    /// A `persistentVolumeClaim` volume: the claim's name.
+    Claim(Box<str>),
+    /// A generic ephemeral volume: the volume's name; its claim is `<pod>-<volume>`.
+    Ephemeral(Box<str>),
 }
 
 #[derive(Deserialize)]
@@ -529,6 +545,8 @@ pub struct PodSpec {
     pub has_ephemeral_volume: bool,
     /// Whether any volume is a `persistentVolumeClaim` volume.
     pub has_claim_volume: bool,
+    /// The claim-backed volumes in spec order.
+    pub claim_volumes: Box<[ClaimVolume]>,
 }
 
 impl From<RawPodSpec> for PodSpec {
@@ -565,6 +583,16 @@ impl From<RawPodSpec> for PodSpec {
                 .iter()
                 .flatten()
                 .any(|v| v.persistent_volume_claim.is_some()),
+            claim_volumes: r
+                .volumes
+                .into_iter()
+                .flatten()
+                .filter_map(|v| match (v.persistent_volume_claim, v.ephemeral) {
+                    (Some(c), _) => Some(ClaimVolume::Claim(c.claim_name.unwrap_or_default())),
+                    (None, Some(_)) => Some(ClaimVolume::Ephemeral(v.name.unwrap_or_default())),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 }

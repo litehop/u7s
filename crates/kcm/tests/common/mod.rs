@@ -295,6 +295,11 @@ impl Kcm {
         Kcm::spawn(api, controllers, extra_args, Stdio::from(log))
     }
 
+    /// Whether the process has ended; the KCM exits when a controller returns an error.
+    pub fn exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
