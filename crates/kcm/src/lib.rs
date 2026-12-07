@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod bootstrap_token;
+pub mod clients;
 pub mod controllers;
 pub mod csr;
 pub mod events;

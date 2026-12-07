@@ -26,7 +26,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -97,6 +100,10 @@ struct Controller<'a> {
     /// Desired state of the world: the scheduled, unfinished pods that mount claims.
     dsw: Dsw,
     unneeded_since: Mutex<HashMap<String, Instant>>,
+    /// When each unreferenced VolumeAttachment was first seen so, keyed `node/name`.
+    stray_since: Mutex<HashMap<String, Instant>>,
+    /// Set once the existing pods are all in the desired state.
+    populated: AtomicBool,
     /// VolumeAttachments created here that the informer may not show yet, by name. Upstream
     /// records an attach in its actual state of the world on create; reading only the informer
     /// would let the next node's sync attach an exclusive volume a second time.
@@ -246,6 +253,29 @@ impl Controller<'_> {
         v
     }
 
+    /// PVs of `vas` that `wanted` skips only because they are not Bound yet while a pod on
+    /// `node` claims them.
+    fn undetermined(&self, node: &str, vas: &HashMap<String, plan::Va>) -> BTreeSet<String> {
+        let dsw = self.dsw.lock().unwrap();
+        let claimed = |ns: &str, claim: &str| {
+            dsw.iter().any(|(key, e)| {
+                e.node == node
+                    && key.split_once('/').is_some_and(|(n, _)| n == ns)
+                    && e.claims.iter().any(|c| c == claim)
+            })
+        };
+        self.pvs.with(|s| {
+            s.iter_arc()
+                .filter(|pv| {
+                    vas.values().any(|v| v.pv == pv.metadata.name)
+                        && pv.status.phase.as_deref() != Some("Bound")
+                        && pv.spec.claim_ref.as_ref().is_some_and(|r| claimed(&r.namespace, &r.name))
+                })
+                .map(|pv| pv.metadata.name.clone())
+                .collect()
+        })
+    }
+
     async fn sync_node(&self, node: &str) -> Result<(), String> {
         let Some(body) = get_json(self.client, &format!("/api/v1/nodes/{node}")).await? else {
             return Ok(());
@@ -268,19 +298,21 @@ impl Controller<'_> {
 
         let vas: HashMap<String, plan::Va> = self.vas.with(|s| {
             s.iter()
-                .filter(|v| v.spec.node_name == node)
+                .filter(|v| v.spec.node_name == node && v.spec.source.persistent_volume_name.is_some())
                 .map(|v| {
                     (
                         v.metadata.name.clone(),
                         plan::Va {
                             deleting: v.metadata.deletion_timestamp.is_some(),
                             attached: v.status.attached,
+                            pv: v.spec.source.persistent_volume_name.clone().unwrap_or_default(),
                         },
                     )
                 })
                 .collect()
         });
         let wanted_names: BTreeSet<String> = wanted.iter().map(Wanted::unique).collect();
+        let undetermined = self.undetermined(node, &vas);
         let since = {
             let mut m = self.unneeded_since.lock().unwrap();
             let now = Instant::now();
@@ -292,16 +324,14 @@ impl Controller<'_> {
             for a in attached.iter().filter(|a| !wanted_names.contains(*a)) {
                 m.entry(format!("{node}/{a}")).or_insert(now);
             }
-            m.clone()
+            let mut all = m.clone();
+            all.extend(self.stray_since.lock().unwrap().iter().map(|(k, t)| (k.clone(), *t)));
+            all
         };
-        let uncertain = self.created.lock().unwrap().uncertain();
-        for id in uncertain {
-            let path = format!("{VA_PATH}/{id}");
-            match get_json(self.client, &path).await? {
-                None => self.created.lock().unwrap().forget(&id),
-                Some(_) => self.created.lock().unwrap().confirm(&id),
-            }
-        }
+        resolve_uncertain(&self.created, |id| async move {
+            Ok(get_json(self.client, &format!("{VA_PATH}/{id}")).await?.is_some())
+        })
+        .await?;
         let elsewhere = |pv: &str| {
             let cached: Vec<(String, bool, Option<String>)> = self.vas.with(|s| {
                 s.iter()
@@ -329,6 +359,8 @@ impl Controller<'_> {
         };
         let p = plan(&Input {
             node,
+            populated: self.populated.load(Ordering::Acquire),
+            undetermined: &undetermined,
             wanted: &wanted,
             attached: &attached,
             in_use: &in_use,
@@ -336,6 +368,7 @@ impl Controller<'_> {
             attached_elsewhere: &elsewhere,
             unneeded_for: &unneeded,
         });
+        plan::track_stray(&mut self.stray_since.lock().unwrap(), node, &p, Instant::now());
 
         for w in &p.create {
             let id = attach_id(&w.handle, &w.driver, node);
@@ -343,18 +376,16 @@ impl Controller<'_> {
                 "metadata": {"name": id},
                 "spec": {"attacher": w.driver, "nodeName": node,
                          "source": {"persistentVolumeName": w.pv}}});
-            self.created.lock().unwrap().record(&id, &w.pv, node);
+            begin_create(&mut self.created.lock().unwrap(), &id, &w.pv, node);
             let res = request(self.client, Method::POST, VA_PATH, Some(&va)).await;
-            match res {
-                Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => {}
-                Ok((st, resp)) => {
-                    self.created.lock().unwrap().forget(&id);
-                    return Err(format!("POST {VA_PATH}: HTTP {st}: {resp}"));
-                }
-                Err(e) => {
-                    self.created.lock().unwrap().mark_uncertain(&id);
-                    return Err(e);
-                }
+            let (outcome, err) = match res {
+                Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => (Post::Done, None),
+                Ok((st, resp)) => (Post::Rejected, Some(format!("POST {VA_PATH}: HTTP {st}: {resp}"))),
+                Err(e) => (Post::Transport, Some(e)),
+            };
+            finish_create(&mut self.created.lock().unwrap(), &id, outcome);
+            if let Some(e) = err {
+                return Err(e);
             }
         }
         for w in &p.blocked {
@@ -466,6 +497,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         queue: &q,
         dsw,
         unneeded_since: Mutex::default(),
+        stray_since: Mutex::default(),
+        populated: AtomicBool::new(false),
         created: Mutex::default(),
     };
     let c = &c;
@@ -480,6 +513,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     for key in &existing {
         c.sync_pod(key).await?;
     }
+    c.populated.store(true, Ordering::Release);
 
     let q_all = q.clone();
     let resync = async move {
