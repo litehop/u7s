@@ -396,6 +396,85 @@ async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
     .await;
 }
 
+const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
+
+async fn solo_set_with_owned_claim(admin: &Admin) {
+    create_set(
+        admin,
+        "solo",
+        json!({"replicas": 1, "podManagementPolicy": "Parallel",
+            "volumeClaimTemplates": data_claim(),
+            "persistentVolumeClaimRetentionPolicy": {"whenScaled": "Retain", "whenDeleted": "Delete"}}),
+    )
+    .await;
+    eventually_hang_guard(
+        "pod never appeared",
+        HANG_GUARD,
+        || pod_names(admin, "solo"),
+        |p| p.len() == 1,
+    )
+    .await;
+    eventually_hang_guard(
+        "the claim never got its owner",
+        HANG_GUARD,
+        || claim(admin, "data-solo-0"),
+        |c| owner_kinds(c) == ["StatefulSet"],
+    )
+    .await;
+}
+
+/// The role grants update on persistentvolumeclaims, not patch; under the controller's own
+/// identity any other verb is a 403 and the claim is never wired to its owner, leaking it when
+/// the set is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_identity_sets_claim_owners_with_update() {
+    let api = Apiserver::start("sts-claim-sa").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    solo_set_with_owned_claim(&admin).await;
+}
+
+/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state,
+/// restoring the owner without overwriting the writer's label.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_owner_update_conflicts_are_retried_without_losing_the_concurrent_write() {
+    let api = Apiserver::start("sts-claim-conflict").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    solo_set_with_owned_claim(&admin).await;
+    let path = format!("/api/v1/namespaces/{NS}/persistentvolumeclaims/data-solo-0");
+    must(
+        &admin,
+        Method::PATCH,
+        &path,
+        Some(json!({"metadata": {"ownerReferences": null}})),
+        MERGE,
+    )
+    .await;
+    for i in 0..40 {
+        must(
+            &admin,
+            Method::PATCH,
+            &path,
+            Some(json!({"metadata": {"labels": {"gen": i.to_string()}}})),
+            MERGE,
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let c = eventually_hang_guard(
+        "conflicting updates were not retried; the owner was never restored",
+        HANG_GUARD,
+        || claim(&admin, "data-solo-0"),
+        |c| owner_kinds(c) == ["StatefulSet"],
+    )
+    .await;
+    assert_eq!(
+        c["metadata"]["labels"]["gen"], "39",
+        "the controller's update overwrote a newer concurrent write"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claims_are_created_per_pod_and_owned_as_the_retention_policy_says() {
     let api = Apiserver::start("sts-pvc").await;
