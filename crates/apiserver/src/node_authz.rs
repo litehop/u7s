@@ -22,20 +22,22 @@
 //! backfills the graph from already-persisted pods on apiserver restart, mirroring
 //! `AppState::init`'s RBAC-index bootstrap.
 //!
-//! Secret/ConfigMap/PersistentVolumeClaim/ServiceAccount objects themselves are never
-//! observed — only pods, and only their reference fields (this is why deleting or mutating a
-//! referenced Secret needs no graph update: whether the *edge* exists depends solely on the
-//! pod's own (immutable) spec, not on the referenced object's lifecycle).
+//! Secret/ConfigMap/ServiceAccount objects themselves are never observed — only pods, and
+//! only their reference fields (this is why deleting or mutating a referenced Secret needs no
+//! graph update: whether the *edge* exists depends solely on the pod's own (immutable) spec,
+//! not on the referenced object's lifecycle). PersistentVolumeClaims are the exception: a
+//! PVC's `spec.volumeName` is mutable (binding happens after the pod is scheduled), so
+//! `AppState::spawn_node_graph_pvc_sync` mirrors every PVC write into the graph and a
+//! `pod -> pvc -> pv` path gates `get persistentvolumes`.
 //!
 //! # Scope cuts (documented, not silent)
 //!
 //! Upstream's graph additionally threads Secret access through a bound PersistentVolume
 //! (`pod -> pvc -> pv -> secret`, for CSI drivers that store credentials in a PV's
-//! `secretRef`) and subdivides `persistentvolumes`, `volumeattachments`, `csidrivers`, and
-//! `resourceslices` by graph edge. u7s doesn't model PV objects at that granularity; those
-//! resources fall through to the same static, un-scoped rule match every other unsubdivided
-//! `system:node` permission gets (see the `_ =>` arm of `authorize`) — identical to today's
-//! behavior, not a regression. Mirror-pod create is authorized by the separate
+//! `secretRef`) and subdivides `volumeattachments`, `csidrivers`, and `resourceslices` by
+//! graph edge. u7s doesn't model those; they fall through to the same static, un-scoped rule
+//! match every other unsubdivided `system:node` permission gets (see the `_ =>` arm of
+//! `authorize`) — identical to today's behavior, not a regression. Mirror-pod create is authorized by the separate
 //! `authorize_pod_create` (it needs the request body, unavailable where `authorize()` runs) —
 //! called directly by the pod-create handler (`handlers/pods.rs::create_pod`) once the body is
 //! parsed; this authorizer's own `"create"` arm only defers to the `system:node` ClusterRole's
@@ -72,6 +74,8 @@ type PodKey = (String, String); // (namespace, name)
 struct NodeGraphInner {
     pods: HashMap<PodKey, (String /* node_name */, PodEdges)>,
     by_node: HashMap<String, HashSet<PodKey>>,
+    /// PVC (namespace, name) -> bound PV name (`spec.volumeName`); unbound claims are absent.
+    pvc_volumes: HashMap<PodKey, String>,
 }
 
 /// The node -> {pods, and what those pods reference} graph. See module docs for the
@@ -118,6 +122,57 @@ impl NodeGraph {
                 set.remove(&key);
             }
         }
+    }
+
+    /// Record (or clear, when `spec.volumeName` is empty) a PVC's bound PV. Called on every
+    /// PVC create/update so a rebind moves the edge.
+    pub fn apply_pvc(&self, namespace: &str, name: &str, body: &serde_json::Value) {
+        let key: PodKey = (namespace.to_owned(), name.to_owned());
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match body["spec"]["volumeName"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+        {
+            Some(pv) => {
+                inner.pvc_volumes.insert(key, pv.to_owned());
+            }
+            None => {
+                inner.pvc_volumes.remove(&key);
+            }
+        }
+    }
+
+    /// Drop a deleted PVC's edge.
+    pub fn remove_pvc(&self, namespace: &str, name: &str) {
+        let key: PodKey = (namespace.to_owned(), name.to_owned());
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.pvc_volumes.remove(&key);
+    }
+
+    /// Atomically replace every PVC edge (used on resync so a relist never opens a window
+    /// where bound PVs briefly look unreferenced).
+    pub fn replace_pvcs(&self, claims: impl IntoIterator<Item = (PodKey, String)>) {
+        let map = claims.into_iter().collect();
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.pvc_volumes = map;
+    }
+
+    /// True if some pod scheduled on `node_name` references a PVC bound to PV `pv_name`.
+    pub fn pv_referenced(&self, node_name: &str, pv_name: &str) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some(keys) = inner.by_node.get(node_name) else {
+            return false;
+        };
+        keys.iter()
+            .filter_map(|k| inner.pods.get(k).map(|(_, edges)| (&k.0, edges)))
+            .any(|(ns, edges)| {
+                edges.pvcs.iter().any(|pvc| {
+                    inner
+                        .pvc_volumes
+                        .get(&(ns.clone(), pvc.clone()))
+                        .is_some_and(|pv| pv == pv_name)
+                })
+            })
     }
 
     fn any_pod_edge(
@@ -898,6 +953,13 @@ pub fn authorize(
             graph.configmap_referenced(node_name, ns, name)
         }),
         ("", "persistentvolumeclaims") => authorize_pvc(node_name, req, graph),
+        ("", "persistentvolumes") => {
+            req.verb == "get"
+                && req.subresource.is_empty()
+                && req
+                    .name
+                    .is_some_and(|pv| graph.pv_referenced(node_name, pv))
+        }
         ("", "serviceaccounts") if req.subresource == "token" => {
             authorize_sa_token(node_name, req, graph)
         }
@@ -910,10 +972,90 @@ pub fn authorize(
         ("", "pods") => authorize_pod(node_name, req, raw_query, graph, rbac_index),
         // Not subdivided by node: fall back to the same plain rule match RBAC would do
         // against the `system:node` ClusterRole's own rules (services, events,
-        // csidrivers, persistentvolumes, volumeattachments, SAR/TokenReview/CSR creation,
-        // ...). Reusing `cluster_role_rules` (rather than a hand-copied rule list) means this
+        // csidrivers, volumeattachments, SAR/TokenReview/CSR creation, ...). Reusing `cluster_role_rules` (rather than a hand-copied rule list) means this
         // stays correct if the seeded ClusterRole is ever edited.
         _ => rbac::rules_allow(&rbac_index.cluster_role_rules(NODE_CLUSTER_ROLE), req),
+    }
+}
+
+const PVC_PREFIX: &str = "/registry/persistentvolumeclaims/";
+
+fn pvc_key_parts(key: &str) -> Option<(&str, &str)> {
+    key.strip_prefix(PVC_PREFIX)?.split_once('/')
+}
+
+/// Replace the graph's PVC edges from the store; returns the list revision to resume a watch
+/// from.
+pub async fn resync_pvcs<S: u7s_store::Store>(
+    store: &S,
+    graph: &NodeGraph,
+) -> Result<u64, u7s_store::StoreError> {
+    let resp = store
+        .list(PVC_PREFIX, u7s_store::ListOptions::default())
+        .await?;
+    let claims = resp.items.iter().filter_map(|obj| {
+        let (ns, name) = pvc_key_parts(&obj.key)?;
+        let body: serde_json::Value = serde_json::from_slice(&obj.value).ok()?;
+        let pv = body["spec"]["volumeName"]
+            .as_str()
+            .filter(|v| !v.is_empty())?;
+        Some(((ns.to_owned(), name.to_owned()), pv.to_owned()))
+    });
+    graph.replace_pvcs(claims);
+    Ok(resp.revision)
+}
+
+/// Mirror every PVC write (create/bind/rebind/delete, from any API path) into the graph by
+/// watching the store, so no individual handler can forget to update the pod -> pvc -> pv
+/// edge. Resyncs from a fresh list whenever the watch ends or its history is compacted.
+pub async fn run_pvc_sync<S: u7s_store::Store>(
+    store: std::sync::Arc<S>,
+    graph: std::sync::Arc<NodeGraph>,
+    mut rv: u64,
+) {
+    use futures_util::StreamExt;
+    use u7s_store::WatchEvent;
+    loop {
+        match store.watch(PVC_PREFIX, rv).await {
+            Ok(stream) => {
+                let mut stream = std::pin::pin!(stream);
+                while let Some(ev) = stream.next().await {
+                    match ev {
+                        WatchEvent::Added(o) | WatchEvent::Modified(o) => {
+                            rv = rv.max(o.revision);
+                            if let (Some((ns, name)), Ok(body)) = (
+                                pvc_key_parts(&o.key),
+                                serde_json::from_slice::<serde_json::Value>(&o.value),
+                            ) {
+                                graph.apply_pvc(ns, name, &body);
+                            }
+                        }
+                        WatchEvent::Deleted { key, revision, .. } => {
+                            rv = rv.max(revision);
+                            if let Some((ns, name)) = pvc_key_parts(&key) {
+                                graph.remove_pvc(ns, name);
+                            }
+                        }
+                        WatchEvent::Bookmark { revision } => rv = rv.max(revision),
+                        WatchEvent::Compacted { .. } => break,
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("node graph pvc sync: watch failed: {e}"),
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        loop {
+            match resync_pvcs(&*store, &graph).await {
+                Ok(new_rv) => {
+                    rv = new_rv;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("node graph pvc sync: resync failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        }
     }
 }
 
@@ -2232,5 +2374,198 @@ mod tests {
             "a non-system:node caller (KCM, an admin) must be completely unaffected by this \
              check — it exists only to narrow what a NODE's own identity can write"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // PersistentVolume scoping: pod -> pvc -> pv path. The index carries the real seeded
+    // `system:node` rule (`persistentvolumes get`), so these fail if `authorize` falls back to
+    // the static rule match for PVs.
+    // -----------------------------------------------------------------------
+
+    fn node_role_index() -> RbacIndex {
+        let idx = RbacIndex::new();
+        idx.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:node",
+            &serde_json::json!({
+                "metadata": {"name": "system:node"},
+                "rules": [{"apiGroups": [""],
+                    "resources": ["persistentvolumeclaims", "persistentvolumes"],
+                    "verbs": ["get"]}],
+            }),
+        );
+        idx
+    }
+
+    fn pod_with_claim(node: &str, claim: &str) -> serde_json::Value {
+        serde_json::json!({"spec": {"nodeName": node, "volumes": [
+            {"name": "v", "persistentVolumeClaim": {"claimName": claim}}]}})
+    }
+
+    fn bound_pvc(pv: &str) -> serde_json::Value {
+        serde_json::json!({"spec": {"volumeName": pv}})
+    }
+
+    fn node_pv_verb(graph: &NodeGraph, node: &str, verb: &str, pv: Option<&str>) -> bool {
+        let groups = vec![NODES_GROUP.to_owned()];
+        let user = format!("system:node:{node}");
+        let req = node_req(&user, &groups, verb, "", "persistentvolumes", "", None, pv);
+        authorize(&req, None, graph, &node_role_index())
+    }
+
+    fn pv_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        graph.apply_pod("default", "pod-b", &pod_with_claim("node-b", "claim-b"));
+        graph.apply_pvc("default", "claim-a", &bound_pvc("pv-a"));
+        graph.apply_pvc("default", "claim-b", &bound_pvc("pv-b"));
+        graph.apply_pvc("default", "claim-unused", &bound_pvc("pv-unused"));
+        graph
+    }
+
+    #[test]
+    fn node_can_get_the_pv_bound_to_its_own_pods_claim() {
+        let graph = pv_graph();
+        assert!(
+            node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
+            "kubelet must read the PV behind its pod's claim or the volume never mounts"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_a_pv_no_pod_on_it_claims() {
+        let graph = pv_graph();
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-unused")),
+            "an unrelated PV exposes CSI volumeAttributes and secret refs to any compromised node"
+        );
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("no-such-pv")));
+    }
+
+    #[test]
+    fn node_cannot_get_the_pv_of_another_nodes_pod() {
+        let graph = pv_graph();
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-b")),
+            "node-a must not read the PV backing a pod that runs on node-b"
+        );
+        assert!(node_pv_verb(&graph, "node-b", "get", Some("pv-b")));
+    }
+
+    #[test]
+    fn pvc_name_in_another_namespace_does_not_grant_its_pv() {
+        let graph = pv_graph();
+        graph.apply_pvc("other-ns", "claim-a", &bound_pvc("pv-other-ns"));
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-other-ns")),
+            "a same-named claim in another namespace is not the pod's claim"
+        );
+    }
+
+    #[test]
+    fn rebinding_a_pvc_moves_pv_access_to_the_new_pv() {
+        let graph = pv_graph();
+        graph.apply_pvc("default", "claim-a", &bound_pvc("pv-a2"));
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
+            "the old PV must lose access once the claim no longer points at it"
+        );
+        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a2")));
+    }
+
+    #[test]
+    fn deleting_the_pvc_revokes_pv_access() {
+        let graph = pv_graph();
+        graph.remove_pvc("default", "claim-a");
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+    }
+
+    #[test]
+    fn deleting_the_pod_revokes_pv_access() {
+        let graph = pv_graph();
+        graph.remove_pod("default", "pod-a");
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
+            "a node must lose the PV once its pod is gone"
+        );
+    }
+
+    #[test]
+    fn unbound_pvc_grants_no_pv() {
+        let graph = pv_graph();
+        graph.apply_pvc(
+            "default",
+            "claim-a",
+            &serde_json::json!({"spec": {"volumeName": ""}}),
+        );
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        graph.apply_pvc("default", "claim-a", &serde_json::json!({"spec": {}}));
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("")));
+    }
+
+    #[test]
+    fn node_can_only_get_pvs_never_list_watch_or_write_them() {
+        let graph = pv_graph();
+        for verb in ["list", "watch", "update", "patch", "delete", "create"] {
+            assert!(
+                !node_pv_verb(&graph, "node-a", verb, Some("pv-a")),
+                "{verb} on a PV must stay denied even for the node's own PV"
+            );
+        }
+        assert!(!node_pv_verb(&graph, "node-a", "list", None));
+    }
+
+    #[test]
+    fn pvc_edges_are_replaced_atomically_on_resync() {
+        let graph = pv_graph();
+        graph.replace_pvcs([(
+            ("default".to_owned(), "claim-a".to_owned()),
+            "pv-new".to_owned(),
+        )]);
+        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-new")));
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        assert!(!node_pv_verb(&graph, "node-b", "get", Some("pv-b")));
+    }
+
+    #[tokio::test]
+    async fn pvc_writes_through_the_store_reach_the_graph() {
+        use u7s_store::{SqliteStore, Store};
+        let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        let rv = resync_pvcs(&*store, &graph).await.unwrap();
+        tokio::spawn(run_pvc_sync(store.clone(), graph.clone(), rv));
+
+        let key = "/registry/persistentvolumeclaims/default/claim-a";
+        store
+            .put(
+                key,
+                bytes::Bytes::from(r#"{"spec":{"volumeName":"pv-a"}}"#),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        store
+            .put(
+                key,
+                bytes::Bytes::from(r#"{"spec":{"volumeName":"pv-a2"}}"#),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a2"))).await;
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        store.delete(key, None).await.unwrap();
+        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a2"))).await;
+    }
+
+    async fn wait_for(cond: impl Fn() -> bool) {
+        for _ in 0..100 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("graph never converged on the store's PVC state — kubelet would 403 on its PV");
     }
 }

@@ -1696,6 +1696,17 @@ impl<S: Store> AppState<S> {
                 }
             }
         }
+        let rv = crate::node_authz::resync_pvcs(&*self.store, &self.node_graph)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!("node graph init: pvc list failed: {e}");
+                0
+            });
+        tokio::spawn(crate::node_authz::run_pvc_sync(
+            Arc::clone(&self.store),
+            Arc::clone(&self.node_graph),
+            rv,
+        ));
         tracing::info!("node graph init: populated from store");
     }
 
