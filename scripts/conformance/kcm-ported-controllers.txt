@@ -25,3 +25,7 @@ volumeattributesclass-protection-controller
 ephemeral-volume-controller
 persistentvolume-binder-controller
 persistentvolume-attach-detach-controller
+bootstrap-signer-controller
+token-cleaner-controller
+certificatesigningrequest-approving-controller
+certificatesigningrequest-signing-controller
