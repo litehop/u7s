@@ -149,6 +149,8 @@ pub struct Rotator {
     plans: Vec<LeafPlan>,
     state: Mutex<State>,
     server_config: Swap<Arc<ServerConfig>>,
+    /// Intermediates the client-cert verifier may complete a leaf-only chain with.
+    known_intermediates: Swap<Arc<Vec<Vec<u8>>>>,
 }
 
 fn due_at(plan: &LeafPlan, leaf: &Leaf, fraction: f64) -> OffsetDateTime {
@@ -231,6 +233,17 @@ fn load_previous_intermediate(
         && ensure_ca_cert(&der).is_ok()
         && ensure_signed_by(&der, &root.cert_der).is_ok())
     .then_some(der)
+}
+
+fn known_intermediates_of(
+    current: &[u8],
+    files: &LeafFiles,
+    root: &CaSigner,
+    now: OffsetDateTime,
+) -> Vec<Vec<u8>> {
+    let mut known = vec![current.to_vec()];
+    known.extend(load_previous_intermediate(files, root, now).filter(|prev| prev != current));
+    known
 }
 
 /// Mint an intermediate under `root`, make it durable, then publish it for KCM. The
@@ -381,7 +394,17 @@ impl Rotator {
         let serving = leaves
             .get(SERVING_LEAF)
             .ok_or_else(|| anyhow::anyhow!("no {SERVING_LEAF} leaf planned"))?;
-        let server_config = Swap::new(build_server_config(serving, &client_cas)?);
+        let known_intermediates = Swap::new(Arc::new(known_intermediates_of(
+            &cluster_ca.cert_der,
+            &intermediate_files,
+            &root_ca,
+            pki.clock.now(),
+        )));
+        let server_config = Swap::new(build_server_config(
+            serving,
+            &client_cas,
+            known_intermediates.clone(),
+        )?);
         Ok(Self {
             pki,
             fraction,
@@ -396,6 +419,7 @@ impl Rotator {
                 cluster_ca,
             }),
             server_config,
+            known_intermediates,
         })
     }
 
@@ -411,16 +435,12 @@ impl Rotator {
     /// Every intermediate that may have signed a still-valid cluster leaf: the current one,
     /// then the previous one until it expires (leaves never outlive their intermediate).
     pub(crate) fn signing_intermediates(&self) -> Vec<Vec<u8>> {
-        let mut known = vec![self.intermediate_der()];
-        known.extend(
-            load_previous_intermediate(
-                &self.intermediate_files,
-                &self.root_ca,
-                self.pki.clock.now(),
-            )
-            .filter(|prev| *prev != known[0]),
-        );
-        known
+        known_intermediates_of(
+            &self.intermediate_der(),
+            &self.intermediate_files,
+            &self.root_ca,
+            self.pki.clock.now(),
+        )
     }
 
     pub(crate) fn server_config(&self) -> Swap<Arc<ServerConfig>> {
@@ -442,7 +462,11 @@ impl Rotator {
     /// from now on use the new store; open ones keep the one they were accepted with.
     pub(crate) fn set_client_cas(&self, client_cas: Vec<Vec<u8>>) -> anyhow::Result<()> {
         let mut state = self.lock();
-        let config = build_server_config(&state.leaves[SERVING_LEAF], &client_cas)?;
+        let config = build_server_config(
+            &state.leaves[SERVING_LEAF],
+            &client_cas,
+            self.known_intermediates.clone(),
+        )?;
         self.server_config.set(config);
         state.client_cas = client_cas;
         Ok(())
@@ -484,6 +508,8 @@ impl Rotator {
         )?;
         let notice = Leaf::from_parts(next.cert_der.clone(), Vec::new(), None)?;
         self.lock().cluster_ca = Arc::new(next);
+        self.known_intermediates
+            .set(Arc::new(self.signing_intermediates()));
         tracing::info!("rotated intermediate CA: new notAfter {}", notice.not_after);
         Ok(Some(notice))
     }
@@ -527,7 +553,11 @@ impl Rotator {
                     {
                         let mut state = self.lock();
                         if plan.name == SERVING_LEAF {
-                            match build_server_config(&leaf, &state.client_cas) {
+                            match build_server_config(
+                                &leaf,
+                                &state.client_cas,
+                                self.known_intermediates.clone(),
+                            ) {
                                 Ok(config) => self.server_config.set(config),
                                 Err(e) => {
                                     self.pki

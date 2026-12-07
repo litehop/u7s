@@ -922,7 +922,14 @@ pub(crate) fn guard_csr_status_write<S: Store>(
                 .into(),
         ));
     }
-    if csr_certificate(old).is_empty() && !csr_certificate(new).is_empty() {
+    // Recorded divergence from upstream (which stores the bare leaf for every signer): only
+    // kubelet-serving keeps the intermediate, because the kubelet serves exactly
+    // status.certificate and its clients pin only the root. Client certificates stay
+    // leaf-only; the apiserver's client-cert verifier completes their chain itself.
+    if csr_certificate(old).is_empty()
+        && !csr_certificate(new).is_empty()
+        && new["spec"]["signerName"].as_str() == Some(KUBELET_SERVING_SIGNER)
+    {
         let chained =
             append_signing_chain(csr_certificate(new), &state.signing_intermediates.get());
         if let Some(chained) = chained {
@@ -1023,10 +1030,10 @@ pub(crate) fn validate_approval_conditions(
 
 /// A newly issued `status.certificate` (base64 of PEM) with the intermediate that signed it
 /// appended. kube-controller-manager signs with a single-certificate file and returns the bare
-/// leaf, but clients pin only the root, so a leaf alone cannot be verified. The API allows
-/// intermediates after the leaf. None when no known intermediate signed the leaf (e.g. it is
-/// root-signed) or the chain is already there. Deliberately diverges from upstream, which
-/// returns the leaf only.
+/// leaf, but a kubelet serving it presents exactly this and its clients pin only the root,
+/// so a leaf alone cannot be verified. The API allows intermediates after the leaf. None when
+/// no known intermediate signed the leaf (e.g. it is root-signed) or the chain is already
+/// there.
 pub(crate) fn append_signing_chain(
     certificate_b64: &str,
     intermediates: &[Vec<u8>],
@@ -1057,6 +1064,7 @@ pub(crate) fn append_signing_chain(
 }
 
 const KUBELET_CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
+const KUBELET_SERVING_SIGNER: &str = "kubernetes.io/kubelet-serving";
 
 /// Join tokens are single-use: the Secret to delete when `new` is the write that first
 /// issues an approved kubelet client certificate to a bootstrap-token identity. `None` for
@@ -4013,8 +4021,8 @@ jM1qzaNxAp+05IBrgXkfOr8eqwGpH7/ICzhwsSKgc4Z0+d0=
             .collect()
     }
 
-    /// KCM returns the bare leaf; a client that pins only the root can verify it only if the
-    /// signing intermediate follows it, so the stored certificate must carry that chain.
+    /// KCM returns the bare leaf; a kubelet serving it to root-pinned peers needs the signing
+    /// intermediate after it.
     #[test]
     fn issued_certificate_gets_its_signing_intermediate_appended_once() {
         let (leaf, intermediate, _) = issued_by_intermediate("u7s-intermediate-a");
@@ -4052,35 +4060,43 @@ jM1qzaNxAp+05IBrgXkfOr8eqwGpH7/ICzhwsSKgc4Z0+d0=
     }
 
     #[tokio::test]
-    async fn status_write_stores_the_certificate_with_the_signing_chain() {
+    async fn status_write_chains_only_kubelet_serving_certificates() {
         let (leaf, intermediate, _) = issued_by_intermediate("u7s-intermediate-a");
-        for patch in [false, true] {
-            let state = make_state();
-            state
-                .signing_intermediates
-                .set(std::sync::Arc::new(vec![intermediate.clone()]));
-            seed_csr_with(&state, "c1", CLIENT_SIGNER, serde_json::json!({})).await;
-            let signer = user("signer");
-            crate::handlers::test_support::grant_signer_verb(
-                &state,
-                "signer",
-                "sign",
-                CLIENT_SIGNER,
-            );
-            let status = serde_json::json!({"certificate": pem_b64(&leaf)});
-            if patch {
-                status_patch(&state, &signer, "c1", status).await
-            } else {
-                status_put(&state, &signer, "c1", status).await
+        for signer_name in [CLIENT_SIGNER, KUBELET_CLIENT_SIGNER, KUBELET_SERVING_SIGNER] {
+            for patch in [false, true] {
+                let state = make_state();
+                state
+                    .signing_intermediates
+                    .set(std::sync::Arc::new(vec![intermediate.clone()]));
+                seed_csr_with(&state, "c1", signer_name, serde_json::json!({})).await;
+                let signer = user("signer");
+                crate::handlers::test_support::grant_signer_verb(
+                    &state,
+                    "signer",
+                    "sign",
+                    signer_name,
+                );
+                let status = serde_json::json!({"certificate": pem_b64(&leaf)});
+                if patch {
+                    status_patch(&state, &signer, "c1", status).await
+                } else {
+                    status_put(&state, &signer, "c1", status).await
+                }
+                .expect("signer writes the certificate");
+                let stored = stored_csr(&state, "c1").await;
+                let want = if signer_name == KUBELET_SERVING_SIGNER {
+                    vec![leaf.clone(), intermediate.clone()]
+                } else {
+                    vec![leaf.clone()]
+                };
+                assert_eq!(
+                    decoded_chain(stored["status"]["certificate"].as_str().unwrap()),
+                    want,
+                    "{signer_name} (patch={patch}): client certificates are leaf-only like \
+                     upstream (the e2e asserts one cert); only kubelet-serving carries the \
+                     intermediate because the kubelet presents it verbatim to root-pinned peers"
+                );
             }
-            .expect("signer writes the certificate");
-            let stored = stored_csr(&state, "c1").await;
-            assert_eq!(
-                decoded_chain(stored["status"]["certificate"].as_str().unwrap()),
-                vec![leaf.clone(), intermediate.clone()],
-                "the stored certificate must carry the chain (patch={patch}): the kubelet \
-                 writes it verbatim as its client cert and presents whatever it holds"
-            );
         }
     }
 }
