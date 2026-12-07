@@ -174,7 +174,7 @@ is an intermediate artefact, not your final action):
 **Meta**: reviewed at <UTC timestamp>, deliverable size (<N> files / <N> LoC / <N> beads), checklist items checked (<X>/<N>).
 ```
 
-Any MED-or-higher correctness or security finding means **Verdict**
+Any MED-or-higher finding means **Verdict**
 `needs-changes` (posted as REQUEST_CHANGES), never LGTM or
 LGTM-with-suggestions: the merge loop merges both on CLEAN.
 LGTM-with-suggestions is for LOW findings and nits only.

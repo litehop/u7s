@@ -2017,14 +2017,14 @@ printf '#!/usr/bin/env bash\nexit 1\n' > "$STUB_GATE_BIN/bd"
 chmod +x "$STUB_GATE_BIN/gh" "$STUB_GATE_BIN/bd"
 
 run_full_tick "$STUB_GATE_BIN"
-assert "a CLEAN PR whose latest reviewer review is LGTM gets a bare 'gh pr merge 71' (no flags)" \
-  "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 71' && echo 1 || echo 0)"
+assert "a CLEAN PR whose latest reviewer review is LGTM is merged pinned to the reviewed head (--match-head-commit h1) so a later push cannot ride in" \
+  "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 71 --match-head-commit h1' && echo 1 || echo 0)"
 assert "an approval posted on an older commit than the PR head is not merged: a post-review push would otherwise ship unreviewed" \
   "$(! printf '%s\n' "$TICK_OUT" | drain_grep -q 'gh pr merge 76' && printf '%s' "$TICK_OUT" | drain_grep -q 'mayor-tick: PR #76 not enqueued: latest critical-reviewer review is not on head commit h1' && echo 1 || echo 0)"
 assert "...and the stale approval is reported as a gate exception so the mayor sees it" \
   "$([ "$(jq -r '[.gate_exceptions[] | select(.pr == 76 and .reason == "review-not-on-head")] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
 assert "a PR UNKNOWN in the list but CLEAN on re-query (lazy mergeability) is enqueued too" \
-  "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 74' && echo 1 || echo 0)"
+  "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 74 --match-head-commit h1' && echo 1 || echo 0)"
 assert "a PR whose latest review is CHANGES_REQUESTED/needs-changes is not merged and logs why" \
   "$(! printf '%s\n' "$TICK_OUT" | drain_grep -q 'gh pr merge 72' && printf '%s' "$TICK_OUT" | drain_grep -q "mayor-tick: PR #72 not enqueued: latest critical-reviewer verdict is 'needs-changes'" && echo 1 || echo 0)"
 assert "a non-CLEAN PR logs its merge state instead of vanishing from the log" \
@@ -2202,6 +2202,19 @@ MAYOR_TICK_GH_TIMEOUT=1 invoke_tick "$WORKDIR/stub-merge-hang" "$SCRATCH_REPO" 0
 popd >/dev/null
 assert "gh pr merge: a hung merge records no merge, is reported as a gh-timeout, and does not abort the tick" \
   "$([ ! -s "$WORKDIR/stub-merge-hang/merge-calls" ] && [ "$(jq -r '[.queue_warnings[] | select(.reason == "gh-timeout" and (.command | contains("pr merge")))] | length' "$TICK_STATE" 2>/dev/null)" = "1" ] && [ "$TICK_RC" -ne 124 ] && echo 1 || echo 0)"
+
+# gh pr merge: the head moved after the review was checked (listed h1, now h2).
+# GitHub refuses a mismatched --match-head-commit; an unpinned merge would ship
+# the unreviewed h2.
+mk_failing_gh "$WORKDIR/stub-merge-race" " pr merge " 'if [[ " $* " == *" --match-head-commit "* && " $* " != *" --match-head-commit h2 "* ]]; then echo "GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)" >&2; exit 1; fi'
+build_scratch_repo
+pushd "$SCRATCH_REPO" >/dev/null
+invoke_tick "$WORKDIR/stub-merge-race" "$SCRATCH_REPO" 0
+popd >/dev/null
+assert "a push between the review check and the merge is not merged, or an unreviewed head ships" \
+  "$([ ! -s "$WORKDIR/stub-merge-race/merge-calls" ] && echo 1 || echo 0)"
+assert "...and the refusal is logged as awaiting review without aborting the tick" \
+  "$(printf '%s' "$TICK_OUT" | drain_grep -q 'mayor-tick: PR #4444 not enqueued: head moved since the review on h1; awaiting review' && [ "$(jq -r '[.gate_exceptions[] | select(.pr == 4444 and .reason == "review-not-on-head")] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
 
 # Per-branch PR lookups are batched: one `gh pr list --state all` answers every
 # worker branch (serial `--head` calls dominated tick runtime). A branch absent

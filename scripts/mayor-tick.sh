@@ -733,7 +733,7 @@ process_review_queue() {
 # SubagentStop hook that feeds the queue never fires for the mayor's own
 # top-level turn), so gating them here would just wedge them forever.
 gate_and_merge_prs() {
-  local prs_json n pr mss pending failed is_draft reviews_json latest head_oid body verdict rc=0
+  local prs_json n pr mss pending failed is_draft reviews_json latest head_oid body verdict mrc merge_out rc=0
   prs_json=$(gh pr list --state open --json number,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,isDraft 2>/dev/null) || rc=$?
   [ "$rc" -ne 124 ] || return 0
   [ "$rc" -eq 0 ] || prs_json='[]'
@@ -774,7 +774,17 @@ gate_and_merge_prs() {
     verdict=$(parse_verdict "$body")
     case "$verdict" in
       LGTM|LGTM-with-suggestions)
-        run_cmd gh pr merge "$n" || [ $? -eq 124 ]  # timeout is warned, not fatal; the PR is retried next tick
+        mrc=0
+        merge_out=$(run_cmd gh pr merge "$n" --match-head-commit "$head_oid" 2>&1) || mrc=$?
+        [ -n "$merge_out" ] && printf '%s\n' "$merge_out"
+        if [ "$mrc" -ne 0 ] && [ "$mrc" -ne 124 ]; then  # timeout is warned, not fatal; the PR is retried next tick
+          if printf '%s' "$merge_out" | grep -qi 'head branch was modified\|head commit.*match'; then
+            echo "mayor-tick: PR #$n not enqueued: head moved since the review on $head_oid; awaiting review"
+            GATE_EXCEPTIONS+=("$(jq -nc --argjson pr "$n" '{pr:$pr, reason:"review-not-on-head"}')")
+          else
+            return "$mrc"
+          fi
+        fi
         ;;
       *)
         echo "mayor-tick: PR #$n not enqueued: latest critical-reviewer verdict is '${verdict:-unparseable}', not LGTM"
