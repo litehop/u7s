@@ -357,7 +357,7 @@ async fn failed_create_does_not_leak_its_reservations() {
     .unwrap();
     // Name conflict: the object write fails after the reservations were taken.
     let dup = create(&st, "a", np_spec(80, 30090), false).await;
-    assert!(matches!(dup, Ok((StatusCode::CONFLICT, _))), "{dup:?}");
+    assert!(matches!(dup, Err((StatusCode::CONFLICT, _))), "{dup:?}");
     eventually_free(&st, &port_key(30090)).await;
 
     // IP reserved first, then the port conflicts: the IP must be given back.

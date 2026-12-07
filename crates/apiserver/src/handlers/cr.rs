@@ -983,7 +983,7 @@ fn store_err_cr(
 ) -> crate::status::StatusError {
     match err {
         u7s_store::StoreError::NotFound { .. } => Status::not_found(group, plural, name),
-        u7s_store::StoreError::AlreadyExists { .. } => Status::already_exists(name, kind),
+        u7s_store::StoreError::AlreadyExists { .. } => Status::already_exists(group, plural, name),
         u7s_store::StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
             "{kind} \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
         )),

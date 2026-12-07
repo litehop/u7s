@@ -36,7 +36,7 @@ use crate::{
 fn store_err_to_status(err: StoreError, name: &str) -> crate::status::StatusError {
     match err {
         StoreError::NotFound { .. } => Status::not_found("", "namespaces", name),
-        StoreError::AlreadyExists { .. } => Status::already_exists(name, "Namespace"),
+        StoreError::AlreadyExists { .. } => Status::already_exists("", "namespaces", name),
         StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
             "Namespace \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
         )),
