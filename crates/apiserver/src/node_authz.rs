@@ -75,6 +75,13 @@ struct PvEdges {
     secrets: HashSet<PodKey>,
 }
 
+/// Max tombstones (and their `versions` entries) per kind before a relist is forced. A stale
+/// handler apply races the delete only for the handler's own latency, which the store does
+/// not bound (no revision window applies to an in-flight handler), so a fixed cap is used:
+/// far above any realistic burst of deletes inside that latency, small enough (a few MiB)
+/// for a 1 GiB host. Relisting is the existing safe reset.
+const TOMBSTONE_CAP: usize = 16_384;
+
 #[derive(Default)]
 struct NodeGraphInner {
     pods: HashMap<PodKey, (String /* node_name */, PodEdges)>,
@@ -348,23 +355,28 @@ impl NodeGraph {
         }
     }
 
-    fn remove_synced(&self, kind: Synced, key: &str, rv: u64) {
+    /// Returns true when the kind's tombstones exceed `TOMBSTONE_CAP`; the caller must then
+    /// relist, which drops them.
+    fn remove_synced(&self, kind: Synced, key: &str, rv: u64) -> bool {
         let Some((ns, name)) = kind.parse_key(key) else {
-            return;
+            return false;
         };
-        {
+        let over_cap = {
             let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
             let id = (kind, (ns.to_owned(), name.to_owned()));
             let slot = inner.versions.entry(id.clone()).or_insert(rv);
             *slot = (*slot).max(rv);
             inner.tombstones.insert(id);
-        }
+            inner.tombstones.len() > TOMBSTONE_CAP
+                && inner.tombstones.iter().filter(|(k, _)| *k == kind).count() > TOMBSTONE_CAP
+        };
         match kind {
             Synced::Pods => self.remove_pod(ns, name),
             Synced::Pvs => self.remove_pv(name),
             Synced::VolumeAttachments => self.remove_volume_attachment(name),
             Synced::PodCertificateRequests => self.remove_pod_certificate_request(ns, name),
         }
+        over_cap
     }
 
     /// Atomically replace every edge of `kind` (used on resync so a relist never opens a
@@ -1506,7 +1518,9 @@ pub async fn run_sync<S: u7s_store::Store>(
                         }
                         WatchEvent::Deleted { key, revision, .. } => {
                             rv = rv.max(revision);
-                            graph.remove_synced(kind, &key, revision);
+                            if graph.remove_synced(kind, &key, revision) {
+                                break;
+                            }
                         }
                         WatchEvent::Bookmark { revision } => rv = rv.max(revision),
                         WatchEvent::Compacted { .. } => break,
@@ -4424,6 +4438,90 @@ mod tests {
         assert!(ok("list", ("node.k8s.io", "runtimeclasses", ""), None));
         assert!(!ok("delete", ("", "events", ""), Some("e")));
         assert!(!ok("create", ("", "services", ""), None));
+    }
+
+    fn tombstones_of(graph: &NodeGraph, kind: Synced) -> (usize, usize) {
+        let inner = graph.inner.read().unwrap();
+        (
+            inner.tombstones.iter().filter(|(k, _)| *k == kind).count(),
+            inner
+                .versions
+                .iter()
+                .filter(|((k, _), _)| *k == kind)
+                .count(),
+        )
+    }
+
+    #[test]
+    fn exceeding_the_tombstone_cap_asks_for_a_relist_which_empties_them() {
+        let graph = NodeGraph::new();
+        for i in 0..=TOMBSTONE_CAP as u64 {
+            let asked =
+                graph.remove_synced(Synced::Pods, &format!("/registry/pods/default/p{i}"), i + 1);
+            assert_eq!(
+                asked,
+                i as usize == TOMBSTONE_CAP,
+                "only the delete past the cap may ask for a relist"
+            );
+        }
+        graph.replace_synced(Synced::Pods, Vec::new());
+        assert_eq!(tombstones_of(&graph, Synced::Pods), (0, 0));
+    }
+
+    #[test]
+    fn cap_counts_each_kind_separately() {
+        let graph = NodeGraph::new();
+        for i in 0..TOMBSTONE_CAP as u64 {
+            graph.remove_synced(Synced::Pods, &format!("/registry/pods/default/p{i}"), i + 1);
+        }
+        assert!(
+            !graph.remove_synced(Synced::Pvs, "/registry/persistentvolumes/pv", 1),
+            "another kind's tombstones must not force this kind into relist loops"
+        );
+    }
+
+    #[test]
+    fn stale_apply_is_still_rejected_below_the_cap_and_recreate_applies() {
+        let graph = NodeGraph::new();
+        let pod = |rv: &str| {
+            let mut b = pod_with_claim("node-a", "c");
+            b["metadata"] = serde_json::json!({"resourceVersion": rv});
+            b
+        };
+        for i in 0..100u64 {
+            graph.remove_synced(Synced::Pods, &format!("/registry/pods/default/o{i}"), i + 1);
+        }
+        graph.remove_synced(Synced::Pods, "/registry/pods/default/p", 500);
+        graph.apply_pod("default", "p", &pod("400"));
+        assert!(
+            !graph.pvc_referenced("node-a", "default", "c"),
+            "a late stale apply must not resurrect edges while the tombstone is retained"
+        );
+        graph.apply_pod("default", "p", &pod("600"));
+        assert!(graph.pvc_referenced("node-a", "default", "c"));
+    }
+
+    #[tokio::test]
+    async fn name_churn_on_a_live_watch_keeps_tombstones_and_versions_bounded() {
+        use u7s_store::{SqliteStore, Store};
+        let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pods));
+        let body = bytes::Bytes::from(claim_pod("node-a").to_string());
+        for i in 0..TOMBSTONE_CAP * 2 + 10 {
+            let key = format!("/registry/pods/default/churn-{i}");
+            store.put(&key, body.clone(), None).await.unwrap();
+            store.delete(&key, None).await.unwrap();
+        }
+        store
+            .put("/registry/pods/default/sentinel", body, None)
+            .await
+            .unwrap();
+        wait_for(|| get(&graph, "node-a", CLAIM, Some("default"), "claim-direct")).await;
+        let (tombs, versions) = tombstones_of(&graph, Synced::Pods);
+        assert!(tombs <= TOMBSTONE_CAP, "tombstones grew to {tombs}");
+        assert!(versions <= TOMBSTONE_CAP + 1, "versions grew to {versions}");
+        sync.abort();
     }
 
     async fn wait_for(cond: impl Fn() -> bool) {
