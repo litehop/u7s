@@ -543,17 +543,6 @@ pub(crate) async fn create_resource<S: Store>(
                 };
                 run_validating_webhooks(&state, &obj.body, None, &retry_ctx).await?;
             }
-            Err(StoreError::AlreadyExists { .. }) => {
-                let stored = state
-                    .store
-                    .get(&key)
-                    .await
-                    .map_err(|e| Status::internal(e.to_string()))?
-                    .ok_or_else(|| Status::not_found(&group, &plural, &name))?;
-                let existing: serde_json::Value = serde_json::from_slice(&stored.value)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                return Ok((StatusCode::CONFLICT, Json(existing)).into_response());
-            }
             Err(e) => return Err(store_err(e, &group, &plural, &name, &meta.kind)),
         }
     };
@@ -3611,17 +3600,6 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
                 };
                 run_validating_webhooks(&state, &obj.body, None, &retry_ctx).await?;
             }
-            Err(CreateNamespacedError::Store(StoreError::AlreadyExists { .. })) => {
-                let stored = state
-                    .store
-                    .get(&key)
-                    .await
-                    .map_err(|e| Status::internal(e.to_string()))?
-                    .ok_or_else(|| Status::not_found(&group, &plural, &name))?;
-                let existing: serde_json::Value = serde_json::from_slice(&stored.value)
-                    .map_err(|e| Status::internal(e.to_string()))?;
-                return Ok((StatusCode::CONFLICT, Json(existing)).into_response());
-            }
             Err(CreateNamespacedError::Store(e)) => {
                 return Err(store_err(e, &group, &plural, &name, &meta.kind))
             }
@@ -5875,6 +5853,115 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// Asserts a duplicate create produced an upstream `Status{AlreadyExists}` and not the
+    /// existing object: clients tell AlreadyExists from Conflict by `reason`.
+    async fn assert_already_exists_status(
+        err: crate::status::StatusError,
+        message: &str,
+        details: serde_json::Value,
+        accept: &str,
+    ) {
+        use axum::response::IntoResponse;
+        let resp = err.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::CONFLICT, "{accept}");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["kind"], "Status", "{accept}: body was {body}");
+        assert_eq!(body["status"], "Failure", "{accept}");
+        assert_eq!(body["reason"], "AlreadyExists", "{accept}");
+        assert_eq!(body["code"], 409, "{accept}");
+        assert_eq!(body["message"], message, "{accept}");
+        assert_eq!(body["details"], details, "{accept}");
+    }
+
+    const ACCEPTS: [&str; 2] = ["application/json", "application/vnd.kubernetes.protobuf"];
+
+    #[tokio::test]
+    async fn duplicate_namespaced_post_returns_already_exists_status() {
+        use axum::extract::{Path, Query, State};
+        let state = crate::handlers::test_support::make_state();
+        crate::handlers::test_support::seed_namespace(&state, "default").await;
+        let cm = serde_json::json!({
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "dup", "namespace": "default"}, "data": {"k": "v"}
+        });
+        post_seed_namespaced(&state, "", "v1", "default", "configmaps", &cm).await;
+        for accept in ACCEPTS {
+            let mut headers = json_headers();
+            headers.insert(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_static(accept),
+            );
+            let res = create_namespaced_resource(
+                State(state.clone()),
+                Path((
+                    "".into(),
+                    "v1".into(),
+                    "default".into(),
+                    "configmaps".into(),
+                )),
+                Query(CreateQuery::default()),
+                test_user(),
+                headers,
+                bytes::Bytes::from(serde_json::to_vec(&cm).unwrap()),
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("{accept}: duplicate POST must fail, got the existing object back");
+            };
+            assert_already_exists_status(
+                err,
+                "configmaps \"dup\" already exists",
+                serde_json::json!({"name": "dup", "kind": "configmaps"}),
+                accept,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn duplicate_cluster_scoped_post_returns_already_exists_status() {
+        use axum::extract::{Path, Query, State};
+        let state = crate::handlers::test_support::make_state();
+        let sc = serde_json::json!({
+            "apiVersion": "storage.k8s.io/v1", "kind": "StorageClass",
+            "metadata": {"name": "dup"}, "provisioner": "example.com/p"
+        });
+        post_seed_cluster(&state, "storage.k8s.io", "v1", "storageclasses", &sc).await;
+        for accept in ACCEPTS {
+            let mut headers = json_headers();
+            headers.insert(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_static(accept),
+            );
+            let res = create_resource(
+                State(state.clone()),
+                Path((
+                    "storage.k8s.io".into(),
+                    "v1".into(),
+                    "storageclasses".into(),
+                )),
+                Query(CreateQuery::default()),
+                test_user(),
+                headers,
+                bytes::Bytes::from(serde_json::to_vec(&sc).unwrap()),
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("{accept}: duplicate POST must fail, got the existing object back");
+            };
+            assert_already_exists_status(
+                err,
+                "storageclasses.storage.k8s.io \"dup\" already exists",
+                serde_json::json!({"name": "dup", "kind": "storageclasses", "group": "storage.k8s.io"}),
+                accept,
+            )
+            .await;
+        }
     }
 
     // -- cr_status_put_updates_status_field --
@@ -12543,14 +12630,15 @@ mod tests {
             bytes::Bytes::from(serde_json::to_vec(&node).unwrap()),
         )
         .await
-        .unwrap_or_else(|e| panic!("duplicate create must not hard-error; got: {e:?}"))
-        .into_response();
+        .err()
+        .expect("duplicate create must fail, not return the existing object");
 
         assert_eq!(
-            result.status(),
+            result.0,
             axum::http::StatusCode::CONFLICT,
-            "duplicate create must return 409 Conflict with existing object body"
+            "duplicate create must return 409"
         );
+        assert_eq!(result.1.reason, "AlreadyExists");
     }
 
     /// list_resource with labelSelector filters to matching items only.
@@ -14150,14 +14238,15 @@ mod tests {
             body,
         )
         .await
-        .unwrap_or_else(|e| panic!("duplicate namespaced create must not hard-error; got: {e:?}"))
-        .into_response();
+        .err()
+        .expect("duplicate namespaced create must fail, not return the existing object");
 
         assert_eq!(
-            result.status(),
+            result.0,
             axum::http::StatusCode::CONFLICT,
-            "duplicate namespaced create must return 409 Conflict with existing object body"
+            "duplicate namespaced create must return 409"
         );
+        assert_eq!(result.1.reason, "AlreadyExists");
     }
 
     /// strategic_merge_patch merges arrays by name key (not replaces).
@@ -16383,176 +16472,6 @@ mod tests {
             stored_plain_cm.is_none(),
             "configmap without finalizers must still be hard-deleted immediately by \
              DeleteCollection — the finalizer-less fast path must not regress"
-        );
-    }
-
-    /// POST conflict on a namespaced resource must return 409 with the existing object body.
-    ///
-    /// KCM's token publisher POSTs kube-root-ca.crt on every namespace reconcile. When the
-    /// ConfigMap already exists, KCM reads the 409 body to extract the current resourceVersion
-    /// and retries as a PUT. Without the existing object in the body, KCM gets resourceVersion=0
-    /// and loops forever between AlreadyExists and revision-mismatch errors.
-    #[tokio::test]
-    async fn post_conflict_namespaced_returns_existing_object_with_resource_version() {
-        use axum::body::to_bytes;
-        use axum::response::IntoResponse;
-
-        let state = make_state();
-
-        let cm = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": { "name": "kube-root-ca.crt", "namespace": "default" },
-            "data": { "ca.crt": "CERT" }
-        });
-        let body = bytes::Bytes::from(serde_json::to_vec(&cm).unwrap());
-
-        let first = create_namespaced_resource(
-            axum::extract::State(state.clone()),
-            axum::extract::Path((
-                String::new(),
-                "v1".into(),
-                "default".into(),
-                "configmaps".into(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            test_user(),
-            json_headers(),
-            body.clone(),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("first POST must succeed; got: {e:?}"))
-        .into_response();
-        assert_eq!(first.status(), StatusCode::CREATED);
-        let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
-        let first_obj: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
-        let created_rv = first_obj["metadata"]["resourceVersion"]
-            .as_str()
-            .expect("first POST response must include resourceVersion")
-            .to_string();
-
-        let second = create_namespaced_resource(
-            axum::extract::State(state),
-            axum::extract::Path((
-                String::new(),
-                "v1".into(),
-                "default".into(),
-                "configmaps".into(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            test_user(),
-            json_headers(),
-            body,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("second POST must not hard-error; got: {e:?}"))
-        .into_response();
-
-        assert_eq!(
-            second.status(),
-            StatusCode::CONFLICT,
-            "duplicate POST must return 409 Conflict so KCM can extract resourceVersion"
-        );
-
-        let conflict_body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
-        let conflict_obj: serde_json::Value = serde_json::from_slice(&conflict_body).unwrap();
-
-        let conflict_rv = conflict_obj["metadata"]["resourceVersion"]
-            .as_str()
-            .expect("409 body must include metadata.resourceVersion so KCM can retry as PUT");
-
-        assert_eq!(
-            conflict_rv, created_rv,
-            "409 body resourceVersion must match the version assigned at creation — \
-             KCM uses this to form the subsequent PUT and breaks the conflict loop"
-        );
-    }
-
-    /// POST conflict on a cluster-scoped resource must return 409 with the existing object body.
-    ///
-    /// Same as the namespaced case: the 409 body must contain the existing object so callers
-    /// can extract resourceVersion for a follow-up PUT.
-    #[tokio::test]
-    async fn post_conflict_cluster_scoped_returns_existing_object_with_resource_version() {
-        use axum::body::to_bytes;
-        use axum::response::IntoResponse;
-
-        let state = make_state();
-
-        let sc = serde_json::json!({
-            "apiVersion": "storage.k8s.io/v1",
-            "kind": "StorageClass",
-            "metadata": { "name": "standard" },
-            "provisioner": "kubernetes.io/no-provisioner",
-            "volumeBindingMode": "WaitForFirstConsumer"
-        });
-        let body = bytes::Bytes::from(serde_json::to_vec(&sc).unwrap());
-
-        let first = create_resource(
-            axum::extract::State(state.clone()),
-            axum::extract::Path((
-                "storage.k8s.io".into(),
-                "v1".into(),
-                "storageclasses".into(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            Extension(crate::auth::UserInfo {
-                username: "test".into(),
-                uid: String::new(),
-                groups: vec![],
-                extra: Default::default(),
-            }),
-            json_headers(),
-            body.clone(),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("first POST must succeed; got: {e:?}"))
-        .into_response();
-        assert_eq!(first.status(), StatusCode::CREATED);
-        let first_body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
-        let first_obj: serde_json::Value = serde_json::from_slice(&first_body).unwrap();
-        let created_rv = first_obj["metadata"]["resourceVersion"]
-            .as_str()
-            .expect("first POST response must include resourceVersion")
-            .to_string();
-
-        let second = create_resource(
-            axum::extract::State(state),
-            axum::extract::Path((
-                "storage.k8s.io".into(),
-                "v1".into(),
-                "storageclasses".into(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            Extension(crate::auth::UserInfo {
-                username: "test".into(),
-                uid: String::new(),
-                groups: vec![],
-                extra: Default::default(),
-            }),
-            json_headers(),
-            body,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("second POST must not hard-error; got: {e:?}"))
-        .into_response();
-
-        assert_eq!(
-            second.status(),
-            StatusCode::CONFLICT,
-            "duplicate cluster-scoped POST must return 409 Conflict"
-        );
-
-        let conflict_body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
-        let conflict_obj: serde_json::Value = serde_json::from_slice(&conflict_body).unwrap();
-
-        let conflict_rv = conflict_obj["metadata"]["resourceVersion"]
-            .as_str()
-            .expect("409 body must include metadata.resourceVersion");
-
-        assert_eq!(
-            conflict_rv, created_rv,
-            "409 body resourceVersion must match the version assigned at creation"
         );
     }
 
@@ -26999,13 +26918,11 @@ mod tests {
             body,
         )
         .await
-        .unwrap_or_else(|e| {
-            panic!("an exhausted generateName retry must 409, not hard-error: {e:?}")
-        })
-        .into_response();
+        .err()
+        .expect("an exhausted generateName retry must fail with AlreadyExists");
 
         assert_eq!(
-            response.status(),
+            response.0,
             axum::http::StatusCode::CONFLICT,
             "once every retry attempt has also collided, the client must finally see a \
              409 rather than the server retrying forever"
@@ -31884,14 +31801,8 @@ mod tests {
             post_csi().await.unwrap().into_response().status(),
             StatusCode::CREATED
         );
-        assert_eq!(
-            post_ev().await.unwrap().into_response().status(),
-            StatusCode::CONFLICT
-        );
-        assert_eq!(
-            post_csi().await.unwrap().into_response().status(),
-            StatusCode::CONFLICT
-        );
+        assert_eq!(post_ev().await.err().unwrap().0, StatusCode::CONFLICT);
+        assert_eq!(post_csi().await.err().unwrap().0, StatusCode::CONFLICT);
     }
 
     // -- streaming LIST path must match the pre-optimization materializing path --
