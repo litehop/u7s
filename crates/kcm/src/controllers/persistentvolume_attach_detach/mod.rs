@@ -107,9 +107,11 @@ impl Controller<'_> {
 
     /// Records what a pod needs from the pod cache, redoing it only when the pod is new to the
     /// desired state or moved: status churn of a running pod costs nothing.
-    fn sync_pod(&self, key: &str) -> Result<(), String> {
-        let (ns, name) = key.split_once('/').ok_or(format!("bad key {key:?}"))?;
-        let cached = self.pods.get(ns, name);        let live = cached.as_ref().filter(|p| {
+    fn sync_pod(&self, ns: &str, name: &str) {
+        let key = format!("{ns}/{name}");
+        let key = key.as_str();
+        let cached = self.pods.get(ns, name);
+        let live = cached.as_ref().filter(|p| {
             let spec = p.spec.as_ref();
             let finished = matches!(
                 p.status.as_ref().map(|s| s.phase),
@@ -138,7 +140,7 @@ impl Controller<'_> {
                     .get(key)
                     .is_some_and(|e| e.uid == uid && e.node == node);
                 if same {
-                    return Ok(());
+                    return;
                 }
                 Some(PodEntry {
                     uid,
@@ -158,7 +160,6 @@ impl Controller<'_> {
         for n in [before, after].into_iter().flatten() {
             self.queue.add(format!("{NODE_KEY}{n}"));
         }
-        Ok(())
     }
 
     fn attach_required(&self, driver: &str) -> bool {
@@ -468,16 +469,14 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = &c;
     // Detaching from a half-built desired state would pull volumes out from under running pods,
     // so the existing pods are all recorded before any node is reconciled.
-    let existing: Vec<String> = pods.with(|s| {
+    let existing: Vec<(String, String)> = pods.with(|s| {
         s.iter()
             .filter(|p| p.spec.as_ref().is_some_and(|s| s.has_claim_volume || s.has_ephemeral_volume))
-            .map(|p| format!("{}/{}", p.namespace(), p.name()))
+            .map(|p| (p.namespace().to_owned(), p.name().to_owned()))
             .collect()
     });
-    for key in &existing {
-        if let Err(e) = c.sync_pod(key) {
-            tracing::warn!("recording pod {key}: {e}");
-        }
+    for (ns, name) in &existing {
+        c.sync_pod(ns, name);
     }
     c.populated.store(true, Ordering::Release);
 
@@ -495,7 +494,9 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     };
     let serve = workqueue::serve(NAME, q.clone(), 1, workqueue::RETRY, |key| async move {
         if let Some(k) = key.strip_prefix(POD_KEY) {
-            c.sync_pod(k)
+            let (ns, name) = k.split_once('/').ok_or(format!("bad key {key:?}"))?;
+            c.sync_pod(ns, name);
+            Ok(())
         } else if let Some(n) = key.strip_prefix(NODE_KEY) {
             c.sync_node(n).await
         } else {
