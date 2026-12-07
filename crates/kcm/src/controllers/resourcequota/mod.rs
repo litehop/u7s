@@ -36,10 +36,18 @@ use u7s_quota::{source_of, Source, Usage};
 pub const NAME: &str = "resourcequota-controller";
 /// Upstream default of `--concurrent-resource-quota-syncs`.
 const WORKERS: usize = 5;
-/// How often every quota is recalculated in full. Upstream's `--resource-quota-sync-period`
-/// is five minutes, with informers on every kind to catch changes in between; here it is the
-/// only thing that notices a kind without a cache, so it is shorter.
-const RESYNC: Duration = Duration::from_secs(60);
+/// Upstream's `--resource-quota-sync-period`: how often every quota is recalculated in full.
+/// Upstream has informers on every kind to catch changes in between; here this is the only
+/// thing that notices a kind without a cache, so a longer period delays those kinds.
+pub struct Flags {
+    pub sync_period: Duration,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags { sync_period: Duration::from_secs(300) }
+    }
+}
 const PAGE_LIMIT: usize = 500;
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -65,7 +73,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
             let c = c2.clone();
             async move { c.sync(&key).await }
         }) => r,
-        r = c3.resync_forever() => r,
+        r = c3.resync_forever(ctx.resource_quota.sync_period) => r,
     }
 }
 
@@ -138,12 +146,8 @@ impl Controller {
         });
     }
 
-    async fn resync_forever(&self) -> Result<(), String> {
-        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + RESYNC, RESYNC);
-        loop {
-            tick.tick().await;
-            self.quotas.with(|s| s.iter().for_each(|q| self.queue.add(q.key())));
-        }
+    async fn resync_forever(&self, period: Duration) -> Result<(), String> {
+        match self.quotas.resync_every(period, |q| self.queue.add(q.key())).await {}
     }
 
     async fn sync(&self, key: &str) -> Result<(), String> {

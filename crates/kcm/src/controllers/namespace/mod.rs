@@ -45,6 +45,19 @@ const RETRY: Retry = Retry {
     burst: 100.0,
 };
 
+/// Upstream's `--namespace-sync-period`: how often every cached namespace is looked at again, so
+/// a Terminating one whose passes stopped being queued (a restart, an exhausted retry) is picked
+/// up without waiting for an event.
+pub struct Flags {
+    pub sync_period: Duration,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags { sync_period: Duration::from_secs(300) }
+    }
+}
+
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let c = Arc::new(Controller {
         client: ctx.client.clone(),
@@ -62,11 +75,26 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     });
     c.namespaces.wait_synced().await?;
     let worker = c.clone();
-    workqueue::serve(NAME, c.queue.clone(), WORKERS, RETRY, move |key| {
-        let c = worker.clone();
-        async move { c.sync(&key).await }
-    })
-    .await
+    tokio::select! {
+        r = workqueue::serve(NAME, c.queue.clone(), WORKERS, RETRY, move |key| {
+            let c = worker.clone();
+            async move { c.sync(&key).await }
+        }) => r,
+        r = resync_terminating(&c.namespaces, &c.queue, ctx.namespace.sync_period) => r,
+    }
+}
+
+async fn resync_terminating(
+    namespaces: &Informer<NarrowNs>,
+    queue: &Queue,
+    period: Duration,
+) -> Result<(), String> {
+    let requeue = |ns: &NarrowNs| {
+        if ns.metadata.deletion_timestamp.is_some() {
+            queue.add(ns.metadata.name.clone());
+        }
+    };
+    match namespaces.resync_every(period, requeue).await {}
 }
 
 struct Controller {
