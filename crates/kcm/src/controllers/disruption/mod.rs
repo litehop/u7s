@@ -219,19 +219,10 @@ impl Controller {
 
     async fn sync_stale(&self, key: &str) -> Result<(), String> {
         let (ns, name) = key.split_once('/').ok_or(format!("bad key {key:?}"))?;
-        let flagged = self.pods.get(ns, name).is_some_and(|p| {
-            p.status
-                .as_ref()
-                .is_some_and(|s| s.conditions.is_true("DisruptionTarget"))
-        });
-        if !flagged {
-            return Ok(());
-        }
-        let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
-        let Some(live) = get_json(&self.client, &path).await? else {
+        let Some(pod) = self.pods.get(ns, name) else {
             return Ok(());
         };
-        match logic::stale_disruption(&live, now_secs()) {
+        match logic::stale_disruption(&pod, now_secs()) {
             logic::Stale::No => Ok(()),
             logic::Stale::Wait(secs) => {
                 self.stale
@@ -239,24 +230,25 @@ impl Controller {
                 Ok(())
             }
             logic::Stale::Clean => {
-                let uid = live["metadata"]["uid"].as_str().unwrap_or("").to_owned();
-                let (client, url) = (&self.client, format!("{path}/status"));
-                let url_ref = &url;
-                let now = rfc3339_now();
-                api::put_status(
-                    &url,
-                    &uid,
-                    api::STATUS_ATTEMPTS_RETRY_ONCE,
-                    || get_json(client, &path),
-                    |live| async move {
-                        client
-                            .request(Method::PUT, url_ref, Some(live.to_string()))
-                            .await
-                            .map_err(|e| format!("PUT {url_ref}: {e:#}"))
-                    },
-                    |live| logic::clear_disruption_target(live, &now),
-                )
-                .await?;
+                let patch = logic::clear_disruption_target_patch(&pod, &rfc3339_now())
+                    .ok_or(format!("pod {key} was cached without its resourceVersion"))?;
+                let url = format!("/api/v1/namespaces/{ns}/pods/{name}/status");
+                let (st, body) = self
+                    .client
+                    .request_with_content_type(
+                        Method::PATCH,
+                        &url,
+                        Some(patch.to_string()),
+                        api::STRATEGIC_PATCH,
+                    )
+                    .await
+                    .map_err(|e| format!("PATCH {url}: {e:#}"))?;
+                if st == StatusCode::NOT_FOUND {
+                    return Ok(());
+                }
+                if !st.is_success() {
+                    return Err(api::api_error(&format!("PATCH {url}"), st, &body));
+                }
                 tracing::info!("reset stale DisruptionTarget condition of pod {key} to False");
                 Ok(())
             }

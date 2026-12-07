@@ -296,6 +296,10 @@ pub struct PodMeta {
     pub namespace: Option<Arc<str>>,
     pub uid: Option<Box<str>>,
     pub generation: Option<i64>,
+    /// Kept only while the pod's `DisruptionTarget` condition is `True`, the one write that is
+    /// made against the cached version.
+    #[serde(default, rename = "resourceVersion")]
+    pub resource_version: Option<Box<str>>,
     /// Seconds since the epoch.
     #[serde(default, deserialize_with = "creation_time")]
     pub creation_timestamp: Option<i64>,
@@ -491,9 +495,25 @@ fn intern_tolerations(list: Vec<Toleration>) -> Tolerations {
 
 #[derive(Deserialize)]
 struct RawVolume {
+    name: Option<Box<str>>,
     ephemeral: Option<serde::de::IgnoredAny>,
     #[serde(rename = "persistentVolumeClaim")]
-    persistent_volume_claim: Option<serde::de::IgnoredAny>,
+    persistent_volume_claim: Option<RawClaimVolume>,
+}
+
+#[derive(Deserialize)]
+struct RawClaimVolume {
+    #[serde(rename = "claimName")]
+    claim_name: Option<Box<str>>,
+}
+
+/// A volume of a pod that is backed by a PersistentVolumeClaim.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimVolume {
+    /// A `persistentVolumeClaim` volume: the claim's name.
+    Claim(Box<str>),
+    /// A generic ephemeral volume: the volume's name; its claim is `<pod>-<volume>`.
+    Ephemeral(Box<str>),
 }
 
 #[derive(Deserialize)]
@@ -525,6 +545,8 @@ pub struct PodSpec {
     pub has_ephemeral_volume: bool,
     /// Whether any volume is a `persistentVolumeClaim` volume.
     pub has_claim_volume: bool,
+    /// The claim-backed volumes in spec order.
+    pub claim_volumes: Box<[ClaimVolume]>,
 }
 
 impl From<RawPodSpec> for PodSpec {
@@ -561,6 +583,16 @@ impl From<RawPodSpec> for PodSpec {
                 .iter()
                 .flatten()
                 .any(|v| v.persistent_volume_claim.is_some()),
+            claim_volumes: r
+                .volumes
+                .into_iter()
+                .flatten()
+                .filter_map(|v| match (v.persistent_volume_claim, v.ephemeral) {
+                    (Some(c), _) => Some(ClaimVolume::Claim(c.claim_name.unwrap_or_default())),
+                    (None, Some(_)) => Some(ClaimVolume::Ephemeral(v.name.unwrap_or_default())),
+                    _ => None,
+                })
+                .collect(),
         }
     }
 }
@@ -670,6 +702,20 @@ struct RawCond {
     type_: String,
     status: String,
     last_transition_time: Option<String>,
+    reason: Option<String>,
+    observed_generation: Option<i64>,
+}
+
+/// What the disruption controller needs of a pod's `DisruptionTarget=True` condition to decide
+/// whether it is stale and to clear it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisruptionTarget {
+    /// Seconds since the epoch of the condition's last transition; 0 if unset.
+    pub since: i64,
+    /// The kubelet set it, so the pod is terminating however long that takes.
+    pub by_kubelet: bool,
+    /// The condition tracks the pod's generation.
+    pub has_observed_generation: bool,
 }
 
 #[derive(Deserialize)]
@@ -710,6 +756,8 @@ pub struct PodStatus {
     pub phase: Phase,
     pub reason: Option<Box<str>>,
     pub conditions: PodConditions,
+    /// Set only while the `DisruptionTarget` condition is `True`.
+    pub disruption_target: Option<Box<DisruptionTarget>>,
     /// Seconds since the epoch of the Ready condition's last transition, while it is `True`.
     pub ready_since: Option<i64>,
     pub pod_ips: Box<[String]>,
@@ -755,8 +803,20 @@ impl PodStatus {
         let mut other = Vec::new();
         let mut ready_since = None;
         let mut ready_false_at = 0;
+        let mut disruption_target = None;
         for c in r.conditions.into_iter().flatten() {
             let is_true = c.status == "True";
+            if is_true && c.type_ == "DisruptionTarget" {
+                disruption_target = Some(Box::new(DisruptionTarget {
+                    since: c
+                        .last_transition_time
+                        .as_deref()
+                        .and_then(parse_time)
+                        .unwrap_or(0),
+                    by_kubelet: c.reason.as_deref() == Some("TerminationByKubelet"),
+                    has_observed_generation: c.observed_generation.unwrap_or(0) != 0,
+                }));
+            }
             match KNOWN_CONDITIONS.iter().position(|k| *k == c.type_) {
                 Some(i) => {
                     let code = match c.status.as_str() {
@@ -824,6 +884,7 @@ impl PodStatus {
             phase: r.phase,
             reason: r.reason,
             conditions,
+            disruption_target,
             ready_since,
             pod_ips: r.pod_ips.into_iter().flatten().map(|p| p.ip).collect(),
             terminated,
@@ -859,10 +920,18 @@ impl From<RawPod> for Pod {
             .filter(|c| c.restart_policy.as_deref() == Some("Always"))
             .map(|c| c.name.clone())
             .collect();
+        let status = r.status.map(|s| PodStatus::from_raw(s, &sidecars));
+        let mut metadata = r.metadata;
+        if status
+            .as_ref()
+            .is_none_or(|s| s.disruption_target.is_none())
+        {
+            metadata.resource_version = None;
+        }
         Pod {
-            metadata: r.metadata,
+            metadata,
             spec: r.spec.map(PodSpec::from),
-            status: r.status.map(|s| PodStatus::from_raw(s, &sidecars)),
+            status,
         }
     }
 }

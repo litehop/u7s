@@ -39,11 +39,6 @@ impl Quota {
     pub fn uid(&self) -> &str {
         self.doc["metadata"]["uid"].as_str().unwrap_or("")
     }
-
-    /// The version this quota was cached at, which a status computed from it is written against.
-    pub fn resource_version(&self) -> &str {
-        self.doc["metadata"]["resourceVersion"].as_str().unwrap_or("")
-    }
 }
 
 impl Object for Quota {

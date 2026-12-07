@@ -275,9 +275,9 @@ fn target(status: &str, reason: &str, at: &str) -> Value {
 #[test]
 fn a_disruption_target_that_never_became_a_deletion_is_cleaned_after_two_minutes() {
     let now = 1_796_292_000;
-    let p = pod_json("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:57:00Z"), false);
+    let p = kube_pod("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:57:00Z"), false);
     assert_eq!(stale_disruption(&p, now), Stale::Clean);
-    let p = pod_json("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:59:00Z"), false);
+    let p = kube_pod("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:59:00Z"), false);
     assert_eq!(
         stale_disruption(&p, now),
         Stale::Wait(60),
@@ -289,24 +289,49 @@ fn a_disruption_target_that_never_became_a_deletion_is_cleaned_after_two_minutes
 fn a_disruption_target_is_left_alone_when_the_pod_is_terminating_finished_or_kubelet_owned() {
     let now = 1_796_292_000;
     let old = "2026-12-03T09:00:00Z";
-    assert_eq!(stale_disruption(&pod_json("Running", target("True", "X", old), true), now), Stale::No);
-    assert_eq!(stale_disruption(&pod_json("Failed", target("True", "X", old), false), now), Stale::No);
+    assert_eq!(stale_disruption(&kube_pod("Running", target("True", "X", old), true), now), Stale::No);
+    assert_eq!(stale_disruption(&kube_pod("Failed", target("True", "X", old), false), now), Stale::No);
     assert_eq!(
-        stale_disruption(&pod_json("Running", target("True", "TerminationByKubelet", old), false), now),
+        stale_disruption(&kube_pod("Running", target("True", "TerminationByKubelet", old), false), now),
         Stale::No,
         "the kubelet sets it before the pod is deleted, which can take arbitrarily long"
     );
-    assert_eq!(stale_disruption(&pod_json("Running", target("False", "X", old), false), now), Stale::No);
+    assert_eq!(stale_disruption(&kube_pod("Running", target("False", "X", old), false), now), Stale::No);
 }
 
 #[test]
 fn clearing_sets_false_and_drops_reason_so_a_new_disruption_is_distinguishable() {
-    let mut p = pod_json("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:00:00Z"), false);
-    clear_disruption_target(&mut p, NOW);
-    let c = &p["status"]["conditions"][0];
+    let mut j = pod_json("Running", target("True", "EvictionByEvictionAPI", "2026-12-03T09:00:00Z"), false);
+    j["metadata"]["resourceVersion"] = json!("42");
+    j["metadata"]["generation"] = json!(3);
+    j["status"]["conditions"][0]["observedGeneration"] = json!(2);
+    let p: Pod = serde_json::from_value(j).unwrap();
+    let patch = clear_disruption_target_patch(&p, NOW).unwrap();
+    assert_eq!(
+        patch["metadata"]["resourceVersion"], "42",
+        "the write must lose to a concurrent change of the pod rather than overwrite it"
+    );
+    let c = &patch["status"]["conditions"][0];
     assert_eq!(c["status"], "False");
     assert_eq!(c["lastTransitionTime"], NOW);
-    assert!(c.get("reason").is_none());
+    assert!(c["reason"].is_null() && c["message"].is_null(), "null deletes the field in a merge patch");
+    assert_eq!(c["observedGeneration"], 3, "a generation-tracking condition follows the pod's generation");
+}
+
+#[test]
+fn pod_cache_keeps_the_version_only_for_a_live_disruption_target() {
+    let mut j = pod_json("Running", target("True", "X", "2026-12-03T09:00:00Z"), false);
+    j["metadata"]["resourceVersion"] = json!("42");
+    let p: Pod = serde_json::from_value(j).unwrap();
+    assert_eq!(p.metadata.resource_version.as_deref(), Some("42"));
+    let mut j = pod_json("Running", target("False", "X", "2026-12-03T09:00:00Z"), false);
+    j["metadata"]["resourceVersion"] = json!("42");
+    let p: Pod = serde_json::from_value(j).unwrap();
+    assert!(
+        p.metadata.resource_version.is_none(),
+        "every other pod would pay for a version nobody reads"
+    );
+    assert!(clear_disruption_target_patch(&p, NOW).is_none());
 }
 
 #[test]

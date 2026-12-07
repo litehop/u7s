@@ -201,3 +201,76 @@ async fn driver_that_needs_no_attach_gets_no_attachment() {
         "attachRequired=false means the driver has no ControllerPublish to run"
     );
 }
+
+const ROLE: &str =
+    "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:controller:attachdetach-controller";
+const FLAG: &[&str] = &["--use-service-account-credentials"];
+
+/// With the pod created before the controller starts, the existing pods are recorded from the
+/// pod cache; the controller's own role grants pods only list and watch, so a live GET there is
+/// refused and, formerly, ended the controller and the whole KCM.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn existing_pod_is_attached_under_the_upstream_role_without_a_live_pod_get() {
+    let api = Apiserver::start("attach-own-role").await;
+    let admin = api.admin();
+    setup(&admin, None).await;
+    pod(&admin).await;
+    let mut kcm = Kcm::start_logged_with(&api, &[NAME], FLAG);
+
+    wait_for(
+        &admin,
+        &format!("{VAS}/{}", attach_id(HANDLE, DRIVER, "node1")),
+        "no VolumeAttachment for a pod that existed before the controller started",
+        |v| v.is_some(),
+    )
+    .await;
+    let log = kcm.log();
+    assert!(
+        !kcm.exited() && !log.contains("is not allowed"),
+        "the controller must work within its upstream role and stay up:\n{log}"
+    );
+}
+
+/// An API error on one read must retry that item, not end the controller: upstream never exits
+/// the process on an API error, and a KCM that exits takes every other controller with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_read_is_retried_and_does_not_end_the_controller() {
+    let api = Apiserver::start("attach-refused").await;
+    let admin = api.admin();
+    let role = get(&admin, ROLE).await.unwrap();
+    let rules = role["rules"].clone();
+    let without_node_get: Vec<Value> = rules
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["resources"] != json!(["nodes"]))
+        .cloned()
+        .collect();
+    assert_eq!(without_node_get.len() + 1, rules.as_array().unwrap().len());
+    patch(&admin, ROLE, json!({"rules": without_node_get})).await;
+    setup(&admin, None).await;
+    pod(&admin).await;
+    let mut kcm = Kcm::start_logged_with(&api, &[NAME], FLAG);
+
+    eventually_true("a node read refused", WITHIN, async || {
+        kcm.log()
+            .contains("is not allowed to get resource \"nodes\"")
+            || kcm.log().contains("not allowed to get nodes")
+    })
+    .await;
+    assert!(
+        !kcm.exited(),
+        "a refused read ended the controller:\n{}",
+        kcm.log()
+    );
+
+    patch(&admin, ROLE, json!({"rules": rules})).await;
+    wait_for(
+        &admin,
+        &format!("{VAS}/{}", attach_id(HANDLE, DRIVER, "node1")),
+        "the refused item was never retried once the read was allowed",
+        |v| v.is_some(),
+    )
+    .await;
+    assert!(!kcm.exited());
+}

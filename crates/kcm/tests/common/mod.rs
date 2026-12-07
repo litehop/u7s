@@ -287,13 +287,17 @@ impl Kcm {
 
     /// Like `start`, but stderr goes to a file readable through `log()`.
     pub fn start_logged(api: &Apiserver, controllers: &[&str]) -> Kcm {
-        let log = std::fs::File::create(api.dir.join("kcm.log")).unwrap();
-        Kcm::spawn(api, controllers, &[], Stdio::from(log))
+        Kcm::start_logged_with(api, controllers, &[])
     }
 
     pub fn start_logged_with(api: &Apiserver, controllers: &[&str], extra_args: &[&str]) -> Kcm {
         let log = std::fs::File::create(api.dir.join("kcm.log")).unwrap();
         Kcm::spawn(api, controllers, extra_args, Stdio::from(log))
+    }
+
+    /// Whether the process has ended; the KCM exits when a controller returns an error.
+    pub fn exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
     }
 
     pub fn log(&self) -> String {

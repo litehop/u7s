@@ -7,41 +7,11 @@ mod common;
 use common::*;
 use hyper::Method;
 use serde_json::{json, Value};
-use std::{
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
-};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use u7s_kcm::controllers::disruption::NAME;
 
 const WITHIN: Duration = Duration::from_secs(30);
 const MERGE: &str = "application/merge-patch+json";
-
-struct Kcm(Child);
-
-impl Kcm {
-    fn start(api: &Apiserver) -> Kcm {
-        let d = |f: &str| api.dir.join(f).to_string_lossy().into_owned();
-        let kubeconfig = std::fs::read_to_string(api.dir.join("kubeconfig"))
-            .unwrap()
-            .replace(":6443", &format!(":{}", api.port));
-        std::fs::write(api.dir.join("kcm-kubeconfig"), kubeconfig).unwrap();
-        Kcm(Command::new(env!("CARGO_BIN_EXE_u7s-kcm"))
-            .args(["--kubeconfig", &d("kcm-kubeconfig")])
-            .args(["--root-ca-file", &d("ca-bundle.pem")])
-            .args(["--controllers", NAME])
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap())
-    }
-}
-
-impl Drop for Kcm {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
 
 fn rfc3339(epoch: u64) -> String {
     let (days, rem) = ((epoch / 86400) as i64, epoch % 86400);
@@ -183,7 +153,7 @@ fn counts(s: &Value) -> [i64; 4] {
 async fn int_min_available_counts_ready_pods_and_follows_pod_changes() {
     let api = Apiserver::start("pdb-int").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, &[NAME]);
     for (n, ready) in [("a", true), ("b", true), ("c", false)] {
         create_pod(&admin, n, None, ready).await;
     }
@@ -218,7 +188,7 @@ async fn int_min_available_counts_ready_pods_and_follows_pod_changes() {
 async fn percent_budget_uses_the_controller_scale_not_the_pods_that_exist() {
     let api = Apiserver::start("pdb-percent").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, &[NAME]);
     let owner = create_replica_set(&admin, "web", 10).await;
     for n in ["a", "b", "c"] {
         create_pod(&admin, n, Some(&owner), true).await;
@@ -238,7 +208,7 @@ async fn percent_budget_uses_the_controller_scale_not_the_pods_that_exist() {
 async fn pod_without_a_findable_controller_fails_safe_with_sync_failed() {
     let api = Apiserver::start("pdb-failsafe").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, &[NAME]);
     let missing = json!({"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "ghost",
         "uid": "00000000-0000-0000-0000-000000000000", "controller": true});
     create_pod(&admin, "orphan", Some(&missing), true).await;
@@ -266,7 +236,7 @@ async fn pod_without_a_findable_controller_fails_safe_with_sync_failed() {
 async fn expired_disrupted_pod_entries_are_dropped_and_fresh_ones_kept() {
     let api = Apiserver::start("pdb-disrupted").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api);
+    let _kcm = Kcm::start(&api, &[NAME]);
     for n in ["fresh", "stale"] {
         create_pod(&admin, n, None, true).await;
     }
@@ -312,7 +282,7 @@ async fn stale_disruption_target_condition_is_reset_to_false() {
     .await;
     // Started only now: a controller that already saw the pod without the condition would defer
     // the check by the full 2 minute stale timeout instead of examining the pod on first sight.
-    let _kcm = Kcm::start(&api);
+    let kcm = Kcm::start_logged_with(&api, &[NAME], &["--use-service-account-credentials"]);
 
     let start = Instant::now();
     loop {
@@ -325,7 +295,10 @@ async fn stale_disruption_target_condition_is_reset_to_false() {
             .unwrap()
             .clone();
         if cond["status"] == "False" {
-            assert!(cond.get("reason").is_none() || cond["reason"].is_null());
+            assert!(
+                cond["reason"].as_str().is_none_or(str::is_empty),
+                "a cleared condition must not keep the old reason: {cond}"
+            );
             let ready = pod["status"]["conditions"]
                 .as_array()
                 .unwrap()
@@ -334,6 +307,12 @@ async fn stale_disruption_target_condition_is_reset_to_false() {
             assert!(
                 ready,
                 "clearing the condition must not drop the pod's other conditions"
+            );
+            let log = kcm.log();
+            assert!(
+                !log.contains("is not allowed"),
+                "under its own system:controller:disruption-controller role the controller must not \
+                 need `get pods`, which upstream does not grant:\n{log}"
             );
             return;
         }
