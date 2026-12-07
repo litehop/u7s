@@ -7,13 +7,15 @@
 //!          --node-startup-grace-period <d> --node-eviction-rate <f>
 //!          --secondary-node-eviction-rate <f> --large-cluster-size-threshold <n>
 //!          --unhealthy-zone-threshold <f>]
+//!         [--cluster-signing-cert-file <path> --cluster-signing-key-file <path>
+//!          --cluster-signing-duration <d>]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
 
 use std::sync::Arc;
 use u7s_kcm::{
-    controllers::{self, node_ipam, node_lifecycle, Ctx},
+    controllers::{self, csr_signing, node_ipam, node_lifecycle, Ctx},
     registry::Registry,
 };
 
@@ -24,6 +26,7 @@ struct Args {
     terminated_pod_gc_threshold: i32,
     node_ipam: node_ipam::Flags,
     node_lifecycle: node_lifecycle::Flags,
+    cluster_signing: csr_signing::Flags,
 }
 
 fn mask_size(k: &str, v: &str) -> Result<Option<u8>, String> {
@@ -35,6 +38,7 @@ fn flags() -> Result<Args, String> {
     let mut threshold = controllers::pod_gc::DEFAULT_THRESHOLD;
     let mut ipam = node_ipam::Flags::default();
     let mut nlc = node_lifecycle::Flags::default();
+    let mut signing = csr_signing::Flags::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
@@ -75,6 +79,12 @@ fn flags() -> Result<Args, String> {
             "--unhealthy-zone-threshold" => {
                 nlc.unhealthy_zone_threshold = v.parse().map_err(|e| format!("{k}: {e}"))?;
             }
+            "--cluster-signing-cert-file" => signing.cert_file = v,
+            "--cluster-signing-key-file" => signing.key_file = v,
+            "--cluster-signing-duration" => {
+                signing.duration =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
             "--kubeconfig" => kubeconfig = Some(v),
             "--root-ca-file" => root_ca = Some(v),
             "--controllers" => {
@@ -103,6 +113,7 @@ fn flags() -> Result<Args, String> {
         terminated_pod_gc_threshold: threshold,
         node_ipam: ipam,
         node_lifecycle: nlc,
+        cluster_signing: signing,
     })
 }
 
@@ -137,6 +148,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         terminated_pod_gc_threshold,
         node_ipam,
         node_lifecycle,
+        cluster_signing,
     } = flags().unwrap_or_else(|e| {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
@@ -155,6 +167,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         terminated_pod_gc_threshold,
         node_ipam: Arc::new(node_ipam),
         node_lifecycle: Arc::new(node_lifecycle),
+        cluster_signing: Arc::new(cluster_signing),
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {

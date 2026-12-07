@@ -1,7 +1,9 @@
 //! Local-only Rust KCM. Not wired into install.sh or releases.
 
 pub mod api;
+pub mod bootstrap_token;
 pub mod controllers;
+pub mod csr;
 pub mod events;
 pub mod expectations;
 pub mod informer;

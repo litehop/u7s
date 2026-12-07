@@ -44,8 +44,14 @@ if [ -z "$got" ]; then ok "empty ported file is pure Go (no names)"; else bad "e
 # Go and Rust must never both run a controller: Go's added exclusions are exactly Rust's names.
 ported="$(kcm_ported_names < "$DIR/kcm-ported-controllers.txt")"
 go_flag="$(kcm_controllers_without_ported "$BASE" "$ported")"
-excluded="${go_flag#"$BASE"}"
+excluded="${go_flag#*,-clusterrole-aggregation-controller,-service-cidr-controller}"
 if [ -n "$ported" ] && [ "$excluded" = ",-${ported//,/,-}" ]; then ok "Go's added exclusions equal the Rust list from the shipped ported file"; else bad "exclusions '$excluded' vs ported '$ported'"; fi
+for n in ${ported//,/ }; do
+  case ",$go_flag," in
+    *",$n,"*) bad "Go still lists $n by name ahead of -$n, and Go enables on the first match" ;;
+    *) ok "Go does not enable ported $n by name" ;;
+  esac
+done
 
 echo ""
 echo "kcm-controllers-mode logic: $PASS passed, $FAIL failed"
