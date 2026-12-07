@@ -156,32 +156,70 @@ async fn edited_configmap_is_restored_so_pods_never_trust_a_wrong_ca() {
     .await;
 }
 
-/// The apiserver seeds the ConfigMap at namespace creation, so a controller whose cache has not
-/// seen it yet plans a create and loses with 409. `apply` must turn that into a patch right away;
-/// otherwise the wrong CA stays until the retry backoff, and forever if the cache never catches up.
+const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
+
+/// The role grants create and update on configmaps, not get or patch; any other verb is a 403
+/// that leaves the ConfigMap unrestored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn create_losing_to_an_existing_configmap_patches_it_instead_of_backing_off() {
+async fn own_identity_creates_and_restores_with_only_create_and_update() {
+    let api = Apiserver::start("rootca-sa").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    create_ns(&admin, "sa").await;
+    let ca = root_ca(&api);
+    eventually(&admin, "sa", "publish as own SA", |c| {
+        holds_root_ca(&ca)(c) && has_description(c)
+    })
+    .await;
+    patch_cm(
+        &admin,
+        "sa",
+        json!({"data": {"ca.crt": "wrong", "junk": "1"},
+               "metadata": {"annotations": {"kubernetes.io/description": null}}}),
+    )
+    .await;
+    eventually(&admin, "sa", "restore as own SA (update, not patch)", |c| {
+        holds_root_ca(&ca)(c) && has_description(c)
+    })
+    .await;
+}
+
+/// A writer racing the controller makes its PUT answer 409; the namespace must be requeued and
+/// converge once the writer stops, not be dropped with the tampered CA in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writer_conflicts_are_retried_until_the_ca_is_restored() {
+    let api = Apiserver::start("rootca-conflict").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    create_ns(&admin, "busy").await;
+    let ca = root_ca(&api);
+    eventually(&admin, "busy", "initial publish", holds_root_ca(&ca)).await;
+    for i in 0..40 {
+        patch_cm(
+            &admin,
+            "busy",
+            json!({"data": {"ca.crt": format!("wrong-{i}"), format!("junk{i}"): "1"}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    eventually(&admin, "busy", "conflicting PUTs were not retried", |c| {
+        holds_root_ca(&ca)(c)
+    })
+    .await;
+}
+
+/// The apiserver seeds the ConfigMap at namespace creation, so a controller whose cache has not
+/// seen it yet plans a create and loses with 409 AlreadyExists; that is not a failure to retry
+/// (the watch event brings the update).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_losing_to_an_existing_configmap_is_not_an_error() {
     let api = Apiserver::start("rootca-409").await;
     let admin = api.admin();
     create_ns(&admin, "raced").await;
-    patch_cm(
-        &admin,
-        "raced",
-        json!({"data": {"ca.crt": "wrong", "junk": "1"}}),
-    )
-    .await;
-    let ca = root_ca(&api);
-
-    apply(&admin.0, "raced", Action::Create, &ca)
+    apply(&admin.0, "raced", Action::Create, &root_ca(&api))
         .await
-        .expect("a 409 on create means the ConfigMap exists; it must be reconciled, not failed");
-
-    let cm = get_cm(&admin, "raced").await.unwrap();
-    assert_eq!(
-        cm["data"]["ca.crt"], ca,
-        "pods in the namespace would verify the apiserver against the wrong CA"
-    );
-    assert!(has_description(&cm));
+        .expect("AlreadyExists on create must not back off; the informer event reconciles");
 }
 
 #[test]

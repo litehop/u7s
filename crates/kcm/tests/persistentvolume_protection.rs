@@ -142,3 +142,56 @@ async fn unbound_pv_deletes_promptly() {
     })
     .await;
 }
+
+const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
+
+/// The role grants get, list, watch and update on persistentvolumes, not patch; any other write
+/// verb is a 403 and the PV is never protected or released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_identity_protects_and_releases_with_update() {
+    let api = Apiserver::start("pvprot-sa").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create(&admin, "pv3").await;
+    wait_for(&admin, "pv3", "finalizer add under own SA", |p| {
+        p.is_some_and(has_finalizer)
+    })
+    .await;
+    delete(&admin, "pv3").await;
+    wait_for(&admin, "pv3", "finalizer removal under own SA", |p| {
+        p.is_none()
+    })
+    .await;
+}
+
+/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state
+/// and neither lose the finalizer nor overwrite the writer's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writer_conflicts_are_retried_without_losing_either_write() {
+    let api = Apiserver::start("pvprot-conflict").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create(&admin, "pv4").await;
+    for i in 0..40 {
+        call(
+            &admin,
+            Method::PATCH,
+            "/api/v1/persistentvolumes/pv4",
+            Some(json!({"metadata": {"labels": {"gen": i.to_string()}}})),
+            "application/merge-patch+json",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_for(&admin, "pv4", "finalizer lost to conflicts", |p| {
+        p.is_some_and(has_finalizer)
+    })
+    .await;
+    let pv = get(&admin, "pv4").await.unwrap();
+    assert_eq!(
+        pv["metadata"]["labels"]["gen"], "39",
+        "the controller's update overwrote a newer concurrent write"
+    );
+}

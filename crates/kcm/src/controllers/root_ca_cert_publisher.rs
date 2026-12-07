@@ -3,18 +3,21 @@
 //! mount it; without it they never start.
 //!
 //! Matches upstream's `rootcacertpublisher`: create when missing, restore the
-//! data and the description annotation on drift, skip terminating namespaces.
+//! data and the description annotation on drift by updating the cached copy
+//! (the role grants create and update, not get or patch), skip terminating
+//! namespaces.
 
 use super::Ctx;
 use crate::{
     api::namespace_terminating,
     informer::{Config, Object},
-    narrow::{NarrowCm, NarrowNs},
+    narrow::NarrowNs,
     workqueue,
 };
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
-use serde_json::{json, Map, Value};
+use serde::{Deserialize, Deserializer};
+use serde_json::{json, Value};
 
 pub const NAME: &str = "root-ca-certificate-publisher-controller";
 /// Upstream runs one worker.
@@ -23,16 +26,37 @@ pub const CONFIGMAP: &str = "kube-root-ca.crt";
 const DESCRIPTION_KEY: &str = "kubernetes.io/description";
 const DESCRIPTION: &str = "Contains a CA bundle that can be used to verify the kube-apiserver when using internal endpoints such as the internal service IP or kubernetes.default.svc. No other usage is guaranteed across distributions of Kubernetes clusters.";
 
+/// The whole cached ConfigMap: an update is a PUT of the full object, so the narrow shape the
+/// other controllers cache would drop labels, owner references and the like.
+#[derive(Clone, Debug)]
+pub struct CachedCm(pub Value);
+
+impl<'de> Deserialize<'de> for CachedCm {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d).map(CachedCm)
+    }
+}
+
+impl Object for CachedCm {
+    fn namespace(&self) -> &str {
+        self.0["metadata"]["namespace"].as_str().unwrap_or("")
+    }
+    fn name(&self) -> &str {
+        self.0["metadata"]["name"].as_str().unwrap_or("")
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Action {
     None,
     Create,
-    /// Merge-patch body restoring the data and the description annotation.
-    Patch(Value),
+    /// The cached ConfigMap with data and description annotation restored, PUT at its cached
+    /// resourceVersion: a concurrent writer makes the apiserver answer 409 and the sync retries.
+    Update(Value),
 }
 
 /// `ns` is the namespace's cached object (None if gone), `cm` the cached ConfigMap.
-pub fn plan(ns: Option<&NarrowNs>, cm: Option<&NarrowCm>, root_ca: &str) -> Action {
+pub fn plan(ns: Option<&NarrowNs>, cm: Option<&CachedCm>, root_ca: &str) -> Action {
     let Some(ns) = ns else {
         return Action::None;
     };
@@ -47,41 +71,27 @@ pub fn plan(ns: Option<&NarrowNs>, cm: Option<&NarrowCm>, root_ca: &str) -> Acti
     let Some(cm) = cm else {
         return Action::Create;
     };
-    let data_ok = cm
-        .data
-        .as_ref()
-        .is_some_and(|d| d.len() == 1 && d.get("ca.crt").map(String::as_str) == Some(root_ca));
-    let described = cm
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(DESCRIPTION_KEY))
+    let data_ok = cm.0["data"]
+        .as_object()
+        .is_some_and(|d| d.len() == 1 && d.get("ca.crt").and_then(Value::as_str) == Some(root_ca));
+    let described = cm.0["metadata"]["annotations"][DESCRIPTION_KEY]
+        .as_str()
         .is_some_and(|d| !d.is_empty());
     if data_ok && described {
         return Action::None;
     }
-    Action::Patch(restore(cm.data.iter().flat_map(|d| d.keys()), root_ca))
+    let mut next = cm.0.clone();
+    restore(&mut next, root_ca);
+    Action::Update(next)
 }
 
-/// Foreign keys in `existing` are nulled out; the cache may not hold them yet, which is fine:
-/// the watch event for the write requeues the namespace and the next plan removes any left.
-fn restore<'a>(existing: impl Iterator<Item = &'a String>, root_ca: &str) -> Value {
-    let mut data = Map::new();
-    for k in existing {
-        data.insert(k.clone(), Value::Null);
+/// Replaces the data wholesale, so foreign keys disappear as with upstream's Update.
+fn restore(cm: &mut Value, root_ca: &str) {
+    cm["data"] = json!({"ca.crt": root_ca});
+    if !cm["metadata"]["annotations"].is_object() {
+        cm["metadata"]["annotations"] = json!({});
     }
-    data.insert("ca.crt".into(), json!(root_ca));
-    json!({
-        "metadata": {"annotations": {DESCRIPTION_KEY: DESCRIPTION}},
-        "data": data,
-    })
-}
-
-/// A create that loses to the apiserver's own seeding means the ConfigMap exists and our cache has
-/// not seen it: reconcile it now instead of backing off.
-fn on_conflict(action: &Action, st: StatusCode, root_ca: &str) -> Option<Action> {
-    (matches!(action, Action::Create) && st == StatusCode::CONFLICT)
-        .then(|| Action::Patch(restore(std::iter::empty(), root_ca)))
+    cm["metadata"]["annotations"][DESCRIPTION_KEY] = json!(DESCRIPTION);
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -97,7 +107,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     namespaces.subscribe(move |ev| q_ns.add(ev.object().name()));
     let mut cfg = Config::new("/api/v1/configmaps");
     cfg.field_selector = Some(format!("metadata.name={CONFIGMAP}"));
-    let configmaps = ctx.informers.informer::<NarrowCm>(cfg);
+    let configmaps = ctx.informers.informer::<CachedCm>(cfg);
     let q_cm = q.clone();
     configmaps.subscribe(move |ev| q_cm.add(ev.object().namespace()));
     namespaces.wait_synced().await?;
@@ -112,6 +122,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     .await
 }
 
+/// A 409 on create means the apiserver's own seeding won, which is a success: the seeded ConfigMap's watch
+/// event requeues the namespace and the next plan updates it.
 pub async fn apply(
     client: &HyperApiClient,
     ns: &str,
@@ -119,54 +131,28 @@ pub async fn apply(
     root_ca: &str,
 ) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{ns}/configmaps");
-    if action == Action::None {
-        return Ok(());
-    }
-    let mut action = action;
-    loop {
-        let (st, body) = send(client, &path, &action, root_ca).await?;
-        if let Some(next) = on_conflict(&action, st, root_ca) {
-            action = next;
-            continue;
-        }
-        return if st.is_success() || tolerated(st, &body) {
-            Ok(())
-        } else {
-            Err(format!("{path}: HTTP {st}: {body}"))
-        };
-    }
-}
-
-async fn send(
-    client: &HyperApiClient,
-    path: &str,
-    action: &Action,
-    root_ca: &str,
-) -> Result<(StatusCode, String), String> {
-    match action {
-        Action::None => Ok((StatusCode::OK, String::new())), // never sent; apply returns first
+    let (method, url, body) = match action {
+        Action::None => return Ok(()),
         Action::Create => {
             let cm = json!({
                 "apiVersion": "v1", "kind": "ConfigMap",
                 "metadata": {"name": CONFIGMAP, "annotations": {DESCRIPTION_KEY: DESCRIPTION}},
                 "data": {"ca.crt": root_ca},
             });
-            client
-                .request(Method::POST, path, Some(cm.to_string()))
-                .await
+            (Method::POST, path.clone(), cm)
         }
-        Action::Patch(p) => {
-            client
-                .request_with_content_type(
-                    Method::PATCH,
-                    &format!("{path}/{CONFIGMAP}"),
-                    Some(p.to_string()),
-                    crate::api::MERGE_PATCH,
-                )
-                .await
-        }
+        Action::Update(cm) => (Method::PUT, format!("{path}/{CONFIGMAP}"), cm),
+    };
+    let (st, resp) = client
+        .request(method.clone(), &url, Some(body.to_string()))
+        .await
+        .map_err(|e| format!("{method} {url}: {e:#}"))?;
+    let exists = method == Method::POST && st == StatusCode::CONFLICT;
+    if st.is_success() || exists || tolerated(st, &resp) {
+        Ok(())
+    } else {
+        Err(format!("{method} {url}: HTTP {st}: {resp}"))
     }
-    .map_err(|e| format!("{e:#}"))
 }
 
 /// The namespace is gone or terminating: nothing to publish, and retrying cannot help.
@@ -187,11 +173,10 @@ mod tests {
             .unwrap()
     }
 
-    fn cm(data: Value, annotation: Option<&str>) -> NarrowCm {
+    fn cm(data: Value, annotation: Option<&str>) -> CachedCm {
         let a = annotation.map(|v| json!({DESCRIPTION_KEY: v}));
-        serde_json::from_value(
-            json!({"metadata": {"name": CONFIGMAP, "namespace": "n", "annotations": a}, "data": data}),
-        )
+        serde_json::from_value(json!({"metadata": {"name": CONFIGMAP, "namespace": "n",
+            "resourceVersion": "7", "labels": {"k": "v"}, "annotations": a}, "data": data}))
         .unwrap()
     }
 
@@ -222,53 +207,45 @@ mod tests {
     }
 
     #[test]
-    fn edited_ca_and_foreign_keys_are_restored() {
+    fn edited_ca_and_foreign_keys_are_restored_on_the_cached_copy() {
         let c = cm(json!({"ca.crt": "tampered", "extra": "1"}), Some("x"));
-        let Action::Patch(p) = plan(Some(&ns(Some("Active"))), Some(&c), CA) else {
-            panic!("drift must be patched");
+        let Action::Update(u) = plan(Some(&ns(Some("Active"))), Some(&c), CA) else {
+            panic!("drift must be updated");
         };
         assert_eq!(
-            p["data"],
-            json!({"ca.crt": CA, "extra": null}),
+            u["data"],
+            json!({"ca.crt": CA}),
             "pods trust this CA; extra keys are removed as upstream's Update does"
+        );
+        assert_eq!(
+            u["metadata"]["resourceVersion"], "7",
+            "the cached resourceVersion makes a concurrent writer fail the PUT with 409"
+        );
+        assert_eq!(
+            u["metadata"]["labels"],
+            json!({"k": "v"}),
+            "a PUT replaces the object, so fields we do not own must be carried over"
         );
     }
 
     #[test]
     fn missing_description_annotation_is_restored() {
         let c = cm(json!({"ca.crt": CA}), None);
-        assert!(matches!(
-            plan(Some(&ns(Some("Active"))), Some(&c), CA),
-            Action::Patch(_)
-        ));
+        let Action::Update(u) = plan(Some(&ns(Some("Active"))), Some(&c), CA) else {
+            panic!("a missing annotation must be restored");
+        };
+        assert_eq!(u["metadata"]["annotations"][DESCRIPTION_KEY], DESCRIPTION);
         let empty = cm(json!({"ca.crt": CA}), Some(""));
         assert!(matches!(
             plan(Some(&ns(Some("Active"))), Some(&empty), CA),
-            Action::Patch(_)
+            Action::Update(_)
         ));
-    }
-
-    #[test]
-    fn create_losing_to_apiserver_seeding_reconciles_immediately() {
-        let Some(Action::Patch(p)) = on_conflict(&Action::Create, StatusCode::CONFLICT, CA) else {
-            panic!("409 on create must turn into a patch, not a backoff retry");
-        };
-        assert_eq!(p["data"], json!({"ca.crt": CA}));
-        assert_eq!(p["metadata"]["annotations"][DESCRIPTION_KEY], DESCRIPTION);
-        assert!(on_conflict(&Action::Create, StatusCode::FORBIDDEN, CA).is_none());
-        assert!(
-            on_conflict(&Action::Patch(json!({})), StatusCode::CONFLICT, CA).is_none(),
-            "a conflicting patch is a real error, not an exists-race"
-        );
     }
 
     #[test]
     fn terminating_namespace_errors_are_tolerated_others_retried() {
         assert!(tolerated(StatusCode::NOT_FOUND, ""));
-        assert!(tolerated(
-            StatusCode::FORBIDDEN,
-            NS_TERMINATING
-        ));
+        assert!(tolerated(StatusCode::FORBIDDEN, NS_TERMINATING));
         assert!(
             !tolerated(
                 StatusCode::FORBIDDEN,
@@ -277,6 +254,9 @@ mod tests {
             "only the structured cause may suppress an error"
         );
         assert!(!tolerated(StatusCode::FORBIDDEN, "RBAC: denied"));
-        assert!(!tolerated(StatusCode::CONFLICT, ""));
+        assert!(
+            !tolerated(StatusCode::CONFLICT, ""),
+            "a stale PUT must fail so the namespace is requeued on fresh state"
+        );
     }
 }

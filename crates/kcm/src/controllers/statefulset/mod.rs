@@ -711,17 +711,37 @@ impl Controller {
             if logic::claim_owner_up_to_date(&refs, set, pod) {
                 continue;
             }
-            let patch = json!({"metadata": {
-                "resourceVersion": c.metadata.resource_version,
-                "ownerReferences": logic::updated_claim_refs(&refs, set, pod),
-            }});
-            self.patch(&claim_path(&set.namespace, &name), &patch, MERGE_PATCH)
-                .await
+            let path = claim_path(&set.namespace, &name);
+            self.update_claim_refs(
+                &path,
+                c.metadata.resource_version.as_deref(),
+                logic::updated_claim_refs(&refs, set, pod),
+            )
+            .await
                 .map_err(|e| {
                     format!("could not update claim {name} for delete policy ownerRefs: {e}")
                 })?;
         }
         Ok(())
+    }
+
+    /// Upstream `UpdateClaim`: an Update of the claim. The cache keeps only the fields the
+    /// controller reads, so the live claim is read for the full object and pinned to the cached
+    /// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
+    async fn update_claim_refs(
+        &self,
+        path: &str,
+        rv: Option<&str>,
+        refs: Vec<Value>,
+    ) -> Result<(), String> {
+        let rv = api::require_rv(path, rv)?;
+        api::update_live(&self.client, path, path, |live| {
+            live["metadata"]["ownerReferences"] = json!(refs);
+            live["metadata"]["resourceVersion"] = json!(rv);
+        })
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("{path}: not found"))
     }
 
     async fn patch(&self, path: &str, patch: &Value, content_type: &str) -> Result<(), String> {
