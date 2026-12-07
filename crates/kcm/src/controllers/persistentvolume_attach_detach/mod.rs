@@ -294,14 +294,10 @@ impl Controller<'_> {
             }
             m.clone()
         };
-        let uncertain = self.created.lock().unwrap().uncertain();
-        for id in uncertain {
-            let path = format!("{VA_PATH}/{id}");
-            match get_json(self.client, &path).await? {
-                None => self.created.lock().unwrap().forget(&id),
-                Some(_) => self.created.lock().unwrap().confirm(&id),
-            }
-        }
+        resolve_uncertain(&self.created, |id| async move {
+            Ok(get_json(self.client, &format!("{VA_PATH}/{id}")).await?.is_some())
+        })
+        .await?;
         let elsewhere = |pv: &str| {
             let cached: Vec<(String, bool, Option<String>)> = self.vas.with(|s| {
                 s.iter()
@@ -343,18 +339,16 @@ impl Controller<'_> {
                 "metadata": {"name": id},
                 "spec": {"attacher": w.driver, "nodeName": node,
                          "source": {"persistentVolumeName": w.pv}}});
-            self.created.lock().unwrap().record(&id, &w.pv, node);
+            begin_create(&mut self.created.lock().unwrap(), &id, &w.pv, node);
             let res = request(self.client, Method::POST, VA_PATH, Some(&va)).await;
-            match res {
-                Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => {}
-                Ok((st, resp)) => {
-                    self.created.lock().unwrap().forget(&id);
-                    return Err(format!("POST {VA_PATH}: HTTP {st}: {resp}"));
-                }
-                Err(e) => {
-                    self.created.lock().unwrap().mark_uncertain(&id);
-                    return Err(e);
-                }
+            let (outcome, err) = match res {
+                Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => (Post::Done, None),
+                Ok((st, resp)) => (Post::Rejected, Some(format!("POST {VA_PATH}: HTTP {st}: {resp}"))),
+                Err(e) => (Post::Transport, Some(e)),
+            };
+            finish_create(&mut self.created.lock().unwrap(), &id, outcome);
+            if let Some(e) = err {
+                return Err(e);
             }
         }
         for w in &p.blocked {

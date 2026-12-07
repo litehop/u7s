@@ -130,6 +130,48 @@ impl Created {
     }
 }
 
+/// How a VolumeAttachment create ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Post {
+    /// Created, or already there.
+    Done,
+    /// The apiserver answered with a failure.
+    Rejected,
+    /// No answer; the apiserver may or may not have it.
+    Transport,
+}
+
+/// Tracks a create before it is sent, then settles the entry by its outcome.
+pub fn begin_create(created: &mut Created, id: &str, pv: &str, node: &str) {
+    created.record(id, pv, node);
+}
+
+pub fn finish_create(created: &mut Created, id: &str, outcome: Post) {
+    match outcome {
+        Post::Done => {}
+        Post::Rejected => created.forget(id),
+        Post::Transport => created.mark_uncertain(id),
+    }
+}
+
+/// Settles every uncertain entry from an apiserver read; `exists` returns whether the
+/// VolumeAttachment is there, or the read error that leaves the entry uncertain.
+pub async fn resolve_uncertain<F, Fut>(created: &std::sync::Mutex<Created>, exists: F) -> Result<(), String>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, String>>,
+{
+    let ids = created.lock().unwrap().uncertain();
+    for id in ids {
+        if exists(id.clone()).await? {
+            created.lock().unwrap().confirm(&id);
+        } else {
+            created.lock().unwrap().forget(&id);
+        }
+    }
+    Ok(())
+}
+
 /// Whether the exclusive volume `pv` is attached, or being attached by us, on a node other than
 /// `node`. `cached` is the informer's VolumeAttachments as (node, deleting, volume).
 pub fn attached_elsewhere<'a>(
@@ -259,6 +301,54 @@ mod tests {
             !c.blocks("pv1", "node-b", &|_| false),
             "a 404 forgets the entry so the volume is not stranded"
         );
+    }
+
+    fn blocks_b(c: &mut Created) -> bool {
+        c.blocks("pv1", "node-b", &|_| false)
+    }
+
+    #[test]
+    fn create_outcome_decides_whether_the_volume_stays_blocked_on_other_nodes() {
+        let mut c = Created::default();
+        begin_create(&mut c, "va-a", "pv1", "node-a");
+        assert!(blocks_b(&mut c), "an in-flight create must already block a second node");
+        finish_create(&mut c, "va-a", Post::Done);
+        assert!(blocks_b(&mut c), "a successful create blocks until the informer shows it");
+        finish_create(&mut c, "va-a", Post::Rejected);
+        assert!(!blocks_b(&mut c), "a rejected create must not strand the volume");
+
+        begin_create(&mut c, "va-a", "pv1", "node-a");
+        finish_create(&mut c, "va-a", Post::Transport);
+        assert_eq!(
+            c.uncertain(),
+            vec!["va-a".to_owned()],
+            "a transport error leaves the create unknown; it must be read back, not assumed"
+        );
+        assert!(blocks_b(&mut c), "an unknown create may exist, so it keeps blocking");
+    }
+
+    #[tokio::test]
+    async fn uncertain_entries_are_settled_from_the_apiserver_read() {
+        let created = std::sync::Mutex::new(Created::default());
+        {
+            let mut c = created.lock().unwrap();
+            for (id, pv) in [("va-there", "pv1"), ("va-gone", "pv2")] {
+                begin_create(&mut c, id, pv, "node-a");
+                finish_create(&mut c, id, Post::Transport);
+            }
+        }
+        resolve_uncertain(&created, |id| async move { Ok(id == "va-there") }).await.unwrap();
+        {
+            let mut c = created.lock().unwrap();
+            assert!(c.uncertain().is_empty(), "nothing stays uncertain after a successful read");
+            assert!(c.blocks("pv1", "node-b", &|_| false), "an existing attachment keeps blocking");
+            assert!(!c.blocks("pv2", "node-b", &|_| false), "a 404 means the create never landed; the volume is free");
+        }
+
+        finish_create(&mut created.lock().unwrap(), "va-there", Post::Transport);
+        let r = resolve_uncertain(&created, |_| async { Err("down".to_owned()) }).await;
+        assert!(r.is_err(), "a failed read is retried, not treated as absent");
+        assert_eq!(created.lock().unwrap().uncertain().len(), 1);
     }
 
     fn w(handle: &str) -> Wanted {
