@@ -223,12 +223,9 @@ async fn run(thp: Result<(), std::io::Error>) {
             Err(e) => tracing::error!("controller task failed: {e}"),
         },
         why = informers.wait_informer_death() => tracing::error!("{why}"),
-        why = async {
-            match &clients {
-                Some(c) => c.wait_expired().await,
-                None => std::future::pending().await,
-            }
-        } => tracing::error!("{why}"),
+    }
+    if let Some(c) = &clients {
+        c.cleanup();
     }
     std::process::exit(1);
 }

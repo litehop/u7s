@@ -4,9 +4,8 @@
 //! `system:controller:*` role. The root client (the KCM's own identity) only provisions the
 //! ServiceAccounts and mints their tokens.
 //!
-//! Tokens last an hour and are re-minted once 20% of that lifetime is left. A re-mint is retried
-//! until the token actually expires; after that the factory reports it through
-//! [`ClientFactory::wait_expired`] so the process exits instead of running on a dead identity.
+//! Tokens last an hour and are re-minted once 20% of that lifetime is left. A failed re-mint is
+//! retried indefinitely, also past expiry, as upstream does.
 
 use crate::time;
 use hyper::{Method, StatusCode};
@@ -19,7 +18,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{sync::mpsc, time::Instant};
+use tokio::time::Instant;
 
 pub const NAMESPACE: &str = "kube-system";
 const EXPIRATION_SECONDS: u64 = 3600;
@@ -115,9 +114,13 @@ where
     }
 }
 
-/// Re-mints before `first` runs out and hands every new token to `publish`. Returns only when
-/// a token has expired without a replacement, with the reason.
-async fn keep_fresh<M, F, P>(first: Minted, mint: M, publish: P) -> String
+/// Re-mints before `first` runs out and hands every new token to `publish`, forever. As upstream,
+/// an expired token is not fatal: that controller's requests fail with 401 and the refresh keeps
+/// retrying, logged at error level, until it succeeds.
+///
+/// `TokenFile` re-reads the file at most once a minute, so a client can present the old token for
+/// up to a minute after `publish`; the 20% leeway (twelve minutes) absorbs that.
+async fn keep_fresh<M, F, P>(first: Minted, mint: M, publish: P, sa: String) -> !
 where
     M: Fn() -> F,
     F: Future<Output = Result<Minted, String>>,
@@ -136,7 +139,12 @@ where
                     window = Window::starting_now(m.lifetime);
                     break;
                 }
-                Err(e) if Instant::now() >= window.expires_at => return e,
+                Err(e) if Instant::now() >= window.expires_at => {
+                    tracing::error!(
+                        "service account token for {NAMESPACE}/{sa} has expired, refresh failing: {e}"
+                    );
+                    tokio::time::sleep(REFRESH_RETRY).await;
+                }
                 Err(e) => {
                     tracing::warn!("refreshing service account token failed, retrying: {e}");
                     tokio::time::sleep(REFRESH_RETRY).await;
@@ -152,8 +160,6 @@ pub struct ClientFactory {
     creds: politeia::ClientCreds,
     token_dir: PathBuf,
     clients: tokio::sync::Mutex<HashMap<String, Arc<HyperApiClient>>>,
-    expired_tx: mpsc::UnboundedSender<String>,
-    expired_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
 }
 
 impl ClientFactory {
@@ -166,18 +172,19 @@ impl ClientFactory {
         token_dir: &Path,
     ) -> Result<Self, String> {
         let creds = politeia::parse_kubeconfig(kubeconfig).map_err(|e| format!("{e:#}"))?;
-        let token_dir = token_dir.join(format!("u7s-kcm-tokens-{}", std::process::id()));
-        private_dir(&token_dir)?;
-        let (expired_tx, expired_rx) = mpsc::unbounded_channel();
+        let token_dir = private_dir(token_dir)?;
         Ok(ClientFactory {
             root,
             server: creds.server.clone(),
             creds,
             token_dir,
             clients: Default::default(),
-            expired_tx,
-            expired_rx: tokio::sync::Mutex::new(expired_rx),
         })
+    }
+
+    /// Removes the token directory; best effort, for use just before the process exits.
+    pub fn cleanup(&self) {
+        let _ = std::fs::remove_dir_all(&self.token_dir);
     }
 
     /// The client authenticating as ServiceAccount `kube-system/<sa>`, created on first use and
@@ -208,22 +215,14 @@ impl ClientFactory {
             SwapConnector::from(connector),
             Some(BearerSource::File(token)),
         ));
-        let (tx, name) = (self.expired_tx.clone(), sa.to_owned());
-        tokio::spawn(async move {
-            let why = keep_fresh(first, mint, |t| write_token(&path, t)).await;
-            let _ = tx.send(format!(
-                "service account token for {NAMESPACE}/{name} expired: {why}"
-            ));
-        });
+        tokio::spawn(keep_fresh(
+            first,
+            mint,
+            move |t| write_token(&path, t),
+            sa.to_owned(),
+        ));
         clients.insert(sa.to_owned(), client.clone());
         Ok(client)
-    }
-
-    /// Resolves when a controller's token has expired without being renewed; its client is then
-    /// unauthenticated and the process must exit.
-    pub async fn wait_expired(&self) -> String {
-        let mut rx = self.expired_rx.lock().await;
-        rx.recv().await.expect("the factory holds a sender")
     }
 }
 
@@ -284,14 +283,37 @@ fn parse_token(body: &str, now_secs: i64) -> Result<Minted, String> {
     })
 }
 
-fn private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let _ = std::fs::remove_dir_all(dir);
+/// Creates a fresh directory with an unguessable name under `parent`. A non-recursive mkdir fails
+/// if anything already sits at the path, so another host user cannot pre-plant the directory the
+/// bearer tokens go into; owner and mode are verified afterwards.
+fn private_dir(parent: &Path) -> Result<PathBuf, String> {
+    let mut random = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut random))
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let dir = parent.join(format!("u7s-kcm-tokens-{suffix}"));
+    create_private(&dir)?;
+    Ok(dir)
+}
+
+fn create_private(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
     std::fs::DirBuilder::new()
-        .recursive(true)
         .mode(0o700)
         .create(dir)
-        .map_err(|e| format!("create {}: {e}", dir.display()))
+        .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let meta =
+        std::fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o777 != 0o700 {
+        let _ = std::fs::remove_dir(dir);
+        return Err(format!(
+            "{} is not a private directory owned by uid {uid}",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

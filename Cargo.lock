@@ -3672,6 +3672,7 @@ dependencies = [
  "der",
  "hyper",
  "jiff",
+ "libc",
  "politeia",
  "rcgen",
  "rustls",
