@@ -141,7 +141,8 @@ a redundant CI cycle per PR.
    the merge queue's job to rebase, not the mayor's, so it's queued the same
    way, never silently skipped) on the LATEST (by `submittedAt`, never by mere
    header presence — an older superseded LGTM must not mask a newer
-   needs-changes) critical-reviewer verdict, issues a bare `gh pr merge <N>`
+   needs-changes) critical-reviewer verdict posted on the PR's current head
+   commit (a review of an older head leaves the PR awaiting review), issues a bare `gh pr merge <N>`
    for anything qualifying LGTM/LGTM-with-suggestions, runs post-merge
    `git pull --ff-only` + `git remote prune origin` + worktree/branch cleanup
    for PRs it confirms merged, refreshes `ai/dashboard.md`'s deterministic
