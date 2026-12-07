@@ -1024,6 +1024,7 @@ pub async fn run_pv_sync<S: u7s_store::Store>(
             match resync_pvs(&*store, &graph).await {
                 Ok(rv) => break rv,
                 Err(e) => {
+                    graph.replace_pvs([]);
                     tracing::warn!("node graph pv sync: resync failed: {e}");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
@@ -1056,6 +1057,7 @@ pub async fn run_pv_sync<S: u7s_store::Store>(
             }
             Err(e) => tracing::warn!("node graph pv sync: watch failed: {e}"),
         }
+        graph.replace_pvs([]);
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
@@ -2654,7 +2656,9 @@ mod tests {
     }
 
     #[test]
-    fn forged_pvc_volume_name_cannot_reach_a_pv_claimed_by_another_claim() {
+    fn pvc_volume_name_is_not_an_input_to_the_pv_graph() {
+        // Structural: apply_pod only sees the pod (claim names), so a PVC's spec.volumeName has
+        // no path into the graph; grants come solely from PV claimRef edges.
         let graph = pv_graph();
         graph.apply_pod("tenant", "evil", &pod_with_claim("node-a", "forged"));
         assert!(
@@ -2796,6 +2800,171 @@ mod tests {
             "after the watcher died the graph is stale, so every PV grant must be dropped until a relist"
         );
         supervisor.abort();
+    }
+
+    /// Delegates to an in-memory store; `list` fails while `fail_list` is set, and `watch`
+    /// ends at once, flipping `fail_list` so the relist after it fails too.
+    struct FlakyPvStore {
+        inner: u7s_store::SqliteStore,
+        fail_list: std::sync::atomic::AtomicBool,
+        list_calls: std::sync::atomic::AtomicUsize,
+        watch_calls: std::sync::atomic::AtomicUsize,
+        fail_after_watch: bool,
+    }
+
+    impl FlakyPvStore {
+        fn new(fail_list: bool, fail_after_watch: bool) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                inner: u7s_store::SqliteStore::new(":memory:").unwrap(),
+                fail_list: fail_list.into(),
+                list_calls: 0.into(),
+                watch_calls: 0.into(),
+                fail_after_watch,
+            })
+        }
+    }
+
+    impl u7s_store::Store for FlakyPvStore {
+        fn get(
+            &self,
+            key: impl Into<String> + Send,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Option<u7s_store::StoreObject>>> + Send
+        {
+            self.inner.get(key)
+        }
+
+        fn list(
+            &self,
+            prefix: impl Into<String> + Send,
+            opts: u7s_store::ListOptions,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u7s_store::ListResponse>> + Send
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.list_calls.fetch_add(1, SeqCst);
+            let fail = self.fail_list.load(SeqCst);
+            let fut = self.inner.list(prefix, opts);
+            async move {
+                if fail {
+                    return Err(u7s_store::StoreError::Compacted {
+                        requested: 0,
+                        horizon: 0,
+                    });
+                }
+                fut.await
+            }
+        }
+
+        fn put(
+            &self,
+            key: impl Into<String> + Send,
+            value: bytes::Bytes,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<u64>> + Send {
+            self.inner.put(key, value, expected_revision)
+        }
+
+        fn delete(
+            &self,
+            key: impl Into<String> + Send,
+            expected_revision: Option<u64>,
+        ) -> impl std::future::Future<Output = u7s_store::Result<(u64, bytes::Bytes)>> + Send
+        {
+            self.inner.delete(key, expected_revision)
+        }
+
+        fn watch(
+            &self,
+            _prefix: &str,
+            _from_revision: u64,
+        ) -> impl std::future::Future<
+            Output = u7s_store::Result<
+                impl futures_core::Stream<Item = u7s_store::WatchEvent> + Send + 'static,
+            >,
+        > + Send {
+            use std::sync::atomic::Ordering::SeqCst;
+            let first = self.watch_calls.fetch_add(1, SeqCst) == 0 && self.fail_after_watch;
+            if first {
+                self.fail_list.store(true, SeqCst);
+            }
+            std::future::ready(Ok(futures_util::stream::unfold((), move |()| async move {
+                if first {
+                    None
+                } else {
+                    std::future::pending::<Option<(u7s_store::WatchEvent, ())>>().await
+                }
+            })))
+        }
+
+        fn list_namespace_objects(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<u7s_store::StoreObject>>> + Send
+        {
+            self.inner.list_namespace_objects(namespace)
+        }
+
+        fn delete_namespace_resources(
+            &self,
+            namespace: &str,
+        ) -> impl std::future::Future<Output = u7s_store::Result<Vec<String>>> + Send {
+            self.inner.delete_namespace_resources(namespace)
+        }
+
+        fn compaction_horizon(&self) -> u64 {
+            self.inner.compaction_horizon()
+        }
+
+        fn current_revision(&self) -> u64 {
+            self.inner.current_revision()
+        }
+
+        fn watch_receiver_count(&self) -> usize {
+            self.inner.watch_receiver_count()
+        }
+    }
+
+    async fn put_pv_a(store: &FlakyPvStore) {
+        use u7s_store::Store;
+        store
+            .put(
+                "/registry/persistentvolumes/pv-a",
+                bytes::Bytes::from(
+                    r#"{"spec":{"claimRef":{"namespace":"default","name":"claim-a"}}}"#,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_pv_resync_denies_previously_granted_pv_until_a_relist_succeeds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = FlakyPvStore::new(true, false);
+        put_pv_a(&store).await;
+        let graph = std::sync::Arc::new(pv_graph());
+        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        let sync = tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
+        wait_for(|| store.list_calls.load(SeqCst) >= 1).await;
+        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        store.fail_list.store(false, SeqCst);
+        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        sync.abort();
+    }
+
+    #[tokio::test]
+    async fn ended_pv_watch_denies_previously_granted_pv_until_a_relist_succeeds() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let store = FlakyPvStore::new(false, true);
+        put_pv_a(&store).await;
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        let sync = tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
+        wait_for(|| store.watch_calls.load(SeqCst) >= 1).await;
+        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        store.fail_list.store(false, SeqCst);
+        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        sync.abort();
     }
 
     async fn wait_for(cond: impl Fn() -> bool) {
