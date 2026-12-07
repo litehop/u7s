@@ -1127,6 +1127,10 @@ mod tests {
     }
 
     fn get_pvc(node: &str, name: &str, graph: &NodeGraph) -> bool {
+        get_pvc_in("default", node, name, graph)
+    }
+
+    fn get_pvc_in(ns: &str, node: &str, name: &str, graph: &NodeGraph) -> bool {
         let groups = vec![NODES_GROUP.to_owned()];
         let req = node_req(
             node,
@@ -1135,7 +1139,7 @@ mod tests {
             "",
             "persistentvolumeclaims",
             "",
-            Some("default"),
+            Some(ns),
             Some(name),
         );
         authorize(&req, None, graph, &RbacIndex::new())
@@ -1178,8 +1182,48 @@ mod tests {
     }
 
     #[test]
+    fn node_cannot_get_ephemeral_pvc_in_another_namespace() {
+        let graph = ephemeral_pod_graph();
+        assert!(
+            get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
+            "precondition: the claim is readable in the pod's own namespace"
+        );
+        assert!(
+            !get_pvc_in("other-ns", "system:node:node-a", "eph-pod-scratch", &graph),
+            "the grant is scoped to the pod's namespace; a same-named claim elsewhere is another \
+             tenant's data"
+        );
+    }
+
+    // Upstream names the claim `<pod>-<volume>` too, so pod `a` + volume `b-c`
+    // and pod `a-b` + volume `c` collide on `a-b-c`; both nodes are granted it.
+    #[test]
+    fn ephemeral_pvc_name_collision_grants_both_nodes_matching_upstream() {
+        let graph = NodeGraph::new();
+        for (pod, node, vol) in [("a", "node-a", "b-c"), ("a-b", "node-b", "c")] {
+            graph.apply_pod(
+                "default",
+                pod,
+                &serde_json::json!({
+                    "spec": {"nodeName": node, "volumes": [{"name": vol, "ephemeral": {}}]}
+                }),
+            );
+        }
+        for node in ["node-a", "node-b"] {
+            assert!(
+                get_pvc(&format!("system:node:{node}"), "a-b-c", &graph),
+                "{node} runs a pod whose ephemeral claim is `a-b-c`; upstream grants it too"
+            );
+        }
+    }
+
+    #[test]
     fn node_loses_ephemeral_pvc_access_when_pod_is_deleted() {
         let graph = ephemeral_pod_graph();
+        assert!(
+            get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
+            "precondition: a bound pod grants its claim, else the deny below proves nothing"
+        );
         graph.remove_pod("default", "eph-pod");
         assert!(
             !get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
@@ -1190,11 +1234,21 @@ mod tests {
     #[test]
     fn unbound_ephemeral_pod_grants_no_pvc_access() {
         let graph = NodeGraph::new();
-        graph.apply_pod(
-            "default",
-            "eph-pod",
-            &serde_json::json!({"spec": {"volumes": [{"name": "scratch", "ephemeral": {}}]}}),
+        let pod = |node: Option<&str>| {
+            let mut spec = serde_json::json!({"volumes": [{"name": "scratch", "ephemeral": {}}]});
+            if let Some(n) = node {
+                spec["nodeName"] = n.into();
+            }
+            serde_json::json!({ "spec": spec })
+        };
+        let scheduled = NodeGraph::new();
+        scheduled.apply_pod("default", "eph-pod", &pod(Some("node-a")));
+        assert!(
+            get_pvc("system:node:node-a", "eph-pod-scratch", &scheduled),
+            "precondition: the same pod once scheduled grants its claim, else the deny below \
+             proves nothing"
         );
+        graph.apply_pod("default", "eph-pod", &pod(None));
         assert!(
             !get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
             "an unscheduled pod belongs to no node, so no node may read its claims"
