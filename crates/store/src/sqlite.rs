@@ -629,6 +629,8 @@ pub struct SqliteStore {
     /// selector scan only ever occupies one of `READ_POOL_SIZE` slots. A long read
     /// transaction also pins WAL checkpoints (`wal_autocheckpoint`) until it ends.
     read_pool: Arc<ReadPool>,
+    /// Wall-clock budget for one LIST scan (`list_budgeted`).
+    list_scan_budget: std::time::Duration,
     /// Coalesced global-bookmark signal — see `BookmarkPump`'s doc. Live events themselves fan
     /// out through each `RingShard`'s own channels.
     bookmarks: Arc<BookmarkPump>,
@@ -708,6 +710,7 @@ impl SqliteStore {
         Ok(Self {
             write_conn,
             read_pool,
+            list_scan_budget: DEFAULT_LIST_SCAN_BUDGET,
             bookmarks: BookmarkPump::new(),
             shards,
             reclaimed_horizons,
@@ -1152,10 +1155,24 @@ fn push_event_locked(
     // woken at all.
     if matched.is_empty() && event.value.is_none() {
         let shard = get_or_create_shard(shards, reclaimed_horizons, shard_key);
-        push_into_shard(shard_key, &shard, compaction_horizon, now_secs, &event);
+        push_into_live_shard(
+            shards,
+            shard_key,
+            &shard,
+            compaction_horizon,
+            now_secs,
+            &event,
+        );
     } else {
         for (matched_key, shard, ns_prefix) in &matched {
-            push_into_shard(matched_key, shard, compaction_horizon, now_secs, &event);
+            push_into_live_shard(
+                shards,
+                matched_key,
+                shard,
+                compaction_horizon,
+                now_secs,
+                &event,
+            );
             shard.publish(ns_prefix.as_deref(), &event);
         }
     }
@@ -1172,6 +1189,29 @@ fn push_event_locked(
     // watchers' last_replayed to N+1 before write-B's event(rv=N+1) is broadcast —
     // causing write-B's event to be dedup-skipped and silently dropped.
     bookmarks.record(event.revision);
+}
+
+/// `push_into_shard`, then drop the shard's metric series if its key has left `shards` in the
+/// meantime. The caller holds an `Arc` cloned before a concurrent teardown could remove the
+/// entry, so the push's gauge/histogram writes can re-mint series that teardown already removed;
+/// checking after the writes (teardown removes the entry before the series) closes the window.
+/// A key that was torn down and recreated is live again and keeps its series.
+fn push_into_live_shard(
+    shards: &RwLock<BTreeMap<String, Arc<RingShard>>>,
+    shard_key_label: &str,
+    shard: &RingShard,
+    compaction_horizon: &AtomicU64,
+    now_secs: u32,
+    event: &Arc<InternalEvent>,
+) {
+    push_into_shard(shard_key_label, shard, compaction_horizon, now_secs, event);
+    if !shards
+        .read()
+        .expect("shards poisoned")
+        .contains_key(shard_key_label)
+    {
+        crate::metrics::remove_shard_series(shard_key_label);
+    }
 }
 
 /// Look up `shard`'s `RingShard` in `shards`, creating it on first use. Read-locks first (the
@@ -1511,43 +1551,40 @@ fn open_conn(path: &str, cache_size_kib: i64) -> Result<Connection> {
     Ok(conn)
 }
 
-/// Stamps metadata.resourceVersion into the stored JSON.
-/// Parses the JSON, sets the field, re-serializes.
-/// Also extracts ns and obj_name from the single parse to avoid a second deserialization.
+/// Stamps metadata.resourceVersion into an already-parsed object and serializes it.
+/// Also extracts ns and obj_name from the same tree.
 fn stamp_resource_version(
-    value: &Bytes,
+    obj: &mut serde_json::Value,
     revision: u64,
 ) -> Result<(Bytes, Option<String>, Option<String>)> {
-    let mut obj: serde_json::Value = serde_json::from_slice(value)?;
     let ns = obj["metadata"]["namespace"].as_str().map(str::to_owned);
     let obj_name = obj["metadata"]["name"].as_str().map(str::to_owned);
     obj["metadata"]["resourceVersion"] = serde_json::Value::String(revision.to_string());
-    Ok((Bytes::from(serde_json::to_vec(&obj)?), ns, obj_name))
+    Ok((Bytes::from(serde_json::to_vec(obj)?), ns, obj_name))
 }
 
 /// Guarantees every named object lands with `metadata.uid` and `metadata.creationTimestamp`,
 /// whichever writer produced it. A missing field is inherited from the value being replaced,
 /// else generated, so a rewrite never changes an object's identity and a legacy uid-less object
 /// is repaired by its next write. Values whose `metadata` has no name (not an API object) and
-/// values that already carry both fields are returned byte-for-byte.
-fn with_identity(value: Bytes, replaced: Option<&[u8]>) -> Result<Bytes> {
-    let mut obj: serde_json::Value = serde_json::from_slice(&value)?;
+/// values that already carry both fields are left untouched.
+fn apply_identity(obj: &mut serde_json::Value, replaced: Option<&[u8]>) {
     let Some(meta) = obj.get_mut("metadata").and_then(|m| m.as_object_mut()) else {
-        return Ok(value);
+        return;
     };
     if meta
         .get("name")
         .and_then(|n| n.as_str())
         .is_none_or(str::is_empty)
     {
-        return Ok(value);
+        return;
     }
     let missing = |m: &serde_json::Map<String, serde_json::Value>, f: &str| {
         m.get(f).and_then(|v| v.as_str()).is_none_or(str::is_empty)
     };
     let (uid_missing, ts_missing) = (missing(meta, "uid"), missing(meta, "creationTimestamp"));
     if !uid_missing && !ts_missing {
-        return Ok(value);
+        return;
     }
     let replaced: Option<serde_json::Value> = replaced.and_then(|r| serde_json::from_slice(r).ok());
     let inherited = |f: &str| {
@@ -1571,38 +1608,6 @@ fn with_identity(value: Bytes, replaced: Option<&[u8]>) -> Result<Bytes> {
         });
         meta.insert("creationTimestamp".into(), ts.into());
     }
-    Ok(Bytes::from(serde_json::to_vec(&obj)?))
-}
-
-/// Compares `new_value` against `stored_value` for semantic equality, ignoring
-/// `metadata.resourceVersion` — the only field the store itself unconditionally stamps on
-/// every write regardless of content (see `stamp_resource_version`). `metadata.generation`
-/// is deliberately NOT excluded: callers only bump it when the spec actually changes, so a
-/// generation difference is a real content change, not a write-path artifact.
-///
-/// This must be a value-level (parsed JSON) comparison rather than raw byte-equality: u7s
-/// does not control JSON key ordering the way upstream's protobuf/etcd3 encoding does, so
-/// two semantically-identical objects can serialize to different byte sequences.
-///
-/// Malformed JSON on either side compares as unequal — an unparsable stored value should
-/// never suppress a write, since we cannot prove the content is actually unchanged.
-fn semantically_equal_ignoring_resource_version(new_value: &[u8], stored_value: &[u8]) -> bool {
-    let (Ok(mut new_json), Ok(mut stored_json)) = (
-        serde_json::from_slice::<serde_json::Value>(new_value),
-        serde_json::from_slice::<serde_json::Value>(stored_value),
-    ) else {
-        return false;
-    };
-    if let Some(m) = new_json.get_mut("metadata").and_then(|m| m.as_object_mut()) {
-        m.remove("resourceVersion");
-    }
-    if let Some(m) = stored_json
-        .get_mut("metadata")
-        .and_then(|m| m.as_object_mut())
-    {
-        m.remove("resourceVersion");
-    }
-    new_json == stored_json
 }
 
 // Full write procedure — runs inside spawn_blocking.
@@ -1671,17 +1676,29 @@ fn put_sync(
 
     // Identity is applied before the no-op comparison so an unchanged rewrite that omits the
     // uid still compares equal to the stored object instead of bumping the revision.
-    let value = with_identity(value, stored.as_ref().map(|(_, v)| v.as_slice()))?;
+    // The new value is parsed exactly once and that single tree serves identity, the no-op
+    // check and the stamp: each extra tree of a large object is a transient multiple of its
+    // size on the write path.
+    let mut obj: serde_json::Value = serde_json::from_slice(&value)?;
+    drop(value);
+    apply_identity(&mut obj, stored.as_ref().map(|(_, v)| v.as_slice()));
 
     // 3.5. No-op short-circuit (mirrors etcd3's GuaranteedUpdate byte-equality check): if the
     // precondition above passed AND this is an update (not a create — a first write for a key
-    // must never be treated as a no-op) AND the new content is semantically identical to what's
-    // already stored, skip the write entirely. Return the EXISTING revision so this looks like
+    // must never be treated as a no-op) AND the new content is identical to what's already
+    // stored, skip the write entirely. Return the EXISTING revision so this looks like
     // a normal successful put() to the caller, without bumping the global revision or firing a
     // watch/MODIFIED event. This is what absorbs kubelet's routine, unchanged status re-PATCHes
     // (every 10s per pod) without flooding every watcher in the cluster.
+    //
+    // Stored rows are always this function's own output (compact, key-sorted serde_json with
+    // `metadata.resourceVersion` equal to the row's revision), so serializing the candidate
+    // with that same revision makes unchanged content byte-identical regardless of the
+    // caller's key order. That avoids holding a second parsed tree of the stored object. A
+    // legacy row in another encoding just fails to match once and is rewritten canonically.
     if let Some((existing_revision, existing_value)) = &stored {
-        if semantically_equal_ignoring_resource_version(&value, existing_value) {
+        let (candidate, _, _) = stamp_resource_version(&mut obj, *existing_revision)?;
+        if candidate.as_ref() == existing_value.as_slice() {
             // No write happened: let `tx` drop below without committing, which rolls back
             // the (empty) transaction instead of leaving it open.
             tracing::debug!(key, existing_revision, "put_sync: no-op write suppressed");
@@ -1706,7 +1723,8 @@ fn put_sync(
 
     // 6. Stamp metadata.resourceVersion in the JSON value and extract indexed columns
     //    from the single parse, avoiding a second deserialization of the stamped bytes.
-    let (stamped_value, ns, obj_name) = stamp_resource_version(&value, new_revision)?;
+    let (stamped_value, ns, obj_name) = stamp_resource_version(&mut obj, new_revision)?;
+    drop(obj);
 
     // 7. Upsert the object.
     conn.prepare_cached(
@@ -1852,8 +1870,9 @@ fn create_if_namespace_active_sync(
         .prepare_cached("SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'revision'")?
         .query_row([], |r| r.get::<_, i64>(0).map(|v| v as u64))?;
 
-    let value = with_identity(value, None)?;
-    let (stamped_value, ns, obj_name) = stamp_resource_version(&value, new_revision)?;
+    let mut obj: serde_json::Value = serde_json::from_slice(&value).map_err(StoreError::from)?;
+    apply_identity(&mut obj, None);
+    let (stamped_value, ns, obj_name) = stamp_resource_version(&mut obj, new_revision)?;
     conn.prepare_cached(
         "INSERT INTO objects (key, value, revision, ns, obj_name) VALUES (?1, ?2, ?3, ?4, ?5)",
     )?
@@ -1973,7 +1992,57 @@ fn query_all(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> Result
     Ok(rows)
 }
 
+/// Upstream's default `--request-timeout`: a LIST that has not finished by then would be a 504
+/// at the HTTP layer anyway, so the scan stops spending a read connection on it.
+pub(crate) const DEFAULT_LIST_SCAN_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// SQLite VM instructions between deadline checks; small enough to bound the overshoot to
+/// well under a millisecond, large enough that the callback cost is noise.
+const SCAN_PROGRESS_INTERVAL_OPS: std::os::raw::c_int = 10_000;
+
+/// `list_scan` under a wall-clock budget. The progress handler interrupts a statement mid-scan
+/// (so one huge `json_extract` or row-materializing query cannot outlive the budget), and
+/// `list_scan` itself checks the deadline between Rust-side filter steps that SQLite cannot see.
+/// The handler is removed before returning: pooled connections are reused by unbudgeted `get`s.
+fn list_budgeted(
+    conn: &mut Connection,
+    prefix: &str,
+    opts: &ListOptions,
+    budget: std::time::Duration,
+) -> Result<ListResponse> {
+    let deadline = Instant::now() + budget;
+    conn.progress_handler(
+        SCAN_PROGRESS_INTERVAL_OPS,
+        Some(move || Instant::now() >= deadline),
+    )?;
+    let result = list_scan(conn, prefix, opts, deadline);
+    conn.progress_handler(SCAN_PROGRESS_INTERVAL_OPS, None::<fn() -> bool>)?;
+    match result {
+        Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(e, _)))
+            if e.code == rusqlite::ErrorCode::OperationInterrupted =>
+        {
+            Err(StoreError::ScanBudgetExceeded)
+        }
+        other => other,
+    }
+}
+
+#[cfg(test)]
 fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<ListResponse> {
+    list_scan(
+        conn,
+        prefix,
+        opts,
+        Instant::now() + std::time::Duration::from_secs(3600),
+    )
+}
+
+fn list_scan(
+    conn: &Connection,
+    prefix: &str,
+    opts: &ListOptions,
+    deadline: Instant,
+) -> Result<ListResponse> {
     // Transaction guard: any `?` early-return below rolls back automatically on drop
     // (rusqlite::Transaction defaults to DropBehavior::Rollback), so the many fallible
     // queries in this function can't abandon the connection mid-transaction the way a
@@ -2148,39 +2217,38 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
             value,
             negated: false,
         }) if field == "spec.nodeName" && prefix.starts_with("/registry/pods/") => {
-            let like_prefix = format!("{}%", prefix);
             let raw = match (ck.is_empty(), fetch_limit) {
                 (true, None) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
                      ORDER BY key ASC",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql],
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql],
                 )?,
                 (true, Some(lim)) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     ORDER BY key ASC LIMIT ?3",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &lim],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     ORDER BY key ASC LIMIT ?4",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &lim],
                 )?,
                 (false, None) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     AND key > ?3 ORDER BY key ASC",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &ck],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     AND key > ?4 ORDER BY key ASC",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &ck],
                 )?,
                 (false, Some(lim)) => query_all(
                     conn,
                     "SELECT key, value, revision FROM objects \
-                     WHERE key LIKE ?1 AND (json_extract(value, '$.spec.nodeName') = ?2 \
-                     OR (?2 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
-                     AND key > ?3 ORDER BY key ASC LIMIT ?4",
-                    &[&like_prefix, value as &dyn rusqlite::ToSql, &ck, &lim],
+                     WHERE key >= ?1 AND key < ?2 AND (json_extract(value, '$.spec.nodeName') = ?3 \
+                     OR (?3 = '' AND json_extract(value, '$.spec.nodeName') IS NULL)) \
+                     AND key > ?4 ORDER BY key ASC LIMIT ?5",
+                    &[&prefix, &upper, value as &dyn rusqlite::ToSql, &ck, &lim],
                 )?,
             };
             paginate_in_memory(raw, limit)
@@ -2256,7 +2324,12 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
             };
 
             // Walk the dot-separated path in the parsed JSON and compare to expected value.
+            let expired = std::cell::Cell::new(false);
             let matches_selector = |obj: &StoreObject| -> bool {
+                if expired.get() || Instant::now() >= deadline {
+                    expired.set(true);
+                    return false;
+                }
                 let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&obj.value) else {
                     return false;
                 };
@@ -2285,13 +2358,16 @@ fn list_sync(conn: &Connection, prefix: &str, opts: &ListOptions) -> Result<List
                         }
                         survivors.extend(chunk.into_iter().filter(matches_selector));
                         let exhausted = (chunk_len as i64) < chunk_size;
-                        if exhausted || survivors.len() as u64 > page_limit {
+                        if exhausted || expired.get() || survivors.len() as u64 > page_limit {
                             break;
                         }
                     }
                     survivors
                 }
             };
+            if expired.get() {
+                return Err(StoreError::ScanBudgetExceeded);
+            }
             paginate_in_memory(filtered, opts.limit)
         }
 
@@ -2449,11 +2525,12 @@ impl Store for SqliteStore {
         opts: ListOptions,
     ) -> Result<ListResponse> {
         let pool = self.read_pool.clone();
+        let budget = self.list_scan_budget;
         let prefix: String = prefix.into();
         let (resp, prefix, opts) = tokio::task::spawn_blocking(move || {
             let slot = pool.checkout();
-            let conn = slot.conn().blocking_lock();
-            list_sync(&conn, &prefix, &opts).map(|resp| (resp, prefix, opts))
+            let mut conn = slot.conn().blocking_lock();
+            list_budgeted(&mut conn, &prefix, &opts, budget).map(|resp| (resp, prefix, opts))
         })
         .await??;
 
@@ -2467,8 +2544,8 @@ impl Store for SqliteStore {
             let pool = self.read_pool.clone();
             return tokio::task::spawn_blocking(move || {
                 let slot = pool.checkout();
-                let conn = slot.conn().blocking_lock();
-                list_sync(&conn, &prefix, &opts)
+                let mut conn = slot.conn().blocking_lock();
+                list_budgeted(&mut conn, &prefix, &opts, budget)
             })
             .await?;
         }
@@ -4257,6 +4334,7 @@ mod tests {
         let store = SqliteStore {
             write_conn,
             read_pool: ReadPool::new(vec![read_conn]),
+            list_scan_budget: DEFAULT_LIST_SCAN_BUDGET,
             bookmarks: BookmarkPump::new(),
             shards: Arc::new(RwLock::new(BTreeMap::new())),
             reclaimed_horizons: Arc::new(RwLock::new(ReclaimedHorizons::default())),
@@ -4628,6 +4706,123 @@ mod tests {
             "spec.nodeName=node-1 must match only the pod scheduled to node-1, not the \
              unscheduled pod; the empty-value OR clause must not widen the common (real value) \
              match path"
+        );
+    }
+
+    async fn seed_pods(store: &SqliteStore, n: usize) {
+        let mut conn = store.write_conn.lock().await;
+        let tx = conn.transaction().expect("tx");
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO objects (key, value, revision, ns, obj_name) VALUES (?1, ?2, 1, 'd', ?3)",
+                )
+                .expect("prepare");
+            for i in 0..n {
+                let name = format!("p{i:06}");
+                stmt.execute(params![
+                    format!("/registry/pods/d/{name}"),
+                    br#"{"status":{"phase":"Running"}}"#.as_slice(),
+                    name
+                ])
+                .expect("insert");
+            }
+        }
+        tx.commit().expect("commit");
+    }
+
+    /// A LIST scan past its budget must fail with `ScanBudgetExceeded`, never return the rows it
+    /// had gathered, and must leave the pooled connection usable. Covers both interrupt paths:
+    /// the SQLite progress handler (plain scan, no selector) and the Rust-side filter check
+    /// (generic selector), because a silently truncated list makes a controller act on a
+    /// partial world.
+    ///
+    /// Fails on revert: without the budget, both lists succeed with all 20k items.
+    #[tokio::test]
+    async fn list_scan_over_budget_fails_loudly_and_connection_stays_usable() {
+        let mut store = SqliteStore::new(":memory:").expect("in-memory store");
+        seed_pods(&store, 20_000).await;
+        store.list_scan_budget = Duration::ZERO;
+
+        let plain = store.list("/registry/pods/", ListOptions::default()).await;
+        assert!(
+            matches!(plain, Err(StoreError::ScanBudgetExceeded)),
+            "plain scan over budget must be interrupted, got {plain:?}"
+        );
+
+        let selected = store
+            .list(
+                "/registry/pods/",
+                ListOptions {
+                    field_selector: Some(FieldSelector {
+                        field: "status.phase".to_string(),
+                        value: "Running".to_string(),
+                        negated: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(selected, Err(StoreError::ScanBudgetExceeded)),
+            "non-indexed selector scan over budget must fail, not return a truncated page: {selected:?}"
+        );
+
+        store.list_scan_budget = DEFAULT_LIST_SCAN_BUDGET;
+        let ok = store
+            .list("/registry/pods/", ListOptions::default())
+            .await
+            .expect("an interrupted scan must roll back and release the connection");
+        assert_eq!(ok.items.len(), 20_000);
+        assert!(
+            store
+                .get("/registry/pods/d/p000000")
+                .await
+                .expect("get")
+                .is_some(),
+            "the budget's progress handler must not outlive the scan"
+        );
+    }
+
+    /// The nodeName fast-path must treat the key prefix literally: `_`/`%` are LIKE wildcards
+    /// and LIKE is ASCII case-insensitive, so a LIKE-built prefix would leak pods from other
+    /// namespaces into a namespaced LIST.
+    #[tokio::test]
+    async fn nodename_fast_path_prefix_is_literal_not_like_pattern() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        for key in [
+            "/registry/pods/a_b/p",
+            "/registry/pods/axb/p",
+            "/registry/pods/A_B/p",
+        ] {
+            store
+                .put(
+                    key,
+                    Bytes::from(r#"{"metadata":{"name":"p"},"spec":{"nodeName":"n"}}"#),
+                    None,
+                )
+                .await
+                .expect("put pod");
+        }
+        let resp = store
+            .list(
+                "/registry/pods/a_b/",
+                ListOptions {
+                    field_selector: Some(FieldSelector {
+                        field: "spec.nodeName".to_string(),
+                        value: "n".to_string(),
+                        negated: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list");
+        let keys: Vec<_> = resp.items.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            ["/registry/pods/a_b/p"],
+            "namespaced nodeName LIST must not match other namespaces via LIKE wildcards"
         );
     }
 
@@ -6467,6 +6662,65 @@ mod tests {
             "no watch event may be emitted for a no-op write — a watcher observing an event \
              here (even just a Bookmark) means the flood this fix exists to prevent is still \
              happening"
+        );
+    }
+
+    /// The no-op check must ignore the caller's key order, whitespace and a stale
+    /// `resourceVersion`, and a stored row in non-canonical encoding must self-heal on its next
+    /// write instead of looking "changed" forever.
+    ///
+    /// Why it matters: the check compares serialized bytes rather than two parsed trees (to keep
+    /// the write-path peak at one tree). If it depended on the caller's encoding, kubelet's
+    /// unchanged status re-PATCH would bump the revision and flood watchers every cycle.
+    #[tokio::test]
+    async fn no_op_detection_ignores_encoding_and_heals_non_canonical_rows() {
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let key = "/registry/core/pods/default/p";
+        let rv1 = store
+            .put(
+                key,
+                Bytes::from(
+                    r#"{"metadata":{"name":"p","namespace":"default","uid":"u","creationTimestamp":"2020-01-01T00:00:00Z"},"a":1,"b":[1,2]}"#,
+                ),
+                None,
+            )
+            .await
+            .expect("create");
+
+        let reordered = Bytes::from(
+            r#"{ "b": [1, 2], "a": 1, "metadata": {"resourceVersion":"999","creationTimestamp":"2020-01-01T00:00:00Z","uid":"u","namespace":"default","name":"p"} }"#,
+        );
+        let rv2 = store
+            .put(key, reordered.clone(), Some(rv1))
+            .await
+            .expect("put");
+        assert_eq!(
+            rv2, rv1,
+            "same content in another key order with a stale resourceVersion must be a no-op"
+        );
+
+        {
+            let conn = store.write_conn.lock().await;
+            conn.execute(
+                "UPDATE objects SET value = ?1 WHERE key = ?2",
+                params![
+                    format!(
+                        r#"{{ "metadata": {{"name":"p","namespace":"default","uid":"u","creationTimestamp":"2020-01-01T00:00:00Z","resourceVersion":"{rv1}"}}, "a": 1, "b": [1,2] }}"#
+                    ).into_bytes(),
+                    key
+                ],
+            )
+            .expect("simulate a non-canonical legacy row");
+        }
+        let rv3 = store
+            .put(key, reordered.clone(), Some(rv1))
+            .await
+            .expect("put");
+        assert!(rv3 > rv1, "a non-canonical stored row is rewritten once");
+        let rv4 = store.put(key, reordered, Some(rv3)).await.expect("put");
+        assert_eq!(
+            rv4, rv3,
+            "after the rewrite the row is canonical and no-ops again"
         );
     }
 
@@ -8766,6 +9020,46 @@ mod tests {
             0,
             "per-shard series survived idle-GC reclaim: cardinality grows unbounded per \
              deleted CRD over a long run"
+        );
+    }
+
+    /// A push that cloned its shard `Arc` before a teardown removed the entry must not leave
+    /// per-shard series behind: push writes gauges after teardown's series removal, so without
+    /// the post-push liveness check every such race re-mints up to four dead series.
+    ///
+    /// Fails on revert: with `push_into_live_shard` reduced to `push_into_shard`, the four
+    /// series minted by the stale push remain.
+    #[tokio::test]
+    async fn push_racing_shard_teardown_leaves_no_per_shard_metric_series() {
+        let marker = "/registry/3wow5-race.example.com/";
+        let root = format!("{marker}w/");
+        let store = SqliteStore::new(":memory:").expect("in-memory store");
+        let stale = get_or_create_shard(&store.shards, &store.reclaimed_horizons, &root);
+        tear_down_shard(&store.shards, &store.reclaimed_horizons, &root);
+        assert_eq!(shard_series_count(marker), 0, "teardown starts clean");
+
+        for (revision, value) in [(5, Some(svc_value("w-a", 5))), (6, None)] {
+            push_into_live_shard(
+                &store.shards,
+                &root,
+                &stale,
+                &store.compaction_horizon,
+                0,
+                &Arc::new(InternalEvent {
+                    key: format!("{root}w-a"),
+                    revision,
+                    deleted_body: value.is_none().then(|| svc_value("w-a", 5)),
+                    is_create: value.is_some(),
+                    value,
+                }),
+            );
+        }
+
+        assert_eq!(
+            shard_series_count(marker),
+            0,
+            "a push that lost the race with shard teardown re-minted per-shard series for a \
+             shard that no longer exists"
         );
     }
 

@@ -63,8 +63,8 @@
 #                the same command line, so a stale pre-existing extra node is
 #                never silently reused on a network config it predates), and
 #                wipes ./temp/u7s/ (relative to CWD) for a fully clean run.
-#                A VM reprovision (~15-20 min); needed only for a cold, broken or
-#                unknown-owner VM, or a changed lima/kubelet.yaml.
+#                A re-clone from lima-golden (minutes, no package install); needed only for a cold, broken or
+#                unknown-owner VM, or after a golden rebake (lima-golden-bake.sh --force).
 #   (default)    Without --reset every run starts from an EMPTY STORE on the kept VM:
 #                reset.sh --store-only kills host processes, deletes the apiserver DB,
 #                and wipes pod sandboxes and /var/lib/kubelet in the VM
