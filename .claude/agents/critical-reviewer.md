@@ -174,6 +174,11 @@ is an intermediate artefact, not your final action):
 **Meta**: reviewed at <UTC timestamp>, deliverable size (<N> files / <N> LoC / <N> beads), checklist items checked (<X>/<N>).
 ```
 
+Any MED-or-higher correctness or security finding means **Verdict**
+`needs-changes` (posted as REQUEST_CHANGES), never LGTM or
+LGTM-with-suggestions: the merge loop merges both on CLEAN.
+LGTM-with-suggestions is for LOW findings and nits only.
+
 Findings-block terseness is mechanical, not aspirational — Rule 16 (Prose Is
 Code) applies to your own posted output exactly as it applies to the docs
 you audit. Every bullet is exactly three parts and no more, but the three

@@ -824,9 +824,9 @@ mkdir -p "$STUB_PR_REVIEWED_BIN"
 cat > "$STUB_PR_REVIEWED_BIN/gh" <<'EOF'
 #!/usr/bin/env bash
 if [[ " $* " == *" view "* ]]; then
-  base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-01-01T00:00:00Z"}]}'
+  base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"h1"}}]}'
 else
-  base='[{"number":4343,"url":"https://github.com/example/repo/pull/4343","headRefName":"worker/agent-reviewed-test","mergeStateStatus":"DIRTY","statusCheckRollup":[]}]'
+  base='[{"number":4343,"headRefOid":"h1","url":"https://github.com/example/repo/pull/4343","headRefName":"worker/agent-reviewed-test","mergeStateStatus":"DIRTY","statusCheckRollup":[]}]'
 fi
 jq_filter=""
 prev=""
@@ -1241,10 +1241,10 @@ if [[ " $* " == *" view "* ]]; then
   if [[ " $* " == *"commits"* ]]; then
     base='{"commits":[{"oid":"deadbeef","committedDate":"2026-08-24T12:43:45Z"}]}'
   else
-    base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-08-24T12:25:12Z","state":"COMMENTED"}]}'
+    base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-08-24T12:25:12Z","state":"COMMENTED","commit":{"oid":"h1"}}]}'
   fi
 else
-  base='[{"number":6003,"url":"https://github.com/example/repo/pull/6003","headRefName":"worker/agent-non-blocking-with-commit","mergeStateStatus":"DIRTY","statusCheckRollup":[]}]'
+  base='[{"number":6003,"headRefOid":"h1","url":"https://github.com/example/repo/pull/6003","headRefName":"worker/agent-non-blocking-with-commit","mergeStateStatus":"DIRTY","statusCheckRollup":[]}]'
 fi
 jq_filter=""
 prev=""
@@ -1267,6 +1267,18 @@ chmod +x "$STUB_NON_BLOCKING_WITH_COMMIT/gh" "$STUB_NON_BLOCKING_WITH_COMMIT/bd"
 run_full_tick "$STUB_NON_BLOCKING_WITH_COMMIT"
 assert "a PR whose latest verdict is non-blocking (LGTM) is untouched by reconcile even with a later commit -- there was never a blocking verdict to clear" \
   "$([ "$(jq -r '.pending_reviews | index(6003) != null' "$TICK_STATE")" = "false" ] && echo 1 || echo 0)"
+
+# An approval on an older commit than head, no queue entry (worker marked the
+# PR ready after a fix round): reconcile must queue a fresh review.
+STUB_STALE_APPROVAL="$WORKDIR/stub-stale-approval"
+mkdir -p "$STUB_STALE_APPROVAL"
+sed -e 's/"commit":{"oid":"h1"}/"commit":{"oid":"old"}/' -e 's/6003/6004/g' \
+  "$STUB_NON_BLOCKING_WITH_COMMIT/gh" > "$STUB_STALE_APPROVAL/gh"
+cp "$STUB_NON_BLOCKING_WITH_COMMIT/bd" "$STUB_STALE_APPROVAL/bd"
+chmod +x "$STUB_STALE_APPROVAL/gh" "$STUB_STALE_APPROVAL/bd"
+run_full_tick "$STUB_STALE_APPROVAL"
+assert "an LGTM on an older commit than head with no queue entry is synthesized into pending_reviews, so the post-fix commits get reviewed instead of merged unseen" \
+  "$([ "$(jq -r '.pending_reviews | index(6004) != null' "$TICK_STATE")" = "true" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # 18. Requeue-loop guard: reconcile writes a REAL queue file for case A
@@ -1966,14 +1978,16 @@ STUB_GATE_BIN="$WORKDIR/stub-gate-bin"
 mkdir -p "$STUB_GATE_BIN"
 cat > "$STUB_GATE_BIN/gh" <<'GHEOF'
 #!/usr/bin/env bash
-lgtm='[{"author":{"login":"litehop-reviewer"},"state":"APPROVED","body":"## critical-reviewer findings -- PR -- x\n\n**Verdict**: LGTM\n","submittedAt":"2026-01-01T00:00:00Z"}]'
-chg='[{"author":{"login":"litehop-reviewer"},"state":"APPROVED","body":"## critical-reviewer findings -- PR -- x\n\n**Verdict**: LGTM\n","submittedAt":"2026-01-01T00:00:00Z"},{"author":{"login":"litehop-reviewer"},"state":"CHANGES_REQUESTED","body":"## critical-reviewer findings -- PR -- x (round 2)\n\n**Verdict**: needs-changes\n","submittedAt":"2026-01-01T01:00:00Z"}]'
+lgtm='[{"author":{"login":"litehop-reviewer"},"state":"APPROVED","body":"## critical-reviewer findings -- PR -- x\n\n**Verdict**: LGTM\n","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"h1"}}]'
+chg='[{"author":{"login":"litehop-reviewer"},"state":"APPROVED","body":"## critical-reviewer findings -- PR -- x\n\n**Verdict**: LGTM\n","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"h1"}},{"author":{"login":"litehop-reviewer"},"state":"CHANGES_REQUESTED","body":"## critical-reviewer findings -- PR -- x (round 2)\n\n**Verdict**: needs-changes\n","submittedAt":"2026-01-01T01:00:00Z","commit":{"oid":"h1"}}]'
+stale='[{"author":{"login":"litehop-reviewer"},"state":"APPROVED","body":"## critical-reviewer findings -- PR -- x\n\n**Verdict**: LGTM-with-suggestions\n","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"old"}}]'
 prs='[
- {"number":71,"url":"u/71","headRefName":"worker/agent-a71","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]},
- {"number":72,"url":"u/72","headRefName":"worker/agent-a72","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[]},
- {"number":73,"url":"u/73","headRefName":"worker/agent-a73","mergeStateStatus":"BLOCKED","isDraft":false,"statusCheckRollup":[]},
- {"number":74,"url":"u/74","headRefName":"worker/agent-a74","mergeStateStatus":"UNKNOWN","isDraft":false,"statusCheckRollup":[]},
- {"number":75,"url":"u/75","headRefName":"worker/agent-a75","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null}]}
+ {"number":76,"headRefOid":"h1","url":"u/76","headRefName":"worker/agent-a76","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[]},
+ {"number":71,"headRefOid":"h1","url":"u/71","headRefName":"worker/agent-a71","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]},
+ {"number":72,"headRefOid":"h1","url":"u/72","headRefName":"worker/agent-a72","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[]},
+ {"number":73,"headRefOid":"h1","url":"u/73","headRefName":"worker/agent-a73","mergeStateStatus":"BLOCKED","isDraft":false,"statusCheckRollup":[]},
+ {"number":74,"headRefOid":"h1","url":"u/74","headRefName":"worker/agent-a74","mergeStateStatus":"UNKNOWN","isDraft":false,"statusCheckRollup":[]},
+ {"number":75,"headRefOid":"h1","url":"u/75","headRefName":"worker/agent-a75","mergeStateStatus":"CLEAN","isDraft":false,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null}]}
 ]'
 if [[ " $* " == *" pr view "* ]]; then
   n=$3
@@ -1984,6 +1998,7 @@ if [[ " $* " == *" pr view "* ]]; then
   else
     case "$n" in
       71|74) base="{\"reviews\":$lgtm}" ;;
+      76) base="{\"reviews\":$stale}" ;;
       72) base="{\"reviews\":$chg}" ;;
       *) base='{"reviews":[]}' ;;
     esac
@@ -2004,6 +2019,10 @@ chmod +x "$STUB_GATE_BIN/gh" "$STUB_GATE_BIN/bd"
 run_full_tick "$STUB_GATE_BIN"
 assert "a CLEAN PR whose latest reviewer review is LGTM gets a bare 'gh pr merge 71' (no flags)" \
   "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 71' && echo 1 || echo 0)"
+assert "an approval posted on an older commit than the PR head is not merged: a post-review push would otherwise ship unreviewed" \
+  "$(! printf '%s\n' "$TICK_OUT" | drain_grep -q 'gh pr merge 76' && printf '%s' "$TICK_OUT" | drain_grep -q 'mayor-tick: PR #76 not enqueued: latest critical-reviewer review is not on head commit h1' && echo 1 || echo 0)"
+assert "...and the stale approval is reported as a gate exception so the mayor sees it" \
+  "$([ "$(jq -r '[.gate_exceptions[] | select(.pr == 76 and .reason == "review-not-on-head")] | length' "$TICK_STATE")" = "1" ] && echo 1 || echo 0)"
 assert "a PR UNKNOWN in the list but CLEAN on re-query (lazy mergeability) is enqueued too" \
   "$(printf '%s\n' "$TICK_OUT" | drain_grep -qx '\[dry-run\] would run: gh pr merge 74' && echo 1 || echo 0)"
 assert "a PR whose latest review is CHANGES_REQUESTED/needs-changes is not merged and logs why" \
@@ -2082,9 +2101,9 @@ if [[ " \$* " == *" --state merged "* ]]; then
   printf '[{"number":81,"title":"fix: a (${B}tm81)","mergeCommit":{"oid":"5656565656"},"mergedAt":"2030-01-01T00:00:00Z"}]'; exit 0
 fi
 if [[ " \$* " == *" view "* ]]; then
-  base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-01-01T00:00:00Z"}]}'
+  base='{"reviews":[{"body":"## critical-reviewer findings\n**Verdict**: LGTM","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"h1"}}]}'
 else
-  base='[{"number":4444,"url":"https://github.com/example/repo/pull/4444","headRefName":"worker/agent-fm","mergeStateStatus":"CLEAN","statusCheckRollup":[],"isDraft":false}]'
+  base='[{"number":4444,"headRefOid":"h1","url":"https://github.com/example/repo/pull/4444","headRefName":"worker/agent-fm","mergeStateStatus":"CLEAN","statusCheckRollup":[],"isDraft":false}]'
 fi
 jq_filter=""; prev=""
 for a in "\$@"; do [ "\$prev" = "--jq" ] && jq_filter="\$a"; prev="\$a"; done
