@@ -16,6 +16,7 @@ pub struct Ctx {
     pub node_lifecycle: Arc<node_lifecycle::Flags>,
     pub cluster_signing: Arc<csr_signing::Flags>,
     pub resource_quota: Arc<resourcequota::Flags>,
+    pub namespace: Arc<namespace::Flags>,
 }
 
 macro_rules! controllers {

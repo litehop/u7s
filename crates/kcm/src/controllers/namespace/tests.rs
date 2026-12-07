@@ -508,3 +508,44 @@ async fn stale_group_blocks_release_and_is_reported_while_other_groups_are_still
         "an unavailable group may still hold content, so releasing the namespace would orphan it"
     );
 }
+
+#[tokio::test]
+async fn resync_requeues_an_unchanged_terminating_namespace_and_skips_live_ones() {
+    use crate::{informer::Informer, narrow::NarrowNs, workqueue};
+    use std::{sync::Arc, time::Duration};
+
+    let ns = |name: &str, deleting: bool| -> NarrowNs {
+        let mut m = json!({"name": name});
+        if deleting {
+            m["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        }
+        serde_json::from_value(json!({"metadata": m})).unwrap()
+    };
+    let namespaces = Informer::<NarrowNs>::detached();
+    namespaces.apply(ns("dying", true));
+    namespaces.apply(ns("live", false));
+    let queue = workqueue::queue();
+    let synced = Arc::new(Mutex::new(Vec::new()));
+    let seen = synced.clone();
+    let retry = workqueue::Retry {
+        base: Duration::from_millis(5),
+        max: Duration::from_secs(1),
+        qps: 100.0,
+        burst: 100.0,
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(300), async {
+        tokio::select! {
+            r = super::resync_terminating(&namespaces, &queue, Duration::from_millis(50)) => r,
+            r = workqueue::serve("test", queue.clone(), 1, retry, move |k| {
+                let seen = seen.clone();
+                async move { seen.lock().unwrap().push(k); Ok(()) }
+            }) => r,
+        }
+    })
+    .await;
+    let synced = synced.lock().unwrap();
+    assert!(
+        synced.len() >= 2 && synced.iter().all(|k| k == "dying"),
+        "an unchanged Terminating namespace must be re-queued every period and a live one never: {synced:?}"
+    );
+}
