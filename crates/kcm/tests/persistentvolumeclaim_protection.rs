@@ -141,3 +141,68 @@ async fn unused_claim_deletes_promptly() {
     )
     .await;
 }
+
+const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
+
+/// The role grants get, list, watch and update on persistentvolumeclaims, not patch; any other
+/// write verb is a 403 and the claim is never protected or released.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn own_identity_protects_and_releases_with_update() {
+    let api = Apiserver::start("pvcprot-sa").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create_pvc(&admin, "own").await;
+    wait_for(
+        &admin,
+        &pvc_path("own"),
+        "finalizer add under own SA",
+        |p| p.is_some_and(has_finalizer),
+    )
+    .await;
+    call(&admin, Method::DELETE, &pvc_path("own"), None).await;
+    wait_for(
+        &admin,
+        &pvc_path("own"),
+        "finalizer removal under own SA",
+        |p| p.is_none(),
+    )
+    .await;
+}
+
+/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state
+/// and neither lose the finalizer nor overwrite the writer's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writer_conflicts_are_retried_without_losing_either_write() {
+    let api = Apiserver::start("pvcprot-conflict").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+
+    create_pvc(&admin, "busy").await;
+    for i in 0..40 {
+        let (st, b) = admin
+            .0
+            .request_with_content_type(
+                Method::PATCH,
+                &pvc_path("busy"),
+                Some(json!({"metadata": {"labels": {"gen": i.to_string()}}}).to_string()),
+                "application/merge-patch+json",
+            )
+            .await
+            .unwrap();
+        assert!(st.is_success(), "patch: {st} {b}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    wait_for(
+        &admin,
+        &pvc_path("busy"),
+        "finalizer lost to conflicts",
+        |p| p.is_some_and(has_finalizer),
+    )
+    .await;
+    let pvc = get(&admin, &pvc_path("busy")).await.unwrap();
+    assert_eq!(
+        pvc["metadata"]["labels"]["gen"], "39",
+        "the controller's update overwrote a newer concurrent write"
+    );
+}

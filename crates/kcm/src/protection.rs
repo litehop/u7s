@@ -1,6 +1,6 @@
 //! Finalizer arithmetic shared by the PV, PVC and VolumeAttributesClass protection controllers.
 
-use crate::api::MERGE_PATCH;
+use crate::api::get_json;
 use hyper::{Method, StatusCode};
 use politeia::HyperApiClient;
 use serde::Deserialize;
@@ -43,22 +43,23 @@ pub fn needs_sync(deleting: bool, finalizers: &[String], finalizer: &str) -> boo
     deleting == has
 }
 
-/// Merge-patch body for `step`. It carries the observed resourceVersion, so a concurrent writer
-/// makes the apiserver answer 409 and the sync retries on fresh state instead of overwriting the
-/// finalizer list.
-pub fn patch(step: &Step, finalizers: &[String], finalizer: &str, rv: &str) -> serde_json::Value {
-    let mut list: Vec<&str> = finalizers
+/// The finalizer list `step` leaves behind.
+pub fn finalizers_after(step: &Step, finalizers: &[String], finalizer: &str) -> Vec<String> {
+    let mut list: Vec<String> = finalizers
         .iter()
-        .map(String::as_str)
         .filter(|f| *f != finalizer)
+        .cloned()
         .collect();
     if *step == Step::Add {
-        list.push(finalizer);
+        list.push(finalizer.to_owned());
     }
-    json!({"metadata": {"resourceVersion": rv, "finalizers": list}})
+    list
 }
 
-/// Applies `step` to the object at `path`. A 404 means it is already gone.
+/// Applies `step` as upstream does: an Update of the full object. `rv` is the resourceVersion the
+/// decision was made on; pinning it makes a concurrent writer fail the PUT with 409, and the sync
+/// retries on fresh state instead of overwriting its finalizer list. A 404 means the object is
+/// already gone.
 pub async fn apply(
     client: &HyperApiClient,
     path: &str,
@@ -70,15 +71,19 @@ pub async fn apply(
     if step == Step::None {
         return Ok(());
     }
-    let body = patch(&step, finalizers, finalizer, rv);
+    let Some(mut obj) = get_json(client, path).await? else {
+        return Ok(());
+    };
+    obj["metadata"]["finalizers"] = json!(finalizers_after(&step, finalizers, finalizer));
+    obj["metadata"]["resourceVersion"] = json!(rv);
     let (st, resp) = client
-        .request_with_content_type(Method::PATCH, path, Some(body.to_string()), MERGE_PATCH)
+        .request(Method::PUT, path, Some(obj.to_string()))
         .await
-        .map_err(|e| format!("{e:#}"))?;
+        .map_err(|e| format!("PUT {path}: {e:#}"))?;
     if st.is_success() || st == StatusCode::NOT_FOUND {
         Ok(())
     } else {
-        Err(format!("PATCH {path}: HTTP {st}: {resp}"))
+        Err(format!("PUT {path}: HTTP {st}: {resp}"))
     }
 }
 
@@ -171,15 +176,15 @@ mod tests {
     }
 
     #[test]
-    fn patch_preserves_foreign_finalizers_and_pins_resource_version() {
+    fn update_preserves_foreign_finalizers() {
         let f = fins(&["other/x", PVC_FINALIZER]);
-        let p = patch(&Step::Remove, &f, PVC_FINALIZER, "7");
-        assert_eq!(p["metadata"]["finalizers"], json!(["other/x"]));
-        assert_eq!(p["metadata"]["resourceVersion"], "7");
-        let p = patch(&Step::Add, &fins(&["other/x"]), PVC_FINALIZER, "7");
+        let l = finalizers_after(&Step::Remove, &f, PVC_FINALIZER);
         assert_eq!(
-            p["metadata"]["finalizers"],
-            json!(["other/x", PVC_FINALIZER])
+            l,
+            ["other/x"],
+            "removing ours must not drop another controller's finalizer"
         );
+        let l = finalizers_after(&Step::Add, &fins(&["other/x"]), PVC_FINALIZER);
+        assert_eq!(l, ["other/x", PVC_FINALIZER]);
     }
 }
