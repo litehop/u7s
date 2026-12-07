@@ -300,16 +300,14 @@ fn status_change(recorder: &Recorder, node: &Node, status: &str) {
     );
 }
 
-/// Subscribes to Node changes, then occupies the CIDRs of the Nodes already cached. Subscribing
-/// first means a Node deleted after the snapshot still reaches the release handler; the other
-/// order leaves a Node deleted in the gap holding its blocks until restart. `between` runs after
-/// the first step so a test can delete a Node inside that gap.
-fn attach(
+/// Subscribes to Node changes. Must run before `occupy`: a Node deleted after the snapshot then
+/// still reaches the release handler; the other order leaves a Node deleted in the gap holding
+/// its blocks until restart.
+fn subscribe(
     nodes: &Informer<Node>,
     allocator: &Arc<Mutex<RangeAllocator>>,
     queue: &workqueue::Queue,
-    between: impl FnOnce(),
-) -> Result<(), String> {
+) {
     let (q, released) = (queue.clone(), allocator.clone());
     nodes.subscribe(move |ev| match ev {
         Event::Applied { new, .. } => q.add(new.metadata.name.clone()),
@@ -321,7 +319,10 @@ fn attach(
             a.abandon(&n.metadata.name);
         }
     });
-    between();
+}
+
+/// Occupies the CIDRs of the Nodes already cached.
+fn occupy(nodes: &Informer<Node>, allocator: &Arc<Mutex<RangeAllocator>>) -> Result<(), String> {
     nodes.with(|store| allocator.lock().unwrap().occupy_all(store.iter()))
 }
 
@@ -335,7 +336,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     nodes.wait_synced().await?;
     let allocator = Arc::new(Mutex::new(allocator));
     let q = workqueue::queue();
-    attach(&nodes, &allocator, &q, || {})?;
+    subscribe(&nodes, &allocator, &q);
+    occupy(&nodes, &allocator)?;
 
     let recorder = Recorder::new(ctx.client.clone(), COMPONENT);
     let (client, nodes, allocator, recorder) = (&ctx.client, &nodes, &allocator, &recorder);
@@ -762,7 +764,8 @@ mod tests {
         nodes.apply(n.clone());
         let a = Arc::new(two_block_pool());
         let q = workqueue::queue();
-        attach(&nodes, &a, &q, || {}).unwrap();
+        subscribe(&nodes, &a, &q);
+        occupy(&nodes, &a).unwrap();
         sync_with(&nodes, &a, "a", StatusCode::INTERNAL_SERVER_ERROR).await.0.unwrap_err();
         nodes.remove(n);
         assert_eq!(
@@ -791,7 +794,9 @@ mod tests {
         nodes.apply(n.clone());
         let a = Arc::new(two_block_pool());
         let q = workqueue::queue();
-        attach(&nodes, &a, &q, || nodes.remove(n)).unwrap();
+        subscribe(&nodes, &a, &q);
+        nodes.remove(n);
+        occupy(&nodes, &a).unwrap();
         assert_eq!(
             a.lock().unwrap().sets[0].allocated(),
             0,
