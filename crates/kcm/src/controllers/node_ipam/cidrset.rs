@@ -1,7 +1,9 @@
 //! Bitmap of the node-sized blocks of one cluster CIDR, as upstream's `cidrset`.
 //!
 //! Addresses are plain integers (IPv4 in the low 32 bits) so block arithmetic is shifts, not
-//! per-family byte juggling. The bitmap is at most `1 << MAX_DIFF` bits, so 8 KiB.
+//! per-family byte juggling. The bitmap has one bit per node block: at most `1 << MAX_DIFF` bits
+//! (8 KiB) for IPv6, but IPv4 is uncapped, e.g. a /8 cluster CIDR with /32 nodes is 2^24 bits
+//! (2 MiB).
 
 use std::{
     fmt,
