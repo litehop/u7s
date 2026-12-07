@@ -322,6 +322,14 @@ latest_reviewer_review() {
     '[.[] | select(.body | startswith("## critical-reviewer findings")) | select(.state != "DISMISSED")] | sort_by(.submittedAt) | last // empty'
 }
 
+# True (exit 0) iff the review (compact JSON from latest_reviewer_review) was
+# posted on the PR's current head commit. Any newer commit, merge-of-main
+# included, needs a fresh review: an approval of an older head must not merge
+# commits nobody reviewed.
+review_covers_head() {
+  [ -n "$2" ] && [ "$(printf '%s' "$1" | jq -r '.commit.oid // empty')" = "$2" ]
+}
+
 # True (exit 0) iff a PR's merge-queue/check state makes it eligible for
 # the review-verdict gate at all. CLEAN and BEHIND both qualify -- queuing
 # a BEHIND PR is the merge queue's job to rebase, not the mayor's, so it
@@ -725,8 +733,8 @@ process_review_queue() {
 # SubagentStop hook that feeds the queue never fires for the mayor's own
 # top-level turn), so gating them here would just wedge them forever.
 gate_and_merge_prs() {
-  local prs_json n pr mss pending failed is_draft reviews_json latest body verdict rc=0
-  prs_json=$(gh pr list --state open --json number,headRefName,mergeStateStatus,statusCheckRollup,isDraft 2>/dev/null) || rc=$?
+  local prs_json n pr mss pending failed is_draft reviews_json latest head_oid body verdict mrc merge_out rc=0
+  prs_json=$(gh pr list --state open --json number,headRefName,headRefOid,mergeStateStatus,statusCheckRollup,isDraft 2>/dev/null) || rc=$?
   [ "$rc" -ne 124 ] || return 0
   [ "$rc" -eq 0 ] || prs_json='[]'
   for n in $(printf '%s' "$prs_json" | jq -r '.[] | select(.headRefName | startswith("worker/agent-")) | .number' 2>/dev/null || true); do
@@ -756,11 +764,27 @@ gate_and_merge_prs() {
       GATE_EXCEPTIONS+=("$(jq -nc --argjson pr "$n" '{pr:$pr, reason:"no-qualifying-review"}')")
       continue
     fi
+    head_oid=$(printf '%s' "$pr" | jq -r '.headRefOid // empty')
+    if ! review_covers_head "$latest" "$head_oid"; then
+      echo "mayor-tick: PR #$n not enqueued: latest critical-reviewer review is not on head commit ${head_oid:-unknown}"
+      GATE_EXCEPTIONS+=("$(jq -nc --argjson pr "$n" '{pr:$pr, reason:"review-not-on-head"}')")
+      continue
+    fi
     body=$(printf '%s' "$latest" | jq -r '.body')
     verdict=$(parse_verdict "$body")
     case "$verdict" in
       LGTM|LGTM-with-suggestions)
-        run_cmd gh pr merge "$n" || [ $? -eq 124 ]  # timeout is warned, not fatal; the PR is retried next tick
+        mrc=0
+        merge_out=$(run_cmd gh pr merge "$n" --match-head-commit "$head_oid" 2>&1) || mrc=$?
+        [ -n "$merge_out" ] && printf '%s\n' "$merge_out"
+        if [ "$mrc" -ne 0 ] && [ "$mrc" -ne 124 ]; then  # timeout is warned, not fatal; the PR is retried next tick
+          if grep -qi 'head branch was modified\|head commit.*match' <<<"$merge_out"; then
+            echo "mayor-tick: PR #$n not enqueued: head moved since the review on $head_oid; awaiting review"
+            GATE_EXCEPTIONS+=("$(jq -nc --argjson pr "$n" '{pr:$pr, reason:"review-not-on-head"}')")
+          else
+            return "$mrc"
+          fi
+        fi
         ;;
       *)
         echo "mayor-tick: PR #$n not enqueued: latest critical-reviewer verdict is '${verdict:-unparseable}', not LGTM"
@@ -1202,8 +1226,8 @@ surface_pending_review() {
 # the noclobber write below (_write_file_contents_if_absent) then lets only
 # the first one through instead of both writing distinct duplicate files.
 reconcile_missing_queue_entries() {
-  local prs_json n url is_draft reviews_json latest verdict body submitted_at commits_json queued_at qfile rc=0
-  prs_json=$(gh pr list --state open --json number,url,headRefName,isDraft --jq \
+  local prs_json n url is_draft reviews_json latest head_oid verdict body submitted_at commits_json queued_at qfile rc=0
+  prs_json=$(gh pr list --state open --json number,url,headRefName,headRefOid,isDraft --jq \
     '[.[] | select(.headRefName | startswith("worker/agent-"))]' 2>/dev/null) || rc=$?
   [ "$rc" -ne 124 ] || return 0
   [ "$rc" -eq 0 ] || prs_json='[]'
@@ -1233,7 +1257,14 @@ reconcile_missing_queue_entries() {
 
     body=$(printf '%s' "$latest" | jq -r '.body')
     verdict=$(parse_verdict "$body")
-    verdict_is_blocking "$verdict" || continue  # LGTM/LGTM-with-suggestions -- nothing to self-heal
+    if ! verdict_is_blocking "$verdict"; then
+      head_oid=$(printf '%s' "$prs_json" | jq -r --argjson n "$n" '.[] | select(.number==$n) | .headRefOid // empty')
+      if ! review_covers_head "$latest" "$head_oid"; then
+        echo "mayor-tick reconcile: PR #$n ($url) has an approval on an older commit than head ${head_oid:-unknown} and no review-queue entry -- synthesizing pending_reviews entry" >&2
+        PENDING_REVIEW_PRS+=("$n")
+      fi
+      continue
+    fi
 
     submitted_at=$(printf '%s' "$latest" | jq -r '.submittedAt // empty')
     rc=0
