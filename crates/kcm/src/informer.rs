@@ -302,6 +302,17 @@ impl<T: Object> Informer<T> {
         self.shared.subscribe(Box::new(handler));
     }
 
+    /// Calls `f` on every cached object once per `period`, as client-go's resync does for a
+    /// handler registered with a resync period. Runs until dropped. Unlike `subscribe`, the
+    /// period belongs to the caller, so controllers sharing this cache resync independently.
+    pub async fn resync_every(&self, period: Duration, f: impl Fn(&T)) -> std::convert::Infallible {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            tick.tick().await;
+            self.with(|s| s.iter().for_each(&f));
+        }
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
@@ -834,6 +845,27 @@ mod tests {
             *seen.lock().unwrap(),
             vec![(None, "11".to_owned(), false)],
             "a controller started after the informer synced must still see existing objects"
+        );
+    }
+
+    #[tokio::test]
+    async fn resync_redelivers_unchanged_objects_every_period_and_not_before() {
+        let inf = Informer::<NarrowPod>::detached();
+        inf.apply(pod_obj("a", "1"));
+        let seen = Mutex::new(Vec::new());
+        let period = Duration::from_millis(80);
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            inf.resync_every(period, |p| {
+                seen.lock().unwrap().push(p.metadata.name.clone())
+            }),
+        )
+        .await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            ["a"],
+            "a resync must re-deliver an object nothing changed, once per period, or a stuck \
+             controller never gets another look at it"
         );
     }
 
