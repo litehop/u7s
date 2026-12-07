@@ -226,18 +226,30 @@ impl Status {
         )
     }
 
-    pub fn already_exists(name: &str, kind: &str) -> StatusError {
+    /// Mirrors upstream `NewAlreadyExists(GroupResource{group, resource}, name)`: message is
+    /// `<resource>[.<group>] "<name>" already exists`; `details.kind` is the lowercase plural
+    /// resource and `details.group` is omitted for the core group.
+    pub fn already_exists(group: &str, resource: &str, name: &str) -> StatusError {
+        let qualified = if group.is_empty() {
+            resource.to_string()
+        } else {
+            format!("{resource}.{group}")
+        };
+        let mut details = serde_json::json!({ "name": name, "kind": resource });
+        if !group.is_empty() {
+            details["group"] = group.into();
+        }
         StatusError(
             StatusCode::CONFLICT,
             Status {
                 kind: "Status",
                 api_version: "v1",
                 status: "Failure",
-                message: format!("{kind} \"{name}\" already exists"),
+                message: format!("{qualified} \"{name}\" already exists"),
                 reason: "AlreadyExists",
                 code: 409,
                 metadata: None,
-                details: None,
+                details: Some(Box::new(details)),
             },
         )
     }
@@ -839,6 +851,29 @@ mod tests {
         assert_eq!(
             status.reason, "NotAcceptable",
             "reason must be NotAcceptable so errors.IsNotAcceptable() returns true"
+        );
+    }
+
+    // client-go's errors.IsAlreadyExists keys on reason, and callers read details.name /
+    // details.kind / details.group to say which object collided.
+    #[test]
+    fn already_exists_matches_upstream_shape_for_core_and_grouped_resources() {
+        let core = serde_json::to_value(Status::already_exists("", "configmaps", "cm").1).unwrap();
+        assert_eq!(core["reason"], "AlreadyExists");
+        assert_eq!(core["code"], 409);
+        assert_eq!(core["message"], "configmaps \"cm\" already exists");
+        assert_eq!(
+            core["details"],
+            serde_json::json!({"name": "cm", "kind": "configmaps"}),
+            "core group must omit details.group"
+        );
+
+        let grouped =
+            serde_json::to_value(Status::already_exists("apps", "deployments", "d").1).unwrap();
+        assert_eq!(grouped["message"], "deployments.apps \"d\" already exists");
+        assert_eq!(
+            grouped["details"],
+            serde_json::json!({"name": "d", "kind": "deployments", "group": "apps"})
         );
     }
 }

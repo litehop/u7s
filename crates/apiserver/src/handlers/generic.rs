@@ -634,7 +634,7 @@ pub(crate) fn store_err(
 ) -> crate::status::StatusError {
     match err {
         StoreError::NotFound { .. } => Status::not_found(group, resource, name),
-        StoreError::AlreadyExists { .. } => Status::already_exists(name, kind),
+        StoreError::AlreadyExists { .. } => Status::already_exists(group, resource, name),
         StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
             "{kind} \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
         )),
