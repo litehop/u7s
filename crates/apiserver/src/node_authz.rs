@@ -10,40 +10,35 @@
 //!
 //! # Graph model
 //!
-//! A pod's `spec.nodeName` is set exactly once — at creation (a pre-scheduled/static pod) or
-//! via the `pods/binding` subresource (`bind_pod`) — and is immutable afterward
-//! (`validate_pod_spec_immutable` rejects any PATCH/PUT that touches it). Every other field
-//! this module cares about (volumes, env, imagePullSecrets, serviceAccountName) is likewise
-//! immutable post-creation. So the graph only needs to be told about a pod ONCE it has a
-//! node assignment (`NodeGraph::apply_pod`, called from `create_pod` and `bind_pod`) and told
-//! when a pod is gone (`NodeGraph::remove_pod`, called from every hard-delete site in
-//! `handlers/pods.rs` and the owner-cascade delete paths in `handlers/resource.rs`) — there is
-//! no periodic refresh or reconciliation loop, and none is needed. `AppState::init_node_graph`
-//! backfills the graph from already-persisted pods on apiserver restart, mirroring
-//! `AppState::init`'s RBAC-index bootstrap.
+//! Every object kind the graph reads (`Synced`: pods, PersistentVolumes, VolumeAttachments,
+//! PodCertificateRequests) is mirrored from the store by a supervised watch (`run_sync`), so
+//! no write handler can forget an edge. A pod's `spec.nodeName` is immutable once set, but
+//! its resourceClaim statuses and ephemeral containers change afterward and a PV's
+//! `spec.claimRef` changes at binding; the watch re-applies each. `apply_pod`/`remove_pod`
+//! are also called directly from the pod create/bind/delete handlers so a freshly bound pod
+//! is usable by its kubelet without waiting for the watch. A failing list/watch or a dead
+//! watcher task drops every edge of its kind until a relist succeeds (fail closed).
+//! `AppState::init_node_graph` lists every kind before the listener accepts traffic.
 //!
-//! Secret/ConfigMap/ServiceAccount objects themselves are never observed — only pods, and
-//! only their reference fields (this is why deleting or mutating a referenced Secret needs no
-//! graph update: whether the *edge* exists depends solely on the pod's own (immutable) spec,
-//! not on the referenced object's lifecycle). PersistentVolumes are the exception: a PV's
-//! `spec.claimRef` changes after the pod is scheduled (binding), so `run_pv_sync` mirrors
-//! every PV write into the graph and a `pod -> pvc <- pv(claimRef)` path gates
-//! `get persistentvolumes`. The edge comes from the PV, never from the tenant-writable
-//! PVC `spec.volumeName`, matching upstream.
+//! Edges (all lead to a node): pod -> node; secret/configmap/pvc/serviceaccount/resourceclaim
+//! -> pod; pv -> pvc (from the PV's `claimRef`, never the tenant-writable PVC
+//! `spec.volumeName`); kubelet-visible PV secrets -> pv; VolumeAttachment and
+//! PodCertificateRequest -> node. Mirror pods contribute no edge besides the pod itself.
 //!
-//! # Scope cuts (documented, not silent)
+//! Secret/ConfigMap/ServiceAccount/ResourceClaim objects themselves are never observed —
+//! only the objects that reference them, so deleting a referenced object needs no graph
+//! update.
 //!
-//! Upstream's graph additionally threads Secret access through a bound PersistentVolume
-//! (`pod -> pvc -> pv -> secret`, for CSI drivers that store credentials in a PV's
-//! `secretRef`) and subdivides `volumeattachments`, `csidrivers`, and `resourceslices` by
-//! graph edge. u7s doesn't model those; they fall through to the same static, un-scoped rule
-//! match every other unsubdivided `system:node` permission gets (see the `_ =>` arm of
-//! `authorize`) — identical to today's behavior, not a regression. Mirror-pod create is authorized by the separate
-//! `authorize_pod_create` (it needs the request body, unavailable where `authorize()` runs) —
-//! called directly by the pod-create handler (`handlers/pods.rs::create_pod`) once the body is
-//! parsed; this authorizer's own `"create"` arm only defers to the `system:node` ClusterRole's
-//! rule set, matching how upstream's Node authorizer leaves pod-create to RBAC and relegates
-//! the actual restriction to the NodeRestriction admission plugin. The
+//! # Deny by default
+//!
+//! Resources without an explicit arm in `authorize` are denied, except the short list upstream
+//! leaves to the static `system:node` rules (`STATIC_NODE_RESOURCES`). Mirror-pod create is
+//! authorized by the separate `authorize_pod_create` (it needs the request body, unavailable
+//! where `authorize()` runs) — called directly by the pod-create handler
+//! (`handlers/pods.rs::create_pod`) once the body is parsed; this authorizer's own
+//! `"create"` arm only defers to the `system:node` ClusterRole's rule set, matching how
+//! upstream's Node authorizer leaves pod-create to RBAC and relegates the actual restriction
+//! to the NodeRestriction admission plugin. The
 //! SelfSubjectAccessReview/SubjectAccessReview/LocalSubjectAccessReview endpoints
 //! (`handlers/authorization.rs`) DO consult this authorizer, via the `authorized()` helper
 //! defined there.
@@ -66,24 +61,98 @@ struct PodEdges {
     secrets: HashSet<String>,
     configmaps: HashSet<String>,
     pvcs: HashSet<String>,
+    resource_claims: HashSet<String>,
     service_account: Option<String>,
 }
 
 type PodKey = (String, String); // (namespace, name)
 
+/// What a PV contributes to the graph: the PVC its `spec.claimRef` names and the Secrets the
+/// kubelet reads on its behalf.
+#[derive(Debug, Clone, PartialEq)]
+struct PvEdges {
+    claim: PodKey,
+    secrets: HashSet<PodKey>,
+}
+
 #[derive(Default)]
 struct NodeGraphInner {
     pods: HashMap<PodKey, (String /* node_name */, PodEdges)>,
     by_node: HashMap<String, HashSet<PodKey>>,
-    /// PV name -> the PVC (namespace, name) its `spec.claimRef` names; PVs without a
-    /// claimRef are absent.
-    pv_claims: HashMap<String, PodKey>,
+    /// PV name -> its edges; PVs without a complete claimRef are absent.
+    pvs: HashMap<String, PvEdges>,
+    /// VolumeAttachment name -> `spec.nodeName`; attachments without a node are absent.
+    volume_attachments: HashMap<String, String>,
+    /// PodCertificateRequest (namespace, name) -> `spec.nodeName`.
+    pod_certificate_requests: HashMap<PodKey, String>,
 }
 
 fn pv_claim(claim_ref: &serde_json::Value) -> Option<PodKey> {
     let ns = claim_ref["namespace"].as_str().filter(|s| !s.is_empty())?;
     let name = claim_ref["name"].as_str().filter(|s| !s.is_empty())?;
     Some((ns.to_owned(), name.to_owned()))
+}
+
+/// Secrets the kubelet reads for a PV, per upstream `VisitPVSecretNames` (only the
+/// `kubeletVisible` ones: CSI controller-side refs are excluded). `claim_ns` is the default
+/// namespace for sources whose ref may omit it.
+fn pv_kubelet_secrets(spec: &serde_json::Value, claim_ns: &str) -> HashSet<PodKey> {
+    let mut out = HashSet::new();
+    let mut add = |ns: &serde_json::Value, name: &serde_json::Value, default_ns: &str| {
+        let ns = ns.as_str().filter(|s| !s.is_empty()).unwrap_or(default_ns);
+        if let Some(name) = name.as_str().filter(|s| !s.is_empty()) {
+            if !ns.is_empty() {
+                out.insert((ns.to_owned(), name.to_owned()));
+            }
+        }
+    };
+    let az = &spec["azureFile"];
+    if !az.is_null() {
+        add(&az["secretNamespace"], &az["secretName"], claim_ns);
+    } else if let Some(src) = ["cephfs", "flexVolume", "rbd", "scaleIO", "iscsi"]
+        .iter()
+        .map(|k| &spec[*k]["secretRef"])
+        .find(|r| !r.is_null())
+    {
+        add(&src["namespace"], &src["name"], claim_ns);
+    } else if let Some(src) = ["cinder", "storageos"]
+        .iter()
+        .map(|k| &spec[*k]["secretRef"])
+        .find(|r| !r.is_null())
+    {
+        add(&src["namespace"], &src["name"], "");
+    } else if !spec["csi"].is_null() {
+        for k in [
+            "nodePublishSecretRef",
+            "nodeStageSecretRef",
+            "nodeExpandSecretRef",
+        ] {
+            let r = &spec["csi"][k];
+            if !r.is_null() {
+                add(&r["namespace"], &r["name"], "");
+            }
+        }
+    }
+    out
+}
+
+fn pv_edges(body: &serde_json::Value) -> Option<PvEdges> {
+    let spec = &body["spec"];
+    let claim = pv_claim(&spec["claimRef"])?;
+    let secrets = pv_kubelet_secrets(spec, &claim.0);
+    Some(PvEdges { claim, secrets })
+}
+
+fn pod_entry(
+    namespace: &str,
+    name: &str,
+    body: &serde_json::Value,
+) -> Option<(PodKey, String, PodEdges)> {
+    let node_name = body["spec"]["nodeName"]
+        .as_str()
+        .filter(|n| !n.is_empty())?;
+    let key = (namespace.to_owned(), name.to_owned());
+    Some((key, node_name.to_owned(), extract_pod_edges(name, body)))
 }
 
 /// The node -> {pods, and what those pods reference} graph. See module docs for the
@@ -102,22 +171,19 @@ impl NodeGraph {
     /// Register a pod's node assignment and reference edges. A no-op when
     /// `spec.nodeName` is empty (not yet scheduled) — there is nothing to record until a
     /// node owns the pod, and `bind_pod`/a later `apply_pod` call will register it once one
-    /// does. Safe to call more than once for the same pod (e.g. once at create, once at
-    /// bind) since nodeName/edges never change after being set.
+    /// does. Safe to call more than once for the same pod; re-applying refreshes edges that
+    /// change after binding (ephemeral containers, resourceClaim statuses).
     pub fn apply_pod(&self, namespace: &str, name: &str, body: &serde_json::Value) {
-        let node_name = body["spec"]["nodeName"].as_str().unwrap_or("");
-        if node_name.is_empty() {
+        let Some((key, node_name, edges)) = pod_entry(namespace, name, body) else {
             return;
-        }
-        let edges = extract_pod_edges(name, body);
-        let key: PodKey = (namespace.to_owned(), name.to_owned());
+        };
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner
             .by_node
-            .entry(node_name.to_owned())
+            .entry(node_name.clone())
             .or_default()
             .insert(key.clone());
-        inner.pods.insert(key, (node_name.to_owned(), edges));
+        inner.pods.insert(key, (node_name, edges));
     }
 
     /// Deregister a pod on hard delete. A no-op if the pod was never registered (deleted
@@ -133,17 +199,17 @@ impl NodeGraph {
     }
 
     /// Record (or clear, when `spec.claimRef` is absent) the claim a PV is bound or
-    /// pre-bound to. The PV's own `claimRef` is the edge source, not the PVC's mutable
-    /// `spec.volumeName`, so a tenant cannot point a claim at someone else's PV.
+    /// pre-bound to, and the Secrets the kubelet reads for it. The PV's own `claimRef` is the
+    /// edge source, not the PVC's mutable `spec.volumeName`, so a tenant cannot point a claim
+    /// at someone else's PV.
     pub fn apply_pv(&self, name: &str, body: &serde_json::Value) {
-        let claim = &body["spec"]["claimRef"];
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match pv_claim(claim) {
-            Some(key) => {
-                inner.pv_claims.insert(name.to_owned(), key);
+        match pv_edges(body) {
+            Some(edges) => {
+                inner.pvs.insert(name.to_owned(), edges);
             }
             None => {
-                inner.pv_claims.remove(name);
+                inner.pvs.remove(name);
             }
         }
     }
@@ -151,32 +217,196 @@ impl NodeGraph {
     /// Drop a deleted PV's edge.
     pub fn remove_pv(&self, name: &str) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.pv_claims.remove(name);
+        inner.pvs.remove(name);
     }
 
-    /// Atomically replace every PV edge (used on resync so a relist never opens a window
-    /// where bound PVs briefly look unreferenced).
-    pub fn replace_pvs(&self, claims: impl IntoIterator<Item = (String, PodKey)>) {
-        let map = claims.into_iter().collect();
+    /// Record (or clear, when `spec.nodeName` is empty) the node a VolumeAttachment is for.
+    pub fn apply_volume_attachment(&self, name: &str, body: &serde_json::Value) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.pv_claims = map;
+        match body["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()) {
+            Some(node) => {
+                inner
+                    .volume_attachments
+                    .insert(name.to_owned(), node.to_owned());
+            }
+            None => {
+                inner.volume_attachments.remove(name);
+            }
+        }
+    }
+
+    pub fn remove_volume_attachment(&self, name: &str) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner.volume_attachments.remove(name);
+    }
+
+    /// Record the node a PodCertificateRequest is for (`spec.nodeName`, immutable).
+    pub fn apply_pod_certificate_request(
+        &self,
+        namespace: &str,
+        name: &str,
+        body: &serde_json::Value,
+    ) {
+        let key = (namespace.to_owned(), name.to_owned());
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match body["spec"]["nodeName"].as_str().filter(|n| !n.is_empty()) {
+            Some(node) => {
+                inner.pod_certificate_requests.insert(key, node.to_owned());
+            }
+            None => {
+                inner.pod_certificate_requests.remove(&key);
+            }
+        }
+    }
+
+    pub fn remove_pod_certificate_request(&self, namespace: &str, name: &str) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        inner
+            .pod_certificate_requests
+            .remove(&(namespace.to_owned(), name.to_owned()));
+    }
+
+    /// Apply one store object of `kind` (`key` is its store key).
+    fn apply_synced(&self, kind: Synced, key: &str, body: &serde_json::Value) {
+        let Some((ns, name)) = kind.parse_key(key) else {
+            return;
+        };
+        match kind {
+            Synced::Pods => self.apply_pod(ns, name, body),
+            Synced::Pvs => self.apply_pv(name, body),
+            Synced::VolumeAttachments => self.apply_volume_attachment(name, body),
+            Synced::PodCertificateRequests => self.apply_pod_certificate_request(ns, name, body),
+        }
+    }
+
+    fn remove_synced(&self, kind: Synced, key: &str) {
+        let Some((ns, name)) = kind.parse_key(key) else {
+            return;
+        };
+        match kind {
+            Synced::Pods => self.remove_pod(ns, name),
+            Synced::Pvs => self.remove_pv(name),
+            Synced::VolumeAttachments => self.remove_volume_attachment(name),
+            Synced::PodCertificateRequests => self.remove_pod_certificate_request(ns, name),
+        }
+    }
+
+    /// Atomically replace every edge of `kind` (used on resync so a relist never opens a
+    /// window where live objects briefly look unreferenced). An empty `objects` drops them
+    /// all, which is how a dead or failing sync fails closed.
+    fn replace_synced(&self, kind: Synced, objects: Vec<(String, serde_json::Value)>) {
+        let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        match kind {
+            Synced::Pods => {
+                inner.pods.clear();
+                inner.by_node.clear();
+                for (key, body) in &objects {
+                    let Some((ns, name)) = kind.parse_key(key) else {
+                        continue;
+                    };
+                    if let Some((k, node, edges)) = pod_entry(ns, name, body) {
+                        inner
+                            .by_node
+                            .entry(node.clone())
+                            .or_default()
+                            .insert(k.clone());
+                        inner.pods.insert(k, (node, edges));
+                    }
+                }
+            }
+            Synced::Pvs => {
+                inner.pvs = objects
+                    .iter()
+                    .filter_map(|(key, body)| {
+                        let (_, name) = kind.parse_key(key)?;
+                        Some((name.to_owned(), pv_edges(body)?))
+                    })
+                    .collect();
+            }
+            Synced::VolumeAttachments => {
+                inner.volume_attachments = objects
+                    .iter()
+                    .filter_map(|(key, body)| {
+                        let (_, name) = kind.parse_key(key)?;
+                        let node = body["spec"]["nodeName"]
+                            .as_str()
+                            .filter(|n| !n.is_empty())?;
+                        Some((name.to_owned(), node.to_owned()))
+                    })
+                    .collect();
+            }
+            Synced::PodCertificateRequests => {
+                inner.pod_certificate_requests = objects
+                    .iter()
+                    .filter_map(|(key, body)| {
+                        let (ns, name) = kind.parse_key(key)?;
+                        let node = body["spec"]["nodeName"]
+                            .as_str()
+                            .filter(|n| !n.is_empty())?;
+                        Some(((ns.to_owned(), name.to_owned()), node.to_owned()))
+                    })
+                    .collect();
+            }
+        }
     }
 
     /// True if PV `pv_name`'s `claimRef` names a PVC that some pod scheduled on `node_name`
     /// references.
     pub fn pv_referenced(&self, node_name: &str, pv_name: &str) -> bool {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        let Some((claim_ns, claim_name)) = inner.pv_claims.get(pv_name) else {
-            return false;
-        };
-        let Some(keys) = inner.by_node.get(node_name) else {
-            return false;
-        };
-        keys.iter()
-            .filter(|(ns, _)| ns == claim_ns)
-            .filter_map(|k| inner.pods.get(k))
-            .any(|(_, edges)| edges.pvcs.contains(claim_name))
+        inner
+            .pvs
+            .get(pv_name)
+            .is_some_and(|pv| inner.pv_claim_on_node(node_name, &pv.claim))
     }
+
+    /// True if `namespace/secret_name` is read by a pod on `node_name` directly, or is a
+    /// kubelet-visible Secret of a PV whose claim a pod on `node_name` uses.
+    pub fn secret_referenced(&self, node_name: &str, namespace: &str, secret_name: &str) -> bool {
+        if self.any_pod_edge(node_name, namespace, |e| e.secrets.contains(secret_name)) {
+            return true;
+        }
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let secret = (namespace.to_owned(), secret_name.to_owned());
+        inner
+            .pvs
+            .values()
+            .any(|pv| pv.secrets.contains(&secret) && inner.pv_claim_on_node(node_name, &pv.claim))
+    }
+
+    /// True if VolumeAttachment `name` is for `node_name`.
+    pub fn volume_attachment_on_node(&self, node_name: &str, name: &str) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner.volume_attachments.get(name).map(String::as_str) == Some(node_name)
+    }
+
+    /// True if PodCertificateRequest `namespace/name` is for `node_name`.
+    pub fn pod_certificate_request_on_node(
+        &self,
+        node_name: &str,
+        namespace: &str,
+        name: &str,
+    ) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        inner
+            .pod_certificate_requests
+            .get(&(namespace.to_owned(), name.to_owned()))
+            .map(String::as_str)
+            == Some(node_name)
+    }
+
+    /// True if some pod scheduled on `node_name` uses ResourceClaim `claim_name`.
+    pub fn resource_claim_referenced(
+        &self,
+        node_name: &str,
+        namespace: &str,
+        claim_name: &str,
+    ) -> bool {
+        self.any_pod_edge(node_name, namespace, |e| {
+            e.resource_claims.contains(claim_name)
+        })
+    }
+
     fn any_pod_edge(
         &self,
         node_name: &str,
@@ -200,11 +430,6 @@ impl NodeGraph {
             .by_node
             .get(node_name)
             .is_some_and(|set| set.contains(&(namespace.to_owned(), pod_name.to_owned())))
-    }
-
-    /// True if some pod scheduled on `node_name` references Secret `secret_name`.
-    pub fn secret_referenced(&self, node_name: &str, namespace: &str, secret_name: &str) -> bool {
-        self.any_pod_edge(node_name, namespace, |e| e.secrets.contains(secret_name))
     }
 
     /// True if some pod scheduled on `node_name` references ConfigMap `configmap_name`.
@@ -232,6 +457,59 @@ impl NodeGraph {
     }
 }
 
+impl NodeGraphInner {
+    fn pv_claim_on_node(&self, node_name: &str, (claim_ns, claim_name): &PodKey) -> bool {
+        let Some(keys) = self.by_node.get(node_name) else {
+            return false;
+        };
+        keys.iter()
+            .filter(|(ns, _)| ns == claim_ns)
+            .filter_map(|k| self.pods.get(k))
+            .any(|(_, edges)| edges.pvcs.contains(claim_name))
+    }
+}
+
+/// The store-backed object kinds the graph mirrors by watching the store (see `run_sync`),
+/// so no individual write handler can forget to update an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Synced {
+    Pods,
+    Pvs,
+    VolumeAttachments,
+    PodCertificateRequests,
+}
+
+impl Synced {
+    pub const ALL: [Synced; 4] = [
+        Synced::Pods,
+        Synced::Pvs,
+        Synced::VolumeAttachments,
+        Synced::PodCertificateRequests,
+    ];
+
+    fn prefix(self) -> &'static str {
+        match self {
+            Synced::Pods => "/registry/pods/",
+            Synced::Pvs => "/registry/persistentvolumes/",
+            Synced::VolumeAttachments => "/registry/storage.k8s.io/volumeattachments/",
+            Synced::PodCertificateRequests => {
+                "/registry/certificates.k8s.io/podcertificaterequests/"
+            }
+        }
+    }
+
+    /// Splits a store key into (namespace, name); the namespace is empty for cluster-scoped
+    /// kinds.
+    fn parse_key(self, key: &str) -> Option<(&str, &str)> {
+        let rest = key.strip_prefix(self.prefix())?;
+        let (ns, name) = match self {
+            Synced::Pods | Synced::PodCertificateRequests => rest.split_once('/')?,
+            Synced::Pvs | Synced::VolumeAttachments => ("", rest),
+        };
+        (!name.is_empty() && !name.contains('/')).then_some((ns, name))
+    }
+}
+
 impl Default for NodeGraph {
     fn default() -> Self {
         Self::new()
@@ -252,6 +530,11 @@ fn push_ref(set: &mut HashSet<String>, v: &serde_json::Value) {
 fn extract_pod_edges(pod_name: &str, body: &serde_json::Value) -> PodEdges {
     let mut edges = PodEdges::default();
     let spec = &body["spec"];
+
+    // A node must never gain access to other objects through a pod it created itself.
+    if !body["metadata"]["annotations"][MIRROR_POD_ANNOTATION].is_null() {
+        return edges;
+    }
 
     if let Some(volumes) = spec["volumes"].as_array() {
         for vol in volumes {
@@ -301,6 +584,27 @@ fn extract_pod_edges(pod_name: &str, body: &serde_json::Value) -> PodEdges {
             }
         }
     }
+
+    if let Some(claims) = spec["resourceClaims"].as_array() {
+        for claim in claims {
+            if claim["resourceClaimName"].is_string() {
+                push_ref(&mut edges.resource_claims, &claim["resourceClaimName"]);
+            } else if claim["resourceClaimTemplateName"].is_string() {
+                let generated = body["status"]["resourceClaimStatuses"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["name"] == claim["name"]);
+                if let Some(s) = generated {
+                    push_ref(&mut edges.resource_claims, &s["resourceClaimName"]);
+                }
+            }
+        }
+    }
+    push_ref(
+        &mut edges.resource_claims,
+        &body["status"]["extendedResourceClaimStatus"]["resourceClaimName"],
+    );
 
     edges.service_account = spec["serviceAccountName"]
         .as_str()
@@ -968,8 +1272,22 @@ pub fn authorize(
                     .name
                     .is_some_and(|pv| graph.pv_referenced(node_name, pv))
         }
-        ("", "serviceaccounts") if req.subresource == "token" => {
-            authorize_sa_token(node_name, req, graph)
+        ("storage.k8s.io", "volumeattachments") => {
+            req.verb == "get"
+                && req.subresource.is_empty()
+                && req
+                    .name
+                    .is_some_and(|va| graph.volume_attachment_on_node(node_name, va))
+        }
+        ("resource.k8s.io", "resourceclaims") => {
+            req.verb == "get"
+                && req.subresource.is_empty()
+                && matches!((req.namespace, req.name), (Some(ns), Some(name))
+                    if graph.resource_claim_referenced(node_name, ns, name))
+        }
+        ("", "serviceaccounts") => authorize_service_account(node_name, req, graph),
+        ("certificates.k8s.io", "podcertificaterequests") => {
+            authorize_pod_certificate_request(node_name, req, raw_query, graph)
         }
         ("coordination.k8s.io", "leases") => authorize_lease(node_name, req),
         ("storage.k8s.io", "csinodes") => authorize_csinode(node_name, req),
@@ -978,102 +1296,150 @@ pub fn authorize(
         }
         ("", "nodes") => authorize_node(node_name, req),
         ("", "pods") => authorize_pod(node_name, req, raw_query, graph, rbac_index),
-        // Not subdivided by node: fall back to the same plain rule match RBAC would do
-        // against the `system:node` ClusterRole's own rules (services, events,
-        // csidrivers, volumeattachments, SAR/TokenReview/CSR creation, ...). Reusing `cluster_role_rules` (rather than a hand-copied rule list) means this
-        // stays correct if the seeded ClusterRole is ever edited.
-        _ => rbac::rules_allow(&rbac_index.cluster_role_rules(NODE_CLUSTER_ROLE), req),
+        // Resources upstream's node authorizer leaves to the static `system:node` rules. The
+        // list is explicit so nothing else the role (or a stale copy of it) ever names becomes
+        // reachable to every node; the verbs still come from the role itself.
+        (group, resource) if STATIC_NODE_RESOURCES.contains(&(group, resource)) => {
+            rbac::rules_allow(&rbac_index.cluster_role_rules(NODE_CLUSTER_ROLE), req)
+        }
+        _ => false,
     }
 }
 
-const PV_PREFIX: &str = "/registry/persistentvolumes/";
+const STATIC_NODE_RESOURCES: &[(&str, &str)] = &[
+    ("authentication.k8s.io", "tokenreviews"),
+    ("authorization.k8s.io", "localsubjectaccessreviews"),
+    ("authorization.k8s.io", "subjectaccessreviews"),
+    ("", "services"),
+    ("", "events"),
+    ("events.k8s.io", "events"),
+    ("", "endpoints"),
+    ("certificates.k8s.io", "certificatesigningrequests"),
+    ("certificates.k8s.io", "clustertrustbundles"),
+    ("storage.k8s.io", "csidrivers"),
+    ("node.k8s.io", "runtimeclasses"),
+];
 
-fn pv_key_name(key: &str) -> Option<&str> {
-    key.strip_prefix(PV_PREFIX).filter(|n| !n.is_empty())
+/// `get` of a ServiceAccount a pod on the node runs as, or `create` of its `token`.
+fn authorize_service_account(node_name: &str, req: &AuthzRequest<'_>, graph: &NodeGraph) -> bool {
+    match (req.subresource, req.verb) {
+        ("token", _) => authorize_sa_token(node_name, req, graph),
+        ("", "get") => authorize_referenced_object(req, |ns, name| {
+            graph.service_account_used(node_name, ns, name)
+        }),
+        _ => false,
+    }
 }
 
-/// Replace the graph's PV edges from the store; returns the list revision to resume a watch
-/// from.
-pub async fn resync_pvs<S: u7s_store::Store>(
+/// Mirrors upstream's `authorizePodCertificateRequest`: create is open here (the
+/// NodeRestriction admission checks the body), get follows the node edge, list/watch must
+/// carry `spec.nodeName=<node>`; the status subresource is never a node's.
+fn authorize_pod_certificate_request(
+    node_name: &str,
+    req: &AuthzRequest<'_>,
+    raw_query: Option<&str>,
+    graph: &NodeGraph,
+) -> bool {
+    if !req.subresource.is_empty() {
+        return false;
+    }
+    match req.verb {
+        "create" => true,
+        "get" => matches!((req.namespace, req.name), (Some(ns), Some(name))
+            if graph.pod_certificate_request_on_node(node_name, ns, name)),
+        "list" | "watch" => field_selector_selects_node(
+            raw_query,
+            node_name,
+            "certificates.k8s.io",
+            "podcertificaterequests",
+        ),
+        _ => false,
+    }
+}
+
+/// Replace one kind's graph edges from the store; returns the list revision to resume a
+/// watch from.
+pub async fn resync<S: u7s_store::Store>(
     store: &S,
     graph: &NodeGraph,
+    kind: Synced,
 ) -> Result<u64, u7s_store::StoreError> {
     let resp = store
-        .list(PV_PREFIX, u7s_store::ListOptions::default())
+        .list(kind.prefix(), u7s_store::ListOptions::default())
         .await?;
-    let claims = resp.items.iter().filter_map(|obj| {
-        let name = pv_key_name(&obj.key)?;
-        let body: serde_json::Value = serde_json::from_slice(&obj.value).ok()?;
-        Some((name.to_owned(), pv_claim(&body["spec"]["claimRef"])?))
-    });
-    graph.replace_pvs(claims);
+    let objects = resp
+        .items
+        .iter()
+        .filter_map(|obj| {
+            let body = serde_json::from_slice(&obj.value).ok()?;
+            Some((obj.key.clone(), body))
+        })
+        .collect();
+    graph.replace_synced(kind, objects);
     Ok(resp.revision)
 }
 
-/// Mirror every PV write (bind/rebind/unbind/delete, from any API path) into the graph by
-/// watching the store, so no individual handler can forget to update the claim edge. Always
-/// starts from a fresh list and relists whenever the watch ends or its history is compacted.
-pub async fn run_pv_sync<S: u7s_store::Store>(
+/// Mirror every write of `kind` (from any API path) into the graph by watching the store.
+/// Always starts from a fresh list and relists whenever the watch ends or its history is
+/// compacted; while the list or watch is failing the kind's edges are dropped.
+pub async fn run_sync<S: u7s_store::Store>(
     store: std::sync::Arc<S>,
     graph: std::sync::Arc<NodeGraph>,
+    kind: Synced,
 ) {
     use futures_util::StreamExt;
     use u7s_store::WatchEvent;
     loop {
         let mut rv = loop {
-            match resync_pvs(&*store, &graph).await {
+            match resync(&*store, &graph, kind).await {
                 Ok(rv) => break rv,
                 Err(e) => {
-                    graph.replace_pvs([]);
-                    tracing::warn!("node graph pv sync: resync failed: {e}");
+                    graph.replace_synced(kind, Vec::new());
+                    tracing::warn!("node graph {kind:?} sync: resync failed: {e}");
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 }
             }
         };
-        match store.watch(PV_PREFIX, rv).await {
+        match store.watch(kind.prefix(), rv).await {
             Ok(stream) => {
                 let mut stream = std::pin::pin!(stream);
                 while let Some(ev) = stream.next().await {
                     match ev {
                         WatchEvent::Added(o) | WatchEvent::Modified(o) => {
                             rv = rv.max(o.revision);
-                            if let (Some(name), Ok(body)) = (
-                                pv_key_name(&o.key),
-                                serde_json::from_slice::<serde_json::Value>(&o.value),
-                            ) {
-                                graph.apply_pv(name, &body);
+                            if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&o.value)
+                            {
+                                graph.apply_synced(kind, &o.key, &body);
                             }
                         }
                         WatchEvent::Deleted { key, revision, .. } => {
                             rv = rv.max(revision);
-                            if let Some(name) = pv_key_name(&key) {
-                                graph.remove_pv(name);
-                            }
+                            graph.remove_synced(kind, &key);
                         }
                         WatchEvent::Bookmark { revision } => rv = rv.max(revision),
                         WatchEvent::Compacted { .. } => break,
                     }
                 }
             }
-            Err(e) => tracing::warn!("node graph pv sync: watch failed: {e}"),
+            Err(e) => tracing::warn!("node graph {kind:?} sync: watch failed: {e}"),
         }
-        graph.replace_pvs([]);
+        graph.replace_synced(kind, Vec::new());
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
 /// Keep a graph-maintenance task alive. When `start`'s task exits (it only ever does so by
-/// panicking), every PV edge is dropped before the restart so a revoked grant cannot outlive
-/// the dead watcher; the restarted task relists before granting anything again.
-pub async fn supervise_pv_sync<F, Fut>(graph: std::sync::Arc<NodeGraph>, mut start: F)
+/// panicking), every edge of `kind` is dropped before the restart so a revoked grant cannot
+/// outlive the dead watcher; the restarted task relists before granting anything again.
+pub async fn supervise_sync<F, Fut>(graph: std::sync::Arc<NodeGraph>, kind: Synced, mut start: F)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
     loop {
         let result = tokio::spawn(start()).await;
-        graph.replace_pvs([]);
-        tracing::error!("node graph pv sync exited ({result:?}); PV grants cleared, restarting");
+        graph.replace_synced(kind, Vec::new());
+        tracing::error!("node graph {kind:?} sync exited ({result:?}); grants cleared, restarting");
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
@@ -2724,10 +3090,13 @@ mod tests {
     #[test]
     fn pv_edges_are_replaced_atomically_on_resync() {
         let graph = pv_graph();
-        graph.replace_pvs([(
-            "pv-new".to_owned(),
-            ("default".to_owned(), "claim-a".to_owned()),
-        )]);
+        graph.replace_synced(
+            Synced::Pvs,
+            vec![(
+                "/registry/persistentvolumes/pv-new".to_owned(),
+                pv_claimed_by("default", "claim-a"),
+            )],
+        );
         assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-new")));
         assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
         assert!(!node_pv_verb(&graph, "node-b", "get", Some("pv-b")));
@@ -2739,7 +3108,7 @@ mod tests {
         let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
         let graph = std::sync::Arc::new(NodeGraph::new());
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
-        tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
+        tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pvs));
 
         let key = "/registry/persistentvolumes/pv-a";
         store
@@ -2785,7 +3154,7 @@ mod tests {
         assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
         let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = starts.clone();
-        let supervisor = tokio::spawn(supervise_pv_sync(graph.clone(), move || {
+        let supervisor = tokio::spawn(supervise_sync(graph.clone(), Synced::Pvs, move || {
             let first = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
             async move {
                 if first {
@@ -2944,7 +3313,7 @@ mod tests {
         put_pv_a(&store).await;
         let graph = std::sync::Arc::new(pv_graph());
         assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
-        let sync = tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
+        let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pvs));
         wait_for(|| store.list_calls.load(SeqCst) >= 1).await;
         wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
         store.fail_list.store(false, SeqCst);
@@ -2959,12 +3328,871 @@ mod tests {
         put_pv_a(&store).await;
         let graph = std::sync::Arc::new(NodeGraph::new());
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
-        let sync = tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
+        let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pvs));
         wait_for(|| store.watch_calls.load(SeqCst) >= 1).await;
         wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
         store.fail_list.store(false, SeqCst);
         wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
         sync.abort();
+    }
+
+    // -----------------------------------------------------------------------
+    // Remaining graph-scoped resources (VolumeAttachments, PV secrets, ResourceClaims,
+    // ServiceAccounts, PodCertificateRequests) and deny-by-default. The index carries the
+    // real upstream `system:node` rules for all of them, so every denial below fails if
+    // `authorize` falls back to a static rule match.
+    // -----------------------------------------------------------------------
+
+    fn upstream_node_role_index() -> RbacIndex {
+        let rule = |groups: &[&str], resources: &[&str], verbs: &[&str]| serde_json::json!({"apiGroups": groups, "resources": resources, "verbs": verbs});
+        let idx = RbacIndex::new();
+        idx.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:node",
+            &serde_json::json!({
+                "metadata": {"name": "system:node"},
+                "rules": [
+                    rule(&["authentication.k8s.io"], &["tokenreviews"], &["create"]),
+                    rule(&["authorization.k8s.io"],
+                        &["localsubjectaccessreviews", "subjectaccessreviews"], &["create"]),
+                    rule(&[""], &["services"], &["get", "list", "watch"]),
+                    rule(&["", "events.k8s.io"], &["events"], &["create", "patch", "update"]),
+                    rule(&[""], &["configmaps", "secrets"], &["get", "list", "watch"]),
+                    rule(&[""], &["persistentvolumeclaims", "persistentvolumes"], &["get"]),
+                    rule(&[""], &["endpoints"], &["get"]),
+                    rule(&["certificates.k8s.io"], &["certificatesigningrequests"],
+                        &["create", "get", "list", "watch"]),
+                    rule(&["storage.k8s.io"], &["volumeattachments"], &["get"]),
+                    rule(&[""], &["serviceaccounts/token"], &["create"]),
+                    rule(&["storage.k8s.io"], &["csidrivers"], &["get", "list", "watch"]),
+                    rule(&["node.k8s.io"], &["runtimeclasses"], &["get", "list", "watch"]),
+                    rule(&["resource.k8s.io"], &["resourceclaims"], &["get"]),
+                    rule(&["certificates.k8s.io"], &["clustertrustbundles"],
+                        &["get", "list", "watch"]),
+                    rule(&[""], &["serviceaccounts"], &["get"]),
+                    rule(&["certificates.k8s.io"], &["podcertificaterequests"],
+                        &["create", "get", "list", "watch"]),
+                    // Not in upstream's role: proves the explicit list, not the role, bounds
+                    // what the fallback can reach.
+                    rule(&["apps"], &["deployments"], &["get", "list"]),
+                ],
+            }),
+        );
+        idx
+    }
+
+    fn can(
+        graph: &NodeGraph,
+        node: &str,
+        verb: &str,
+        res: (&str, &str, &str),
+        ns: Option<&str>,
+        name: Option<&str>,
+        query: Option<&str>,
+    ) -> bool {
+        let groups = vec![NODES_GROUP.to_owned()];
+        let user = format!("system:node:{node}");
+        let req = node_req(&user, &groups, verb, res.0, res.1, res.2, ns, name);
+        authorize(&req, query, graph, &upstream_node_role_index())
+    }
+
+    const VA: (&str, &str, &str) = ("storage.k8s.io", "volumeattachments", "");
+    const CLAIM: (&str, &str, &str) = ("resource.k8s.io", "resourceclaims", "");
+    const SA: (&str, &str, &str) = ("", "serviceaccounts", "");
+    const SA_TOKEN: (&str, &str, &str) = ("", "serviceaccounts", "token");
+    const PCR: (&str, &str, &str) = ("certificates.k8s.io", "podcertificaterequests", "");
+    const SECRET: (&str, &str, &str) = ("", "secrets", "");
+
+    fn get(
+        graph: &NodeGraph,
+        node: &str,
+        res: (&str, &str, &str),
+        ns: Option<&str>,
+        n: &str,
+    ) -> bool {
+        can(graph, node, "get", res, ns, Some(n), None)
+    }
+
+    /// Simulates the watcher task of `kind` dying: the supervisor must drop its edges.
+    async fn kill_sync(graph: &std::sync::Arc<NodeGraph>, kind: Synced) {
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = starts.clone();
+        let supervisor = tokio::spawn(supervise_sync(graph.clone(), kind, move || {
+            let first = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    panic!("simulated watcher death");
+                }
+                std::future::pending::<()>().await
+            }
+        }));
+        wait_for(|| starts.load(std::sync::atomic::Ordering::SeqCst) >= 2).await;
+        supervisor.abort();
+    }
+
+    // ---- VolumeAttachments ----
+
+    fn va_body(node: &str) -> serde_json::Value {
+        serde_json::json!({"spec": {"attacher": "csi", "nodeName": node}})
+    }
+
+    fn va_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_volume_attachment("va-a", &va_body("node-a"));
+        graph.apply_volume_attachment("va-b", &va_body("node-b"));
+        graph
+    }
+
+    #[test]
+    fn node_can_get_the_volumeattachment_for_itself() {
+        assert!(
+            get(&va_graph(), "node-a", VA, None, "va-a"),
+            "kubelet verifies attachments of its own volumes through this get"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_another_nodes_volumeattachment() {
+        assert!(
+            !get(&va_graph(), "node-a", VA, None, "va-b"),
+            "attachment objects name the PV and node of other tenants' volumes"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_an_unknown_volumeattachment() {
+        assert!(!get(&va_graph(), "node-a", VA, None, "va-missing"));
+    }
+
+    #[test]
+    fn volumeattachment_is_get_only_and_never_a_subresource() {
+        let graph = va_graph();
+        for verb in ["list", "watch", "create", "update", "patch", "delete"] {
+            assert!(
+                !can(&graph, "node-a", verb, VA, None, Some("va-a"), None),
+                "{verb} on a VolumeAttachment must stay denied, even for the node's own"
+            );
+        }
+        assert!(!can(
+            &graph,
+            "node-a",
+            "get",
+            ("storage.k8s.io", "volumeattachments", "status"),
+            None,
+            Some("va-a"),
+            None
+        ));
+    }
+
+    #[test]
+    fn volumeattachment_moved_to_another_node_revokes_the_old_node() {
+        let graph = va_graph();
+        graph.apply_volume_attachment("va-a", &va_body("node-b"));
+        assert!(!get(&graph, "node-a", VA, None, "va-a"));
+        assert!(get(&graph, "node-b", VA, None, "va-a"));
+    }
+
+    #[test]
+    fn deleted_volumeattachment_revokes_access() {
+        let graph = va_graph();
+        graph.remove_volume_attachment("va-a");
+        assert!(!get(&graph, "node-a", VA, None, "va-a"));
+    }
+
+    #[tokio::test]
+    async fn dead_volumeattachment_sync_denies_every_attachment() {
+        let graph = std::sync::Arc::new(va_graph());
+        kill_sync(&graph, Synced::VolumeAttachments).await;
+        assert!(
+            !get(&graph, "node-a", VA, None, "va-a"),
+            "a stale attachment graph must fail closed, not keep granting"
+        );
+    }
+
+    // ---- Secrets reached through a PV ----
+
+    fn csi_pv(ns: &str, claim: &str, refs: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"spec": {
+            "claimRef": {"namespace": ns, "name": claim},
+            "csi": refs,
+        }})
+    }
+
+    fn secret_ref(ns: &str, name: &str) -> serde_json::Value {
+        serde_json::json!({"namespace": ns, "name": name})
+    }
+
+    fn pv_secret_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        graph.apply_pod("default", "pod-b", &pod_with_claim("node-b", "claim-b"));
+        graph.apply_pv(
+            "pv-a",
+            &csi_pv(
+                "default",
+                "claim-a",
+                serde_json::json!({
+                    "nodePublishSecretRef": secret_ref("csi-ns", "publish"),
+                    "nodeStageSecretRef": secret_ref("csi-ns", "stage"),
+                    "nodeExpandSecretRef": secret_ref("csi-ns", "expand"),
+                    "controllerPublishSecretRef": secret_ref("csi-ns", "ctrl-publish"),
+                    "controllerExpandSecretRef": secret_ref("csi-ns", "ctrl-expand"),
+                }),
+            ),
+        );
+        graph.apply_pv(
+            "pv-b",
+            &csi_pv(
+                "default",
+                "claim-b",
+                serde_json::json!({"nodePublishSecretRef": secret_ref("csi-ns", "b-publish")}),
+            ),
+        );
+        graph
+    }
+
+    fn get_secret(graph: &NodeGraph, node: &str, name: &str) -> bool {
+        get(graph, node, SECRET, Some("csi-ns"), name)
+    }
+
+    #[test]
+    fn node_can_read_the_kubelet_visible_csi_secrets_of_a_pv_its_pod_claims() {
+        let graph = pv_secret_graph();
+        for name in ["publish", "stage", "expand"] {
+            assert!(
+                get_secret(&graph, "node-a", name),
+                "{name}: the CSI node plugin cannot mount the volume without this secret"
+            );
+        }
+    }
+
+    #[test]
+    fn node_cannot_read_controller_side_csi_secrets_of_its_pv() {
+        let graph = pv_secret_graph();
+        for name in ["ctrl-publish", "ctrl-expand"] {
+            assert!(
+                !get_secret(&graph, "node-a", name),
+                "{name} is for the controller, not kubelet; exposing it leaks storage admin creds"
+            );
+        }
+    }
+
+    #[test]
+    fn node_cannot_read_a_pv_secret_of_another_nodes_pod() {
+        let graph = pv_secret_graph();
+        assert!(!get_secret(&graph, "node-a", "b-publish"));
+        assert!(!get_secret(&graph, "node-b", "publish"));
+    }
+
+    #[test]
+    fn node_cannot_read_an_unrelated_secret_in_the_pv_secret_namespace() {
+        assert!(!get_secret(&pv_secret_graph(), "node-a", "unrelated"));
+    }
+
+    #[test]
+    fn pv_secret_access_needs_the_pv_secret_namespace_to_match() {
+        let graph = pv_secret_graph();
+        assert!(!get(&graph, "node-a", SECRET, Some("default"), "publish"));
+    }
+
+    #[test]
+    fn pv_secret_reads_follow_the_pod_secret_verbs_and_writes_stay_denied() {
+        let graph = pv_secret_graph();
+        assert!(can(
+            &graph,
+            "node-a",
+            "list",
+            SECRET,
+            Some("csi-ns"),
+            Some("publish"),
+            None
+        ));
+        for verb in ["create", "update", "patch", "delete"] {
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                SECRET,
+                Some("csi-ns"),
+                Some("publish"),
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn pv_secret_access_is_revoked_when_claimref_moves_away() {
+        let graph = pv_secret_graph();
+        graph.apply_pv(
+            "pv-a",
+            &csi_pv(
+                "default",
+                "someone-else",
+                serde_json::json!({"nodePublishSecretRef": secret_ref("csi-ns", "publish")}),
+            ),
+        );
+        assert!(!get_secret(&graph, "node-a", "publish"));
+    }
+
+    #[test]
+    fn pv_secret_access_is_revoked_when_the_pv_loses_its_claimref() {
+        let graph = pv_secret_graph();
+        graph.apply_pv(
+            "pv-a",
+            &serde_json::json!({"spec": {"csi": {
+                "nodePublishSecretRef": secret_ref("csi-ns", "publish")}}}),
+        );
+        assert!(
+            !get_secret(&graph, "node-a", "publish"),
+            "an unbound PV is not reachable from any node (upstream adds secret edges only with a claimRef)"
+        );
+    }
+
+    #[test]
+    fn pv_secret_access_is_revoked_when_the_pod_or_pv_is_deleted() {
+        let graph = pv_secret_graph();
+        graph.remove_pod("default", "pod-a");
+        assert!(!get_secret(&graph, "node-a", "publish"));
+
+        let graph = pv_secret_graph();
+        graph.remove_pv("pv-a");
+        assert!(!get_secret(&graph, "node-a", "publish"));
+    }
+
+    #[test]
+    fn legacy_pv_sources_use_the_claim_namespace_unless_the_ref_names_one() {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        graph.apply_pv(
+            "ceph",
+            &serde_json::json!({"spec": {
+                "claimRef": {"namespace": "default", "name": "claim-a"},
+                "cephfs": {"secretRef": {"name": "ceph-secret"}}}}),
+        );
+        graph.apply_pv(
+            "azure",
+            &serde_json::json!({"spec": {
+                "claimRef": {"namespace": "default", "name": "claim-a"},
+                "azureFile": {"secretName": "az-secret", "secretNamespace": "az-ns"}}}),
+        );
+        assert!(get(
+            &graph,
+            "node-a",
+            SECRET,
+            Some("default"),
+            "ceph-secret"
+        ));
+        assert!(get(&graph, "node-a", SECRET, Some("az-ns"), "az-secret"));
+        assert!(!get(&graph, "node-a", SECRET, Some("default"), "az-secret"));
+        assert!(!get(
+            &graph,
+            "node-b",
+            SECRET,
+            Some("default"),
+            "ceph-secret"
+        ));
+    }
+
+    #[tokio::test]
+    async fn dead_pv_or_pod_sync_denies_pv_secrets() {
+        for kind in [Synced::Pvs, Synced::Pods] {
+            let graph = std::sync::Arc::new(pv_secret_graph());
+            assert!(get_secret(&graph, "node-a", "publish"));
+            kill_sync(&graph, kind).await;
+            assert!(
+                !get_secret(&graph, "node-a", "publish"),
+                "{kind:?} sync dead: the secret path depends on it, so it must fail closed"
+            );
+        }
+    }
+
+    // ---- ResourceClaims ----
+
+    fn claim_pod(node: &str) -> serde_json::Value {
+        serde_json::json!({
+            "spec": {"nodeName": node, "resourceClaims": [
+                {"name": "direct", "resourceClaimName": "claim-direct"},
+                {"name": "templated", "resourceClaimTemplateName": "tmpl"},
+                {"name": "unmade", "resourceClaimTemplateName": "tmpl2"},
+            ]},
+            "status": {
+                "resourceClaimStatuses": [
+                    {"name": "templated", "resourceClaimName": "pod-a-templated-xyz"},
+                    {"name": "unmade", "resourceClaimName": null},
+                ],
+                "extendedResourceClaimStatus": {"resourceClaimName": "claim-extended"},
+            },
+        })
+    }
+
+    fn claim_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &claim_pod("node-a"));
+        graph.apply_pod("default", "pod-b", &claim_pod("node-b"));
+        graph
+    }
+
+    #[test]
+    fn node_can_get_every_resourceclaim_its_pod_uses() {
+        let graph = claim_graph();
+        for name in ["claim-direct", "pod-a-templated-xyz", "claim-extended"] {
+            assert!(
+                get(&graph, "node-a", CLAIM, Some("default"), name),
+                "{name}: kubelet's DRA plugin manager reads the claim to prepare the devices"
+            );
+        }
+    }
+
+    #[test]
+    fn node_cannot_get_a_resourceclaim_only_another_nodes_pod_uses() {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-b", &claim_pod("node-b"));
+        assert!(!get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("default"),
+            "claim-direct"
+        ));
+    }
+
+    #[test]
+    fn node_cannot_get_an_unrelated_resourceclaim_or_one_in_another_namespace() {
+        let graph = claim_graph();
+        assert!(!get(&graph, "node-a", CLAIM, Some("default"), "unrelated"));
+        assert!(!get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("other-ns"),
+            "claim-direct"
+        ));
+    }
+
+    #[test]
+    fn template_claim_without_a_created_claim_grants_nothing() {
+        let graph = claim_graph();
+        assert!(!get(&graph, "node-a", CLAIM, Some("default"), "tmpl"));
+        assert!(!get(&graph, "node-a", CLAIM, Some("default"), "tmpl2"));
+        assert!(!get(&graph, "node-a", CLAIM, Some("default"), ""));
+    }
+
+    #[test]
+    fn resourceclaim_status_written_after_binding_grants_access_on_reapply() {
+        let graph = NodeGraph::new();
+        let mut pod = claim_pod("node-a");
+        pod["status"] = serde_json::json!({});
+        graph.apply_pod("default", "pod-a", &pod);
+        assert!(!get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("default"),
+            "pod-a-templated-xyz"
+        ));
+        graph.apply_pod("default", "pod-a", &claim_pod("node-a"));
+        assert!(get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("default"),
+            "pod-a-templated-xyz"
+        ));
+    }
+
+    #[test]
+    fn resourceclaim_is_get_only() {
+        let graph = claim_graph();
+        for verb in ["list", "watch", "create", "update", "patch", "delete"] {
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                CLAIM,
+                Some("default"),
+                Some("claim-direct"),
+                None
+            ));
+        }
+        assert!(!can(
+            &graph,
+            "node-a",
+            "update",
+            ("resource.k8s.io", "resourceclaims", "status"),
+            Some("default"),
+            Some("claim-direct"),
+            None
+        ));
+    }
+
+    #[test]
+    fn deleted_pod_revokes_its_resourceclaims() {
+        let graph = claim_graph();
+        graph.remove_pod("default", "pod-a");
+        assert!(!get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("default"),
+            "claim-direct"
+        ));
+    }
+
+    #[tokio::test]
+    async fn dead_pod_sync_denies_resourceclaims() {
+        let graph = std::sync::Arc::new(claim_graph());
+        kill_sync(&graph, Synced::Pods).await;
+        assert!(!get(
+            &graph,
+            "node-a",
+            CLAIM,
+            Some("default"),
+            "claim-direct"
+        ));
+    }
+
+    // ---- ServiceAccounts ----
+
+    fn sa_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &pod_body("node-a", "sa-a"));
+        graph.apply_pod("default", "pod-b", &pod_body("node-b", "sa-b"));
+        graph
+    }
+
+    #[test]
+    fn node_can_get_the_service_account_its_pod_runs_as() {
+        assert!(
+            get(&sa_graph(), "node-a", SA, Some("default"), "sa-a"),
+            "kubelet reads the SA to decide on credential-provider and PCR tokens"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_another_nodes_or_an_unrelated_service_account() {
+        let graph = sa_graph();
+        assert!(!get(&graph, "node-a", SA, Some("default"), "sa-b"));
+        assert!(!get(&graph, "node-a", SA, Some("default"), "unrelated"));
+        assert!(!get(&graph, "node-a", SA, Some("other-ns"), "sa-a"));
+    }
+
+    #[test]
+    fn service_account_is_get_only_for_the_node() {
+        let graph = sa_graph();
+        for verb in ["list", "watch", "create", "update", "patch", "delete"] {
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                SA,
+                Some("default"),
+                Some("sa-a"),
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn node_can_create_a_token_for_its_pods_service_account_only() {
+        let graph = sa_graph();
+        assert!(can(
+            &graph,
+            "node-a",
+            "create",
+            SA_TOKEN,
+            Some("default"),
+            Some("sa-a"),
+            None
+        ));
+        assert!(!can(
+            &graph,
+            "node-a",
+            "create",
+            SA_TOKEN,
+            Some("default"),
+            Some("sa-b"),
+            None
+        ));
+        assert!(!can(
+            &graph,
+            "node-a",
+            "get",
+            SA_TOKEN,
+            Some("default"),
+            Some("sa-a"),
+            None
+        ));
+    }
+
+    #[test]
+    fn deleted_pod_revokes_service_account_get_and_token() {
+        let graph = sa_graph();
+        graph.remove_pod("default", "pod-a");
+        assert!(!get(&graph, "node-a", SA, Some("default"), "sa-a"));
+        assert!(!can(
+            &graph,
+            "node-a",
+            "create",
+            SA_TOKEN,
+            Some("default"),
+            Some("sa-a"),
+            None
+        ));
+    }
+
+    #[tokio::test]
+    async fn dead_pod_sync_denies_service_account_get_and_token() {
+        let graph = std::sync::Arc::new(sa_graph());
+        kill_sync(&graph, Synced::Pods).await;
+        assert!(!get(&graph, "node-a", SA, Some("default"), "sa-a"));
+        assert!(!can(
+            &graph,
+            "node-a",
+            "create",
+            SA_TOKEN,
+            Some("default"),
+            Some("sa-a"),
+            None
+        ));
+    }
+
+    // ---- PodCertificateRequests ----
+
+    fn pcr_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod_certificate_request(
+            "default",
+            "pcr-a",
+            &serde_json::json!({"spec": {"nodeName": "node-a"}}),
+        );
+        graph.apply_pod_certificate_request(
+            "default",
+            "pcr-b",
+            &serde_json::json!({"spec": {"nodeName": "node-b"}}),
+        );
+        graph
+    }
+
+    #[test]
+    fn node_can_get_its_own_podcertificaterequest_and_not_others() {
+        let graph = pcr_graph();
+        assert!(get(&graph, "node-a", PCR, Some("default"), "pcr-a"));
+        assert!(!get(&graph, "node-a", PCR, Some("default"), "pcr-b"));
+        assert!(!get(&graph, "node-a", PCR, Some("default"), "missing"));
+        assert!(!get(&graph, "node-a", PCR, Some("other-ns"), "pcr-a"));
+    }
+
+    #[test]
+    fn node_can_create_podcertificaterequests_leaving_the_body_check_to_admission() {
+        assert!(can(
+            &NodeGraph::new(),
+            "node-a",
+            "create",
+            PCR,
+            Some("default"),
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn podcertificaterequest_list_and_watch_need_the_own_node_field_selector() {
+        let graph = pcr_graph();
+        for verb in ["list", "watch"] {
+            assert!(can(
+                &graph,
+                "node-a",
+                verb,
+                PCR,
+                Some("default"),
+                None,
+                Some("fieldSelector=spec.nodeName%3Dnode-a")
+            ));
+            assert!(
+                !can(&graph, "node-a", verb, PCR, Some("default"), None, None),
+                "an unscoped {verb} would reveal every node's certificate requests"
+            );
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                PCR,
+                Some("default"),
+                None,
+                Some("fieldSelector=spec.nodeName%3Dnode-b")
+            ));
+        }
+    }
+
+    #[test]
+    fn podcertificaterequest_status_and_writes_are_never_a_nodes() {
+        let graph = pcr_graph();
+        for verb in ["update", "patch", "delete", "deletecollection"] {
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                PCR,
+                Some("default"),
+                Some("pcr-a"),
+                None
+            ));
+        }
+        for verb in ["get", "update", "patch"] {
+            assert!(!can(
+                &graph,
+                "node-a",
+                verb,
+                ("certificates.k8s.io", "podcertificaterequests", "status"),
+                Some("default"),
+                Some("pcr-a"),
+                None
+            ));
+        }
+    }
+
+    #[test]
+    fn deleted_podcertificaterequest_revokes_access() {
+        let graph = pcr_graph();
+        graph.remove_pod_certificate_request("default", "pcr-a");
+        assert!(!get(&graph, "node-a", PCR, Some("default"), "pcr-a"));
+    }
+
+    #[tokio::test]
+    async fn dead_podcertificaterequest_sync_denies_get() {
+        let graph = std::sync::Arc::new(pcr_graph());
+        kill_sync(&graph, Synced::PodCertificateRequests).await;
+        assert!(!get(&graph, "node-a", PCR, Some("default"), "pcr-a"));
+    }
+
+    // ---- Store-driven population of every synced kind ----
+
+    #[tokio::test]
+    async fn store_writes_reach_the_graph_for_every_synced_kind() {
+        use u7s_store::{SqliteStore, Store};
+        let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
+        let graph = std::sync::Arc::new(NodeGraph::new());
+        for kind in Synced::ALL {
+            tokio::spawn(run_sync(store.clone(), graph.clone(), kind));
+        }
+        let put = |key: &'static str, body: serde_json::Value| {
+            let store = store.clone();
+            async move {
+                store
+                    .put(key, bytes::Bytes::from(body.to_string()), None)
+                    .await
+                    .unwrap()
+            }
+        };
+
+        put("/registry/pods/default/pod-a", claim_pod("node-a")).await;
+        wait_for(|| {
+            get(
+                &graph,
+                "node-a",
+                CLAIM,
+                Some("default"),
+                "pod-a-templated-xyz",
+            )
+        })
+        .await;
+
+        put(
+            "/registry/storage.k8s.io/volumeattachments/va-a",
+            va_body("node-a"),
+        )
+        .await;
+        wait_for(|| get(&graph, "node-a", VA, None, "va-a")).await;
+        put(
+            "/registry/storage.k8s.io/volumeattachments/va-a",
+            va_body("node-b"),
+        )
+        .await;
+        wait_for(|| !get(&graph, "node-a", VA, None, "va-a")).await;
+
+        put(
+            "/registry/certificates.k8s.io/podcertificaterequests/default/pcr-a",
+            serde_json::json!({"spec": {"nodeName": "node-a"}}),
+        )
+        .await;
+        wait_for(|| get(&graph, "node-a", PCR, Some("default"), "pcr-a")).await;
+        store
+            .delete(
+                "/registry/certificates.k8s.io/podcertificaterequests/default/pcr-a",
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for(|| !get(&graph, "node-a", PCR, Some("default"), "pcr-a")).await;
+
+        store
+            .delete("/registry/pods/default/pod-a", None)
+            .await
+            .unwrap();
+        wait_for(|| !get(&graph, "node-a", CLAIM, Some("default"), "claim-direct")).await;
+    }
+
+    // ---- Deny by default ----
+
+    #[test]
+    fn resources_without_an_explicit_arm_are_denied_even_if_the_role_names_them() {
+        let graph = NodeGraph::new();
+        assert!(
+            !can(
+                &graph,
+                "node-a",
+                "get",
+                ("apps", "deployments", ""),
+                Some("default"),
+                Some("d"),
+                None
+            ),
+            "the catch-all must not replay arbitrary role rules to every node"
+        );
+        assert!(!can(
+            &graph,
+            "node-a",
+            "get",
+            ("", "namespaces", ""),
+            None,
+            Some("default"),
+            None
+        ));
+    }
+
+    #[test]
+    fn static_node_resources_keep_the_upstream_grants() {
+        let graph = NodeGraph::new();
+        let ok = |verb, res: (&str, &str, &str), name: Option<&str>| {
+            can(&graph, "node-a", verb, res, Some("default"), name, None)
+        };
+        assert!(ok("create", ("", "events", ""), None));
+        assert!(ok("patch", ("events.k8s.io", "events", ""), Some("e")));
+        assert!(ok(
+            "create",
+            ("authentication.k8s.io", "tokenreviews", ""),
+            None
+        ));
+        assert!(ok(
+            "create",
+            ("authorization.k8s.io", "subjectaccessreviews", ""),
+            None
+        ));
+        assert!(ok("list", ("", "services", ""), None));
+        assert!(ok("get", ("", "endpoints", ""), Some("e")));
+        assert!(ok(
+            "create",
+            ("certificates.k8s.io", "certificatesigningrequests", ""),
+            None
+        ));
+        assert!(ok(
+            "watch",
+            ("certificates.k8s.io", "clustertrustbundles", ""),
+            None
+        ));
+        assert!(ok("get", ("storage.k8s.io", "csidrivers", ""), Some("d")));
+        assert!(ok("list", ("node.k8s.io", "runtimeclasses", ""), None));
+        assert!(!ok("delete", ("", "events", ""), Some("e")));
+        assert!(!ok("create", ("", "services", ""), None));
     }
 
     async fn wait_for(cond: impl Fn() -> bool) {
