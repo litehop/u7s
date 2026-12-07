@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Upstream's `maxWaitForUnmountDuration`: how long a volume the kubelet still reports in use
@@ -76,19 +76,27 @@ pub struct Plan {
     pub settling: bool,
 }
 
-/// How long a create the informer never reports (deleted by someone else first) keeps blocking
-/// its volume.
-const CREATED_TTL: Duration = Duration::from_secs(60);
-
 /// VolumeAttachments this controller created that the informer may not show yet. Upstream
-/// records an attach in its actual state of the world on create; consulting only the informer
-/// lets the next node's sync attach an exclusive volume a second time.
+/// records an attach in its actual state of the world on create and keeps it until detach, with
+/// no age limit; an expiry would reopen the double-attach window under a slow informer. Entries
+/// clear only when the informer shows the VolumeAttachment, the create definitively fails, or we
+/// delete it.
 #[derive(Default)]
-pub struct Created(HashMap<String, (String, String, Instant)>);
+pub struct Created(HashMap<String, Entry>);
+
+struct Entry {
+    pv: String,
+    node: String,
+    /// The create errored at transport level, so the apiserver may or may not have it.
+    uncertain: bool,
+}
 
 impl Created {
-    pub fn record(&mut self, id: &str, pv: &str, node: &str, now: Instant) {
-        self.0.insert(id.to_owned(), (pv.to_owned(), node.to_owned(), now));
+    pub fn record(&mut self, id: &str, pv: &str, node: &str) {
+        self.0.insert(
+            id.to_owned(),
+            Entry { pv: pv.to_owned(), node: node.to_owned(), uncertain: false },
+        );
     }
 
     /// The create failed or the VolumeAttachment is being deleted.
@@ -96,13 +104,45 @@ impl Created {
         self.0.remove(id);
     }
 
-    /// Whether a not-yet-observed create attaches `pv` to a node other than `node`. Entries the
-    /// informer now shows (`observed`) or past their TTL are dropped.
-    pub fn blocks(&mut self, pv: &str, node: &str, now: Instant, observed: &dyn Fn(&str) -> bool) -> bool {
-        self.0
-            .retain(|id, (_, _, at)| now.duration_since(*at) < CREATED_TTL && !observed(id));
-        self.0.values().any(|(p, n, _)| p == pv && n != node)
+    pub fn mark_uncertain(&mut self, id: &str) {
+        if let Some(e) = self.0.get_mut(id) {
+            e.uncertain = true;
+        }
     }
+
+    /// Entries whose create outcome is unknown and must be read from the apiserver.
+    pub fn uncertain(&self) -> Vec<String> {
+        self.0.iter().filter(|(_, e)| e.uncertain).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The apiserver confirmed the VolumeAttachment exists; the informer will show it.
+    pub fn confirm(&mut self, id: &str) {
+        if let Some(e) = self.0.get_mut(id) {
+            e.uncertain = false;
+        }
+    }
+
+    /// Whether a not-yet-observed create attaches `pv` to a node other than `node`. Entries the
+    /// informer now shows (`observed`) are dropped.
+    pub fn blocks(&mut self, pv: &str, node: &str, observed: &dyn Fn(&str) -> bool) -> bool {
+        self.0.retain(|id, _| !observed(id));
+        self.0.values().any(|e| e.pv == pv && e.node != node)
+    }
+}
+
+/// Whether the exclusive volume `pv` is attached, or being attached by us, on a node other than
+/// `node`. `cached` is the informer's VolumeAttachments as (node, deleting, volume).
+pub fn attached_elsewhere<'a>(
+    cached: impl IntoIterator<Item = (&'a str, bool, Option<&'a str>)>,
+    created: &mut Created,
+    pv: &str,
+    node: &str,
+    observed: &dyn Fn(&str) -> bool,
+) -> bool {
+    cached
+        .into_iter()
+        .any(|(n, deleting, p)| n != node && !deleting && p == Some(pv))
+        || created.blocks(pv, node, observed)
 }
 
 pub fn plan(i: &Input) -> Plan {
@@ -153,34 +193,71 @@ pub fn plan(i: &Input) -> Plan {
 mod tests {
     use super::*;
 
+    const NONE: [(&str, bool, Option<&str>); 0] = [];
+
     #[test]
-    fn create_the_informer_has_not_shown_yet_still_blocks_the_volume_on_other_nodes() {
-        let t = Instant::now();
+    fn create_the_informer_has_not_shown_yet_blocks_the_volume_on_other_nodes() {
         let mut c = Created::default();
-        c.record("va-a", "pv1", "node-a", t);
+        c.record("va-a", "pv1", "node-a");
         let lagging = |_: &str| false;
         assert!(
-            c.blocks("pv1", "node-b", t, &lagging),
+            attached_elsewhere(NONE, &mut c, "pv1", "node-b", &lagging),
             "a second node would attach the exclusive volume too and two nodes would write one disk"
         );
-        assert!(!c.blocks("pv1", "node-a", t, &lagging), "the creating node is not blocked by itself");
-        assert!(!c.blocks("pv2", "node-b", t, &lagging), "other volumes are unaffected");
+        assert!(
+            !attached_elsewhere(NONE, &mut c, "pv1", "node-a", &lagging),
+            "the creating node is not blocked by itself"
+        );
+        assert!(
+            !attached_elsewhere(NONE, &mut c, "pv2", "node-b", &lagging),
+            "other volumes are unaffected"
+        );
     }
 
     #[test]
-    fn entry_is_dropped_once_observed_failed_deleted_or_expired() {
-        let t = Instant::now();
+    fn cached_attachment_on_another_node_blocks_unless_deleting() {
         let mut c = Created::default();
         let lagging = |_: &str| false;
-        c.record("va-a", "pv1", "node-a", t);
-        assert!(!c.blocks("pv1", "node-b", t, &|id| id == "va-a"), "the informer's own view takes over");
-        c.record("va-a", "pv1", "node-a", t);
-        c.forget("va-a");
-        assert!(!c.blocks("pv1", "node-b", t, &lagging), "a failed create must not strand the volume");
-        c.record("va-a", "pv1", "node-a", t);
+        assert!(attached_elsewhere([("node-a", false, Some("pv1"))], &mut c, "pv1", "node-b", &lagging));
         assert!(
-            !c.blocks("pv1", "node-b", t + CREATED_TTL, &lagging),
-            "a create the informer never shows must not block the volume forever"
+            !attached_elsewhere([("node-a", true, Some("pv1"))], &mut c, "pv1", "node-b", &lagging),
+            "a deleting attachment is detaching, the volume must be free to move"
+        );
+    }
+
+    #[test]
+    fn entry_is_dropped_only_when_observed_failed_or_deleted_never_by_age() {
+        let mut c = Created::default();
+        let lagging = |_: &str| false;
+        c.record("va-a", "pv1", "node-a");
+        assert!(!c.blocks("pv1", "node-b", &|id| id == "va-a"), "the informer's own view takes over");
+        c.record("va-a", "pv1", "node-a");
+        c.forget("va-a");
+        assert!(!c.blocks("pv1", "node-b", &lagging), "a failed create must not strand the volume");
+        c.record("va-a", "pv1", "node-a");
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(
+            c.blocks("pv1", "node-b", &lagging),
+            "a slow informer must not let the volume attach a second time"
+        );
+    }
+
+    #[test]
+    fn transport_error_entry_is_resolved_by_reading_the_apiserver() {
+        let mut c = Created::default();
+        c.record("va-a", "pv1", "node-a");
+        assert!(c.uncertain().is_empty());
+        c.mark_uncertain("va-a");
+        assert_eq!(c.uncertain(), vec!["va-a".to_owned()]);
+        c.confirm("va-a");
+        assert!(c.uncertain().is_empty(), "a confirmed attachment waits for the informer, not another read");
+        assert!(c.blocks("pv1", "node-b", &|_| false), "confirmed entries keep blocking");
+        c.mark_uncertain("va-a");
+        c.forget("va-a");
+        assert!(c.uncertain().is_empty());
+        assert!(
+            !c.blocks("pv1", "node-b", &|_| false),
+            "a 404 forgets the entry so the volume is not stranded"
         );
     }
 

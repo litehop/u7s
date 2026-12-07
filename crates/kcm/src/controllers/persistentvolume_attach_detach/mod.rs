@@ -294,18 +294,33 @@ impl Controller<'_> {
             }
             m.clone()
         };
+        let uncertain = self.created.lock().unwrap().uncertain();
+        for id in uncertain {
+            let path = format!("{VA_PATH}/{id}");
+            match get_json(self.client, &path).await? {
+                None => self.created.lock().unwrap().forget(&id),
+                Some(_) => self.created.lock().unwrap().confirm(&id),
+            }
+        }
         let elsewhere = |pv: &str| {
-            let cached = self.vas.with(|s| {
-                s.iter().any(|v| {
-                    v.spec.node_name != node
-                        && v.metadata.deletion_timestamp.is_none()
-                        && v.spec.source.persistent_volume_name.as_deref() == Some(pv)
-                })
+            let cached: Vec<(String, bool, Option<String>)> = self.vas.with(|s| {
+                s.iter()
+                    .map(|v| {
+                        (
+                            v.spec.node_name.clone(),
+                            v.metadata.deletion_timestamp.is_some(),
+                            v.spec.source.persistent_volume_name.clone(),
+                        )
+                    })
+                    .collect()
             });
-            cached
-                || self.created.lock().unwrap().blocks(pv, node, Instant::now(), &|id| {
-                    self.vas.get("", id).is_some()
-                })
+            plan::attached_elsewhere(
+                cached.iter().map(|(n, d, p)| (n.as_str(), *d, p.as_deref())),
+                &mut self.created.lock().unwrap(),
+                pv,
+                node,
+                &|id| self.vas.get("", id).is_some(),
+            )
         };
         let unneeded = |name: &str| {
             since
@@ -328,7 +343,7 @@ impl Controller<'_> {
                 "metadata": {"name": id},
                 "spec": {"attacher": w.driver, "nodeName": node,
                          "source": {"persistentVolumeName": w.pv}}});
-            self.created.lock().unwrap().record(&id, &w.pv, node, Instant::now());
+            self.created.lock().unwrap().record(&id, &w.pv, node);
             let res = request(self.client, Method::POST, VA_PATH, Some(&va)).await;
             match res {
                 Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => {}
@@ -336,8 +351,10 @@ impl Controller<'_> {
                     self.created.lock().unwrap().forget(&id);
                     return Err(format!("POST {VA_PATH}: HTTP {st}: {resp}"));
                 }
-                // The request may have reached the apiserver; keep the entry until the TTL.
-                Err(e) => return Err(e),
+                Err(e) => {
+                    self.created.lock().unwrap().mark_uncertain(&id);
+                    return Err(e);
+                }
             }
         }
         for w in &p.blocked {
