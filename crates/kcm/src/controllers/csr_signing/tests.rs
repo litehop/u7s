@@ -20,7 +20,7 @@ impl Ca {
     fn new(tag: &str, not_after_year: i32) -> Ca {
         let dir = std::env::temp_dir().join(format!("u7s-kcm-ca-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let key = KeyPair::generate().unwrap();
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut p = CertificateParams::default();
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.distinguished_name = DistinguishedName::new();
@@ -209,7 +209,9 @@ fn key_that_does_not_belong_to_the_cert_is_refused() {
     let ca = Ca::new("mismatch", 2100);
     std::fs::write(
         ca.dir.join("ca.key"),
-        KeyPair::generate().unwrap().serialize_pem(),
+        KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .unwrap()
+            .serialize_pem(),
     )
     .unwrap();
     assert!(

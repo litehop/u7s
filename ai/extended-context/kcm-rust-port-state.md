@@ -54,6 +54,15 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner (these four done: the join path), resource-claim, HPA if kept | storage and security, thin single-node e2e |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
+## Phase 5 storage controllers (2026-12-05)
+
+Ported in `u7s-kcm`: persistentvolume-protection, persistentvolumeclaim-protection,
+volumeattributesclass-protection, ephemeral-volume, persistentvolume-binder,
+persistentvolume-attach-detach. Subset ported: CSI and external provisioners only. Not ported:
+in-tree provisioners, deleters and recyclers (a request is reported as a Failed volume), CSI
+migration, `PersistentVolumeClaimUnusedSinceTime`, inline CSI volumes. Cached shapes stay lean
+and objects are re-read live before a write.
+
 ## Phase 4 (operator decisions 2026-12-02, epic `mayor-x65t2`)
 
 Design: tag `archive/mayor-x65t2.1-findings`. Garbage-collector runs one
@@ -76,8 +85,7 @@ Memory, install mode, lima-node-2, 5 interleaved R/H/T runs, Pss_Anon MiB median
 (`kcm-memory-projection.sh` does not exist); `u7s-kcm` alone against the 8 MiB
 target was not re-measured. 2-node `--rust-kcm`: parallel 459/460, disruptive 2/2
 (Go baseline 460/460); the failure (in-place resize, fresh pod `cpu.max`
-`2000 200000`, expected `1000 100000`) is kubelet/CRI-O side, absent from the KCM
-log, and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
+`2000 200000`, expected `1000 100000`) is kubelet/CRI-O side and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
 
 ## Phase 6 needs more than Phase 4
 
@@ -111,20 +119,17 @@ after Phase 4: unmeasured guess, 20-40 MiB.
   retained history recovers via the 410 relist. A late subscriber gets the
   cache replayed.
 - Workqueue retries use upstream's `DefaultControllerRateLimiter`.
-- Verification: a pure `desired = f(...)` function, L1 and `--focus`.
 
 ## Measured cells (2026-12-02, VM lima-node-2, Pss_Anon)
 
 - Idle watch (7 starts): 0 informers 0.36 MiB; the first adds 2.3 MiB once;
   marginal 0.05-0.07 MiB per watch; 70 informers 5.8-7.6 MiB, so per-kind GC
   informers do not fit. u7s serves 67 list/watch/delete resources plus one per CRD.
-- Restart with 100 pods, 14 controllers: 4584, 5748, 5320 kB (3 starts, 60-70 s
-  up); pods created while running: 6300 kB.
-- GC graph prototype (`tests/bytes_phase4.rs`): 203 B/object at 390 objects, 234
-  at 1470 (N = 300); 0.08 MiB at the 100-pod fixture, 0.33 MiB at 1000 pods.
+- Restart with 100 pods, 14 controllers: 4584, 5748, 5320 kB (3 starts).
+- GC graph prototype: 203 B/object at 390 objects, 234 at 1470 (N = 300).
 - Node 1.9 kB (limit 2560), Namespace 0.9 kB (limit 1280).
-- Apiserver feed for GC: growth H-R at most 1.8 MiB in the Phase 4 gate; per-feed
-  LIST projection CPU and broadcast lag at 200 ev/s are unmeasured.
+- Apiserver feed for GC: per-feed LIST projection CPU and broadcast lag at 200 ev/s
+  are unmeasured.
 
 ## Open
 
@@ -139,8 +144,7 @@ after Phase 4: unmeasured guess, 20-40 MiB.
   `--controllers`.
 - Embedded-in-apiserver alternative: re-measure each phase end; tell the
   operator if the saving is at least 4 MiB.
-- Wedged-controller detection: `mayor-n6njd`. Nightly multi-node job:
-  `mayor-iv2yg`, deferred until the ship gate.
+- Wedged-controller detection: `mayor-n6njd`. Nightly multi-node job: `mayor-iv2yg`.
 
 ## Kubelet
 

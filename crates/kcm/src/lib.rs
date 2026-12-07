@@ -8,6 +8,7 @@ pub mod events;
 pub mod expectations;
 pub mod informer;
 pub mod narrow;
+pub mod protection;
 pub mod registry;
 pub mod selector;
 pub mod store;

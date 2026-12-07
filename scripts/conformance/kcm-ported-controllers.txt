@@ -19,6 +19,12 @@ garbage-collector-controller
 namespace-controller
 node-lifecycle-controller
 taint-eviction-controller
+persistentvolume-protection-controller
+persistentvolumeclaim-protection-controller
+volumeattributesclass-protection-controller
+ephemeral-volume-controller
+persistentvolume-binder-controller
+persistentvolume-attach-detach-controller
 bootstrap-signer-controller
 token-cleaner-controller
 certificatesigningrequest-approving-controller

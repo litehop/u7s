@@ -169,6 +169,32 @@ rules:
     verbs: ["get"]
   # taint-eviction-controller (live pod read, DisruptionTarget by pods/status patch and the
   # delete are granted above)
+  # persistentvolume-protection-controller, persistentvolumeclaim-protection-controller (finalizer
+  # by patch; claims are patched above; pods are read through list)
+  - apiGroups: [""]
+    resources: ["persistentvolumes"]
+    verbs: ["patch"]
+  # persistentvolume-binder-controller (volumes: reservation by patch, phase through status;
+  # claims: bind annotations and volumeName by patch above, phase through status; the claim is
+  # read live before every decision)
+  - apiGroups: [""]
+    resources: ["persistentvolumes/status", "persistentvolumeclaims/status"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get"]
+  # persistentvolume-attach-detach-controller (one VolumeAttachment per volume and node; the
+  # node advertises attached volumes through status; pods and nodes are read live)
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["create", "delete"]
+  - apiGroups: [""]
+    resources: ["nodes/status"]
+    verbs: ["patch"]
+  # volumeattributesclass-protection-controller (finalizer by patch)
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattributesclasses"]
+    verbs: ["patch"]
   # certificatesigningrequest-approving-controller (the SubjectAccessReview before each approval,
   # the live read and the approval write, and the approve verb on the kubelet client signer only:
   # the apiserver approves kubelet-serving itself) and certificatesigningrequest-signing-controller
