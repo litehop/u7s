@@ -86,6 +86,10 @@ const ABSENT_CACHE: usize = 500;
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let gc = Arc::new(Gc {
         client: ctx.client.clone(),
+        watch_client: ctx
+            .clients
+            .as_ref()
+            .map_or_else(|| ctx.client.clone(), |f| f.root()),
         core: Arc::new(Core {
             graph: Mutex::default(),
             delete: workqueue::queue(),
@@ -212,6 +216,10 @@ struct Monitor {
 
 struct Gc {
     client: Arc<HyperApiClient>,
+    /// Lists and watches of the monitors. Upstream builds them on the shared root client, so a
+    /// per-controller identity's watch cap never sees them; reads of owners and writes stay on
+    /// `client`.
+    watch_client: Arc<HyperApiClient>,
     core: Arc<Core>,
     /// `(apiVersion, kind)` to the resource that serves it.
     mapper: Mutex<HashMap<(String, String), Arc<Resource>>>,
@@ -278,7 +286,7 @@ impl Gc {
     fn start(&self, path: String, res: Resource) {
         let kind = Arc::new(res);
         let informer = Informer::spawn(
-            self.client.clone(),
+            self.watch_client.clone(),
             Config {
                 page_limit: PAGE_LIMIT,
                 metadata_only: true,
