@@ -25,10 +25,11 @@
 //! Secret/ConfigMap/ServiceAccount objects themselves are never observed — only pods, and
 //! only their reference fields (this is why deleting or mutating a referenced Secret needs no
 //! graph update: whether the *edge* exists depends solely on the pod's own (immutable) spec,
-//! not on the referenced object's lifecycle). PersistentVolumeClaims are the exception: a
-//! PVC's `spec.volumeName` is mutable (binding happens after the pod is scheduled), so
-//! `AppState::spawn_node_graph_pvc_sync` mirrors every PVC write into the graph and a
-//! `pod -> pvc -> pv` path gates `get persistentvolumes`.
+//! not on the referenced object's lifecycle). PersistentVolumes are the exception: a PV's
+//! `spec.claimRef` changes after the pod is scheduled (binding), so `run_pv_sync` mirrors
+//! every PV write into the graph and a `pod -> pvc <- pv(claimRef)` path gates
+//! `get persistentvolumes`. The edge comes from the PV, never from the tenant-writable
+//! PVC `spec.volumeName`, matching upstream.
 //!
 //! # Scope cuts (documented, not silent)
 //!
@@ -74,8 +75,15 @@ type PodKey = (String, String); // (namespace, name)
 struct NodeGraphInner {
     pods: HashMap<PodKey, (String /* node_name */, PodEdges)>,
     by_node: HashMap<String, HashSet<PodKey>>,
-    /// PVC (namespace, name) -> bound PV name (`spec.volumeName`); unbound claims are absent.
-    pvc_volumes: HashMap<PodKey, String>,
+    /// PV name -> the PVC (namespace, name) its `spec.claimRef` names; PVs without a
+    /// claimRef are absent.
+    pv_claims: HashMap<String, PodKey>,
+}
+
+fn pv_claim(claim_ref: &serde_json::Value) -> Option<PodKey> {
+    let ns = claim_ref["namespace"].as_str().filter(|s| !s.is_empty())?;
+    let name = claim_ref["name"].as_str().filter(|s| !s.is_empty())?;
+    Some((ns.to_owned(), name.to_owned()))
 }
 
 /// The node -> {pods, and what those pods reference} graph. See module docs for the
@@ -124,57 +132,51 @@ impl NodeGraph {
         }
     }
 
-    /// Record (or clear, when `spec.volumeName` is empty) a PVC's bound PV. Called on every
-    /// PVC create/update so a rebind moves the edge.
-    pub fn apply_pvc(&self, namespace: &str, name: &str, body: &serde_json::Value) {
-        let key: PodKey = (namespace.to_owned(), name.to_owned());
+    /// Record (or clear, when `spec.claimRef` is absent) the claim a PV is bound or
+    /// pre-bound to. The PV's own `claimRef` is the edge source, not the PVC's mutable
+    /// `spec.volumeName`, so a tenant cannot point a claim at someone else's PV.
+    pub fn apply_pv(&self, name: &str, body: &serde_json::Value) {
+        let claim = &body["spec"]["claimRef"];
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        match body["spec"]["volumeName"]
-            .as_str()
-            .filter(|v| !v.is_empty())
-        {
-            Some(pv) => {
-                inner.pvc_volumes.insert(key, pv.to_owned());
+        match pv_claim(claim) {
+            Some(key) => {
+                inner.pv_claims.insert(name.to_owned(), key);
             }
             None => {
-                inner.pvc_volumes.remove(&key);
+                inner.pv_claims.remove(name);
             }
         }
     }
 
-    /// Drop a deleted PVC's edge.
-    pub fn remove_pvc(&self, namespace: &str, name: &str) {
-        let key: PodKey = (namespace.to_owned(), name.to_owned());
+    /// Drop a deleted PV's edge.
+    pub fn remove_pv(&self, name: &str) {
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.pvc_volumes.remove(&key);
+        inner.pv_claims.remove(name);
     }
 
-    /// Atomically replace every PVC edge (used on resync so a relist never opens a window
+    /// Atomically replace every PV edge (used on resync so a relist never opens a window
     /// where bound PVs briefly look unreferenced).
-    pub fn replace_pvcs(&self, claims: impl IntoIterator<Item = (PodKey, String)>) {
+    pub fn replace_pvs(&self, claims: impl IntoIterator<Item = (String, PodKey)>) {
         let map = claims.into_iter().collect();
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        inner.pvc_volumes = map;
+        inner.pv_claims = map;
     }
 
-    /// True if some pod scheduled on `node_name` references a PVC bound to PV `pv_name`.
+    /// True if PV `pv_name`'s `claimRef` names a PVC that some pod scheduled on `node_name`
+    /// references.
     pub fn pv_referenced(&self, node_name: &str, pv_name: &str) -> bool {
         let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let Some((claim_ns, claim_name)) = inner.pv_claims.get(pv_name) else {
+            return false;
+        };
         let Some(keys) = inner.by_node.get(node_name) else {
             return false;
         };
         keys.iter()
-            .filter_map(|k| inner.pods.get(k).map(|(_, edges)| (&k.0, edges)))
-            .any(|(ns, edges)| {
-                edges.pvcs.iter().any(|pvc| {
-                    inner
-                        .pvc_volumes
-                        .get(&(ns.clone(), pvc.clone()))
-                        .is_some_and(|pv| pv == pv_name)
-                })
-            })
+            .filter(|(ns, _)| ns == claim_ns)
+            .filter_map(|k| inner.pods.get(k))
+            .any(|(_, edges)| edges.pvcs.contains(claim_name))
     }
-
     fn any_pod_edge(
         &self,
         node_name: &str,
@@ -984,62 +986,67 @@ pub fn authorize(
     }
 }
 
-const PVC_PREFIX: &str = "/registry/persistentvolumeclaims/";
+const PV_PREFIX: &str = "/registry/persistentvolumes/";
 
-fn pvc_key_parts(key: &str) -> Option<(&str, &str)> {
-    key.strip_prefix(PVC_PREFIX)?.split_once('/')
+fn pv_key_name(key: &str) -> Option<&str> {
+    key.strip_prefix(PV_PREFIX).filter(|n| !n.is_empty())
 }
 
-/// Replace the graph's PVC edges from the store; returns the list revision to resume a watch
+/// Replace the graph's PV edges from the store; returns the list revision to resume a watch
 /// from.
-pub async fn resync_pvcs<S: u7s_store::Store>(
+pub async fn resync_pvs<S: u7s_store::Store>(
     store: &S,
     graph: &NodeGraph,
 ) -> Result<u64, u7s_store::StoreError> {
     let resp = store
-        .list(PVC_PREFIX, u7s_store::ListOptions::default())
+        .list(PV_PREFIX, u7s_store::ListOptions::default())
         .await?;
     let claims = resp.items.iter().filter_map(|obj| {
-        let (ns, name) = pvc_key_parts(&obj.key)?;
+        let name = pv_key_name(&obj.key)?;
         let body: serde_json::Value = serde_json::from_slice(&obj.value).ok()?;
-        let pv = body["spec"]["volumeName"]
-            .as_str()
-            .filter(|v| !v.is_empty())?;
-        Some(((ns.to_owned(), name.to_owned()), pv.to_owned()))
+        Some((name.to_owned(), pv_claim(&body["spec"]["claimRef"])?))
     });
-    graph.replace_pvcs(claims);
+    graph.replace_pvs(claims);
     Ok(resp.revision)
 }
 
-/// Mirror every PVC write (create/bind/rebind/delete, from any API path) into the graph by
-/// watching the store, so no individual handler can forget to update the pod -> pvc -> pv
-/// edge. Resyncs from a fresh list whenever the watch ends or its history is compacted.
-pub async fn run_pvc_sync<S: u7s_store::Store>(
+/// Mirror every PV write (bind/rebind/unbind/delete, from any API path) into the graph by
+/// watching the store, so no individual handler can forget to update the claim edge. Always
+/// starts from a fresh list and relists whenever the watch ends or its history is compacted.
+pub async fn run_pv_sync<S: u7s_store::Store>(
     store: std::sync::Arc<S>,
     graph: std::sync::Arc<NodeGraph>,
-    mut rv: u64,
 ) {
     use futures_util::StreamExt;
     use u7s_store::WatchEvent;
     loop {
-        match store.watch(PVC_PREFIX, rv).await {
+        let mut rv = loop {
+            match resync_pvs(&*store, &graph).await {
+                Ok(rv) => break rv,
+                Err(e) => {
+                    tracing::warn!("node graph pv sync: resync failed: {e}");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        };
+        match store.watch(PV_PREFIX, rv).await {
             Ok(stream) => {
                 let mut stream = std::pin::pin!(stream);
                 while let Some(ev) = stream.next().await {
                     match ev {
                         WatchEvent::Added(o) | WatchEvent::Modified(o) => {
                             rv = rv.max(o.revision);
-                            if let (Some((ns, name)), Ok(body)) = (
-                                pvc_key_parts(&o.key),
+                            if let (Some(name), Ok(body)) = (
+                                pv_key_name(&o.key),
                                 serde_json::from_slice::<serde_json::Value>(&o.value),
                             ) {
-                                graph.apply_pvc(ns, name, &body);
+                                graph.apply_pv(name, &body);
                             }
                         }
                         WatchEvent::Deleted { key, revision, .. } => {
                             rv = rv.max(revision);
-                            if let Some((ns, name)) = pvc_key_parts(&key) {
-                                graph.remove_pvc(ns, name);
+                            if let Some(name) = pv_key_name(&key) {
+                                graph.remove_pv(name);
                             }
                         }
                         WatchEvent::Bookmark { revision } => rv = rv.max(revision),
@@ -1047,21 +1054,25 @@ pub async fn run_pvc_sync<S: u7s_store::Store>(
                     }
                 }
             }
-            Err(e) => tracing::warn!("node graph pvc sync: watch failed: {e}"),
+            Err(e) => tracing::warn!("node graph pv sync: watch failed: {e}"),
         }
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        loop {
-            match resync_pvcs(&*store, &graph).await {
-                Ok(new_rv) => {
-                    rv = new_rv;
-                    break;
-                }
-                Err(e) => {
-                    tracing::warn!("node graph pvc sync: resync failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                }
-            }
-        }
+    }
+}
+
+/// Keep a graph-maintenance task alive. When `start`'s task exits (it only ever does so by
+/// panicking), every PV edge is dropped before the restart so a revoked grant cannot outlive
+/// the dead watcher; the restarted task relists before granting anything again.
+pub async fn supervise_pv_sync<F, Fut>(graph: std::sync::Arc<NodeGraph>, mut start: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    loop {
+        let result = tokio::spawn(start()).await;
+        graph.replace_pvs([]);
+        tracing::error!("node graph pv sync exited ({result:?}); PV grants cleared, restarting");
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     }
 }
 
@@ -2551,8 +2562,8 @@ mod tests {
             {"name": "v", "persistentVolumeClaim": {"claimName": claim}}]}})
     }
 
-    fn bound_pvc(pv: &str) -> serde_json::Value {
-        serde_json::json!({"spec": {"volumeName": pv}})
+    fn pv_claimed_by(ns: &str, claim: &str) -> serde_json::Value {
+        serde_json::json!({"spec": {"claimRef": {"namespace": ns, "name": claim}}})
     }
 
     fn node_pv_verb(graph: &NodeGraph, node: &str, verb: &str, pv: Option<&str>) -> bool {
@@ -2566,9 +2577,9 @@ mod tests {
         let graph = NodeGraph::new();
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
         graph.apply_pod("default", "pod-b", &pod_with_claim("node-b", "claim-b"));
-        graph.apply_pvc("default", "claim-a", &bound_pvc("pv-a"));
-        graph.apply_pvc("default", "claim-b", &bound_pvc("pv-b"));
-        graph.apply_pvc("default", "claim-unused", &bound_pvc("pv-unused"));
+        graph.apply_pv("pv-a", &pv_claimed_by("default", "claim-a"));
+        graph.apply_pv("pv-b", &pv_claimed_by("default", "claim-b"));
+        graph.apply_pv("pv-unused", &pv_claimed_by("default", "claim-unused"));
         graph
     }
 
@@ -2590,7 +2601,7 @@ mod tests {
             &serde_json::json!({"spec": {"nodeName": "node-a", "volumes": [
                 {"name": "scratch", "ephemeral": {"volumeClaimTemplate": {}}}]}}),
         );
-        graph.apply_pvc("default", "eph-scratch", &bound_pvc("pv-eph"));
+        graph.apply_pv("pv-eph", &pv_claimed_by("default", "eph-scratch"));
         assert!(
             node_pv_verb(&graph, "node-a", "get", Some("pv-eph")),
             "the PV behind a `<pod>-<volume>` ephemeral claim must be readable or the pod never starts"
@@ -2619,9 +2630,9 @@ mod tests {
     }
 
     #[test]
-    fn pvc_name_in_another_namespace_does_not_grant_its_pv() {
+    fn pv_claimed_by_a_same_named_pvc_in_another_namespace_is_denied() {
         let graph = pv_graph();
-        graph.apply_pvc("other-ns", "claim-a", &bound_pvc("pv-other-ns"));
+        graph.apply_pv("pv-other-ns", &pv_claimed_by("other-ns", "claim-a"));
         assert!(
             !node_pv_verb(&graph, "node-a", "get", Some("pv-other-ns")),
             "a same-named claim in another namespace is not the pod's claim"
@@ -2629,20 +2640,45 @@ mod tests {
     }
 
     #[test]
-    fn rebinding_a_pvc_moves_pv_access_to_the_new_pv() {
+    fn pv_claimref_changing_away_revokes_access() {
         let graph = pv_graph();
-        graph.apply_pvc("default", "claim-a", &bound_pvc("pv-a2"));
+        graph.apply_pv("pv-a", &pv_claimed_by("default", "someone-else"));
         assert!(
             !node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
-            "the old PV must lose access once the claim no longer points at it"
+            "a PV re-bound to another claim must stop being readable by the old claim's node"
         );
-        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a2")));
+        graph.apply_pv("pv-a", &serde_json::json!({"spec": {}}));
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        graph.apply_pv("pv-a", &pv_claimed_by("default", "claim-a"));
+        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
     }
 
     #[test]
-    fn deleting_the_pvc_revokes_pv_access() {
+    fn forged_pvc_volume_name_cannot_reach_a_pv_claimed_by_another_claim() {
         let graph = pv_graph();
-        graph.remove_pvc("default", "claim-a");
+        graph.apply_pod("tenant", "evil", &pod_with_claim("node-a", "forged"));
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-b")),
+            "a tenant PVC naming a victim PV in spec.volumeName must not grant that PV; only the PV's claimRef counts"
+        );
+        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-unused")));
+    }
+
+    #[test]
+    fn pre_bound_pv_is_readable_before_the_pvc_is_bound() {
+        let graph = NodeGraph::new();
+        graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
+        graph.apply_pv("pre-bound", &pv_claimed_by("default", "claim-a"));
+        assert!(
+            node_pv_verb(&graph, "node-a", "get", Some("pre-bound")),
+            "upstream grants on the PV's claimRef alone; the PVC need not be bound yet"
+        );
+    }
+
+    #[test]
+    fn deleting_the_pv_revokes_access() {
+        let graph = pv_graph();
+        graph.remove_pv("pv-a");
         assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
     }
 
@@ -2657,16 +2693,16 @@ mod tests {
     }
 
     #[test]
-    fn unbound_pvc_grants_no_pv() {
+    fn pv_with_incomplete_claimref_grants_nothing() {
         let graph = pv_graph();
-        graph.apply_pvc(
-            "default",
-            "claim-a",
-            &serde_json::json!({"spec": {"volumeName": ""}}),
+        graph.apply_pv(
+            "half",
+            &serde_json::json!({"spec": {"claimRef": {"namespace": "default"}}}),
         );
-        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
-        graph.apply_pvc("default", "claim-a", &serde_json::json!({"spec": {}}));
-        assert!(!node_pv_verb(&graph, "node-a", "get", Some("")));
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("half")),
+            "a claimRef without a name must not match any claim"
+        );
     }
 
     #[test]
@@ -2682,11 +2718,11 @@ mod tests {
     }
 
     #[test]
-    fn pvc_edges_are_replaced_atomically_on_resync() {
+    fn pv_edges_are_replaced_atomically_on_resync() {
         let graph = pv_graph();
-        graph.replace_pvcs([(
-            ("default".to_owned(), "claim-a".to_owned()),
+        graph.replace_pvs([(
             "pv-new".to_owned(),
+            ("default".to_owned(), "claim-a".to_owned()),
         )]);
         assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-new")));
         assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
@@ -2694,19 +2730,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pvc_writes_through_the_store_reach_the_graph() {
+    async fn pv_writes_through_the_store_reach_the_graph() {
         use u7s_store::{SqliteStore, Store};
         let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
         let graph = std::sync::Arc::new(NodeGraph::new());
         graph.apply_pod("default", "pod-a", &pod_with_claim("node-a", "claim-a"));
-        let rv = resync_pvcs(&*store, &graph).await.unwrap();
-        tokio::spawn(run_pvc_sync(store.clone(), graph.clone(), rv));
+        tokio::spawn(run_pv_sync(store.clone(), graph.clone()));
 
-        let key = "/registry/persistentvolumeclaims/default/claim-a";
+        let key = "/registry/persistentvolumes/pv-a";
         store
             .put(
                 key,
-                bytes::Bytes::from(r#"{"spec":{"volumeName":"pv-a"}}"#),
+                bytes::Bytes::from(
+                    r#"{"spec":{"claimRef":{"namespace":"default","name":"claim-a"}}}"#,
+                ),
                 None,
             )
             .await
@@ -2715,15 +2752,50 @@ mod tests {
         store
             .put(
                 key,
-                bytes::Bytes::from(r#"{"spec":{"volumeName":"pv-a2"}}"#),
+                bytes::Bytes::from(
+                    r#"{"spec":{"claimRef":{"namespace":"default","name":"other"}}}"#,
+                ),
                 None,
             )
             .await
             .unwrap();
-        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a2"))).await;
-        assert!(!node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+        store
+            .put(
+                key,
+                bytes::Bytes::from(
+                    r#"{"spec":{"claimRef":{"namespace":"default","name":"claim-a"}}}"#,
+                ),
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for(|| node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
         store.delete(key, None).await.unwrap();
-        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a2"))).await;
+        wait_for(|| !node_pv_verb(&graph, "node-a", "get", Some("pv-a"))).await;
+    }
+
+    #[tokio::test]
+    async fn dead_pv_sync_task_cannot_leave_a_revoked_grant_in_place() {
+        let graph = std::sync::Arc::new(pv_graph());
+        assert!(node_pv_verb(&graph, "node-a", "get", Some("pv-a")));
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = starts.clone();
+        let supervisor = tokio::spawn(supervise_pv_sync(graph.clone(), move || {
+            let first = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+            async move {
+                if first {
+                    panic!("simulated watcher death");
+                }
+                std::future::pending::<()>().await
+            }
+        }));
+        wait_for(|| starts.load(std::sync::atomic::Ordering::SeqCst) >= 2).await;
+        assert!(
+            !node_pv_verb(&graph, "node-a", "get", Some("pv-a")),
+            "after the watcher died the graph is stale, so every PV grant must be dropped until a relist"
+        );
+        supervisor.abort();
     }
 
     async fn wait_for(cond: impl Fn() -> bool) {
