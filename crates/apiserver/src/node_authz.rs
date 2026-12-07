@@ -97,7 +97,7 @@ impl NodeGraph {
         if node_name.is_empty() {
             return;
         }
-        let edges = extract_pod_edges(body);
+        let edges = extract_pod_edges(name, body);
         let key: PodKey = (namespace.to_owned(), name.to_owned());
         let mut inner = self.inner.write().unwrap_or_else(|e| e.into_inner());
         inner
@@ -192,7 +192,7 @@ fn push_ref(set: &mut HashSet<String>, v: &serde_json::Value) {
 /// Pure extraction of a pod's Secret/ConfigMap/PVC/ServiceAccount references from its spec —
 /// the same fields kubelet itself must resolve to actually run the pod, listed in the bead:
 /// volumes, envFrom, env valueFrom, imagePullSecrets, and projected volume sources.
-fn extract_pod_edges(body: &serde_json::Value) -> PodEdges {
+fn extract_pod_edges(pod_name: &str, body: &serde_json::Value) -> PodEdges {
     let mut edges = PodEdges::default();
     let spec = &body["spec"];
 
@@ -201,6 +201,12 @@ fn extract_pod_edges(body: &serde_json::Value) -> PodEdges {
             push_ref(&mut edges.secrets, &vol["secret"]["secretName"]);
             push_ref(&mut edges.configmaps, &vol["configMap"]["name"]);
             push_ref(&mut edges.pvcs, &vol["persistentVolumeClaim"]["claimName"]);
+            // The ephemeral-volume controller names the claim `<pod>-<volume>`.
+            if !vol["ephemeral"].is_null() {
+                if let Some(vol_name) = vol["name"].as_str() {
+                    edges.pvcs.insert(format!("{pod_name}-{vol_name}"));
+                }
+            }
             if let Some(sources) = vol["projected"]["sources"].as_array() {
                 for src in sources {
                     push_ref(&mut edges.secrets, &src["secret"]["name"]);
@@ -984,7 +990,7 @@ mod tests {
     #[test]
     fn extract_pod_edges_finds_every_reference_kind() {
         let body = pod_body("node-a", "sa-a");
-        let edges = extract_pod_edges(&body);
+        let edges = extract_pod_edges("pod-a", &body);
         for expect in [
             "vol-secret",
             "proj-secret",
@@ -1102,6 +1108,96 @@ mod tests {
             authorize(&req, None, &graph, &idx),
             "node-a must still be able to read a secret its own pod actually mounts, or every \
              real pod on that node fails to start"
+        );
+    }
+
+    fn ephemeral_pod_graph() -> NodeGraph {
+        let graph = NodeGraph::new();
+        graph.apply_pod(
+            "default",
+            "eph-pod",
+            &serde_json::json!({
+                "spec": {
+                    "nodeName": "node-a",
+                    "volumes": [{"name": "scratch", "ephemeral": {"volumeClaimTemplate": {}}}],
+                }
+            }),
+        );
+        graph
+    }
+
+    fn get_pvc(node: &str, name: &str, graph: &NodeGraph) -> bool {
+        let groups = vec![NODES_GROUP.to_owned()];
+        let req = node_req(
+            node,
+            &groups,
+            "get",
+            "",
+            "persistentvolumeclaims",
+            "",
+            Some("default"),
+            Some(name),
+        );
+        authorize(&req, None, graph, &RbacIndex::new())
+    }
+
+    #[test]
+    fn node_can_get_generic_ephemeral_volume_pvc_of_its_own_pod() {
+        assert!(
+            get_pvc(
+                "system:node:node-a",
+                "eph-pod-scratch",
+                &ephemeral_pod_graph()
+            ),
+            "kubelet must read the `<pod>-<volume>` claim of an ephemeral volume or the pod \
+             never leaves ContainerCreating"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_ephemeral_pvc_of_pod_on_another_node() {
+        assert!(
+            !get_pvc(
+                "system:node:node-b",
+                "eph-pod-scratch",
+                &ephemeral_pod_graph()
+            ),
+            "a node must not read another node's ephemeral-volume claims"
+        );
+    }
+
+    #[test]
+    fn node_cannot_get_pvc_not_named_after_its_ephemeral_volume() {
+        let graph = ephemeral_pod_graph();
+        for name in ["eph-pod-other", "scratch", "eph-pod", "other-pod-scratch"] {
+            assert!(
+                !get_pvc("system:node:node-a", name, &graph),
+                "ephemeral grant must cover only `<pod>-<volume>`, not '{name}'"
+            );
+        }
+    }
+
+    #[test]
+    fn node_loses_ephemeral_pvc_access_when_pod_is_deleted() {
+        let graph = ephemeral_pod_graph();
+        graph.remove_pod("default", "eph-pod");
+        assert!(
+            !get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
+            "access must not outlive the pod that justified it"
+        );
+    }
+
+    #[test]
+    fn unbound_ephemeral_pod_grants_no_pvc_access() {
+        let graph = NodeGraph::new();
+        graph.apply_pod(
+            "default",
+            "eph-pod",
+            &serde_json::json!({"spec": {"volumes": [{"name": "scratch", "ephemeral": {}}]}}),
+        );
+        assert!(
+            !get_pvc("system:node:node-a", "eph-pod-scratch", &graph),
+            "an unscheduled pod belongs to no node, so no node may read its claims"
         );
     }
 
