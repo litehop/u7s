@@ -305,7 +305,11 @@ impl<T: Object> Informer<T> {
     /// Calls `f` on every cached object once per `period`, as client-go's resync does for a
     /// handler registered with a resync period. Runs until dropped. Unlike `subscribe`, the
     /// period belongs to the caller, so controllers sharing this cache resync independently.
+    /// A zero period disables resync, as in client-go.
     pub async fn resync_every(&self, period: Duration, f: impl Fn(&T)) -> std::convert::Infallible {
+        if period.is_zero() {
+            std::future::pending::<()>().await;
+        }
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         loop {
             tick.tick().await;
@@ -866,6 +870,27 @@ mod tests {
             ["a"],
             "a resync must re-deliver an object nothing changed, once per period, or a stuck \
              controller never gets another look at it"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_resync_period_disables_resync_instead_of_panicking() {
+        let inf = Informer::<NarrowPod>::detached();
+        inf.apply(pod_obj("a", "1"));
+        let seen = Mutex::new(0);
+        let r = tokio::time::timeout(
+            Duration::from_millis(50),
+            inf.resync_every(Duration::ZERO, |_| *seen.lock().unwrap() += 1),
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "a zero period must park forever, as client-go's 0 disables resync"
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            0,
+            "a disabled resync must deliver nothing"
         );
     }
 
