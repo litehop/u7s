@@ -903,7 +903,7 @@ fn authorize_pod(
     graph: &NodeGraph,
     rbac_index: &RbacIndex,
 ) -> bool {
-    // A named single-pod check (get/delete/status/log, or the name-fallback branch of
+    // A named single-pod check (get/delete/status, or the name-fallback branch of
     // list/watch below) always needs a namespace+name pair against the graph. The
     // fieldSelector=spec.nodeName=<node> list/watch path does NOT — a real kubelet's pod
     // informer lists ALL namespaces (`GET /api/v1/pods?fieldSelector=...`), matching
@@ -933,13 +933,12 @@ fn authorize_pod(
             "create" => rbac::rules_allow(&rbac_index.cluster_role_rules(NODE_CLUSTER_ROLE), req),
             _ => false,
         },
-        "status" => matches!(req.verb, "get" | "update" | "patch") && req.name.is_some_and(owns),
-        "log" => req.verb == "get" && req.name.is_some_and(owns),
+        "status" => matches!(req.verb, "update" | "patch") && req.name.is_some_and(owns),
         // Upstream's authorizePod allows `create` on eviction unconditionally at this
         // layer, relying on the NodeRestriction admission plugin (which u7s does not
         // implement) to limit a node to evicting pods bound to itself. Scope to owned
         // pods here instead, matching this function's existing compensating pattern for
-        // get/delete/status/log above.
+        // get/delete/status above.
         "eviction" => req.verb == "create" && req.name.is_some_and(owns),
         _ => false,
     }
@@ -1406,6 +1405,9 @@ const STATIC_NODE_RESOURCES: &[(&str, &str)] = &[
 ];
 
 /// `get` of a ServiceAccount a pod on the node runs as, or `create` of its `token`.
+/// Upstream gates SA `get` on `KubeletServiceAccountTokenForCredentialProviders` (Beta,
+/// default on since 1.34) or `PodCertificateRequest` (GA, default on in 1.37); u7s has no
+/// gate toggles, so the defaults are hard-wired and `get` is always graph-scoped.
 fn authorize_service_account(node_name: &str, req: &AuthzRequest<'_>, graph: &NodeGraph) -> bool {
     match (req.subresource, req.verb) {
         ("token", _) => authorize_sa_token(node_name, req, graph),
@@ -1935,6 +1937,30 @@ mod tests {
              this lets one compromised kubelet forge status (podIP, phase) for pods everywhere, \
              feeding the pod-proxy SSRF surface"
         );
+    }
+
+    #[test]
+    fn own_pod_status_get_and_log_are_denied_like_upstream() {
+        let graph = seeded_graph();
+        let idx = RbacIndex::new();
+        let groups = vec![NODES_GROUP.to_owned()];
+        for (verb, sub) in [("get", "status"), ("get", "log"), ("create", "log")] {
+            let req = node_req(
+                "system:node:node-a",
+                &groups,
+                verb,
+                "",
+                "pods",
+                sub,
+                Some("default"),
+                Some("pod-a"),
+            );
+            assert!(
+                !authorize(&req, None, &graph, &idx),
+                "{verb} pods/{sub} is not in upstream's node authorizer; a kubelet never needs \
+                 it, and granting it widens a compromised node's read surface"
+            );
+        }
     }
 
     #[test]
