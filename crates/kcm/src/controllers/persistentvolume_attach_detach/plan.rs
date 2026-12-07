@@ -18,6 +18,13 @@ pub fn attach_id(handle: &str, driver: &str, node: &str) -> String {
     format!("csi-{hex}")
 }
 
+/// Whether `name` has the shape `attach_id` produces; VolumeAttachments created by anyone else
+/// are not ours to delete.
+fn is_attach_id(name: &str) -> bool {
+    name.strip_prefix("csi-")
+        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 pub fn unique_name(driver: &str, handle: &str) -> String {
     format!("kubernetes.io/csi/{driver}^{handle}")
 }
@@ -238,7 +245,7 @@ pub fn plan(i: &Input) -> Plan {
     let mut stray: Vec<_> = i
         .vas
         .iter()
-        .filter(|(id, va)| !va.deleting && !tracked.contains(*id))
+        .filter(|(id, va)| !va.deleting && is_attach_id(id) && !tracked.contains(*id))
         .map(|(id, _)| id.clone())
         .collect();
     stray.sort();
@@ -531,6 +538,16 @@ mod tests {
             "an attacher that never set status.attached leaves the node status empty; the attachment would otherwise outlive its pod forever"
         );
         assert!(p.settling);
+    }
+
+    #[test]
+    fn attachment_not_named_by_this_controller_is_never_deleted() {
+        let mut f = Fixture::new();
+        f.vas.insert("va-e2e-xyz".into(), va(false, false));
+        assert!(
+            f.plan().delete.is_empty(),
+            "hand-made attachments (conformance tests, other attachers) must survive the controller"
+        );
     }
 
     #[test]
