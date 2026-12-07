@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Upstream's `maxWaitForUnmountDuration`: how long a volume the kubelet still reports in use
@@ -14,7 +14,8 @@ pub const MAX_WAIT_FOR_UNMOUNT: Duration = Duration::from_secs(6 * 60);
 /// How long a VolumeAttachment nothing refers to must stay unreferenced before it is deleted.
 /// Upstream never sweeps VolumeAttachments by name (it detaches from node status); this sweep
 /// only reaps attachments whose attacher never reported them, so it must outwait informer and
-/// desired-state lag.
+/// desired-state lag. A heuristic equal to the controller's resync tick, not a measured bound
+/// on that lag.
 pub const STRAY_GRACE: Duration = Duration::from_secs(30);
 
 /// The VolumeAttachment name kubelet looks up for a CSI volume; it must match exactly.
@@ -61,6 +62,8 @@ pub struct Va {
     pub deleting: bool,
     pub attached: bool,
     pub pv: String,
+    /// The volume's name in the node status; `None` when its PV is not in the informer.
+    pub volume: Option<String>,
 }
 
 pub struct Input<'a> {
@@ -262,6 +265,7 @@ pub fn plan(i: &Input) -> Plan {
         .filter(|(id, va)| {
             !va.deleting && is_attach_id(id) && !tracked.contains(*id)
                 && !i.undetermined.contains(&va.pv)
+                && !va.volume.as_ref().map_or(!i.in_use.is_empty(), |v| i.in_use.contains(v))
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -279,6 +283,20 @@ pub fn plan(i: &Input) -> Plan {
         p.settling = true;
     }
     p
+}
+
+/// Records when each stray attachment of `node` was first seen unreferenced (`timers` is keyed
+/// `node/name`). Entries of attachments no longer pending or being deleted are dropped, so an
+/// attachment wanted again and then unwanted restarts its grace.
+pub fn track_stray(timers: &mut HashMap<String, Instant>, node: &str, p: &Plan, now: Instant) {
+    let prefix = format!("{node}/");
+    timers.retain(|k, _| {
+        k.strip_prefix(&prefix)
+            .is_none_or(|id| p.stray_pending.iter().chain(&p.delete).any(|s| s == id))
+    });
+    for id in &p.stray_pending {
+        timers.entry(format!("{prefix}{id}")).or_insert(now);
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +479,7 @@ mod tests {
             deleting,
             attached,
             pv: String::new(),
+            volume: Some(w("a").unique()),
         }
     }
 
@@ -597,6 +616,79 @@ mod tests {
             p.delete.is_empty() && p.stray_pending.is_empty(),
             "a pod that appears in the desired state must keep its attachment"
         );
+    }
+
+    #[test]
+    fn stray_attachment_in_use_by_the_kubelet_is_never_swept() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), va(false, false));
+        f.unneeded = STRAY_GRACE * 10;
+        f.in_use.insert(w("a").unique());
+        let p = f.plan();
+        assert!(
+            p.delete.is_empty() && p.stray_pending.is_empty(),
+            "the kubelet still has the volume mounted; detaching it disrupts the data path"
+        );
+        f.in_use.clear();
+        assert_eq!(f.plan().delete, vec![va_id("a")]);
+    }
+
+    #[test]
+    fn stray_attachment_with_unknown_volume_is_kept_while_anything_is_in_use() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), Va { volume: None, ..va(false, false) });
+        f.unneeded = STRAY_GRACE;
+        f.in_use.insert("kubernetes.io/csi/d^other".into());
+        assert!(
+            f.plan().delete.is_empty(),
+            "without the PV the volume cannot be matched against volumesInUse, so it may be the one mounted"
+        );
+        f.in_use.clear();
+        assert_eq!(f.plan().delete, vec![va_id("a")]);
+    }
+
+    #[test]
+    fn wanted_again_then_unwanted_restarts_the_stray_grace() {
+        let t0 = Instant::now();
+        let mut timers = HashMap::new();
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), va(false, false));
+        let mut step = |f: &mut Fixture, at: Duration| {
+            let snapshot = timers.clone();
+            let now = t0 + at;
+            let p = {
+                let (e, populated) = (f.elsewhere, f.populated);
+                plan(&Input {
+                    node: "node1",
+                    populated,
+                    undetermined: &f.undetermined,
+                    wanted: &f.wanted,
+                    attached: &f.attached,
+                    in_use: &f.in_use,
+                    vas: &f.vas,
+                    attached_elsewhere: &move |_| e,
+                    unneeded_for: &|id| {
+                        snapshot
+                            .get(&format!("node1/{id}"))
+                            .map_or(Duration::ZERO, |t| now.saturating_duration_since(*t))
+                    },
+                })
+            };
+            track_stray(&mut timers, "node1", &p, now);
+            p
+        };
+        let s = Duration::from_secs;
+        assert!(step(&mut f, s(0)).delete.is_empty());
+        f.wanted = vec![w("a")];
+        step(&mut f, s(20));
+        f.wanted.clear();
+        assert!(step(&mut f, s(25)).delete.is_empty());
+        let p = step(&mut f, s(30 + 5));
+        assert!(
+            p.delete.is_empty() && p.stray_pending == vec![va_id("a")],
+            "grace measured from the first unwanted sighting deletes a VA that was wanted in between"
+        );
+        assert_eq!(step(&mut f, s(25 + 30)).delete, vec![va_id("a")]);
     }
 
     #[test]

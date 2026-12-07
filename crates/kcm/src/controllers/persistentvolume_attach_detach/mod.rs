@@ -306,6 +306,15 @@ impl Controller<'_> {
                             deleting: v.metadata.deletion_timestamp.is_some(),
                             attached: v.status.attached,
                             pv: v.spec.source.persistent_volume_name.clone().unwrap_or_default(),
+                            volume: v
+                                .spec
+                                .source
+                                .persistent_volume_name
+                                .as_deref()
+                                .and_then(|pv| self.pvs.get("", pv))
+                                .and_then(|pv| {
+                                    pv.spec.csi.as_ref().map(|c| plan::unique_name(&c.driver, &c.volume_handle))
+                                }),
                         },
                     )
                 })
@@ -368,17 +377,7 @@ impl Controller<'_> {
             attached_elsewhere: &elsewhere,
             unneeded_for: &unneeded,
         });
-        {
-            let mut m = self.stray_since.lock().unwrap();
-            let prefix = format!("{node}/");
-            m.retain(|k, _| {
-                k.strip_prefix(&prefix)
-                    .is_none_or(|id| p.stray_pending.iter().chain(&p.delete).any(|s| s == id))
-            });
-            for id in &p.stray_pending {
-                m.entry(format!("{prefix}{id}")).or_insert_with(Instant::now);
-            }
-        }
+        plan::track_stray(&mut self.stray_since.lock().unwrap(), node, &p, Instant::now());
 
         for w in &p.create {
             let id = attach_id(&w.handle, &w.driver, node);
