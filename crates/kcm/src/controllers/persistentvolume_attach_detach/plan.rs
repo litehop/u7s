@@ -11,6 +11,12 @@ use std::{
 /// is kept attached after no pod needs it.
 pub const MAX_WAIT_FOR_UNMOUNT: Duration = Duration::from_secs(6 * 60);
 
+/// How long a VolumeAttachment nothing refers to must stay unreferenced before it is deleted.
+/// Upstream never sweeps VolumeAttachments by name (it detaches from node status); this sweep
+/// only reaps attachments whose attacher never reported them, so it must outwait informer and
+/// desired-state lag.
+pub const STRAY_GRACE: Duration = Duration::from_secs(30);
+
 /// The VolumeAttachment name kubelet looks up for a CSI volume; it must match exactly.
 pub fn attach_id(handle: &str, driver: &str, node: &str) -> String {
     let digest = Sha256::digest(format!("{handle}{driver}{node}").as_bytes());
@@ -54,10 +60,16 @@ impl Wanted {
 pub struct Va {
     pub deleting: bool,
     pub attached: bool,
+    pub pv: String,
 }
 
 pub struct Input<'a> {
     pub node: &'a str,
+    /// The desired state has been built from every pod at least once.
+    pub populated: bool,
+    /// PVs that a pod on this node claims but whose attachability cannot be settled yet (not
+    /// Bound, driver unknown); their attachments must not be swept.
+    pub undetermined: &'a BTreeSet<String>,
     pub wanted: &'a [Wanted],
     /// `node.status.volumesAttached` names.
     pub attached: &'a [String],
@@ -77,6 +89,8 @@ pub struct Plan {
     /// Wanted but exclusive and attached elsewhere.
     pub blocked: Vec<Wanted>,
     pub delete: Vec<String>,
+    /// Unreferenced attachments still inside `STRAY_GRACE`; their timers must keep running.
+    pub stray_pending: Vec<String>,
     /// The new `node.status.volumesAttached` names.
     pub attached: BTreeSet<String>,
     /// Something is still converging; look again soon.
@@ -245,13 +259,24 @@ pub fn plan(i: &Input) -> Plan {
     let mut stray: Vec<_> = i
         .vas
         .iter()
-        .filter(|(id, va)| !va.deleting && is_attach_id(id) && !tracked.contains(*id))
+        .filter(|(id, va)| {
+            !va.deleting && is_attach_id(id) && !tracked.contains(*id)
+                && !i.undetermined.contains(&va.pv)
+        })
         .map(|(id, _)| id.clone())
         .collect();
     stray.sort();
-    if !stray.is_empty() {
+    if i.populated {
+        for id in stray {
+            if (i.unneeded_for)(&id) >= STRAY_GRACE {
+                p.delete.push(id);
+            } else {
+                p.stray_pending.push(id);
+            }
+        }
+    }
+    if !p.delete.is_empty() || !p.stray_pending.is_empty() {
         p.settling = true;
-        p.delete.extend(stray);
     }
     p
 }
@@ -393,6 +418,8 @@ mod tests {
         vas: HashMap<String, Va>,
         elsewhere: bool,
         unneeded: Duration,
+        populated: bool,
+        undetermined: BTreeSet<String>,
     }
 
     impl Fixture {
@@ -404,6 +431,8 @@ mod tests {
                 vas: HashMap::new(),
                 elsewhere: false,
                 unneeded: Duration::ZERO,
+                populated: true,
+                undetermined: BTreeSet::new(),
             }
         }
 
@@ -411,6 +440,8 @@ mod tests {
             let (e, u) = (self.elsewhere, self.unneeded);
             plan(&Input {
                 node: "node1",
+                populated: self.populated,
+                undetermined: &self.undetermined,
                 wanted: &self.wanted,
                 attached: &self.attached,
                 in_use: &self.in_use,
@@ -429,6 +460,7 @@ mod tests {
         Va {
             deleting,
             attached,
+            pv: String::new(),
         }
     }
 
@@ -531,6 +563,7 @@ mod tests {
     fn never_attached_attachment_is_deleted_once_no_pod_needs_it() {
         let mut f = Fixture::new();
         f.vas.insert(va_id("a"), va(false, false));
+        f.unneeded = STRAY_GRACE;
         let p = f.plan();
         assert_eq!(
             p.delete,
@@ -538,6 +571,59 @@ mod tests {
             "an attacher that never set status.attached leaves the node status empty; the attachment would otherwise outlive its pod forever"
         );
         assert!(p.settling);
+    }
+
+    #[test]
+    fn stray_attachment_is_deleted_only_after_the_grace_period() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), va(false, false));
+        f.unneeded = STRAY_GRACE - Duration::from_secs(1);
+        let p = f.plan();
+        assert!(
+            p.delete.is_empty() && p.stray_pending == vec![va_id("a")] && p.settling,
+            "deleting on first sight detaches a volume whose pod the desired state has not caught up with"
+        );
+    }
+
+    #[test]
+    fn attachment_wanted_again_within_grace_is_kept() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), va(false, false));
+        f.unneeded = STRAY_GRACE;
+        assert_eq!(f.plan().delete, vec![va_id("a")]);
+        f.wanted = vec![w("a")];
+        let p = f.plan();
+        assert!(
+            p.delete.is_empty() && p.stray_pending.is_empty(),
+            "a pod that appears in the desired state must keep its attachment"
+        );
+    }
+
+    #[test]
+    fn attachment_survives_until_the_desired_state_is_first_populated() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), va(false, false));
+        f.unneeded = STRAY_GRACE;
+        f.populated = false;
+        let p = f.plan();
+        assert!(
+            p.delete.is_empty() && p.stray_pending.is_empty(),
+            "right after a restart the desired state is empty; sweeping then detaches every running pod's volume"
+        );
+    }
+
+    #[test]
+    fn attachment_of_a_volume_a_pod_claims_but_is_not_bound_yet_survives() {
+        let mut f = Fixture::new();
+        f.vas.insert(va_id("a"), Va { pv: "pv-a".into(), ..va(false, false) });
+        f.unneeded = STRAY_GRACE;
+        f.undetermined.insert("pv-a".into());
+        assert!(
+            f.plan().delete.is_empty(),
+            "a volume whose PV is not Bound in the informer yet may still be in use by a running pod"
+        );
+        f.undetermined.clear();
+        assert_eq!(f.plan().delete, vec![va_id("a")], "once nothing claims the PV it is stray");
     }
 
     #[test]
