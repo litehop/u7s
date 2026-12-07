@@ -209,6 +209,7 @@ pub fn plan(i: &Input) -> Plan {
             Some(_) => p.settling = true,
         }
     }
+    let mut tracked = BTreeSet::new();
     for name in i.attached {
         if wanted_names.contains(name) {
             continue;
@@ -218,6 +219,7 @@ pub fn plan(i: &Input) -> Plan {
             continue;
         };
         let id = attach_id(handle, driver, i.node);
+        tracked.insert(id.clone());
         let Some(va) = i.vas.get(&id) else {
             continue;
         };
@@ -227,6 +229,22 @@ pub fn plan(i: &Input) -> Plan {
         if !va.deleting && !waiting {
             p.delete.push(id);
         }
+    }
+    // An attachment whose attacher never reported it is absent from the node status, yet must
+    // still go once nothing needs it.
+    for w in i.wanted {
+        tracked.insert(attach_id(&w.handle, &w.driver, i.node));
+    }
+    let mut stray: Vec<_> = i
+        .vas
+        .iter()
+        .filter(|(id, va)| !va.deleting && !tracked.contains(*id))
+        .map(|(id, _)| id.clone())
+        .collect();
+    stray.sort();
+    if !stray.is_empty() {
+        p.settling = true;
+        p.delete.extend(stray);
     }
     p
 }
@@ -503,12 +521,41 @@ mod tests {
     }
 
     #[test]
-    fn attachments_nobody_recorded_are_never_deleted() {
+    fn never_attached_attachment_is_deleted_once_no_pod_needs_it() {
         let mut f = Fixture::new();
-        f.vas.insert(va_id("stranger"), va(false, true));
+        f.vas.insert(va_id("a"), va(false, false));
+        let p = f.plan();
+        assert_eq!(
+            p.delete,
+            vec![va_id("a")],
+            "an attacher that never set status.attached leaves the node status empty; the attachment would otherwise outlive its pod forever"
+        );
+        assert!(p.settling);
+    }
+
+    #[test]
+    fn attachment_still_needed_or_already_deleting_is_not_deleted_as_stray() {
+        let mut f = Fixture::new();
+        f.wanted = vec![w("a")];
+        f.vas.insert(va_id("a"), va(false, false));
+        f.vas.insert(va_id("gone"), va(true, false));
         assert!(
             f.plan().delete.is_empty(),
-            "only volumes advertised on the node are ours to detach"
+            "a pod still waiting for its attacher must keep the attachment"
+        );
+    }
+
+    #[test]
+    fn attachment_kept_for_unmount_wait_is_not_deleted_as_stray() {
+        let mut f = Fixture::new();
+        let name = w("a").unique();
+        f.attached = vec![name.clone()];
+        f.in_use.insert(name);
+        f.vas.insert(va_id("a"), va(false, true));
+        f.unneeded = Duration::from_secs(10);
+        assert!(
+            f.plan().delete.is_empty(),
+            "detaching while kubelet still has the volume mounted loses data"
         );
     }
 }

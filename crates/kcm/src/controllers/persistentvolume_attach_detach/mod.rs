@@ -268,7 +268,7 @@ impl Controller<'_> {
 
         let vas: HashMap<String, plan::Va> = self.vas.with(|s| {
             s.iter()
-                .filter(|v| v.spec.node_name == node)
+                .filter(|v| v.spec.node_name == node && v.spec.source.persistent_volume_name.is_some())
                 .map(|v| {
                     (
                         v.metadata.name.clone(),
