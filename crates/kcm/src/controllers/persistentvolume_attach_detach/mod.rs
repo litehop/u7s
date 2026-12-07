@@ -306,15 +306,6 @@ impl Controller<'_> {
                             deleting: v.metadata.deletion_timestamp.is_some(),
                             attached: v.status.attached,
                             pv: v.spec.source.persistent_volume_name.clone().unwrap_or_default(),
-                            volume: v
-                                .spec
-                                .source
-                                .persistent_volume_name
-                                .as_deref()
-                                .and_then(|pv| self.pvs.get("", pv))
-                                .and_then(|pv| {
-                                    pv.spec.csi.as_ref().map(|c| plan::unique_name(&c.driver, &c.volume_handle))
-                                }),
                         },
                     )
                 })

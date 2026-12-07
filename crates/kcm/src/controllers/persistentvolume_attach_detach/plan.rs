@@ -62,8 +62,16 @@ pub struct Va {
     pub deleting: bool,
     pub attached: bool,
     pub pv: String,
-    /// The volume's name in the node status; `None` when its PV is not in the informer.
-    pub volume: Option<String>,
+}
+
+/// Names of the VolumeAttachments of volumes the kubelet still reports in use on `node`. Derived
+/// from the node status alone, so it holds when the PV is already gone.
+pub fn in_use_attach_ids(in_use: &BTreeSet<String>, node: &str) -> BTreeSet<String> {
+    in_use
+        .iter()
+        .filter_map(|n| parse_unique(n))
+        .map(|(driver, handle)| attach_id(handle, driver, node))
+        .collect()
 }
 
 pub struct Input<'a> {
@@ -259,13 +267,16 @@ pub fn plan(i: &Input) -> Plan {
     for w in i.wanted {
         tracked.insert(attach_id(&w.handle, &w.driver, i.node));
     }
+    let mounted = in_use_attach_ids(i.in_use, i.node);
     let mut stray: Vec<_> = i
         .vas
         .iter()
         .filter(|(id, va)| {
-            !va.deleting && is_attach_id(id) && !tracked.contains(*id)
+            !va.deleting
+                && is_attach_id(id)
+                && !tracked.contains(*id)
                 && !i.undetermined.contains(&va.pv)
-                && !va.volume.as_ref().map_or(!i.in_use.is_empty(), |v| i.in_use.contains(v))
+                && !mounted.contains(*id)
         })
         .map(|(id, _)| id.clone())
         .collect();
@@ -479,7 +490,6 @@ mod tests {
             deleting,
             attached,
             pv: String::new(),
-            volume: Some(w("a").unique()),
         }
     }
 
@@ -634,17 +644,45 @@ mod tests {
     }
 
     #[test]
-    fn stray_attachment_with_unknown_volume_is_kept_while_anything_is_in_use() {
+    fn stray_attachment_of_a_deleted_pv_is_swept_while_an_unrelated_volume_is_in_use() {
         let mut f = Fixture::new();
-        f.vas.insert(va_id("a"), Va { volume: None, ..va(false, false) });
+        f.vas.insert(va_id("a"), va(false, false));
+        f.vas.insert(va_id("b"), va(false, false));
         f.unneeded = STRAY_GRACE;
-        f.in_use.insert("kubernetes.io/csi/d^other".into());
-        assert!(
-            f.plan().delete.is_empty(),
-            "without the PV the volume cannot be matched against volumesInUse, so it may be the one mounted"
+        f.in_use.insert(w("b").unique());
+        assert_eq!(
+            f.plan().delete,
+            vec![va_id("a")],
+            "a node that always has some volume mounted must not pin the attachment of a deleted PV forever"
         );
-        f.in_use.clear();
-        assert_eq!(f.plan().delete, vec![va_id("a")]);
+    }
+
+    #[test]
+    fn in_use_attach_ids_ignore_entries_that_are_not_csi_volumes() {
+        let in_use: BTreeSet<String> = [
+            "kubernetes.io/csi/d^h",
+            "kubernetes.io/csi/no-separator",
+            "kubernetes.io/nfs/srv^path",
+            "d^h",
+            "",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            in_use_attach_ids(&in_use, "node1"),
+            BTreeSet::from([attach_id("h", "d", "node1")]),
+            "only well-formed CSI names map to attachments; anything else must not protect or panic"
+        );
+    }
+
+    #[test]
+    fn in_use_handle_containing_the_separator_splits_at_the_first_one() {
+        let in_use = BTreeSet::from([unique_name("d", "a^b")]);
+        assert_eq!(
+            in_use_attach_ids(&in_use, "node1"),
+            BTreeSet::from([attach_id("a^b", "d", "node1")]),
+            "driver names cannot contain '^' but handles can; a wrong split names a different attachment and unprotects the mounted one"
+        );
     }
 
     #[test]
