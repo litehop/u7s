@@ -3968,7 +3968,9 @@ jM1qzaNxAp+05IBrgXkfOr8eqwGpH7/ICzhwsSKgc4Z0+d0=
     }
 
     /// A root, an intermediate under it, and a leaf under the intermediate, like what KCM
-    /// signs: the leaf alone cannot be verified by a client that pins only the root.
+    /// signs: the leaf alone cannot be verified by a client that pins only the root. Keys are
+    /// P-256 explicitly: `ensure_signed_by` accepts only P-256 and ML-DSA-65, and rcgen's
+    /// default key type is now P-384.
     fn issued_by_intermediate(
         intermediate_cn: &str,
     ) -> (Vec<u8>, Vec<u8>, rcgen::Issuer<'static, rcgen::KeyPair>) {
@@ -3979,14 +3981,14 @@ jM1qzaNxAp+05IBrgXkfOr8eqwGpH7/ICzhwsSKgc4Z0+d0=
             p.distinguished_name.push(DnType::CommonName, cn);
             p
         };
-        let root_key = KeyPair::generate().unwrap();
+        let root_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let root_params = ca("test-root", BasicConstraints::Unconstrained);
         let root = Issuer::new(root_params, root_key);
-        let int_key = KeyPair::generate().unwrap();
+        let int_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let int_params = ca(intermediate_cn, BasicConstraints::Constrained(0));
         let int_cert = int_params.clone().signed_by(&int_key, &root).unwrap();
         let int_issuer = Issuer::new(int_params, int_key);
-        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
         let mut leaf_params = CertificateParams::default();
         leaf_params
             .distinguished_name
