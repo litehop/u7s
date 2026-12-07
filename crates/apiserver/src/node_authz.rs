@@ -372,7 +372,10 @@ impl NodeGraph {
     }
 
     /// Returns true when the kind's tombstones exceed `TOMBSTONE_CAP`; the caller must then
-    /// relist, which drops them.
+    /// relist, which drops them. The tripping tombstone is still recorded, so the count peaks
+    /// at exactly `TOMBSTONE_CAP + 1` until the relist swaps in: refusing to record it would
+    /// leave a window where a stale apply of that key (from a non-watch path) is admitted.
+    /// After the relist the floor (the list's revision) rejects every older apply instead.
     fn remove_synced(&self, kind: Synced, key: &str, rv: u64) -> bool {
         let Some((ns, name)) = kind.parse_key(key) else {
             return false;
@@ -4491,6 +4494,11 @@ mod tests {
                 "only the delete past the cap may ask for a relist"
             );
         }
+        assert_eq!(
+            tombstones_of(&graph, Synced::Pods),
+            (TOMBSTONE_CAP + 1, TOMBSTONE_CAP + 1),
+            "the tripping tombstone is kept, so the peak is exactly cap + 1"
+        );
         graph.replace_synced(Synced::Pods, 0, Vec::new());
         assert_eq!(tombstones_of(&graph, Synced::Pods), (0, 0));
     }
@@ -4602,26 +4610,32 @@ mod tests {
         assert_eq!(count(&graph), (0, 0));
     }
 
-    #[tokio::test]
-    async fn name_churn_on_a_live_watch_keeps_tombstones_and_versions_bounded() {
+    /// Churn pods carry no claim, so only the sentinel (written last, after every delete) makes
+    /// `claim-direct` visible. Past the cap the watch breaks and cannot deliver the sentinel
+    /// until the relist swaps in, so seeing it proves the relist dropped the tombstones.
+    #[tokio::test(start_paused = true)]
+    async fn name_churn_on_a_live_watch_relists_and_leaves_tombstones_and_versions_bounded() {
         use u7s_store::{SqliteStore, Store};
         let store = std::sync::Arc::new(SqliteStore::new(":memory:").unwrap());
         let graph = std::sync::Arc::new(NodeGraph::new());
         let sync = tokio::spawn(run_sync(store.clone(), graph.clone(), Synced::Pods));
-        let body = bytes::Bytes::from(claim_pod("node-a").to_string());
+        let churn = bytes::Bytes::from(pod_body("node-a", "sa").to_string());
         for i in 0..TOMBSTONE_CAP * 2 + 10 {
             let key = format!("/registry/pods/default/churn-{i}");
-            store.put(&key, body.clone(), None).await.unwrap();
+            store.put(&key, churn.clone(), None).await.unwrap();
             store.delete(&key, None).await.unwrap();
         }
+        let sentinel = bytes::Bytes::from(claim_pod("node-a").to_string());
         store
-            .put("/registry/pods/default/sentinel", body, None)
+            .put("/registry/pods/default/sentinel", sentinel, None)
             .await
             .unwrap();
         wait_for(|| get(&graph, "node-a", CLAIM, Some("default"), "claim-direct")).await;
-        let (tombs, versions) = tombstones_of(&graph, Synced::Pods);
-        assert!(tombs <= TOMBSTONE_CAP, "tombstones grew to {tombs}");
-        assert!(versions <= TOMBSTONE_CAP + 1, "versions grew to {versions}");
+        assert_eq!(
+            tombstones_of(&graph, Synced::Pods),
+            (0, 1),
+            "after the relist only the live sentinel keeps a version entry and no tombstones remain"
+        );
         sync.abort();
     }
 
