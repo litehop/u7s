@@ -55,7 +55,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
-ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2 ${3:-}
+ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2 --use-service-account-credentials=true ${3:-}
 Restart=always
 RestartSec=2
 
@@ -151,7 +151,6 @@ main() {
   [ -n "$ported" ] || { echo "error: kcm-ported-controllers.txt names no controller" >&2; exit 1; }
 
   install -m 755 "$binary" /usr/local/bin/u7s-kcm
-  kubectl --kubeconfig="$admin" apply -f "$DIR/rust-kcm-rbac.yaml"
 
   # Stop the Go KCM first so the two never reconcile the same controller.
   systemctl stop u7s-kcm.service
