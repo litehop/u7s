@@ -12,6 +12,9 @@ use crate::{
     protection::{self, Step, VAC_FINALIZER},
     workqueue,
 };
+use hyper::Method;
+use politeia::HyperApiClient;
+use serde::Deserialize;
 use std::collections::BTreeSet;
 
 pub const NAME: &str = "volumeattributesclass-protection-controller";
@@ -31,6 +34,41 @@ pub fn plan(vac: &Vac, referenced: impl FnOnce() -> bool) -> Step {
 fn released<'a>(old: &'a Pvc, new: &'a Pvc) -> impl Iterator<Item = &'a str> {
     let keep: BTreeSet<&str> = new.vac_names().collect();
     old.vac_names().filter(move |n| !keep.contains(n))
+}
+
+#[derive(Deserialize)]
+struct Items<T> {
+    items: Vec<T>,
+}
+
+/// Whether the live PV/PVC lists reference `name`. The informer caches can lag a just-created
+/// claim behind the class's deletion event, so releasing is never decided on them alone.
+pub fn referenced_in(pvcs_json: &str, pvs_json: &str, name: &str) -> Result<bool, String> {
+    let pvcs: Items<Pvc> = serde_json::from_str(pvcs_json).map_err(|e| format!("pvc list: {e}"))?;
+    let pvs: Items<Pv> = serde_json::from_str(pvs_json).map_err(|e| format!("pv list: {e}"))?;
+    Ok(pvcs.items.iter().any(|c| c.vac_names().any(|n| n == name))
+        || pvs
+            .items
+            .iter()
+            .any(|p| p.spec.volume_attributes_class_name.as_deref() == Some(name)))
+}
+
+async fn live_list(client: &HyperApiClient, path: &str) -> Result<String, String> {
+    let (st, body) = client
+        .request(Method::GET, path, None)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    if st.is_success() {
+        Ok(body)
+    } else {
+        Err(format!("GET {path}: HTTP {st}: {body}"))
+    }
+}
+
+async fn live_referenced(client: &HyperApiClient, name: &str) -> Result<bool, String> {
+    let pvcs = live_list(client, "/api/v1/persistentvolumeclaims").await?;
+    let pvs = live_list(client, "/api/v1/persistentvolumes").await?;
+    referenced_in(&pvcs, &pvs, name)
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -85,13 +123,19 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let Some(vac) = vacs.get("", &name) else {
             return Ok(());
         };
-        let step = plan(&vac, || {
-            pvs.with(|s| {
-                s.iter()
-                    .any(|p| p.spec.volume_attributes_class_name.as_deref() == Some(&name))
-            }) || pvcs.with(|s| s.iter().any(|c| c.vac_names().any(|n| n == name)))
-        });
         let m = &vac.metadata;
+        let cached = pvs.with(|s| {
+            s.iter()
+                .any(|p| p.spec.volume_attributes_class_name.as_deref() == Some(&name))
+        }) || pvcs.with(|s| s.iter().any(|c| c.vac_names().any(|n| n == name)));
+        let releasing =
+            m.deletion_timestamp.is_some() && m.finalizers.iter().any(|f| f == VAC_FINALIZER);
+        let referenced = if releasing && !cached {
+            live_referenced(client, &name).await?
+        } else {
+            cached
+        };
+        let step = plan(&vac, || referenced);
         protection::apply(
             client,
             &format!("/apis/storage.k8s.io/v1/volumeattributesclasses/{name}"),
@@ -145,6 +189,24 @@ mod tests {
             names,
             ["a", "b", "c"],
             "a class mid-modification must stay protected or the resizer loses its target"
+        );
+    }
+
+    #[test]
+    fn live_lists_protect_a_class_the_lagging_cache_has_not_seen_referenced() {
+        let claims = json!({"items": [{"metadata": {"name": "c"},
+            "spec": {"volumeAttributesClassName": "gold"}}]})
+        .to_string();
+        let volumes = json!({"items": [{"metadata": {"name": "v"},
+            "spec": {"volumeAttributesClassName": "silver"}}]})
+        .to_string();
+        let none = json!({"items": []}).to_string();
+        assert!(referenced_in(&claims, &none, "gold").unwrap(), "claim ref");
+        assert!(referenced_in(&none, &volumes, "silver").unwrap(), "pv ref");
+        assert!(!referenced_in(&claims, &volumes, "bronze").unwrap());
+        assert!(
+            referenced_in("garbage", &none, "gold").is_err(),
+            "an unreadable list must never read as unreferenced"
         );
     }
 
