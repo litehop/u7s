@@ -1,0 +1,4 @@
+# Specs the Rust-KCM storage gate runs beyond [Conformance]: csi-hostpath Generic Ephemeral-volume
+# (ephemeral-volume + PV binder + attach-detach). One regex line, valid as run-all.sh --focus and
+# batch-focus.sh --family kcm-storage. Other drivers (cloud, nfs) skip at runtime on this rig.
+\[Driver: csi-hostpath\] \[Testpattern: Generic Ephemeral-volume
