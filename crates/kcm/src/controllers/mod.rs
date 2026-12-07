@@ -1,13 +1,17 @@
 //! One module per ported controller. To add one: write `<name>.rs` exposing
 //! `NAME` and `run(Ctx)`, then list it in the `controllers!` invocation below.
 
-use crate::registry::Registry;
+use crate::{clients::ClientFactory, registry::Registry};
 use politeia::HyperApiClient;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Ctx {
+    /// The root client, or under `--use-service-account-credentials` the running controller's own.
     pub client: Arc<HyperApiClient>,
+    /// Set by `--use-service-account-credentials`; without it every controller shares the root
+    /// client.
+    pub clients: Option<Arc<ClientFactory>>,
     /// Caches shared by all controllers; a controller never starts its own informer.
     pub informers: Arc<Registry>,
     pub root_ca_file: String,
@@ -27,7 +31,12 @@ macro_rules! controllers {
         pub const NAMES: &[&str] = &[$($m::NAME),*];
 
         /// Runs the named controller until it fails; a healthy controller never returns.
-        pub async fn run(name: &str, ctx: Ctx) -> Result<(), String> {
+        pub async fn run(name: &str, mut ctx: Ctx) -> Result<(), String> {
+            if let Some(clients) = &ctx.clients {
+                let sa = crate::clients::service_account(name)
+                    .ok_or_else(|| format!("unknown controller {name:?}"))?;
+                ctx.client = clients.client_for(sa).await?;
+            }
             match name {
                 $($m::NAME => $m::run(ctx).await,)*
                 _ => Err(format!("unknown controller {name:?}")),

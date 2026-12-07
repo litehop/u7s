@@ -10,12 +10,14 @@
 //!         [--cluster-signing-cert-file <path> --cluster-signing-key-file <path>
 //!          --cluster-signing-duration <d>]
 //!         [--resource-quota-sync-period <d> --namespace-sync-period <d>]
+//!         [--use-service-account-credentials[=<bool>]]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
 
 use std::sync::Arc;
 use u7s_kcm::{
+    clients::ClientFactory,
     controllers::{self, csr_signing, namespace, node_ipam, node_lifecycle, resourcequota, Ctx},
     registry::Registry,
 };
@@ -30,6 +32,7 @@ struct Args {
     cluster_signing: csr_signing::Flags,
     resource_quota: resourcequota::Flags,
     namespace: namespace::Flags,
+    use_service_account_credentials: bool,
 }
 
 fn mask_size(k: &str, v: &str) -> Result<Option<u8>, String> {
@@ -44,11 +47,14 @@ fn flags() -> Result<Args, String> {
     let mut signing = csr_signing::Flags::default();
     let mut resource_quota = resourcequota::Flags::default();
     let mut namespace = namespace::Flags::default();
+    let mut use_sa_credentials = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
             Some((k, v)) => (k.to_owned(), v.to_owned()),
-            None if a == "--allocate-node-cidrs" => (a, "true".to_owned()),
+            None if a == "--allocate-node-cidrs" || a == "--use-service-account-credentials" => {
+                (a, "true".to_owned())
+            }
             None => (a.clone(), args.next().ok_or(format!("{a} needs a value"))?),
         };
         match k.as_str() {
@@ -98,6 +104,9 @@ fn flags() -> Result<Args, String> {
                 namespace.sync_period =
                     node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
             }
+            "--use-service-account-credentials" => {
+                use_sa_credentials = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
             "--kubeconfig" => kubeconfig = Some(v),
             "--root-ca-file" => root_ca = Some(v),
             "--controllers" => {
@@ -129,6 +138,7 @@ fn flags() -> Result<Args, String> {
         cluster_signing: signing,
         resource_quota,
         namespace,
+        use_service_account_credentials: use_sa_credentials,
     })
 }
 
@@ -166,6 +176,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         cluster_signing,
         resource_quota,
         namespace,
+        use_service_account_credentials: use_sa_credentials,
     } = flags().unwrap_or_else(|e| {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
@@ -176,10 +187,22 @@ async fn run(thp: Result<(), std::io::Error>) {
             std::process::exit(1);
         }),
     );
+    let clients = use_sa_credentials.then(|| {
+        let token_dir = std::env::var_os("RUNTIME_DIRECTORY")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        Arc::new(
+            ClientFactory::new(client.clone(), &kubeconfig, &token_dir).unwrap_or_else(|e| {
+                eprintln!("u7s-kcm: service account clients: {e}");
+                std::process::exit(1);
+            }),
+        )
+    });
     let informers = Arc::new(Registry::new(client.clone()));
     let ctx = Ctx {
         informers: informers.clone(),
         client,
+        clients: clients.clone(),
         root_ca_file,
         terminated_pod_gc_threshold,
         node_ipam: Arc::new(node_ipam),
@@ -200,6 +223,12 @@ async fn run(thp: Result<(), std::io::Error>) {
             Err(e) => tracing::error!("controller task failed: {e}"),
         },
         why = informers.wait_informer_death() => tracing::error!("{why}"),
+        why = async {
+            match &clients {
+                Some(c) => c.wait_expired().await,
+                None => std::future::pending().await,
+            }
+        } => tracing::error!("{why}"),
     }
     std::process::exit(1);
 }
