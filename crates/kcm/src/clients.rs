@@ -182,6 +182,11 @@ impl ClientFactory {
         })
     }
 
+    /// The root client, for what upstream builds on `rootClientBuilder` (shared informers).
+    pub fn root(&self) -> Arc<HyperApiClient> {
+        self.root.clone()
+    }
+
     /// Removes the token directory; best effort, for use just before the process exits.
     pub fn cleanup(&self) {
         let _ = std::fs::remove_dir_all(&self.token_dir);

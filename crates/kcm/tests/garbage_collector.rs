@@ -317,3 +317,36 @@ async fn an_unmanaged_object_the_user_foreground_deletes_is_finalized_not_left_h
     delete(&admin, "default", "big", "Foreground").await;
     gone(&admin, "default", "big").await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn under_per_controller_credentials_monitors_watch_as_root_and_the_collector_still_collects()
+{
+    let api = Apiserver::start("gc-sa-credentials").await;
+    let admin = api.admin();
+    let kcm = Kcm::start_logged_with(&api, &[NAME], &["--use-service-account-credentials"]);
+    eventually_true("collector started", Duration::from_secs(60), async || {
+        kcm.log().contains("garbage-collector-controller started")
+    })
+    .await;
+    let uid = create_cm(&admin, "default", "owner", None, &[]).await;
+    create_cm(
+        &admin,
+        "default",
+        "dep",
+        Some(owner_ref("owner", &uid, false)),
+        &[],
+    )
+    .await;
+    delete(&admin, "default", "owner", "Background").await;
+    gone(&admin, "default", "dep").await;
+    let throttled: Vec<_> = kcm
+        .log()
+        .lines()
+        .filter(|l| l.contains("HTTP 429"))
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        throttled.is_empty(),
+        "monitors watching under the collector's own identity exceed the per-identity watch cap and never sync: {throttled:#?}"
+    );
+}

@@ -291,6 +291,11 @@ impl Kcm {
         Kcm::spawn(api, controllers, &[], Stdio::from(log))
     }
 
+    pub fn start_logged_with(api: &Apiserver, controllers: &[&str], extra_args: &[&str]) -> Kcm {
+        let log = std::fs::File::create(api.dir.join("kcm.log")).unwrap();
+        Kcm::spawn(api, controllers, extra_args, Stdio::from(log))
+    }
+
     pub fn log(&self) -> String {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
