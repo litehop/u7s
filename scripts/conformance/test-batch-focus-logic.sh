@@ -232,7 +232,17 @@ BAD_FAMILY_OUT="$(bash "$SCRIPT" --family no-such-family 2>&1)"
 BAD_FAMILY_EXIT=$?
 set -e
 assert "batch-focus.sh rejects an unknown --family" \
-  "$([ "$BAD_FAMILY_EXIT" -ne 0 ] && printf '%s' "$BAD_FAMILY_OUT" | drain_grep -qF -- '--family' && echo 1 || echo 0)"
+  "$([ "$BAD_FAMILY_EXIT" -ne 0 ] && printf '%s' "$BAD_FAMILY_OUT" | drain_grep -qF -- "unknown --family 'no-such-family'" && echo 1 || echo 0)"
+set +e
+TRAVERSAL_OUT="$(bash "$SCRIPT" --family ../x 2>&1)"
+TRAVERSAL_EXIT=$?
+CONFLICT_OUT="$(bash "$SCRIPT" --family kcm-storage --focus foo 2>&1)"
+CONFLICT_EXIT=$?
+set -e
+assert "batch-focus.sh rejects a path-traversing --family before touching the filesystem" \
+  "$([ "$TRAVERSAL_EXIT" -ne 0 ] && printf '%s' "$TRAVERSAL_OUT" | drain_grep -qF -- "unknown --family '../x'" && echo 1 || echo 0)"
+assert "batch-focus.sh rejects --family combined with --focus with a distinct message" \
+  "$([ "$CONFLICT_EXIT" -ne 0 ] && printf '%s' "$CONFLICT_OUT" | drain_grep -qF -- 'mutually exclusive' && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
 # Real end-to-end invocation: arg validation runs before any limactl/kubectl

@@ -121,9 +121,17 @@ done
 echo "=== Batch-bisection focus runner ==="
 
 if [ -n "$FAMILY" ]; then
+  if [ -n "$FOCUS" ]; then
+    echo "error: --family and --focus are mutually exclusive" >&2
+    exit 1
+  fi
+  if [[ ! "$FAMILY" =~ ^[a-z0-9-]+$ ]]; then
+    echo "error: unknown --family '$FAMILY' (names are [a-z0-9-]+; known: kcm-storage)" >&2
+    exit 1
+  fi
   FAMILY_FILE="$(dirname "${BASH_SOURCE[0]}")/${FAMILY}-focus.txt"
-  if [ -n "$FOCUS" ] || [ ! -f "$FAMILY_FILE" ]; then
-    echo "error: --family takes a known family (kcm-storage) and excludes --focus" >&2
+  if [ ! -f "$FAMILY_FILE" ]; then
+    echo "error: unknown --family '$FAMILY' (known: kcm-storage)" >&2
     exit 1
   fi
   FOCUS=$(grep -vE '^[[:space:]]*(#|$)' "$FAMILY_FILE")
