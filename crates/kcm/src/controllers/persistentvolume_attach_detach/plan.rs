@@ -4,7 +4,7 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// Upstream's `maxWaitForUnmountDuration`: how long a volume the kubelet still reports in use
@@ -76,6 +76,35 @@ pub struct Plan {
     pub settling: bool,
 }
 
+/// How long a create the informer never reports (deleted by someone else first) keeps blocking
+/// its volume.
+const CREATED_TTL: Duration = Duration::from_secs(60);
+
+/// VolumeAttachments this controller created that the informer may not show yet. Upstream
+/// records an attach in its actual state of the world on create; consulting only the informer
+/// lets the next node's sync attach an exclusive volume a second time.
+#[derive(Default)]
+pub struct Created(HashMap<String, (String, String, Instant)>);
+
+impl Created {
+    pub fn record(&mut self, id: &str, pv: &str, node: &str, now: Instant) {
+        self.0.insert(id.to_owned(), (pv.to_owned(), node.to_owned(), now));
+    }
+
+    /// The create failed or the VolumeAttachment is being deleted.
+    pub fn forget(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+
+    /// Whether a not-yet-observed create attaches `pv` to a node other than `node`. Entries the
+    /// informer now shows (`observed`) or past their TTL are dropped.
+    pub fn blocks(&mut self, pv: &str, node: &str, now: Instant, observed: &dyn Fn(&str) -> bool) -> bool {
+        self.0
+            .retain(|id, (_, _, at)| now.duration_since(*at) < CREATED_TTL && !observed(id));
+        self.0.values().any(|(p, n, _)| p == pv && n != node)
+    }
+}
+
 pub fn plan(i: &Input) -> Plan {
     let mut p = Plan::default();
     let mut wanted_names = BTreeSet::new();
@@ -123,6 +152,37 @@ pub fn plan(i: &Input) -> Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_the_informer_has_not_shown_yet_still_blocks_the_volume_on_other_nodes() {
+        let t = Instant::now();
+        let mut c = Created::default();
+        c.record("va-a", "pv1", "node-a", t);
+        let lagging = |_: &str| false;
+        assert!(
+            c.blocks("pv1", "node-b", t, &lagging),
+            "a second node would attach the exclusive volume too and two nodes would write one disk"
+        );
+        assert!(!c.blocks("pv1", "node-a", t, &lagging), "the creating node is not blocked by itself");
+        assert!(!c.blocks("pv2", "node-b", t, &lagging), "other volumes are unaffected");
+    }
+
+    #[test]
+    fn entry_is_dropped_once_observed_failed_deleted_or_expired() {
+        let t = Instant::now();
+        let mut c = Created::default();
+        let lagging = |_: &str| false;
+        c.record("va-a", "pv1", "node-a", t);
+        assert!(!c.blocks("pv1", "node-b", t, &|id| id == "va-a"), "the informer's own view takes over");
+        c.record("va-a", "pv1", "node-a", t);
+        c.forget("va-a");
+        assert!(!c.blocks("pv1", "node-b", t, &lagging), "a failed create must not strand the volume");
+        c.record("va-a", "pv1", "node-a", t);
+        assert!(
+            !c.blocks("pv1", "node-b", t + CREATED_TTL, &lagging),
+            "a create the informer never shows must not block the volume forever"
+        );
+    }
 
     fn w(handle: &str) -> Wanted {
         Wanted {

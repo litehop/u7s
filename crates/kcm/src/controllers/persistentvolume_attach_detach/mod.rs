@@ -97,6 +97,10 @@ struct Controller<'a> {
     /// Desired state of the world: the scheduled, unfinished pods that mount claims.
     dsw: Dsw,
     unneeded_since: Mutex<HashMap<String, Instant>>,
+    /// VolumeAttachments created here that the informer may not show yet, by name. Upstream
+    /// records an attach in its actual state of the world on create; reading only the informer
+    /// would let the next node's sync attach an exclusive volume a second time.
+    created: Mutex<Created>,
 }
 
 async fn request(
@@ -291,13 +295,17 @@ impl Controller<'_> {
             m.clone()
         };
         let elsewhere = |pv: &str| {
-            self.vas.with(|s| {
+            let cached = self.vas.with(|s| {
                 s.iter().any(|v| {
                     v.spec.node_name != node
                         && v.metadata.deletion_timestamp.is_none()
                         && v.spec.source.persistent_volume_name.as_deref() == Some(pv)
                 })
-            })
+            });
+            cached
+                || self.created.lock().unwrap().blocks(pv, node, Instant::now(), &|id| {
+                    self.vas.get("", id).is_some()
+                })
         };
         let unneeded = |name: &str| {
             since
@@ -320,9 +328,16 @@ impl Controller<'_> {
                 "metadata": {"name": id},
                 "spec": {"attacher": w.driver, "nodeName": node,
                          "source": {"persistentVolumeName": w.pv}}});
-            let (st, resp) = request(self.client, Method::POST, VA_PATH, Some(&va)).await?;
-            if !st.is_success() && st != StatusCode::CONFLICT {
-                return Err(format!("POST {VA_PATH}: HTTP {st}: {resp}"));
+            self.created.lock().unwrap().record(&id, &w.pv, node, Instant::now());
+            let res = request(self.client, Method::POST, VA_PATH, Some(&va)).await;
+            match res {
+                Ok((st, _)) if st.is_success() || st == StatusCode::CONFLICT => {}
+                Ok((st, resp)) => {
+                    self.created.lock().unwrap().forget(&id);
+                    return Err(format!("POST {VA_PATH}: HTTP {st}: {resp}"));
+                }
+                // The request may have reached the apiserver; keep the entry until the TTL.
+                Err(e) => return Err(e),
             }
         }
         for w in &p.blocked {
@@ -339,6 +354,7 @@ impl Controller<'_> {
             }
         }
         for id in &p.delete {
+            self.created.lock().unwrap().forget(id);
             let (st, resp) =
                 request(self.client, Method::DELETE, &format!("{VA_PATH}/{id}"), None).await?;
             if !st.is_success() && st != StatusCode::NOT_FOUND {
@@ -433,6 +449,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         queue: &q,
         dsw,
         unneeded_since: Mutex::default(),
+        created: Mutex::default(),
     };
     let c = &c;
     // Detaching from a half-built desired state would pull volumes out from under running pods,
