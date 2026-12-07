@@ -3,7 +3,7 @@
 
 use super::types::{Budget, Condition, IntOrString, Status};
 use crate::{
-    narrow::Pod,
+    narrow::{Phase, Pod},
     time::parse_time,
 };
 use serde_json::{json, Map, Value};
@@ -259,44 +259,40 @@ pub enum Stale {
 
 /// A `DisruptionTarget=True` condition on a pod that is neither being deleted nor finished means
 /// the disruption never happened. One the kubelet set is not stale: its pod is terminating.
-pub fn stale_disruption(pod: &Value, now_secs: i64) -> Stale {
-    if pod["metadata"]["deletionTimestamp"].is_string()
-        || matches!(pod["status"]["phase"].as_str(), Some("Succeeded" | "Failed"))
+pub fn stale_disruption(pod: &Pod, now_secs: i64) -> Stale {
+    let Some(status) = pod.status.as_ref() else {
+        return Stale::No;
+    };
+    if pod.metadata.deletion_timestamp.is_some()
+        || matches!(status.phase, Phase::Succeeded | Phase::Failed)
     {
         return Stale::No;
     }
-    let cond = pod["status"]["conditions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| c["type"] == "DisruptionTarget");
-    let Some(c) = cond.filter(|c| c["status"] == "True" && c["reason"] != "TerminationByKubelet")
-    else {
+    let Some(c) = status.disruption_target.as_deref().filter(|c| !c.by_kubelet) else {
         return Stale::No;
     };
-    let since = c["lastTransitionTime"].as_str().and_then(parse_time).unwrap_or(0);
-    match STALE_DISRUPTION_SECS - (now_secs - since) {
+    match STALE_DISRUPTION_SECS - (now_secs - c.since) {
         wait if wait > 0 => Stale::Wait(wait),
         _ => Stale::Clean,
     }
 }
 
-/// Sets the pod's `DisruptionTarget` condition to False, dropping its reason and message.
-pub fn clear_disruption_target(pod: &mut Value, now: &str) {
-    let pod_generation = pod["metadata"]["generation"].clone();
-    let Some(conds) = pod["status"]["conditions"].as_array_mut() else {
-        return;
-    };
-    for c in conds.iter_mut().filter(|c| c["type"] == "DisruptionTarget") {
-        let mut cleared = json!({"type": "DisruptionTarget", "status": "False"});
-        cleared["lastTransitionTime"] = if c["status"] == "False" {
-            c["lastTransitionTime"].clone()
-        } else {
-            now.into()
-        };
-        if c["observedGeneration"].as_i64().unwrap_or(0) != 0 {
-            cleared["observedGeneration"] = pod_generation.clone();
-        }
-        *c = cleared;
+/// A strategic merge patch of `pods/status` that sets the pod's `DisruptionTarget` condition to
+/// False, dropping its reason and message, made against the version the pod was cached at so a
+/// pod that changed meanwhile is a conflict. None if the cache did not keep that version.
+pub fn clear_disruption_target_patch(pod: &Pod, now: &str) -> Option<Value> {
+    let rv = pod.metadata.resource_version.as_deref()?;
+    let mut cleared = json!({
+        "type": "DisruptionTarget", "status": "False", "lastTransitionTime": now,
+        "reason": null, "message": null,
+    });
+    let tracked = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.disruption_target.as_deref())
+        .is_some_and(|c| c.has_observed_generation);
+    if tracked {
+        cleared["observedGeneration"] = pod.metadata.generation.into();
     }
+    Some(json!({"metadata": {"resourceVersion": rv}, "status": {"conditions": [cleared]}}))
 }
