@@ -700,13 +700,13 @@ LIMA_REBAKE_CMD="scripts/conformance/lima-golden-bake.sh --force"
 # The golden image is the only place packages and binaries are installed; every slot VM is a
 # clone of it. The stamp is a digest of every pin lima/kubelet.yaml's provision script
 # installs (the *_VERSION and *_SHA256_* assignments and the pre-pulled image list) plus the
-# provision script body with comment lines stripped, so a provision edit marks the golden
+# provision script body with comment lines, blank lines and trailing whitespace stripped, so a provision edit marks the golden
 # stale too; the bake records it in the golden's lima.yaml (param U7S_PIN_STAMP), which
 # clones inherit.
 lima_pin_stamp() {
   {
     grep -E '^ *([A-Z0-9_]+_VERSION|[A-Z0-9_]+_SHA256_[A-Z0-9]+)="[^"$]*"|^ *"registry\.k8s\.io/' "$1" | sed 's/^ *//'
-    awk '/^provision:/ {p = 1; next} /^[a-z]/ {p = 0} p' "$1" | grep -vE '^[[:space:]]*#'
+    awk '/^provision:/ {p = 1; next} /^[a-z]/ {p = 0} p' "$1" | grep -vE '^[[:space:]]*(#|$)' | sed 's/[[:space:]]*$//'
   } | shasum -a 256 | cut -c1-16
 }
 

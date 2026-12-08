@@ -38,6 +38,10 @@ assert "editing a comment does not change the stamp (no 9min rebake for prose)" 
   "$([ "$(stamp_with 's/^\( *\)# CNI config is not touched here/\1# edited: CNI config is not touched here/')" = "$base" ] && echo 1 || echo 0)"
 assert "editing a provision command changes the stamp (a golden baked with the old script must be refused)" \
   "$([ "$(stamp_with 's/^\( *\)set -euo pipefail$/\1set -eu/')" != "$base" ] && echo 1 || echo 0)"
+assert "trailing whitespace in the provision script does not change the stamp (no 9min rebake for an editor's whitespace)" \
+  "$([ "$(stamp_with 's/^\( *set -euo pipefail\)$/\1   /')" = "$base" ] && echo 1 || echo 0)"
+assert "an added blank line in the provision script does not change the stamp" \
+  "$([ "$(stamp_with 's/^\( *set -euo pipefail\)$/\1\n/')" = "$base" ] && echo 1 || echo 0)"
 assert "editing a line outside the provision script (cpus) does not change the stamp" \
   "$([ "$(stamp_with 's/^cpus: 8$/cpus: 4/')" = "$base" ] && echo 1 || echo 0)"
 
@@ -65,6 +69,27 @@ assert "a stale slot VM fails loud, naming the VM and how to recreate it" \
 : > "$TMP/recorded"
 assert "a VM with no stamp (predates stamping) is refused rather than trusted" \
   "$([ "$(check vm-x)" = 1 ] && grep -q "stamp 'none'" "$TMP/err" && echo 1 || echo 0)"
+
+# --- reset ordering -----------------------------------------------------------------------
+# A stale golden must stop a full reset before it deletes the slot VM it could not recreate.
+cat > "$TMP/bin/limactl" <<EOF
+#!/bin/sh
+echo "limactl \$*" >> "$TMP/reset-calls"
+case "\$1 \$2" in
+  "template yq") echo old ;;
+  "list --format") echo "vm-x Running" ;;
+esac
+EOF
+: > "$TMP/reset-calls"
+mkdir -p "$REPO/temp"
+RESET_WD="$(mktemp -d "$REPO/temp/reset-order.XXXXXX")"
+trap 'rm -rf "$TMP" "$RESET_WD"' EXIT
+reset_rc=0
+HOME="$TMP/home" bash "$DIR/reset.sh" --vm vm-x --workdir "$RESET_WD" >"$TMP/reset-out" 2>&1 || reset_rc=$?
+assert "a full reset against a stale golden exits non-zero with the rebake command" \
+  "$([ "$reset_rc" != 0 ] && grep -qF 'lima-golden-bake.sh --force' "$TMP/reset-out" && echo 1 || echo 0)"
+assert "a full reset against a stale golden deletes nothing (the slot VM would be unrecreatable)" \
+  "$(grep -q '^limactl delete' "$TMP/reset-calls" && echo 0 || echo 1)"
 
 # --- clone invocation ---------------------------------------------------------------------
 # A source grep cannot tell that the flag reaches limactl; record the real clone call.
