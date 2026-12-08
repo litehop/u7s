@@ -15,6 +15,9 @@ use serde::Deserialize;
 ///
 /// All writes are idempotent: existing non-null values are never overwritten.
 pub fn apply_defaults(group: &str, plural: &str, obj: &mut serde_json::Value) {
+    if crate::int32_range::fails_typed_decode(group, obj) {
+        return;
+    }
     if let ("apps", "deployments") = (group, plural) {
         default_deployment(obj);
     }
@@ -2320,6 +2323,19 @@ mod tests {
         assert!(deny_service_external_ips(None, &spec(&["1.1.1.1"])).is_err());
         assert!(deny_service_external_ips(Some(&stored), &spec(&["2.2.2.2"])).is_ok());
         assert!(deny_service_external_ips(Some(&stored), &spec(&["1.1.1.1", "3.3.3.3"])).is_err());
+    }
+
+    /// A float replicas fails typed decode; defaulting must not replace the spec with an empty
+    /// one, or the client gets a misleading "selector is required" instead of the decode 400.
+    #[test]
+    fn defaulting_keeps_a_body_whose_int32_field_is_a_float() {
+        let mut obj = serde_json::json!({
+            "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "t" },
+            "spec": { "replicas": 1.5, "selector": { "matchLabels": { "a": "b" } }, "template": {} }
+        });
+        apply_defaults("apps", "deployments", &mut obj);
+        assert_eq!(obj["spec"]["selector"]["matchLabels"]["a"], "b");
+        assert_eq!(obj["spec"]["replicas"], 1.5);
     }
 
     /// Deployment with no strategy/replicas must have all 6 defaults applied.

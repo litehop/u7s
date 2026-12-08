@@ -156,6 +156,27 @@ fn rows() -> Vec<Row> {
             json!({"type":"integer","format":"int32"}),
             json!(4294967296i64),
             false,
+            Invalid,
+        ),
+        row(
+            "format_int32_fractional",
+            json!({"type":"integer","format":"int32"}),
+            json!(1.5),
+            false,
+            Invalid,
+        ),
+        row(
+            "format_int32_in_range",
+            json!({"type":"integer","format":"int32"}),
+            json!(-2147483648i64),
+            true,
+            Valid,
+        ),
+        row(
+            "format_int32_with_int64_field_unaffected",
+            json!({"type":"integer","format":"int64"}),
+            json!(4294967296i64),
+            true,
             Valid,
         ),
         row(
@@ -173,7 +194,6 @@ const KNOWN_GAPS: &[&str] = &[
     "nullable_null",
     "format_date_time_bad",
     "format_byte_bad",
-    "format_int32_out_of_range",
     "exclusive_minimum_boolean_form",
 ];
 

@@ -2648,6 +2648,11 @@ fn field_error_message(e: &jsonschema::ValidationError<'_>) -> String {
             json_type_name(e.instance()),
             json_type_name(e.instance()),
         )),
+        Kind::Custom { keyword, message }
+            if keyword == "format" && message == crate::handlers::crd::INT32_FORMAT_MESSAGE =>
+        {
+            format!("<nil>: Invalid value: \"\": {message} in {base}")
+        }
         _ => at(format!("Invalid value: {e}")),
     }
 }
@@ -13860,6 +13865,33 @@ mod tests {
         ] {
             assert!(msg.contains(want), "missing `{want}` in: {msg}");
         }
+    }
+
+    // A CR with an int32-format field outside int32 must be refused with upstream's wording;
+    // otherwise typed clients of the CRD overflow on read.
+    #[test]
+    fn custom_resource_int32_format_overflow_is_rejected_in_upstream_wording() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {"spec": {"type": "object", "properties": {
+                "n": {"type": "integer", "format": "int32"},
+                "big": {"type": "integer", "format": "int64"}
+            }}}
+        });
+        let err = check_schema(
+            &serde_json::json!({"spec": {"n": 4294967296i64, "big": 4294967296i64}}),
+            schema.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            err.1.message.contains(
+                r#"<nil>: Invalid value: "": Checked value must be of type integer with format int32 in spec.n"#
+            ),
+            "{}",
+            err.1.message
+        );
+        assert!(check_schema(&serde_json::json!({"spec": {"n": 2147483647}}), schema).is_ok());
     }
 
     // ---------------------------------------------------------------------------

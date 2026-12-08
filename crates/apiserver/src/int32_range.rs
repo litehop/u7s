@@ -93,7 +93,7 @@ impl Int32Violation {
 fn out_of_range(n: &serde_json::Number) -> bool {
     match n.as_i64() {
         Some(i) => i32::try_from(i).is_err(),
-        None => n.is_u64(),
+        None => true,
     }
 }
 
@@ -108,13 +108,19 @@ fn has_out_of_range_number(v: &Value) -> bool {
     }
 }
 
-fn message_name(group: &str, version: &str, kind: &str) -> String {
+/// Built-in groups are either dotless (`apps`, `batch`) or end in `.k8s.io`; CRD groups must
+/// contain a dot and are never built-in unless they sit under `.k8s.io`.
+fn message_name(group: &str, version: &str, kind: &str) -> Option<String> {
     let package = if group.is_empty() {
         "core"
+    } else if let Some(prefix) = group.strip_suffix(".k8s.io") {
+        prefix.split('.').next().unwrap_or(prefix)
+    } else if !group.contains('.') {
+        group
     } else {
-        group.split('.').next().unwrap_or(group)
+        return None;
     };
-    format!(".k8s.io.api.{package}.{version}.{kind}")
+    Some(format!(".k8s.io.api.{package}.{version}.{kind}"))
 }
 
 /// First int32 field of `kind` in `object` whose value does not fit in int32, or `None` if the
@@ -128,9 +134,21 @@ pub(crate) fn find_int32_violation(
     if !has_out_of_range_number(object) {
         return None;
     }
-    let name = message_name(group, version, kind);
+    let name = message_name(group, version, kind)?;
     message_index().get(&name)?;
     walk_message(&name, object, &mut Vec::new())
+}
+
+/// True when the body names its own kind and carries a number its typed decode would refuse.
+/// Defaulters round-trip `spec` through typed structs and replace it with an empty one on a
+/// decode failure, so they must leave such a body for `validate_write` to reject with 400.
+pub(crate) fn fails_typed_decode(group: &str, object: &Value) -> bool {
+    let (Some(api_version), Some(kind)) = (object["apiVersion"].as_str(), object["kind"].as_str())
+    else {
+        return false;
+    };
+    let version = api_version.rsplit('/').next().unwrap_or(api_version);
+    find_int32_violation(group, version, kind, object).is_some()
 }
 
 fn violation(n: &Value, owner: &str, keys: &[String], key: &str) -> Option<Int32Violation> {
@@ -348,6 +366,38 @@ mod tests {
         assert!(find_int32_violation("", "v1", "Pod", &high).is_some());
         let low = json!({"spec": {"priority": -2147483649i64}});
         assert!(find_int32_violation("", "v1", "Pod", &low).is_some());
+    }
+
+    /// A CRD in `apps.example.com` with kind Deployment must not be checked against the built-in
+    /// apps/v1 Deployment descriptor, or valid custom resources are refused with a bogus 400.
+    #[test]
+    fn custom_resource_sharing_a_builtin_first_label_is_not_walked_as_builtin() {
+        let cr = json!({"spec": {"replicas": 4294967318u64}});
+        assert_eq!(
+            find_int32_violation("apps.example.com", "v1", "Deployment", &cr),
+            None
+        );
+        assert!(find_int32_violation("apps", "v1", "Deployment", &cr).is_some());
+    }
+
+    /// Go's decoder refuses any non-integer literal (1.5, and 1.0) for an int32 field with a 400;
+    /// accepting one would store a value the typed encoders silently drop.
+    #[test]
+    fn float_and_beyond_u64_numbers_in_int32_fields_are_rejected() {
+        for bad in [json!(1.5), json!(1.0), json!(18446744073709551616.0f64)] {
+            let svc = json!({"spec": {"ports": [{"port": bad.clone()}]}});
+            let v = find_int32_violation("", "v1", "Service", &svc)
+                .unwrap_or_else(|| panic!("{bad} must be rejected"));
+            assert_eq!(v.path, "spec.ports.port");
+        }
+        let beyond: Value =
+            serde_json::from_str(r#"{"spec":{"ports":[{"port":99999999999999999999}]}}"#).unwrap();
+        assert!(find_int32_violation("", "v1", "Service", &beyond).is_some());
+        let float_elsewhere = json!({"spec": {"ports": [{"port": 80}]}, "x": 1.5});
+        assert_eq!(
+            find_int32_violation("", "v1", "Service", &float_elsewhere),
+            None
+        );
     }
 
     /// int64 fields legitimately exceed int32; flagging them would reject valid objects.
