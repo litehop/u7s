@@ -66,11 +66,13 @@ pub(crate) fn merge_incoming_metadata(
         crate::field_manager::reset_fields(Some(kind), Some("status")),
     );
     let incoming_meta = &incoming["metadata"];
+    if write == Write::Put {
+        check_put_identity(&current["metadata"], incoming_meta)?;
+    }
     if !incoming_meta.is_object() {
         return Ok(());
     }
     if write == Write::Put {
-        check_put_identity(&current["metadata"], incoming_meta)?;
         if let Some(uid) = incoming_meta["uid"].as_str().filter(|u| !u.is_empty()) {
             crate::types::Preconditions {
                 uid: Some(uid.to_owned()),
@@ -95,21 +97,22 @@ pub(crate) fn merge_incoming_metadata(
 }
 
 /// Upstream's 400 for a PUT body naming another object than the URL (`checkName` and
-/// `EnsureObjectNamespaceMatchesRequestNamespace`); an omitted key is not checked.
+/// `EnsureObjectNamespaceMatchesRequestNamespace`): an omitted name mismatches the URL's, while
+/// a cluster-scoped object's body namespace is cleared (by the protected-metadata restore), not
+/// rejected.
 fn check_put_identity(
     stored: &serde_json::Value,
     incoming: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
-    if let Some(n) = incoming["name"].as_str() {
-        let url_name = stored["name"].as_str().unwrap_or_default();
-        if n != url_name {
-            return Err(Status::bad_request(format!(
-                "the name of the object ({n}) does not match the name on the URL ({url_name})"
-            )));
-        }
+    let n = incoming["name"].as_str().unwrap_or_default();
+    let url_name = stored["name"].as_str().unwrap_or_default();
+    if n != url_name {
+        return Err(Status::bad_request(format!(
+            "the name of the object ({n}) does not match the name on the URL ({url_name})"
+        )));
     }
     if let Some(ns) = incoming["namespace"].as_str().filter(|s| !s.is_empty()) {
-        if Some(ns) != stored["namespace"].as_str() {
+        if stored["namespace"].is_string() && Some(ns) != stored["namespace"].as_str() {
             return Err(Status::bad_request(
                 "the namespace of the provided object does not match the namespace sent on the \
                  request"
@@ -438,6 +441,7 @@ pub async fn put_resource_status<S: Store>(
     );
     let (mut current, rv) = loop {
         let stored = gu.read_existing().await?;
+        gu.check_client_pin()?;
         let mut current = Object::from_bytes(&stored.value)
             .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
         let before_write = current.body.clone();
@@ -854,6 +858,7 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
     );
     let (mut current, kind, rv) = loop {
         let stored = gu.read_existing().await?;
+        gu.check_client_pin()?;
         let mut current = Object::from_bytes(&stored.value)
             .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
         if let Some(ctx) = &cr_ctx {
@@ -3230,6 +3235,116 @@ mod tests {
             "dryRun=All must NOT persist the patched status — if this fails, \
              patch_namespaced_resource_status's dry-run guard was removed and \
              status.phase was actually flipped to Expired in the store"
+        );
+    }
+
+    async fn put_node_status(
+        store: &Arc<SqliteStore>,
+        body: serde_json::Value,
+    ) -> Result<(), crate::status::StatusError> {
+        let state = crate::state::AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        put_resource_status(
+            axum::extract::State(state),
+            axum::extract::Path(("".into(), "v1".into(), "nodes".into(), "n1".into())),
+            axum::Extension(test_user()),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn seed_node(store: &Arc<SqliteStore>) -> u64 {
+        let key = "/registry/nodes/n1";
+        let ns = serde_json::json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": { "name": "n1" }
+        });
+        store
+            .put(key, bytes::Bytes::from(ns.to_string()), None)
+            .await
+            .unwrap();
+        store.get(key).await.unwrap().unwrap().revision
+    }
+
+    /// Upstream's store Update returns the resourceVersion 409 before the strategy validates, so
+    /// a client retrying on conflict must see 409 even when its body is also invalid.
+    #[tokio::test]
+    async fn put_status_stale_resource_version_is_409_before_validation_422() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        let rev = seed_node(&store).await;
+        let bad = |rv: String| {
+            serde_json::json!({
+                "metadata": { "name": "n1", "resourceVersion": rv },
+                "status": { "capacity": { "cpu": "-1" } }
+            })
+        };
+        let err = put_node_status(&store, bad((rev + 7).to_string()))
+            .await
+            .expect_err("stale pin with invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::CONFLICT,
+            "a stale resourceVersion must be 409 even when the status is invalid"
+        );
+        let err = put_node_status(&store, bad(rev.to_string()))
+            .await
+            .expect_err("current pin with invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "a current resourceVersion still reaches validation"
+        );
+        let err = put_node_status(&store, bad(String::new()))
+            .await
+            .expect_err("unpinned invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "an empty body resourceVersion is an unconditional write that reaches validation"
+        );
+    }
+
+    /// Upstream's `checkName` compares the body name to the URL, so an omitted name is a 400.
+    #[tokio::test]
+    async fn put_status_omitted_name_is_400() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        seed_node(&store).await;
+        let err = put_node_status(&store, serde_json::json!({ "metadata": {}, "status": {} }))
+            .await
+            .expect_err("omitted metadata.name must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::BAD_REQUEST,
+            "an omitted name must not slip past the URL-name check"
+        );
+    }
+
+    /// Upstream clears a body namespace on a cluster-scoped PUT instead of rejecting it, so a
+    /// client sending the field is not broken.
+    #[tokio::test]
+    async fn put_status_cluster_scoped_body_namespace_is_cleared_not_rejected() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        seed_node(&store).await;
+        put_node_status(
+            &store,
+            serde_json::json!({
+                "metadata": { "name": "n1", "namespace": "default" },
+                "status": {}
+            }),
+        )
+        .await
+        .expect("cluster-scoped PUT with a body namespace must be accepted");
+        let stored = store.get("/registry/nodes/n1").await.unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["namespace"].is_null(),
+            "the body namespace must not be persisted on a cluster-scoped object: {v}"
         );
     }
 

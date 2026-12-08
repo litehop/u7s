@@ -279,6 +279,28 @@ impl<S: Store> GuaranteedUpdate<S> {
             .ok_or_else(|| Status::not_found(&self.group, &self.resource, &self.name))
     }
 
+    /// The client's pinned revision against the revision `read` returned. Upstream's store
+    /// `Update` fails a stale pin with a 409 before the strategy validates, so a PUT calls this
+    /// ahead of validation.
+    pub(crate) fn check_client_pin(&self) -> Result<(), StatusError> {
+        let (Some(pinned), Some(read)) = (self.client_rv, &self.read_object) else {
+            return Ok(());
+        };
+        if pinned == read.revision {
+            return Ok(());
+        }
+        Err(crate::handlers::generic::store_err(
+            StoreError::RevisionMismatch {
+                expected: pinned,
+                current: read.revision,
+            },
+            &self.group,
+            &self.resource,
+            &self.name,
+            &self.kind,
+        ))
+    }
+
     /// A `metadata.resourceVersion` that a patch set on the object is a precondition on the
     /// revision `read` returned, as upstream checks it on the patched object, so every patch
     /// type (a JSON Patch op included) pins alike. `rv_before_patch` is the stored body's own
