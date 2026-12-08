@@ -38,9 +38,11 @@ fn ndjson_event_raw(event_type: &str, raw_object_json: &str) -> Bytes {
 
 /// In-stream 410 ERROR line sent when a watcher falls behind the retained history.
 /// Must be valid JSON: a client that cannot parse it never learns it has to relist.
-fn compacted_error_line(horizon: u64) -> String {
+///
+/// Same bytes as the cacher's `NewResourceExpired("too old resource version: %d (%d)")`.
+fn compacted_error_line(requested: u64, horizon: u64) -> String {
     format!(
-        "{{\"type\":\"ERROR\",\"object\":{{\"apiVersion\":\"v1\",\"kind\":\"Status\",\"code\":410,\"message\":\"too old resource version\",\"reason\":\"Expired\",\"metadata\":{{\"resourceVersion\":\"{horizon}\"}}}}}}\n"
+        "{{\"type\":\"ERROR\",\"object\":{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":\"too old resource version: {requested} ({horizon})\",\"reason\":\"Expired\",\"code\":410}}}}\n"
     )
 }
 
@@ -1092,7 +1094,7 @@ async fn watch_generic_impl<S: Store>(
                 metric_user,
             );
             return Err(Status::expired(format!(
-                "too old resource version: {from_revision} (current compaction horizon: {horizon})"
+                "too old resource version: {from_revision} ({horizon})"
             )));
         }
     }
@@ -1326,11 +1328,8 @@ async fn watch_generic_impl<S: Store>(
 
                             bookmark_tick.reset();
 
-                            if let WatchEvent::Compacted { horizon, .. } = &event {
-                                // Use horizon (not last_rv) so clients relist from a revision
-                                // the store still holds. last_rv may predate the horizon and
-                                // cause an infinite relist loop.
-                                let error_line = Bytes::from(compacted_error_line(*horizon));
+                            if let WatchEvent::Compacted { requested, horizon } = &event {
+                                let error_line = Bytes::from(compacted_error_line(*requested, *horizon));
                                 u7s_store::metrics::WATCH_CLOSED_TOTAL
                                     .with_label_values(&["compacted"])
                                     .inc();
@@ -1643,7 +1642,7 @@ async fn watch_generic_impl<S: Store>(
                                     u7s_store::metrics::WATCH_CLOSED_TOTAL
                                         .with_label_values(&["compacted"])
                                         .inc();
-                                    yield Ok::<Bytes, axum::BoxError>(Bytes::from(compacted_error_line(horizon)));
+                                    yield Ok::<Bytes, axum::BoxError>(Bytes::from(compacted_error_line(last_rv, horizon)));
                                     break;
                                 }
                                 tracing::debug!(
@@ -3022,38 +3021,21 @@ mod tests {
     /// skipped it as malformed and retried the expired resourceVersion forever.
     #[test]
     fn compacted_error_line_is_valid_json_carrying_horizon() {
-        let line = compacted_error_line(500);
+        let line = compacted_error_line(7, 500);
         assert!(line.ends_with('\n'));
         let v: serde_json::Value = serde_json::from_str(line.trim_end())
             .expect("410 ERROR line must be valid JSON or informers never relist");
         assert_eq!(v["type"], "ERROR");
         assert_eq!(v["object"]["code"], 410);
-        assert_eq!(v["object"]["metadata"]["resourceVersion"], "500");
     }
 
-    /// When Compacted fires, the 410 ERROR's metadata.resourceVersion must be the
-    /// horizon, not last_rv.
+    /// client-go's reflector and e2e checks match on `status: Failure`, `reason: Expired`
+    /// and the "too old resource version: N (M)" text; any drift breaks relist handling.
     #[test]
-    fn watch_410_error_uses_compaction_horizon_not_last_rv() {
-        let horizon: u64 = 500;
-        let obj = serde_json::json!({
-            "type": "ERROR",
-            "object": {
-                "apiVersion": "v1",
-                "kind": "Status",
-                "code": 410,
-                "message": "too old resource version",
-                "reason": "Expired",
-                "metadata": {"resourceVersion": horizon.to_string()}
-            }
-        });
-        let rv = obj["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap();
+    fn compacted_error_line_matches_upstream_status_bytes() {
         assert_eq!(
-            rv, "500",
-            "410 ERROR must carry horizon as resourceVersion so clients relist from \
-             a valid point, not from last_rv which may predate the compaction horizon"
+            compacted_error_line(7, 500),
+            "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"too old resource version: 7 (500)\",\"reason\":\"Expired\",\"code\":410}}\n"
         );
     }
 

@@ -2423,33 +2423,6 @@ mod watch_tests {
         assert!(result.is_none(), "Compacted must signal close via None");
     }
 
-    /// When Compacted fires, the 410 ERROR event must carry the horizon as
-    /// metadata.resourceVersion. Clients use this to relist from a valid point;
-    /// sending last_rv (which may predate the horizon) causes an infinite relist loop.
-    #[test]
-    fn watch_410_error_uses_compaction_horizon_not_last_rv() {
-        let horizon: u64 = 500;
-        let obj = serde_json::json!({
-            "type": "ERROR",
-            "object": {
-                "apiVersion": "v1",
-                "kind": "Status",
-                "code": 410,
-                "message": "too old resource version",
-                "reason": "Expired",
-                "metadata": {"resourceVersion": horizon.to_string()}
-            }
-        });
-        let rv = obj["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap();
-        assert_eq!(
-            rv, "500",
-            "410 ERROR must carry horizon as resourceVersion so clients relist from \
-             a valid point, not from last_rv which may predate the compaction horizon"
-        );
-    }
-
     /// parse_key_name_ns (shared via generic) correctly extracts name and namespace.
     #[test]
     fn parse_key_standard() {
