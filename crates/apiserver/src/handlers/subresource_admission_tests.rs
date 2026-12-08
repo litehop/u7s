@@ -2062,6 +2062,17 @@ pub(crate) mod cases {
         let c = widgets_cluster().await;
         put_registry(
             &c.store,
+            "validatingadmissionpolicybindings/p",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "p"},
+                "spec": {"policyName": "p", "validationActions": ["Deny"]}
+            }),
+        )
+        .await;
+        put_registry(
+            &c.store,
             "validatingadmissionpolicies/p",
             json!({
                 "apiVersion": "admissionregistration.k8s.io/v1",
