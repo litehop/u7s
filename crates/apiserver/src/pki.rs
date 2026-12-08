@@ -101,6 +101,7 @@ pub(crate) fn renew_at(
 
 /// A value read by many tasks and replaced wholesale; readers get a snapshot and never
 /// block the writer for longer than a clone.
+#[derive(Debug)]
 pub struct Swap<T>(Arc<RwLock<T>>);
 
 impl<T> Clone for Swap<T> {

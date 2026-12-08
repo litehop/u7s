@@ -661,13 +661,76 @@ fn ensure_pq_first(provider: &rustls::crypto::CryptoProvider) -> anyhow::Result<
     }
 }
 
+/// Client-cert verifier that completes the presented chain from the intermediates this
+/// apiserver knows, so a leaf-only client certificate (as upstream signers issue) verifies
+/// against the pinned root. The known set is read per handshake, so an intermediate rotation
+/// takes effect without rebuilding the config.
+#[derive(Debug)]
+struct ChainCompletingVerifier {
+    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    known_intermediates: Swap<Arc<Vec<Vec<u8>>>>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for ChainCompletingVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let mut chain = intermediates.to_vec();
+        chain.extend(
+            self.known_intermediates
+                .get()
+                .iter()
+                .map(|der| CertificateDer::from(der.clone())),
+        );
+        self.inner.verify_client_cert(end_entity, &chain, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Serving config presenting the leaf and its signing intermediate (never the root: the root
 /// is already in every client's trust store) and verifying optional client certs against
-/// `client_ca_ders`. Rebuilt and swapped, never mutated, so a connection keeps the config
-/// it was accepted with.
+/// `client_ca_ders`, completing leaf-only client chains from `known_intermediates`. Rebuilt
+/// and swapped, never mutated, so a connection keeps the config it was accepted with.
 pub(crate) fn build_server_config(
     server: &crate::rotation::Leaf,
     client_ca_ders: &[Vec<u8>],
+    known_intermediates: Swap<Arc<Vec<Vec<u8>>>>,
 ) -> anyhow::Result<Arc<ServerConfig>> {
     // The chain is leaf + intermediate. Including the self-signed root would make Go's TLS
     // verifier reject the chain on full re-handshake (after session cache expiry): it sees
@@ -705,6 +768,10 @@ pub(crate) fn build_server_config(
         .allow_unauthenticated()
         .build()
         .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
+    let client_verifier = Arc::new(ChainCompletingVerifier {
+        inner: client_verifier,
+        known_intermediates,
+    });
     // TLS 1.3 only, hybrid group preferred. Classical groups stay as fallback because
     // pre-Go-1.24 clients (e.g. the conformance sample-apiserver) cannot offer ML-KEM.
     let mut server_config = ServerConfig::builder_with_provider(pq_provider())

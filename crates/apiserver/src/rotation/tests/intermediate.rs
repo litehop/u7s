@@ -28,7 +28,7 @@ fn start_before_intermediate_due(h: &Harness, admin: Duration) -> Rotator {
 }
 
 #[tokio::test]
-async fn client_without_its_intermediate_is_rejected_and_with_it_accepted() {
+async fn leaf_only_client_is_accepted_through_the_known_intermediate() {
     let h = Harness::new("leaf-only");
     let r = h.start(CLIENT_CERT_LIFETIME).unwrap();
     let root = h.cluster_ca().cert_der;
@@ -43,13 +43,56 @@ async fn client_without_its_intermediate_is_rejected_and_with_it_accepted() {
     };
     let cfg = r.server_config();
     assert!(
-        !server_accepts(cfg.get(), &connector(&root, Some(&leaf_only))).await,
-        "a client that pins only the root and sends just its leaf cannot be verified: this is \
-         why every client cert file and issued CSR certificate must carry the intermediate"
+        server_accepts(cfg.get(), &connector(&root, Some(&leaf_only))).await,
+        "CSR client certificates are leaf-only like upstream; the apiserver must complete \
+         the chain itself or every kubelet/client authenticated by CSR is locked out"
     );
     assert!(
         server_accepts(cfg.get(), &connector(&root, Some(&admin))).await,
-        "the same leaf with its intermediate must authenticate"
+        "the same leaf presenting its intermediate must still authenticate"
+    );
+}
+
+#[tokio::test]
+async fn leaf_only_client_survives_intermediate_rotation() {
+    let h = Harness::new("leaf-only-rotation");
+    let r = start_before_intermediate_due(&h, CLIENT_CERT_LIFETIME);
+    let root = h.cluster_ca().cert_der;
+    let leaf_only = |l: Leaf| Leaf {
+        issuer_der: None,
+        ..l
+    };
+    let first = leaf_only(r.leaf("admin"));
+    let cfg = r.server_config();
+
+    h.advance(INTERMEDIATE_DUE_AFTER);
+    r.rotate_due(&|_, _| {}).unwrap();
+    assert!(
+        server_accepts(cfg.get(), &connector(&root, Some(&first))).await,
+        "KCM may sign with the previous intermediate until it reloads: leaf-only certs from \
+         it must verify during the overlap, with no restart"
+    );
+    let second = leaf_only(r.leaf("admin"));
+    assert!(
+        server_accepts(cfg.get(), &connector(&root, Some(&second))).await,
+        "a leaf from the new intermediate must verify without rebuilding the config"
+    );
+}
+
+#[tokio::test]
+async fn leaf_only_client_from_a_foreign_intermediate_is_rejected() {
+    let h = Harness::new("leaf-only-ours");
+    let r = h.start(CLIENT_CERT_LIFETIME).unwrap();
+    let root = h.cluster_ca().cert_der;
+    let foreign_h = Harness::new("leaf-only-foreign");
+    let foreign = foreign_h.start(CLIENT_CERT_LIFETIME).unwrap();
+    let stranger = Leaf {
+        issuer_der: None,
+        ..foreign.leaf("admin")
+    };
+    assert!(
+        !server_accepts(r.server_config().get(), &connector(&root, Some(&stranger))).await,
+        "completing chains from known intermediates must not trust certs from any other CA"
     );
 }
 
@@ -403,8 +446,8 @@ async fn kcm_signed_client_cert_carries_the_chain_and_authenticates() {
     };
     let cfg = r.server_config();
     assert!(
-        !server_accepts(cfg.get(), &connector(&root, Some(&bare))).await,
-        "the bare KCM-issued leaf must not authenticate on its own"
+        server_accepts(cfg.get(), &connector(&root, Some(&bare))).await,
+        "the bare KCM-issued leaf, as stored for client signers, must authenticate"
     );
 
     let engine = base64::engine::general_purpose::STANDARD;
