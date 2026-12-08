@@ -1183,6 +1183,29 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
     Ok(())
 }
 
+const EVENT_NOTE_LENGTH_LIMIT: usize = 1024;
+
+/// Upstream `legacyValidateEvent`'s `NoteLengthLimit` check (runs on create and update, for
+/// both groups; `note` is aliased to `message` by `translate_event_shape`). It counts bytes
+/// (Go `len`) and only applies to "new" Events, i.e. those with `eventTime` set.
+fn validate_event_message_length(obj: &serde_json::Value) -> Vec<crate::status::FieldError> {
+    let has_event_time = obj["eventTime"]
+        .as_str()
+        .is_some_and(|s| !s.is_empty() && !s.starts_with("0001-01-01"));
+    let too_long = obj["message"]
+        .as_str()
+        .is_some_and(|m| m.len() > EVENT_NOTE_LENGTH_LIMIT);
+    if has_event_time && too_long {
+        vec![crate::status::FieldError::invalid(
+            "message",
+            "\"\"",
+            format!("can have at most {EVENT_NOTE_LENGTH_LIMIT} characters"),
+        )]
+    } else {
+        vec![]
+    }
+}
+
 fn batch_invalid(
     kind: &str,
     obj: &serde_json::Value,
@@ -1215,6 +1238,15 @@ pub fn validate_resource_or_invalid(
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
     validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)?;
+    if plural == "events" && (group.is_empty() || group == "events.k8s.io") {
+        let name = obj["metadata"]["name"].as_str().unwrap_or_default();
+        let errs = validate_event_message_length(obj);
+        if !errs.is_empty() {
+            return Err(crate::status::Status::invalid_fields(
+                group, "Event", name, &errs,
+            ));
+        }
+    }
     if (group, plural) == ("batch", "cronjobs") {
         return batch_invalid(
             "CronJob",
@@ -7224,5 +7256,70 @@ mod typed_struct_migration_tests {
                 "{kind} must store the pod template exactly as sent"
             );
         }
+    }
+
+    fn event_with_message(
+        group: &str,
+        message: String,
+        event_time: Option<&str>,
+    ) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "metadata": { "name": "ev", "namespace": "default" },
+            "involvedObject": { "kind": "Pod", "name": "p", "namespace": "default" },
+            "reportingController": "c",
+            "reportingInstance": "i",
+            "action": "a",
+            "reason": "r",
+        });
+        let field = if group.is_empty() { "message" } else { "note" };
+        obj[field] = serde_json::Value::String(message);
+        if let Some(t) = event_time {
+            obj["eventTime"] = serde_json::Value::String(t.to_owned());
+        }
+        apply_defaults(group, "events", &mut obj);
+        obj
+    }
+
+    /// A message over 1024 bytes must be a 422 on both Event groups, or a client can store
+    /// arbitrarily large messages that every watcher then receives; exactly 1024 stays valid.
+    #[test]
+    fn event_message_over_1024_bytes_is_rejected_on_both_groups_but_1024_is_accepted() {
+        let t = Some("2026-01-01T00:00:00.000000Z");
+        for group in ["", "events.k8s.io"] {
+            let ok = event_with_message(group, "x".repeat(1024), t);
+            validate_resource_or_invalid(group, "events", &ok)
+                .unwrap_or_else(|_| panic!("{group:?}: 1024-byte message must be accepted"));
+
+            let bad = event_with_message(group, "x".repeat(1025), t);
+            let err = validate_resource_or_invalid(group, "events", &bad)
+                .expect_err("1025-byte message must be rejected");
+            assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                err.1
+                    .message
+                    .contains("message: Invalid value: \"\": can have at most 1024 characters"),
+                "{group:?}: {}",
+                err.1.message
+            );
+        }
+    }
+
+    /// The limit counts bytes like Go `len`: 513 two-byte characters (1026 bytes) is too long
+    /// even though it is far under 1024 characters.
+    #[test]
+    fn event_message_limit_counts_bytes_not_characters() {
+        let t = Some("2026-01-01T00:00:00.000000Z");
+        let bad = event_with_message("", "é".repeat(513), t);
+        assert!(validate_resource_or_invalid("", "events", &bad).is_err());
+        let ok = event_with_message("", "é".repeat(512), t);
+        assert!(validate_resource_or_invalid("", "events", &ok).is_ok());
+    }
+
+    /// Upstream only applies the limit to events with eventTime set; rejecting legacy
+    /// (eventTime-less) core/v1 events would break clients upstream accepts.
+    #[test]
+    fn event_message_limit_is_not_enforced_without_event_time() {
+        let obj = event_with_message("", "x".repeat(2000), None);
+        assert!(validate_resource_or_invalid("", "events", &obj).is_ok());
     }
 }
