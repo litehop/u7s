@@ -337,7 +337,15 @@ pub async fn self_subject_rules_review<S: Store>(
 
 #[derive(Deserialize)]
 pub struct SubjectAccessReviewRequest {
+    #[serde(default)]
+    metadata: SubjectAccessReviewMeta,
     spec: SubjectAccessReviewSpec,
+}
+
+#[derive(Deserialize, Default)]
+struct SubjectAccessReviewMeta {
+    #[serde(default)]
+    namespace: String,
 }
 
 #[derive(Deserialize)]
@@ -361,7 +369,6 @@ struct SubjectAccessReviewResponse {
 
 pub async fn subject_access_review<S: Store>(
     State(state): State<AppState<S>>,
-    Extension(caller): Extension<UserInfo>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
@@ -398,49 +405,6 @@ pub async fn subject_access_review<S: Store>(
             );
         }
     };
-
-    // Defense-in-depth privilege check: only callers who have `create` on
-    // `subjectaccessreviews` in the authorization.k8s.io group (or are in
-    // system:masters) may use SAR to probe arbitrary subjects.
-    //
-    // The auth middleware already enforces this at the HTTP layer, but we also
-    // check here so that the restriction is visible in the handler, and so it
-    // remains in effect even if route ordering or middleware ever changes.
-    //
-    // Decided by `authorized` (Node authorizer + RBAC), like the middleware: a kubelet's
-    // `system:node:<name>` identity is granted this only by the Node authorizer, so an
-    // RBAC-only check would 403 every kubelet webhook-authz call (logs/exec/attach).
-    let caller_allowed = caller.groups.iter().any(|g| g == "system:masters")
-        || authorized(
-            &crate::rbac::AuthzRequest {
-                username: &caller.username,
-                groups: &caller.groups,
-                verb: "create",
-                api_group: "authorization.k8s.io",
-                resource: "subjectaccessreviews",
-                subresource: "",
-                namespace: None,
-                name: None,
-                non_resource_url: None,
-            },
-            &state.node_graph,
-            &state.rbac_index,
-        );
-
-    if !caller_allowed {
-        return crate::status::mark_api_error((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "apiVersion": "v1",
-                "kind": "Status",
-                "status": "Failure",
-                "message": "subjectaccessreviews.authorization.k8s.io is forbidden: User does not have create permission",
-                "reason": "Forbidden",
-                "code": 403
-            })),
-        )
-            .into_response());
-    }
 
     let spec = parsed.spec;
     let allowed = if let Some(attrs) = spec.resource_attributes {
@@ -524,7 +488,6 @@ struct LocalSubjectAccessReviewResponse {
 pub async fn local_subject_access_review<S: Store>(
     Path(namespace): Path<String>,
     State(state): State<AppState<S>>,
-    Extension(caller): Extension<UserInfo>,
     headers: HeaderMap,
     body: Bytes,
 ) -> impl IntoResponse {
@@ -562,38 +525,13 @@ pub async fn local_subject_access_review<S: Store>(
         }
     };
 
-    // Same privilege gate as SubjectAccessReview: only system:masters or
-    // callers with `create localsubjectaccessreviews` may probe other subjects.
-    let caller_allowed = caller.groups.iter().any(|g| g == "system:masters")
-        || authorized(
-            &crate::rbac::AuthzRequest {
-                username: &caller.username,
-                groups: &caller.groups,
-                verb: "create",
-                api_group: "authorization.k8s.io",
-                resource: "localsubjectaccessreviews",
-                subresource: "",
-                namespace: Some(&namespace),
-                name: None,
-                non_resource_url: None,
-            },
-            &state.node_graph,
-            &state.rbac_index,
-        );
-
-    if !caller_allowed {
-        return crate::status::mark_api_error((
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "apiVersion": "v1",
-                "kind": "Status",
-                "status": "Failure",
-                "message": "localsubjectaccessreviews.authorization.k8s.io is forbidden: User does not have create permission",
-                "reason": "Forbidden",
-                "code": 403
-            })),
+    // Upstream's create handler rejects an object namespace that conflicts with the request's.
+    if !parsed.metadata.namespace.is_empty() && parsed.metadata.namespace != namespace {
+        return Status::bad_request(
+            "the namespace of the provided object does not match the namespace sent on the request"
+                .into(),
         )
-            .into_response());
+        .into_response();
     }
 
     // Upstream ValidateLocalSubjectAccessReview: the body namespace must equal the URL
@@ -1121,114 +1059,6 @@ mod tests {
             authenticate_token_with_audiences("unknown-token", &map, None, &[], &store, &sig_cache)
                 .await;
         assert!(result.is_none(), "unrecognized token must not authenticate");
-    }
-
-    // ---------------------------------------------------------------------------
-    // SubjectAccessReview privilege gate tests
-    // ---------------------------------------------------------------------------
-
-    /// Extract the privilege-check logic from subject_access_review into a
-    /// pure function so it can be unit-tested without spinning up a real handler.
-    ///
-    /// Returns `true` if the caller is permitted to use SAR (create on
-    /// subjectaccessreviews in authorization.k8s.io, or system:masters).
-    fn caller_may_use_sar(username: &str, groups: &[String], idx: &RbacIndex) -> bool {
-        groups.iter().any(|g| g == "system:masters")
-            || idx.is_allowed(&AuthzRequest {
-                username,
-                groups,
-                verb: "create",
-                api_group: "authorization.k8s.io",
-                resource: "subjectaccessreviews",
-                subresource: "",
-                namespace: None,
-                name: None,
-                non_resource_url: None,
-            })
-    }
-
-    #[test]
-    fn sar_privilege_gate_denies_unprivileged_user() {
-        // An authenticated user with no bindings must not be permitted to use SAR
-        // to probe other users' permissions.  Allowing any authenticated user to
-        // call SAR would leak authorization policy (can Alice delete secrets?  can
-        // Bob create deployments?) to adversaries who have obtained any valid token.
-        let idx = RbacIndex::new(); // no bindings — nobody is privileged
-        let groups: Vec<String> = vec![];
-
-        assert!(
-            !caller_may_use_sar("unprivileged-user", &groups, &idx),
-            "unprivileged user must not be allowed to use SAR — no binding grants create on subjectaccessreviews"
-        );
-    }
-
-    #[test]
-    fn sar_privilege_gate_denies_user_with_unrelated_binding() {
-        // A user who has a legitimate binding (e.g. pod-reader) but no
-        // `create subjectaccessreviews` permission must still be denied.
-        // This ensures a narrow binding cannot be used to escalate to SAR probing.
-        let idx = make_index_with_cluster_role_binding(
-            serde_json::json!([{
-                "apiGroups": [""],
-                "resources": ["pods"],
-                "verbs": ["get", "list"]
-            }]),
-            "pod-reader-user",
-        );
-        let groups: Vec<String> = vec![];
-
-        assert!(
-            !caller_may_use_sar("pod-reader-user", &groups, &idx),
-            "pod-reader binding must not grant SAR access — create on subjectaccessreviews is distinct"
-        );
-    }
-
-    #[test]
-    fn sar_privilege_gate_permits_system_masters() {
-        // system:masters bypasses all RBAC checks and must be allowed to use SAR
-        // even with no bindings in the index.
-        let idx = RbacIndex::new();
-        let groups = vec!["system:masters".to_owned()];
-
-        assert!(
-            caller_may_use_sar("admin", &groups, &idx),
-            "system:masters must always be permitted to use SAR"
-        );
-    }
-
-    #[test]
-    fn sar_privilege_gate_permits_user_with_explicit_sar_binding() {
-        // A user explicitly granted `create subjectaccessreviews` in
-        // authorization.k8s.io must be permitted to call SAR.
-        let idx = RbacIndex::new();
-
-        // Seed a ClusterRole + binding that grants SAR.
-        let role_key = "/apis/rbac.authorization.k8s.io/v1/clusterroles/sar-user";
-        let role_val = serde_json::json!({
-            "rules": [{
-                "apiGroups": ["authorization.k8s.io"],
-                "resources": ["subjectaccessreviews"],
-                "verbs": ["create"]
-            }]
-        });
-        idx.apply_object(role_key, &role_val);
-
-        let bind_key = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/sar-user-binding";
-        let bind_val = serde_json::json!({
-            "subjects": [{ "kind": "User", "name": "sar-delegator" }],
-            "roleRef": {
-                "apiGroup": "rbac.authorization.k8s.io",
-                "kind": "ClusterRole",
-                "name": "sar-user"
-            }
-        });
-        idx.apply_object(bind_key, &bind_val);
-
-        let groups: Vec<String> = vec![];
-        assert!(
-            caller_may_use_sar("sar-delegator", &groups, &idx),
-            "user with explicit create subjectaccessreviews binding must be permitted"
-        );
     }
 }
 
@@ -1828,63 +1658,25 @@ mod handler_tests {
     // subject_access_review
     // -----------------------------------------------------------------------
 
-    /// SAR must return 403 Forbidden when the caller is not in system:masters
-    /// and has no `create subjectaccessreviews` permission. Allowing any
-    /// authenticated user to call SAR would let them probe other users'
-    /// permissions — a serious authorization information leak.
-    #[tokio::test]
-    async fn sar_returns_403_for_unprivileged_caller() {
-        let state = make_state();
-        let app = Router::new()
-            .route(
-                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
-                post(subject_access_review),
-            )
-            .with_state(state);
-
-        let body = serde_json::json!({
+    fn review_body() -> serde_json::Value {
+        serde_json::json!({
             "spec": {
                 "user": "alice",
                 "groups": [],
                 "resourceAttributes": {
                     "namespace": "default",
-                    "verb": "get",
-                    "group": "",
-                    "resource": "secrets"
+                    "verb": "get", "group": "", "resource": "secrets"
                 }
             }
-        });
-        let req = json_req(
-            "POST",
-            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
-            body,
-            user("unprivileged", &[]),
-        );
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::FORBIDDEN,
-            "unprivileged caller must get 403, not a result"
-        );
+        })
     }
 
-    /// A kubelet (`system:node:<name>`, group `system:nodes`) is granted SAR/LocalSAR create
-    /// only by the Node authorizer — the `system:node` ClusterRoleBinding has no subjects. The
-    /// handler must accept it: the kubelet's webhook authorizer sends one SAR per incoming
-    /// request, so a 403 here makes `kubectl logs/exec/attach` fail with "Authorization error"
-    /// on any cluster whose kubelet is not the system:masters admin (every install.sh cluster).
+    /// The handlers must not re-authorize the caller: a second policy path drifts from the
+    /// middleware's (an RBAC-only re-check once made `kubectl logs/exec` fail with
+    /// "Authorization error" on every cluster whose kubelet is not system:masters). Called
+    /// without the middleware, a caller with no grants at all still gets a review.
     #[tokio::test]
-    async fn sar_and_local_sar_accept_a_kubelet_node_identity_so_logs_and_exec_authorize() {
-        let state = make_state();
-        state.rbac_index.apply_object(
-            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:node",
-            &serde_json::json!({ "rules": [
-                { "apiGroups": ["authorization.k8s.io"],
-                  "resources": ["subjectaccessreviews", "localsubjectaccessreviews"],
-                  "verbs": ["create"] }
-            ]}),
-        );
+    async fn sar_and_local_sar_handlers_do_not_gate_the_caller_so_the_middleware_decides_alone() {
         let app = Router::new()
             .route(
                 "/apis/authorization.k8s.io/v1/subjectaccessreviews",
@@ -1894,35 +1686,99 @@ mod handler_tests {
                 "/apis/authorization.k8s.io/v1/namespaces/{ns}/localsubjectaccessreviews",
                 post(local_subject_access_review),
             )
-            .with_state(state);
-
-        let body = serde_json::json!({
-            "spec": {
-                "user": "kube-apiserver-kubelet-client",
-                "groups": ["system:masters"],
-                "resourceAttributes": {
-                    "namespace": "default",
-                    "verb": "get", "group": "", "resource": "nodes",
-                    "subresource": "proxy", "name": "n1"
-                }
-            }
-        });
+            .with_state(crate::handlers::test_support::make_state());
         for uri in [
             "/apis/authorization.k8s.io/v1/subjectaccessreviews",
             "/apis/authorization.k8s.io/v1/namespaces/default/localsubjectaccessreviews",
         ] {
-            let req = json_req(
-                "POST",
-                uri,
-                body.clone(),
-                user("system:node:n1", &["system:nodes"]),
-            );
+            let req = json_req("POST", uri, review_body(), user("nobody", &[]));
             let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::CREATED,
-                "a kubelet identity must be allowed to create reviews at {uri}"
-            );
+            assert_eq!(resp.status(), StatusCode::CREATED, "{uri}");
+        }
+    }
+
+    /// Behind the real authorization middleware, access to create a review follows the
+    /// middleware's decision exactly: the Node authorizer's grant for a kubelet identity
+    /// (no RBAC binding) and the cluster-admin binding for system:masters succeed, an
+    /// identity with no grant gets the middleware's 403. Kubelet webhook authorization
+    /// (`kubectl logs/exec/attach`) and `kubectl auth can-i` for node identities depend on it.
+    #[tokio::test]
+    async fn sar_and_local_sar_access_follows_the_authorization_middleware_for_node_masters_and_denied_callers(
+    ) {
+        use crate::auth::AuthLayer;
+
+        let state = crate::handlers::test_support::make_state();
+        let idx = Arc::new(crate::rbac::RbacIndex::new());
+        idx.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:node",
+            &serde_json::json!({ "rules": [
+                { "apiGroups": ["authorization.k8s.io"],
+                  "resources": ["subjectaccessreviews", "localsubjectaccessreviews"],
+                  "verbs": ["create"] }
+            ]}),
+        );
+        idx.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/cluster-admin",
+            &serde_json::json!({ "rules": [
+                { "apiGroups": ["*"], "resources": ["*"], "verbs": ["*"] }
+            ]}),
+        );
+        idx.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/cluster-admin",
+            &serde_json::json!({
+                "subjects": [{ "kind": "Group", "name": "system:masters" }],
+                "roleRef": { "apiGroup": "rbac.authorization.k8s.io",
+                             "kind": "ClusterRole", "name": "cluster-admin" }
+            }),
+        );
+        let tokens: std::collections::HashMap<String, UserInfo> = [
+            ("node-tok", user("system:node:n1", &["system:nodes"])),
+            ("masters-tok", user("admin", &["system:masters"])),
+            ("nobody-tok", user("nobody", &["system:authenticated"])),
+        ]
+        .into_iter()
+        .map(|(t, u)| (t.to_owned(), u))
+        .collect();
+        let app = Router::new()
+            .route(
+                "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+                post(subject_access_review),
+            )
+            .route(
+                "/apis/authorization.k8s.io/v1/namespaces/{ns}/localsubjectaccessreviews",
+                post(local_subject_access_review),
+            )
+            .with_state(state.clone())
+            .layer(AuthLayer::new(
+                idx,
+                tokens,
+                None,
+                Arc::clone(&state.store),
+                Arc::clone(&state.sa_sig_cache),
+                Arc::clone(&state.flowcontrol_cache),
+                Arc::new(crate::node_authz::NodeGraph::new()),
+                Arc::clone(&state.resource_registry),
+                Arc::clone(&state.discovery_cache),
+            ));
+        for uri in [
+            "/apis/authorization.k8s.io/v1/subjectaccessreviews",
+            "/apis/authorization.k8s.io/v1/namespaces/default/localsubjectaccessreviews",
+        ] {
+            for (token, expected) in [
+                ("node-tok", StatusCode::CREATED),
+                ("masters-tok", StatusCode::CREATED),
+                ("nobody-tok", StatusCode::FORBIDDEN),
+            ] {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(review_body().to_string()))
+                    .unwrap();
+                let resp = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), expected, "{token} at {uri}");
+            }
         }
     }
 
@@ -2352,52 +2208,34 @@ mod handler_tests {
         assert_eq!(code, StatusCode::CREATED);
     }
 
-    /// Authorization of the caller precedes body validation (as upstream's filter chain
-    /// does), so an unprivileged caller gets 403, not a 422 that confirms the endpoint.
+    /// An object whose metadata.namespace conflicts with the URL's is a 400 BadRequest
+    /// (upstream's create handler), not a review evaluated for a namespace the caller
+    /// was never authorized for.
     #[tokio::test]
-    async fn lsar_mismatch_from_unprivileged_caller_is_403() {
-        let (code, _) = lsar_with_body_namespace("a", Some("b"), user("nobody", &[])).await;
-        assert_eq!(code, StatusCode::FORBIDDEN);
-    }
-
-    /// LSAR must return 403 Forbidden for an unprivileged caller — same gate
-    /// as SubjectAccessReview.  Without this, any authenticated user could probe
-    /// other subjects' permissions at a namespace scope.
-    #[tokio::test]
-    async fn lsar_returns_403_for_unprivileged_caller() {
-        let state = make_state();
+    async fn lsar_rejects_metadata_namespace_differing_from_url_with_400() {
         let app = Router::new()
             .route(
                 "/apis/authorization.k8s.io/v1/namespaces/{ns}/localsubjectaccessreviews",
                 post(local_subject_access_review),
             )
-            .with_state(state);
-
-        let body = serde_json::json!({
-            "spec": {
-                "user": "alice",
-                "groups": [],
-                "resourceAttributes": {
-                    "namespace": "default",
-                    "verb": "get",
-                    "group": "",
-                    "resource": "secrets"
-                }
-            }
-        });
+            .with_state(make_state());
         let req = json_req(
             "POST",
-            "/apis/authorization.k8s.io/v1/namespaces/default/localsubjectaccessreviews",
-            body,
-            user("unprivileged", &[]),
+            "/apis/authorization.k8s.io/v1/namespaces/a/localsubjectaccessreviews",
+            serde_json::json!({
+                "metadata": { "namespace": "b" },
+                "spec": { "user": "dave", "resourceAttributes":
+                    { "namespace": "b", "verb": "get", "group": "", "resource": "pods" } }
+            }),
+            user("admin", &["system:masters"]),
         );
-
         let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            StatusCode::FORBIDDEN,
-            "unprivileged caller must get 403 from LSAR — same privilege gate as SAR"
-        );
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["reason"], "BadRequest");
     }
 
     // -----------------------------------------------------------------------
