@@ -2306,6 +2306,51 @@ assert "...and warns that the tag is not on origin" \
   "$(printf '%s\n' "$V_OUT" | drain_grep -q 'is not on origin after push' && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# STEP M -- orphaned sleeps pinning non-live worktrees. Real sleeps with real
+# cwds; only `ps` is stubbed so a test process can present as ppid 1.
+# ---------------------------------------------------------------------------
+M="$SANDBOX_ROOT/m"
+M_BIN="$SANDBOX_ROOT/psbin"
+mkdir -p "$M/ai/worktrees/agent-mdead/sub" "$M/ai/worktrees/agent-mlive" "$M/elsewhere" "$M_BIN"
+M_PIDS=()
+spawn_m() { (cd "$1" && exec sleep 300) & M_PIDS+=("$!"); }
+spawn_m "$M/ai/worktrees/agent-mdead/sub"; P_DEAD=$!
+spawn_m "$M/ai/worktrees/agent-mlive"; P_LIVE=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_CHILD=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_LIMA=$!
+spawn_m "$M/elsewhere"; P_ELSE=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_OTHER=$!
+printf '#!/usr/bin/env bash\ncat "%s/ps.out"\n' "$SANDBOX_ROOT" > "$M_BIN/ps"
+chmod +x "$M_BIN/ps"
+cat > "$SANDBOX_ROOT/ps.out" <<PS
+$P_DEAD 1 sleep 3300
+$P_LIVE 1 sleep 3300
+$P_CHILD 4242 sleep 3300
+$P_LIMA 1 /opt/homebrew/bin/limactl usernet -p /x/y.pid
+$P_ELSE 1 sleep 3300
+$P_OTHER 1 sleep 3300 --extra
+PS
+sleep 1
+M_OUT=$(LIVE_AGENTS="mlive" WORKTREE_HYGIENE_REPO_ROOT="$M" PATH="$M_BIN:$PATH" call step_m_orphaned_worktree_sleeps 2>&1 || true)
+sleep 0.3
+alive() { if kill -0 "$1" 2>/dev/null; then echo 1; else echo 0; fi; }
+assert "STEP M kills an orphaned sleep whose cwd (even a subdirectory) is a non-live worktree -- it pins the worktree BUSY forever" \
+  "$([ "$(alive "$P_DEAD")" = 0 ] && echo 1 || echo 0)"
+assert "...and logs the kill" \
+  "$(printf '%s\n' "$M_OUT" | drain_grep -q "STEP M: killing.*pid=$P_DEAD" && echo 1 || echo 0)"
+assert "STEP M keeps an orphaned sleep in a live-agent worktree -- the live worker may own it" \
+  "$(alive "$P_LIVE")"
+assert "STEP M keeps a sleep that still has a parent (ppid != 1) -- a running worker's own wait" \
+  "$(alive "$P_CHILD")"
+assert "STEP M keeps limactl usernet even with cwd in a worktree -- killing it breaks VM networking" \
+  "$(alive "$P_LIMA")"
+assert "STEP M keeps a ppid-1 sleep outside ai/worktrees -- not ours to reap" \
+  "$(alive "$P_ELSE")"
+assert "STEP M keeps a ppid-1 command that is not exactly 'sleep <N>'" \
+  "$(alive "$P_OTHER")"
+kill "${M_PIDS[@]}" 2>/dev/null || true
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""
