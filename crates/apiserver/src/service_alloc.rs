@@ -541,6 +541,20 @@ const LEAK_SIGHTINGS: u32 = 3;
 #[derive(Debug, Default)]
 pub(crate) struct RepairLeaks(std::collections::BTreeMap<String, (u64, u32)>);
 
+/// Delete each sentinel at the revision it was seen orphaned; one re-taken since is a live
+/// reservation and survives (RevisionMismatch).
+async fn release_orphans<S: Store>(store: &S, release: Vec<(String, u64)>) -> usize {
+    let mut released = 0;
+    for (key, revision) in release {
+        match store.delete(&key, Some(revision)).await {
+            Ok(_) => released += 1,
+            Err(StoreError::NotFound { .. } | StoreError::RevisionMismatch { .. }) => {}
+            Err(e) => tracing::warn!("failed to release orphaned service allocation {key}: {e}"),
+        }
+    }
+    released
+}
+
 /// Outcome of one `repair` pass.
 #[derive(Debug, Default)]
 pub(crate) struct RepairReport {
@@ -602,6 +616,23 @@ impl RepairEvent {
     }
 }
 
+/// The upstream repair controller that emits `reason`, and the Event action it sets.
+fn controller_and_action(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "ClusterIPNotValid" => ("ipallocator-repair-controller", "ClusterIPValidation"),
+        r if r.starts_with("ClusterIP") => ("ipallocator-repair-controller", "ClusterIPAllocation"),
+        _ => ("portallocator-repair-controller", "PortAllocation"),
+    }
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
 async fn upsert_event<S: Store>(store: &S, ev: &RepairEvent) -> anyhow::Result<()> {
     let name = format!(
         "{}.u7s-repair-{}-{}",
@@ -629,6 +660,7 @@ async fn upsert_event<S: Store>(store: &S, ev: &RepairEvent) -> anyhow::Result<(
             1,
         ),
     };
+    let (controller, action) = controller_and_action(ev.reason);
     let event = serde_json::json!({
         "apiVersion": "v1",
         "kind": "Event",
@@ -645,8 +677,10 @@ async fn upsert_event<S: Store>(store: &S, ev: &RepairEvent) -> anyhow::Result<(
         "count": count,
         "firstTimestamp": first,
         "lastTimestamp": ts,
-        "source": { "component": "u7s-apiserver" },
-        "reportingComponent": "u7s-apiserver",
+        "action": action,
+        "source": { "component": controller },
+        "reportingComponent": controller,
+        "reportingInstance": format!("{controller}-{}", hostname()),
     });
     store
         .put(key, bytes::Bytes::from(serde_json::to_vec(&event)?), None)
@@ -866,13 +900,7 @@ pub(crate) async fn repair<S: Store>(
             }
         }
     }
-    for (key, revision) in release {
-        match store.delete(&key, Some(revision)).await {
-            Ok(_) => report.released += 1,
-            Err(StoreError::NotFound { .. } | StoreError::RevisionMismatch { .. }) => {}
-            Err(e) => tracing::warn!("failed to release orphaned service allocation {key}: {e}"),
-        }
-    }
+    report.released += release_orphans(store, release).await;
 
     for c in &report.conflicts {
         tracing::warn!("service allocation repair: {c}");

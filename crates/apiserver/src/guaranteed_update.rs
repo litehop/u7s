@@ -868,7 +868,7 @@ mod tests {
         ("handlers/crd.rs", "purge_crd", Put::Conditional, 1),
         ("handlers/crd.rs", "replace_crd", Put::Blind, 1),
         ("service_alloc.rs", "delete_sentinel", Put::Blind, 1),
-        ("service_alloc.rs", "repair", Put::Snapshot, 1),
+        ("service_alloc.rs", "release_orphans", Put::Snapshot, 1),
         ("state.rs", "release_service_ip", Put::Blind, 1),
     ];
 

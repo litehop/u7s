@@ -2002,3 +2002,66 @@ async fn repair_emits_events_for_unallocated_and_duplicate_values() {
         );
     }
 }
+
+/// Upstream's Events name the repair controller and action; `kubectl get events` filters and
+/// groups on them.
+#[tokio::test]
+async fn repair_events_carry_upstream_controller_and_action() {
+    let st = state();
+    let spec = json!({"type": "NodePort", "clusterIP": "10.96.0.5", "clusterIPs": ["10.96.0.5"],
+        "ports": [{"port": 80, "nodePort": 30005}]});
+    store_without_sentinels(&st, "default", "a", spec).await;
+    super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
+    let events = repair_events(&st).await;
+    for (reason, controller, action) in [
+        (
+            "ClusterIPNotAllocated",
+            "ipallocator-repair-controller",
+            "ClusterIPAllocation",
+        ),
+        (
+            "PortNotAllocated",
+            "portallocator-repair-controller",
+            "PortAllocation",
+        ),
+    ] {
+        let e = events
+            .iter()
+            .find(|e| e["reason"] == reason)
+            .unwrap_or_else(|| panic!("{reason}: {events:?}"));
+        assert_eq!(e["action"], action);
+        assert_eq!(e["source"]["component"], controller);
+        assert_eq!(e["reportingComponent"], controller);
+        assert!(e["reportingInstance"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{controller}-")));
+    }
+}
+
+/// A reservation re-taken after its third orphan sighting is live; deleting it at the stale
+/// revision must fail so a concurrent write does not lose its VIP.
+#[tokio::test]
+async fn orphan_release_spares_a_reservation_retaken_after_the_last_sighting() {
+    let st = state();
+    let key = port_key(30097);
+    reserve_plain(&st, &key).await;
+    let seen = st
+        .store
+        .list(&key, u7s_store::ListOptions::default())
+        .await
+        .unwrap()
+        .items[0]
+        .revision;
+    st.store.delete(&key, None).await.unwrap();
+    reserve_plain(&st, &key).await;
+
+    let released = super::release_orphans(&*st.store, vec![(key.clone(), seen)]).await;
+    assert_eq!(
+        released, 0,
+        "stale-revision delete must not count as a release"
+    );
+    assert!(held(&st, &key).await, "the re-taken reservation survives");
+}
