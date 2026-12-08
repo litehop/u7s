@@ -979,14 +979,14 @@ fn store_err_cr(
     group: &str,
     plural: &str,
     name: &str,
-    kind: &str,
+    _kind: &str,
 ) -> crate::status::StatusError {
     match err {
         u7s_store::StoreError::NotFound { .. } => Status::not_found(group, plural, name),
         u7s_store::StoreError::AlreadyExists { .. } => Status::already_exists(group, plural, name),
-        u7s_store::StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
-            "{kind} \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
-        )),
+        u7s_store::StoreError::RevisionMismatch { .. } => {
+            Status::modified_conflict(group, plural, name)
+        }
         other => Status::internal(other.to_string()),
     }
 }
@@ -21840,11 +21840,10 @@ mod tests {
         assert_eq!(json["reason"], "AlreadyExists");
     }
 
-    /// store_err_cr must map RevisionMismatch to 409 Conflict with a message that
-    /// explains the resource-version mismatch. This is the OCC guard — clients that
-    /// send a stale resourceVersion receive a clear conflict error, not a silent failure.
+    /// A stale-resourceVersion write to a custom resource must yield upstream's Conflict
+    /// Status so client-go `IsConflict` retries and e2e text matches work.
     #[test]
-    fn store_err_cr_revision_mismatch_returns_409() {
+    fn store_err_cr_revision_mismatch_is_upstream_conflict() {
         let err = store_err_cr(
             u7s_store::StoreError::RevisionMismatch {
                 expected: 42,
@@ -21857,36 +21856,14 @@ mod tests {
         );
         assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
         let json = serde_json::to_value(&err.1).unwrap();
-        assert_eq!(json["code"], 409);
-        // Message must mention the version numbers so the client knows what happened.
-        let msg = json["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("42") && msg.contains("99"),
-            "conflict message must contain expected (42) and current (99) revisions, got: {msg}"
+        assert_eq!(json["reason"], "Conflict");
+        assert_eq!(
+            json["message"],
+            "Operation cannot be fulfilled on widgets.example.io \"my-widget\": the object has been modified; please apply your changes to the latest version and try again"
         );
-    }
-
-    /// store_err_cr maps RevisionMismatch to 409 with a message explaining the OCC conflict.
-    /// The message must contain both expected and current revision numbers so the client
-    /// can understand what version it should use for the retry.
-    #[test]
-    fn store_err_cr_revision_mismatch_message_contains_revisions() {
-        let err = store_err_cr(
-            u7s_store::StoreError::RevisionMismatch {
-                expected: 1,
-                current: 5,
-            },
-            "example.io",
-            "widgets",
-            "my-widget",
-            "Widget",
-        );
-        assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
-        let json = serde_json::to_value(&err.1).unwrap();
-        let msg = json["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains("1") && msg.contains("5"),
-            "conflict message must contain expected (1) and current (5) revision numbers, got: {msg}"
+        assert_eq!(
+            json["details"],
+            serde_json::json!({"name": "my-widget", "kind": "widgets", "group": "example.io"})
         );
     }
 

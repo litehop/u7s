@@ -86,9 +86,7 @@ fn store_err_to_status(err: StoreError, name: &str) -> crate::status::StatusErro
     match err {
         StoreError::NotFound { .. } => Status::not_found("", "pods", name),
         StoreError::AlreadyExists { .. } => Status::already_exists("", "pods", name),
-        StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
-            "Pod \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
-        )),
+        StoreError::RevisionMismatch { .. } => Status::modified_conflict("", "pods", name),
         other => Status::internal(other.to_string()),
     }
 }
