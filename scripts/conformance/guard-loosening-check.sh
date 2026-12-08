@@ -34,11 +34,6 @@ focus_pairs() {
   awk '/^- file:/ { sub(/^- file:[ \t]*/, ""); f = $0 }
        /^[ \t]+focus:/ { sub(/^[ \t]+focus:[ \t]*/, ""); print f "\t" $0 }' "$1" | sort
 }
-# name<TAB>value for the env vars that select or skip specs.
-select_env() {
-  awk '/^[ \t]*- name: E2E_(FOCUS|SKIP|EXTRA_ARGS)[ \t]*$/ { n = $3; next_val = 1; next }
-       next_val && /^[ \t]*value:/ { sub(/^[ \t]*value:[ \t]*/, ""); print n "\t" $0; next_val = 0 }' "$1" | sort
-}
 
 f=scripts/conformance/kcm-baseline-specs.txt
 if load_base "$f" && load_head "$f"; then
@@ -76,10 +71,22 @@ fi
 
 f=scripts/conformance/sonobuoy-plugin-e2e.yaml
 if load_base "$f" && load_head "$f"; then
-  if ! diff <(select_env "$TMP/base") <(select_env "$ROOT/$f") > "$TMP/env.diff"; then
-    loosened "$f" "focus/skip settings changed: $(grep '^[<>]' "$TMP/env.diff" | tr '\n' ' ')"
-  fi
+  cmp -s "$TMP/base" "$ROOT/$f" || loosened "$f" "content changed (focus, skip, command or image cannot be judged mechanically)"
 fi
+
+f=scripts/conformance/guard.sha256
+if load_base "$f" && load_head "$f"; then
+  gone="$(comm -23 <(awk '{print $2}' "$TMP/base" | sort -u) <(awk '{print $2}' "$ROOT/$f" | sort -u) | head -1)"
+  [ -z "$gone" ] || loosened "$f" "pin line removed for $gone"
+fi
+
+# The check, its test, its workflow and the pin tooling define what counts as loosening.
+for f in scripts/conformance/guard-loosening-check.sh scripts/conformance/test-guard-loosening-logic.sh \
+  .github/workflows/guard-loosening.yaml scripts/conformance/guard-check.sh; do
+  if load_base "$f" && load_head "$f"; then
+    cmp -s "$TMP/base" "$ROOT/$f" || loosened "$f" "guard tooling changed (a PINNED list removal included)"
+  fi
+done
 
 for f in scripts/conformance/06-run-sonobuoy.sh scripts/conformance/kcm-mode.sh; do
   if ! git -C "$ROOT" diff --quiet "$BASE" -- "$f" 2>/dev/null; then

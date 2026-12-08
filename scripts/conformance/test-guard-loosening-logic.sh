@@ -21,7 +21,10 @@ mkdir -p "$W/scripts/conformance" "$W/.githooks"
 for f in scripts/conformance/kcm-baseline-specs.txt scripts/conformance/kcm-baseline-failures.txt \
   scripts/conformance/kcm-pod-bytes.txt scripts/conformance/sonobuoy-plugin-e2e.yaml \
   scripts/conformance/06-run-sonobuoy.sh scripts/conformance/kcm-mode.sh \
-  .githooks/sensitive-conformance-focus.yaml; do
+  .githooks/sensitive-conformance-focus.yaml scripts/conformance/guard.sha256 \
+  scripts/conformance/guard-check.sh scripts/conformance/guard-loosening-check.sh \
+  scripts/conformance/test-guard-loosening-logic.sh .github/workflows/guard-loosening.yaml; do
+  mkdir -p "$(dirname "$W/$f")"
   cp "$REPO/$f" "$W/$f"
 done
 printf 'known flake A\n' > "$W/scripts/conformance/kcm-baseline-failures.txt"
@@ -76,8 +79,28 @@ sed -i.bak 's/\\\[Disruptive\\\]|NoExecuteTaintManager/NoExecuteTaintManager|Oth
 verdict fail "changing E2E_SKIP fails: a wider skip set drops specs from the run"
 sed -i.bak 's/value: \\\[Conformance\\\]/value: \\[Conformance\\]|\\[Foo\\]/' "$PLUGIN"; rm -f "$PLUGIN.bak"
 verdict fail "changing E2E_FOCUS fails: a narrowed focus drops specs from the run"
-sed -i.bak 's/cpu: 100m/cpu: 200m/' "$PLUGIN"; rm -f "$PLUGIN.bak"
-verdict pass "changing a non-focus plugin setting passes: neutral"
+awk '/^  - name: E2E_PARALLEL$/ { print "  - name: E2E_NEW_SELECTOR"; print "    value: x" } { print }' "$PLUGIN" > "$PLUGIN.new"
+mv "$PLUGIN.new" "$PLUGIN"
+verdict fail "adding a plugin env var fails: an unlisted selector variable could narrow the run"
+sed -i.bak 's#^  - /run_e2e.sh#  - /run_other.sh#' "$PLUGIN"; rm -f "$PLUGIN.bak"
+verdict fail "changing the plugin command fails: a different entrypoint can skip specs"
+sed -i.bak 's#^  image: registry.k8s.io/conformance:.*#  image: example.com/fake:v1#' "$PLUGIN"; rm -f "$PLUGIN.bak"
+verdict fail "changing the plugin image fails: a different image can run different specs"
+
+PIN="$W/scripts/conformance/guard.sha256"
+sed -i.bak '1d' "$PIN"; rm -f "$PIN.bak"
+verdict fail "removing a pin line fails: an unpinned file can change unseen"
+
+GC="$W/scripts/conformance/guard-check.sh"
+sed -i.bak '/^  scripts\/conformance\/kcm-mode.sh$/d' "$GC"; rm -f "$GC.bak"
+verdict fail "removing a PINNED list entry fails: the file stops being guarded"
+
+echo '# weakened' >> "$W/scripts/conformance/guard-loosening-check.sh"
+verdict fail "weakening the check in the same PR fails: a PR must not rewrite its own judge"
+echo '# weakened' >> "$W/scripts/conformance/test-guard-loosening-logic.sh"
+verdict fail "editing the check's test fails: a PR must not rewrite its own judge"
+echo '# weakened' >> "$W/.github/workflows/guard-loosening.yaml"
+verdict fail "editing the workflow fails: a PR must not rewrite its own judge"
 
 echo '# change' >> "$W/scripts/conformance/06-run-sonobuoy.sh"
 verdict pass "pass/fail script edits are not judged mechanically"

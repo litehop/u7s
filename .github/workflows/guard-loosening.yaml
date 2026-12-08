@@ -12,7 +12,10 @@ on:
       - 'scripts/conformance/kcm-baseline-specs.txt'
       - 'scripts/conformance/kcm-baseline-failures.txt'
       - '.githooks/sensitive-conformance-focus.yaml'
+      - 'scripts/conformance/guard-check.sh'
+      - 'scripts/conformance/guard.sha256'
       - 'scripts/conformance/guard-loosening-check.sh'
+      - 'scripts/conformance/test-guard-loosening-logic.sh'
       - '.github/workflows/guard-loosening.yaml'
 
 permissions:
@@ -25,9 +28,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Compare pinned files with the PR base
+      - name: Compare pinned files with the merge-base, using the base's copy of the check
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: scripts/conformance/guard-loosening-check.sh --base "$BASE_SHA"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          MB="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          CHECK="$RUNNER_TEMP/guard-loosening-check.sh"
+          if git show "$BASE_SHA:scripts/conformance/guard-loosening-check.sh" > "$CHECK" 2>/dev/null; then
+            echo "running the check from base $BASE_SHA"
+          else
+            echo "base has no guard-loosening-check.sh yet; falling back to the PR head copy"
+            cp scripts/conformance/guard-loosening-check.sh "$CHECK"
+          fi
+          bash "$CHECK" --root "$GITHUB_WORKSPACE" --base "$MB"
