@@ -553,6 +553,25 @@ fn join_charges_cost_before_building_the_result() {
     );
 }
 
+/// Expressions over 4096 bytes used to bypass the parse cache, so every admission request
+/// re-parsed them on a fresh 32 MiB-stack thread; a webhook policy of that size could
+/// exhaust thread and address-space budget under load.
+#[test]
+fn expressions_over_4096_bytes_are_parsed_once_across_evaluations() {
+    let expr = format!("{}1 == 1", "1 == 1 && ".repeat(600));
+    assert!(expr.len() > 4096 && expr.len() < 100_000);
+    assert_eq!(eval(&expr), "true");
+    let after_first = super::PARSE_COUNT.with(|c| c.get());
+    for _ in 0..20 {
+        assert_eq!(eval(&expr), "true");
+    }
+    assert_eq!(
+        super::PARSE_COUNT.with(|c| c.get()),
+        after_first,
+        "a large expression must be served from the parse cache"
+    );
+}
+
 /// A policy reading a large string field once per list element would copy it that many
 /// times if selection materialised strings; it must hand back the request's own bytes.
 #[test]
