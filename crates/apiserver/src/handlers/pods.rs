@@ -271,9 +271,12 @@ async fn create_pod_from_object<S: Store>(
     if let Some(node_name) = crate::node_authz::node_identity(&user.username, &user.groups) {
         let node_key = group_object_key("", "nodes", None, node_name);
         let node_uid = match state.store.get(&node_key).await {
-            Ok(Some(stored)) => serde_json::from_slice::<serde_json::Value>(&stored.value)
-                .ok()
-                .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_owned)),
+            Ok(Some(stored)) => Some(
+                serde_json::from_slice::<serde_json::Value>(&stored.value)
+                    .ok()
+                    .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            ),
             Ok(None) => None,
             Err(e) => {
                 return Err(Status::forbidden(format!(
@@ -287,7 +290,12 @@ async fn create_pod_from_object<S: Store>(
             &obj.body,
             node_uid.as_deref(),
         )
-        .map_err(Status::forbidden)?;
+        .map_err(|denied| match denied {
+            crate::node_authz::PodCreateDenied::Forbidden(msg) => Status::forbidden(msg),
+            crate::node_authz::PodCreateDenied::NodeNotFound(name) => {
+                Status::not_found("", "nodes", &name)
+            }
+        })?;
     }
 
     // Captured before resolve_name mutates metadata.name, so a store collision below
@@ -11119,6 +11127,41 @@ mod handler_tests {
             StatusCode::CREATED,
             "node-a must be able to register its own mirror pod"
         );
+    }
+
+    /// Upstream returns the Node lookup's NotFound as-is; a 403 here would tell the kubelet it
+    /// lacks permission rather than that its Node object is gone.
+    #[tokio::test]
+    async fn create_pod_returns_404_when_the_requesting_nodes_object_is_missing() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+
+        let resp = post_pod_as(state, node_user("node-a"), &node_a_mirror_pod()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(store
+            .get("/registry/pods/default/mirror-pod")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A node cannot mint a mirror pod owned by a different (or stale) Node UID: GC would
+    /// tie the pod's lifetime to an object the node does not own.
+    #[tokio::test]
+    async fn create_pod_denies_mirror_pod_whose_owner_uid_is_not_the_nodes_uid() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        seed_node_a(&store).await;
+
+        let mut pod = node_a_mirror_pod();
+        pod["metadata"]["ownerReferences"][0]["uid"] = "someone-elses-uid".into();
+        let resp = post_pod_as(state, node_user("node-a"), &pod).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(store
+            .get("/registry/pods/default/mirror-pod")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     async fn seed_node_a(store: &Arc<SqliteStore>) {
