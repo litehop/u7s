@@ -6,7 +6,7 @@
 //! so every error path is negotiated in one place instead of per handler. Only responses
 //! carrying the `status::ApiError` marker qualify; proxied backend bodies pass through verbatim:
 //!
-//! * the first acceptable clause (by `q`, then specificity) among JSON and protobuf wins;
+//! * the first acceptable clause (by `q`, then specificity) among JSON, YAML and protobuf wins;
 //!   `*/*` and `application/*` pick JSON, the first serializer upstream registers;
 //! * clauses carrying `as=`/`g=`/`v=` (Table, PartialObjectMetadata) are skipped, as
 //!   `DefaultEndpointRestrictions` does not allow media-type transforms;
@@ -27,6 +27,7 @@ const MAX_ERROR_BODY: usize = 16 * 1024 * 1024;
 enum Negotiated {
     Json,
     Protobuf,
+    Yaml,
     Unsatisfiable,
 }
 
@@ -78,6 +79,7 @@ fn negotiate(accept: &str) -> Negotiated {
     for c in clauses {
         match c.media {
             PROTOBUF => return Negotiated::Protobuf,
+            "application/yaml" => return Negotiated::Yaml,
             "application/json" | "application/*" | "*/*" => return Negotiated::Json,
             _ => {}
         }
@@ -137,6 +139,113 @@ fn encode_status_proto(v: &serde_json::Value) -> Vec<u8> {
     crate::proto::encode_k8s_envelope("Status", "v1", status.encode_to_vec())
 }
 
+fn yaml_scalar(s: &str, indent: usize, out: &mut String) {
+    let lower = s.to_ascii_lowercase();
+    let non_string = matches!(
+        lower.as_str(),
+        "" | "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
+    ) || s.parse::<f64>().is_ok()
+        || lower.starts_with("0x")
+        || s.starts_with('.');
+    let has_control = s.chars().any(|c| c.is_control() && c != '\n');
+    if non_string || has_control || s.ends_with('\n') {
+        out.push_str(&serde_json::to_string(s).expect("a string serializes"));
+    } else if s.contains('\n') && !s.starts_with([' ', '\n']) {
+        out.push_str("|-");
+        for line in s.split('\n') {
+            out.push('\n');
+            if !line.is_empty() {
+                out.push_str(&" ".repeat(indent + 2));
+                out.push_str(line);
+            }
+        }
+    } else if s.starts_with(|c: char| " -?:,[]{}#&*!|>'\"%@`".contains(c))
+        || s.ends_with(' ')
+        || s.ends_with(':')
+        || s.contains(": ")
+        || s.contains(" #")
+        || s.contains('\n')
+    {
+        out.push('\'');
+        out.push_str(&s.replace('\'', "''"));
+        out.push('\'');
+    } else {
+        out.push_str(s);
+    }
+}
+
+fn yaml_inline(v: &serde_json::Value, indent: usize, out: &mut String) {
+    use serde_json::Value;
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(&b.to_string()),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => yaml_scalar(s, indent, out),
+        Value::Array(_) => out.push_str("[]"),
+        Value::Object(_) => out.push_str("{}"),
+    }
+}
+
+fn yaml_block(v: &serde_json::Value, indent: usize, out: &mut String) {
+    use serde_json::Value;
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            let mut keys: Vec<_> = m.keys().collect();
+            keys.sort();
+            for k in keys {
+                out.push_str(&pad);
+                yaml_scalar(k, indent, out);
+                out.push(':');
+                match &m[k] {
+                    Value::Object(c) if !c.is_empty() => {
+                        out.push('\n');
+                        yaml_block(&m[k], indent + 2, out);
+                    }
+                    Value::Array(c) if !c.is_empty() => {
+                        out.push('\n');
+                        yaml_block(&m[k], indent, out);
+                    }
+                    scalar => {
+                        out.push(' ');
+                        yaml_inline(scalar, indent, out);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Value::Array(a) if !a.is_empty() => {
+            for item in a {
+                out.push_str(&pad);
+                out.push_str("- ");
+                match item {
+                    Value::Object(m) if !m.is_empty() => {
+                        let mut buf = String::new();
+                        yaml_block(item, indent + 2, &mut buf);
+                        out.push_str(&buf[indent + 2..]);
+                    }
+                    _ => {
+                        yaml_inline(item, indent, out);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        _ => {
+            out.push_str(&pad);
+            yaml_inline(v, indent, out);
+            out.push('\n');
+        }
+    }
+}
+
+/// Mirrors sigs.k8s.io/yaml `JSONToYAML`: sorted keys, 2-space maps, unindented sequences.
+fn encode_status_yaml(v: &serde_json::Value) -> Vec<u8> {
+    let mut out = String::new();
+    yaml_block(v, 0, &mut out);
+    out.into_bytes()
+}
+
 pub(crate) async fn negotiate_errors(req: Request, next: Next) -> Response {
     let accept = req
         .headers()
@@ -168,6 +277,7 @@ pub(crate) async fn negotiate_errors(req: Request, next: Next) -> Response {
     };
     let (content_type, out) = match negotiated {
         Negotiated::Protobuf => (PROTOBUF, encode_status_proto(&status)),
+        Negotiated::Yaml => ("application/yaml", encode_status_yaml(&status)),
         _ => (
             "application/json",
             serde_json::to_vec_pretty(&status).expect("a parsed JSON value serializes"),
@@ -454,11 +564,53 @@ pub(crate) mod tests {
         assert!(bytes.len() > MAX_ERROR_BODY);
     }
 
+    // `kubectl get -o yaml`-style clients asking for application/yaml must get a YAML Status
+    // (sorted keys, unindented sequences) they can parse, not JSON labelled application/json.
+    #[tokio::test]
+    async fn yaml_client_gets_a_yaml_status_with_yaml_content_type() {
+        let (code, headers, body) = call("/missing", Some("application/yaml")).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        assert_eq!(headers[header::CONTENT_TYPE], "application/yaml");
+        let text = String::from_utf8(body).unwrap();
+        assert!(
+            text.starts_with("apiVersion: v1\ncode: 404\ndetails:\n  kind: pods\n  name: web\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nmessage: pods \"web\" not found\n"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("reason: NotFound\nstatus: Failure\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn yaml_encoding_matches_jsontoyaml_shapes() {
+        let v = serde_json::json!({
+            "kind": "Status",
+            "metadata": {},
+            "message": "a: b",
+            "details": {"causes": [{"reason": "FieldValueInvalid", "field": "x", "message": "true"}]},
+            "code": 422,
+        });
+        assert_eq!(
+            String::from_utf8(encode_status_yaml(&v)).unwrap(),
+            "code: 422\ndetails:\n  causes:\n  - field: x\n    message: \"true\"\n    reason: FieldValueInvalid\nkind: Status\nmessage: 'a: b'\nmetadata: {}\n"
+        );
+    }
+
     #[test]
     fn negotiation_table() {
         assert_eq!(negotiate(""), Negotiated::Json);
-        assert_eq!(negotiate("application/yaml"), Negotiated::Unsatisfiable);
-        assert_eq!(negotiate("application/yaml, */*;q=0.1"), Negotiated::Json);
+        assert_eq!(negotiate("application/yaml"), Negotiated::Yaml);
+        assert_eq!(negotiate("application/yaml, */*;q=0.1"), Negotiated::Yaml);
+        assert_eq!(
+            negotiate("application/yaml;q=0.5, application/json"),
+            Negotiated::Json
+        );
+        assert_eq!(negotiate("text/plain"), Negotiated::Unsatisfiable);
         assert_eq!(
             negotiate("*/*, application/vnd.kubernetes.protobuf"),
             Negotiated::Protobuf,
