@@ -1099,7 +1099,7 @@ skip_if_busy_now() {
 # and are left to die with the worktree. Returns 1 if the copy failed; the
 # caller must then keep the worktree.
 salvage_ignored_temp() {
-  local path="$1" id="$2" dest stamp need_kib avail_kib
+  local path="$1" id="$2" dest stamp need_kib avail_kib floor_kib
   [ -d "$path/temp" ] || return 0
   [ -z "$(find "$path/temp" -path "$path/temp/research" -prune -o \( -type f -o -type l \) \
     ! -name '*.qcow2' ! -name '*.img' ! -name '*.raw' ! -name '*.vmdk' ! -name '*.iso' ! -name diffdisk ! -name basedisk -print -quit 2>/dev/null)" ] && return 0
@@ -1107,8 +1107,14 @@ salvage_ignored_temp() {
     ! -name '*.qcow2' ! -name '*.img' ! -name '*.raw' ! -name '*.vmdk' ! -name '*.iso' ! -name diffdisk ! -name basedisk \
     -exec du -sk {} + 2>/dev/null | awk '{s += $1} END {print s + 0}')
   avail_kib=$(df -Pk "$REPO_ROOT" 2>/dev/null | awk 'NR==2 {print $4}')
-  if ! [[ "$avail_kib" =~ ^[0-9]+$ ]] || [ $(( avail_kib - need_kib )) -lt $(( MIN_FREE_GIB * 1048576 )) ]; then
-    echo "worktree-hygiene: SALVAGE SKIPPED: copying $path/temp needs ${need_kib} KiB but ${avail_kib:-unknown} KiB is free on the volume of $REPO_ROOT, which would leave less than the ${MIN_FREE_GIB} GiB minimum; worktree kept" >&2
+  # Already under the floor the copy cannot "newly cross" it, and refusing
+  # would keep every worktree exactly when reclaiming matters most. Refuse only
+  # when the copy leaves under 1 GiB of headroom or newly crosses the floor.
+  floor_kib=$(( MIN_FREE_GIB * 1048576 ))
+  if ! [[ "$avail_kib" =~ ^[0-9]+$ ]] \
+    || [ "$need_kib" -gt $(( avail_kib - 1048576 )) ] \
+    || { [ "$avail_kib" -ge "$floor_kib" ] && [ $(( avail_kib - need_kib )) -lt "$floor_kib" ]; }; then
+    echo "worktree-hygiene: SALVAGE SKIPPED: copying $path/temp needs ${need_kib} KiB but ${avail_kib:-unknown} KiB is free on the volume of $REPO_ROOT, which would leave less than 1 GiB or newly cross the ${MIN_FREE_GIB} GiB minimum; worktree kept" >&2
     return 1
   fi
   stamp="$(date -u +%Y%m%dT%H%M%SZ)-$(git -C "$path" rev-parse --short HEAD 2>/dev/null || echo nohead)"
