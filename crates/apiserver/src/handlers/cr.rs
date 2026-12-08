@@ -2709,56 +2709,120 @@ fn json_value_as_display_string(v: &serde_json::Value) -> String {
 // CRD structural-schema defaulting (openAPIV3Schema `default:` values)
 // ---------------------------------------------------------------------------
 
-/// Apply `default:` values declared in `schema` to `obj`, in place.
+/// `schema` is a non-nullable schema: `nullable` absent or false.
+fn is_non_nullable(schema: &serde_json::Value) -> bool {
+    !schema
+        .get("nullable")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// A schema's `default`, ignoring an explicit `default: null` (upstream treats it as no default).
+fn schema_default(schema: &serde_json::Value) -> Option<&serde_json::Value> {
+    schema.get("default").filter(|d| !d.is_null())
+}
+
+/// `value` is an explicit `null` where `schema` is non-nullable.
+fn is_non_nullable_null(value: &serde_json::Value, schema: &serde_json::Value) -> bool {
+    value.is_null() && is_non_nullable(schema)
+}
+
+/// Remove object entries that are an explicit `null` for a non-nullable schema with no
+/// default, mirroring upstream `PruneNonNullableNullsWithoutDefaults`. Nulls that do have a
+/// default stay for `default_cr_value` to replace; nulls inside arrays stay (validation
+/// rejects them), exactly as upstream; nulls under unknown keys have no schema and stay.
+fn prune_non_nullable_nulls_without_defaults(
+    schema: &serde_json::Value,
+    value: &mut serde_json::Value,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            let props = schema.get("properties").and_then(|p| p.as_object());
+            let values_schema = crate::patch::additional_properties_schema(schema);
+            map.retain(|key, v| {
+                let Some(field) = props.and_then(|p| p.get(key)).or(values_schema) else {
+                    return true;
+                };
+                if is_non_nullable_null(v, field) && schema_default(field).is_none() {
+                    return false;
+                }
+                prune_non_nullable_nulls_without_defaults(field, v);
+                true
+            });
+        }
+        serde_json::Value::Array(arr) => {
+            if let Some(items) = schema.get("items").filter(|i| i.is_object()) {
+                for item in arr.iter_mut() {
+                    prune_non_nullable_nulls_without_defaults(items, item);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply `default:` values declared in `schema` to `obj`, in place, after dropping
+/// non-nullable nulls that have no default.
 ///
 /// Matches upstream structural-schema defaulting
-/// (apiextensions-apiserver/pkg/apiserver/schema/defaulting): a key is only filled in when
-/// it is entirely absent from its parent object — an explicit `null` or any client-supplied
-/// value is left untouched. Recursion follows the schema shape rather than a flat path:
-///   - `type: object` (has `properties`): for each declared property missing from the
-///     object, insert its `default`; for each property present, recurse into it.
-///   - `type: array` (has `items`): recurse into every element already present in the
-///     array, using the `items` schema. A default nested under an array item (e.g.
-///     `list.items.properties.color.default`) must be applied per-element — the array
-///     index is a position in an existing slice, never a key to create.
+/// (apiextensions-apiserver/pkg/apiserver/schema/defaulting): `PruneNonNullableNullsWithoutDefaults`
+/// first, then `Default`. A default is filled in when the key is absent from its parent object,
+/// or present as an explicit `null` on a non-nullable schema; any other client value is left
+/// alone, as is a `null` on a `nullable: true` schema. Recursion follows the schema shape:
+///   - `properties` / `additionalProperties`: defaults are inserted for declared properties,
+///     then every present value (including freshly defaulted ones) is recursed into. A map
+///     never invents keys.
+///   - `items`: every existing element is recursed into, and a `null` element on a
+///     non-nullable `items` schema with a default is replaced by it.
 ///
 /// Called on every write (defaults are baked into what gets stored, matching upstream) and
 /// on every read (a default added to the schema after an object was created must still show
 /// up on GET/LIST against the *current* schema, since it was never persisted for that object).
 pub(crate) fn apply_crd_schema_defaults(schema: &serde_json::Value, obj: &mut serde_json::Value) {
-    let props = schema.get("properties").and_then(|p| p.as_object());
-    let values_schema = crate::patch::additional_properties_schema(schema);
-    if props.is_some() || values_schema.is_some() {
-        let Some(map) = obj.as_object_mut() else {
-            return;
-        };
-        for (key, sub_schema) in props.into_iter().flatten() {
-            match map.get_mut(key) {
-                Some(existing) => apply_crd_schema_defaults(sub_schema, existing),
-                None => {
-                    if let Some(default) = sub_schema.get("default") {
+    prune_non_nullable_nulls_without_defaults(schema, obj);
+    default_cr_value(schema, obj);
+}
+
+fn default_cr_value(schema: &serde_json::Value, obj: &mut serde_json::Value) {
+    match obj {
+        serde_json::Value::Object(map) => {
+            let props = schema.get("properties").and_then(|p| p.as_object());
+            let values_schema = crate::patch::additional_properties_schema(schema);
+            for (key, sub_schema) in props.into_iter().flatten() {
+                if let Some(default) = schema_default(sub_schema) {
+                    if map
+                        .get(key)
+                        .is_none_or(|v| is_non_nullable_null(v, sub_schema))
+                    {
                         map.insert(key.clone(), default.clone());
                     }
                 }
             }
-        }
-        // Map values: defaults apply inside each existing value; a map never invents keys.
-        if let Some(values_schema) = values_schema {
             for (key, value) in map.iter_mut() {
-                if !props.is_some_and(|p| p.contains_key(key)) {
-                    apply_crd_schema_defaults(values_schema, value);
+                let Some(field) = props.and_then(|p| p.get(key)).or(values_schema) else {
+                    continue;
+                };
+                if let Some(default) = schema_default(field) {
+                    if is_non_nullable_null(value, field) {
+                        *value = default.clone();
+                    }
+                }
+                default_cr_value(field, value);
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            if let Some(items) = schema.get("items").filter(|i| i.is_object()) {
+                for item in arr.iter_mut() {
+                    if let Some(default) = schema_default(items) {
+                        if is_non_nullable_null(item, items) {
+                            *item = default.clone();
+                        }
+                    }
+                    default_cr_value(items, item);
                 }
             }
         }
-        return;
-    }
-    if let Some(items_schema) = schema.get("items") {
-        let Some(arr) = obj.as_array_mut() else {
-            return;
-        };
-        for item in arr.iter_mut() {
-            apply_crd_schema_defaults(items_schema, item);
-        }
+        _ => {}
     }
 }
 
@@ -28756,6 +28820,157 @@ mod tests {
             obj["items"],
             serde_json::json!([]),
             "an empty array must stay empty — defaulting must never insert a synthetic element"
+        );
+    }
+
+    // Explicit-null handling (upstream defaulting.Default + PruneNonNullableNullsWithoutDefaults).
+    // Leaf schema: `a` non-nullable with default, `b` non-nullable without default, `c`
+    // nullable without default, `n` nullable with default.
+    fn null_leaf_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string", "default": "A" },
+                "b": { "type": "string" },
+                "c": { "type": "string", "nullable": true },
+                "n": { "type": "string", "nullable": true, "default": "N" }
+            }
+        })
+    }
+
+    fn null_leaf() -> serde_json::Value {
+        serde_json::json!({ "a": null, "b": null, "c": null, "n": null })
+    }
+
+    fn assert_null_rules(leaf: &serde_json::Value, place: &str) {
+        assert_eq!(
+            leaf["a"], "A",
+            "{place}: `a: null` on a non-nullable field with a default must get the default, \
+             else the stored CR carries a null that fails validation of a field users never set"
+        );
+        assert!(
+            leaf.get("b").is_none(),
+            "{place}: `b: null` on a non-nullable field without a default must be pruned, \
+             else the CR is rejected or stored with a null the schema forbids"
+        );
+        assert!(
+            leaf.get("c").is_some_and(serde_json::Value::is_null),
+            "{place}: `c: null` on a nullable field must survive, else users cannot express null"
+        );
+        assert!(
+            leaf.get("n").is_some_and(serde_json::Value::is_null),
+            "{place}: `n: null` on a nullable field must NOT be replaced by its default"
+        );
+    }
+
+    #[test]
+    fn null_rules_top_level() {
+        let mut obj = null_leaf();
+        apply_crd_schema_defaults(&null_leaf_schema(), &mut obj);
+        assert_null_rules(&obj, "top level");
+    }
+
+    #[test]
+    fn null_rules_nested_object() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "spec": null_leaf_schema() }
+        });
+        let mut obj = serde_json::json!({ "spec": null_leaf() });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_null_rules(&obj["spec"], "nested object");
+    }
+
+    #[test]
+    fn null_rules_array_item_object() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "list": { "type": "array", "items": null_leaf_schema() } }
+        });
+        let mut obj = serde_json::json!({ "list": [null_leaf()] });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_null_rules(&obj["list"][0], "array item");
+    }
+
+    #[test]
+    fn null_rules_map_value_object() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "m": { "type": "object", "additionalProperties": null_leaf_schema() } }
+        });
+        let mut obj = serde_json::json!({ "m": { "k": null_leaf() } });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_null_rules(&obj["m"]["k"], "map value");
+    }
+
+    #[test]
+    fn null_array_element_takes_items_default_but_is_never_pruned() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "withDefault": { "type": "array", "items": { "type": "string", "default": "D" } },
+                "noDefault": { "type": "array", "items": { "type": "string" } },
+                "nullableItems": {
+                    "type": "array", "items": { "type": "string", "nullable": true, "default": "D" }
+                }
+            }
+        });
+        let mut obj = serde_json::json!({
+            "withDefault": [null, "x"], "noDefault": [null, "x"], "nullableItems": [null]
+        });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_eq!(obj["withDefault"], serde_json::json!(["D", "x"]));
+        assert_eq!(
+            obj["noDefault"],
+            serde_json::json!([null, "x"]),
+            "upstream never prunes array elements; the null must reach validation so the user sees the error"
+        );
+        assert_eq!(obj["nullableItems"], serde_json::json!([null]));
+    }
+
+    #[test]
+    fn null_map_value_takes_additional_properties_default_or_is_pruned() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "withDefault": {
+                    "type": "object", "additionalProperties": { "type": "string", "default": "D" }
+                },
+                "noDefault": { "type": "object", "additionalProperties": { "type": "string" } },
+                "nullableValues": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string", "nullable": true, "default": "D" }
+                }
+            }
+        });
+        let mut obj = serde_json::json!({
+            "withDefault": { "k": null }, "noDefault": { "k": null, "j": "x" },
+            "nullableValues": { "k": null }
+        });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_eq!(obj["withDefault"], serde_json::json!({ "k": "D" }));
+        assert_eq!(obj["noDefault"], serde_json::json!({ "j": "x" }));
+        assert_eq!(obj["nullableValues"], serde_json::json!({ "k": null }));
+    }
+
+    #[test]
+    fn schema_default_object_gets_its_own_nested_defaults() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "spec": {
+                    "type": "object",
+                    "default": {},
+                    "properties": { "a": { "type": "string", "default": "A" } }
+                }
+            }
+        });
+        let mut obj = serde_json::json!({ "spec": null });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert_eq!(
+            obj["spec"],
+            serde_json::json!({ "a": "A" }),
+            "a defaulted object must itself be defaulted, as upstream recurses after inserting"
         );
     }
 
