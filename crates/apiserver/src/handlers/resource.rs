@@ -13557,6 +13557,60 @@ mod tests {
         );
     }
 
+    /// A PUT that creates the object (create-on-update kinds) is a create: a client-supplied
+    /// deletionTimestamp must not be stored, or the object is born Terminating and, with no
+    /// finalizers, is garbage-collected without anyone calling delete.
+    #[tokio::test]
+    async fn put_that_creates_an_object_clears_client_deletion_fields() {
+        use axum::extract::{Path, State};
+        let (store, state) = deletion_guard_state().await;
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/admin-create-leases",
+            &serde_json::json!({"rules": [{"apiGroups": ["coordination.k8s.io"],
+                "resources": ["leases"], "verbs": ["create"]}]}),
+        );
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/admin-create-leases",
+            &serde_json::json!({"subjects": [{"kind": "User", "name": "admin"}],
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+                    "name": "admin-create-leases"}}),
+        );
+        let body = serde_json::json!({
+            "apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+            "metadata": {"name": "new", "namespace": "default",
+                "deletionTimestamp": "2030-01-01T00:00:00Z", "deletionGracePeriodSeconds": 0},
+            "spec": {"holderIdentity": "h"}
+        });
+        replace_namespaced_resource(
+            State(state),
+            Path((
+                "coordination.k8s.io".into(),
+                "v1".into(),
+                "default".into(),
+                "leases".into(),
+                "new".into(),
+            )),
+            axum::extract::Query(ReplaceQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await
+        .map(|_| ())
+        .expect("PUT-create must succeed");
+        let stored = store
+            .get("/registry/coordination.k8s.io/leases/default/new")
+            .await
+            .unwrap()
+            .expect("created");
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["deletionTimestamp"].is_null()
+                && v["metadata"]["deletionGracePeriodSeconds"].is_null(),
+            "a create must never be born Terminating: {v}"
+        );
+    }
+
     /// A PATCH must not be able to un-terminate an object: a controller waiting on the
     /// finalizer would otherwise see its deletion silently cancelled by any patcher.
     #[tokio::test]

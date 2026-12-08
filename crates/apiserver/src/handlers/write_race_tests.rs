@@ -519,7 +519,7 @@ async fn cr_status_and_scale_do_not_resurrect() {
         Extension(user()),
         path(),
         json_headers(),
-        bytes_of(&json!({"metadata": {"resourceVersion": stored.revision.to_string()}, "status": {"ready": true}})),
+        bytes_of(&json!({"metadata": {"name": "w", "resourceVersion": stored.revision.to_string()}, "status": {"ready": true}})),
     )
     .await;
     assert_stays_deleted(&mock, &key, result).await;
@@ -1115,6 +1115,218 @@ async fn patch_pod_status_stale_pinned_resource_version_is_409() {
             "{ct}: a status patch pinned to a stale resourceVersion must not be applied"
         );
         assert_eq!(code(patch(current).await), StatusCode::OK, "{ct}");
+    }
+}
+
+/// Upstream runs `checkName` on every PUT, custom resources' /status included: a body naming
+/// another object (or none) must be a 400, not a write to the URL's object that hides the
+/// client's bug.
+#[tokio::test]
+async fn cr_status_put_naming_another_object_is_400() {
+    let mock = Arc::new(MockStore::new());
+    let (state, key) = install_cluster_cr(&mock).await;
+    let put = |meta: Value| {
+        crate::handlers::cr::put_cr_status(
+            State(state.clone()),
+            Extension(user()),
+            Path((
+                "example.io".to_string(),
+                "v1".to_string(),
+                "widgets".to_string(),
+                "w".to_string(),
+            )),
+            json_headers(),
+            bytes_of(&json!({"apiVersion": "example.io/v1", "kind": "Widget",
+                "metadata": meta, "status": {"ready": true}})),
+        )
+    };
+    for meta in [json!({"name": "other"}), json!({})] {
+        let err = put(meta.clone())
+            .await
+            .map(|_| ())
+            .expect_err("a CR status PUT with the wrong name must be refused");
+        crate::handlers::test_support::assert_identity_mismatch(&err, &meta.to_string(), "name");
+    }
+    let stored: Value =
+        serde_json::from_slice(&mock.inner.get(&key).await.unwrap().unwrap().value).unwrap();
+    assert!(
+        stored["status"].is_null(),
+        "a refused PUT must not write: {stored}"
+    );
+    let rv = mock
+        .inner
+        .get(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    let ok = put(json!({"name": "w", "resourceVersion": rv}))
+        .await
+        .map(|_| ());
+    assert!(ok.is_ok(), "control: a matching name succeeds: {ok:?}");
+}
+
+fn job_with_selector(uid: &str) -> Value {
+    let mut job = json!({
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": "j", "namespace": "default", "uid": uid},
+        "spec": {
+            "selector": {"matchLabels": {"controller-uid": uid}},
+            "template": {
+                "metadata": {"labels": {"controller-uid": uid}},
+                "spec": {"restartPolicy": "Never", "containers": [{"name": "c", "image": "i"}]}
+            }
+        }
+    });
+    crate::handlers::defaults::apply_defaults("batch", "jobs", &mut job);
+    job
+}
+
+fn event_at(time: &str) -> Value {
+    let mut ev = json!({
+        "apiVersion": "events.k8s.io/v1", "kind": "Event",
+        "metadata": {"name": "ev", "namespace": "default"},
+        "involvedObject": {"kind": "Pod", "name": "p", "namespace": "default"},
+        "reportingController": "c", "reportingInstance": "i",
+        "action": "a", "reason": "r", "type": "Normal", "note": "n",
+        "eventTime": time
+    });
+    crate::handlers::defaults::apply_defaults("events.k8s.io", "events", &mut ev);
+    ev
+}
+
+const SET_TIME: &str = "2026-01-01T00:00:00.000000Z";
+const ZERO_TIME: &str = "0001-01-01T00:00:00.000000Z";
+
+async fn patch_ns(
+    state: &AppState<MockStore>,
+    group: &str,
+    plural: &str,
+    name: &str,
+    ct: &'static str,
+    body: &Value,
+) -> Result<(), StatusError> {
+    crate::handlers::resource::patch_namespaced_resource(
+        State(state.clone()),
+        Path((
+            group.into(),
+            "v1".into(),
+            "default".into(),
+            plural.into(),
+            name.into(),
+        )),
+        Query(Default::default()),
+        Extension(user()),
+        headers(ct),
+        bytes_of(body),
+    )
+    .await
+    .map(|_| ())
+}
+
+/// An update-only rule (Job selector immutability, Event eventTime) is enforced only when the
+/// PATCH handler hands the stored object to the validator; if the load site stops doing so,
+/// the patch silently gets create validation and mutates fields upstream pins.
+#[tokio::test]
+async fn patch_rejects_immutable_job_selector_and_zero_event_time() {
+    let mock = Arc::new(MockStore::new());
+    let state = state_of(&mock);
+    let job_key = crate::keys::group_object_key("batch", "jobs", Some("default"), "j");
+    seed(&mock, &job_key, &job_with_selector("u1")).await;
+    let ev_key = crate::keys::group_object_key("events.k8s.io", "events", Some("default"), "ev");
+    seed(&mock, &ev_key, &event_at(SET_TIME)).await;
+    let merge = "application/merge-patch+json";
+
+    let ok = patch_ns(
+        &state,
+        "batch",
+        "jobs",
+        "j",
+        merge,
+        &json!({"metadata": {"labels": {"x": "y"}}}),
+    )
+    .await;
+    assert!(ok.is_ok(), "control: a valid Job patch must pass: {ok:?}");
+
+    let err = patch_ns(
+        &state,
+        "batch",
+        "jobs",
+        "j",
+        merge,
+        &json!({"spec": {"selector": {"matchLabels": {"controller-uid": "u2"}}}}),
+    )
+    .await
+    .expect_err("changing a Job's selector must be rejected");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", err.1.message);
+    assert!(err.1.message.contains("selector"), "{}", err.1.message);
+
+    let err = patch_ns(
+        &state,
+        "events.k8s.io",
+        "events",
+        "ev",
+        merge,
+        &json!({"eventTime": ZERO_TIME}),
+    )
+    .await
+    .expect_err("zeroing an Event's eventTime on update must be rejected");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "{}", err.1.message);
+}
+
+/// Same rules when an apply-create loses the create race and merges into the winner's object.
+#[tokio::test]
+async fn ssa_apply_losing_create_race_still_gets_update_validation() {
+    for (group, plural, name, stored, applied) in [
+        (
+            "batch",
+            "jobs",
+            "j",
+            job_with_selector("u1"),
+            job_with_selector("u2"),
+        ),
+        (
+            "events.k8s.io",
+            "events",
+            "ev",
+            event_at(SET_TIME),
+            event_at(ZERO_TIME),
+        ),
+    ] {
+        let mock = Arc::new(MockStore::new());
+        let state = state_of(&mock);
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/creator",
+            &json!({"rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}),
+        );
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/creator",
+            &json!({
+                "subjects": [{"kind": "User", "name": "test-user"}],
+                "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "creator"}
+            }),
+        );
+        let key = crate::keys::group_object_key(group, plural, Some("default"), name);
+        mock.arm_write_before_put(&key, bytes_of(&stored));
+        let mut applied = applied;
+        applied["metadata"] = json!({"name": name, "namespace": "default"});
+        let err = patch_ns(
+            &state,
+            group,
+            plural,
+            name,
+            "application/apply-patch+yaml",
+            &applied,
+        )
+        .await
+        .expect_err("the raced apply changes an immutable field and must be rejected");
+        assert_eq!(
+            err.0,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{plural}: {}",
+            err.1.message
+        );
     }
 }
 

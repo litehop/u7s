@@ -538,10 +538,6 @@ mod immutable {
                 _ => Want::Invalid,
             };
         }
-        if verb == Verb::Json && t.name != "pod" {
-            // A JSON Patch on a generic /status may only target /status paths.
-            return Want::Invalid;
-        }
         if is_custom(t) {
             if verb == Verb::Strategic {
                 return Want::Unsupported;
@@ -645,8 +641,7 @@ mod immutable {
                         }
                         if want == Want::Invalid && ok {
                             let msg = resp["message"].as_str().unwrap_or_default();
-                            let is_status_json = status && verb == Verb::Json;
-                            if !is_status_json && !msg.contains("field is immutable") {
+                            if !msg.contains("field is immutable") {
                                 failures
                                     .push(format!("{cell}: 422 without immutable cause: {msg}"));
                             }

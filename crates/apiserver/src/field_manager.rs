@@ -430,6 +430,7 @@ const STATUS_RESETS_METADATA: &[&str] = &[
     "PriorityLevelConfiguration",
     "PodCertificateRequest",
     "ResourceClaim",
+    "CSINode",
     "DeviceTaintRule",
     "ServiceCIDR",
     "StorageVersionMigration",

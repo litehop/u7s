@@ -57,12 +57,12 @@ pub(crate) fn merge_incoming_metadata(
     group: &str,
     write: Write,
 ) -> Result<(), crate::status::StatusError> {
+    if write != Write::Patch {
+        check_put_identity(&current["metadata"], &incoming["metadata"])?;
+    }
     let Some(kind) = kind else {
         return Ok(());
     };
-    if write == Write::Put {
-        check_put_identity(&current["metadata"], &incoming["metadata"])?;
-    }
     let mut incoming = incoming.clone();
     crate::field_manager::strip_paths(
         &mut incoming,
@@ -91,7 +91,11 @@ pub(crate) fn merge_incoming_metadata(
     super::generic::check_immutable_metadata(group, kind, &current["metadata"], incoming_meta)?;
     check_no_new_finalizers(group, kind, &current["metadata"], incoming_meta)?;
     let saved = protected_metadata(&current["metadata"], kind);
-    crate::patch::merge_patch(&mut current["metadata"], incoming_meta);
+    if write == Write::JsonPatch {
+        current["metadata"] = incoming_meta.clone();
+    } else {
+        crate::patch::merge_patch(&mut current["metadata"], incoming_meta);
+    }
     restore_metadata(&mut current["metadata"], saved);
     Ok(())
 }
@@ -171,11 +175,14 @@ fn check_no_new_finalizers(
 }
 
 /// Whether a status write is a PUT (its body `uid` is a storage precondition upstream) or a
-/// PATCH (no precondition, so a differing `uid` fails validation).
+/// PATCH (no precondition, so a differing `uid` fails validation). A JSON Patch hands over the
+/// whole patched object, so its metadata replaces the stored one (a `remove` op takes effect)
+/// and its name is checked like a PUT body's.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Write {
     Put,
     Patch,
+    JsonPatch,
 }
 
 /// What a status-subresource write takes from `patch`, and so what an apply to it owns:
@@ -618,8 +625,12 @@ pub async fn patch_resource_status<S: Store>(
 
         match patch_type {
             PatchType::Json => {
-                validate_status_json_patch_paths(&patch)?;
-                apply_json_patch(&mut current.body, &patch)?;
+                apply_status_json_patch(
+                    &mut current.body,
+                    &patch,
+                    Some(meta.kind.as_str()),
+                    &group,
+                )?;
             }
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
@@ -1075,8 +1086,12 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
 
         match patch_type {
             PatchType::Json => {
-                validate_status_json_patch_paths(&patch)?;
-                apply_json_patch(&mut current.body, &patch)?;
+                apply_status_json_patch(
+                    &mut current.body,
+                    &patch,
+                    cr_ctx.is_none().then_some(kind.as_str()),
+                    &group,
+                )?;
             }
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
@@ -1290,14 +1305,34 @@ pub(crate) fn replace_status_field_dynamic(
     Ok(())
 }
 
-/// Validate that every op in a JSON Patch sent to a /status subresource targets
-/// only `/status/...`. A client with `patch <res>/status` must not be able to write
-/// spec OR metadata via this endpoint — both are privilege escalation: `/spec` lets a
-/// status-only grant control the resource's desired state, and `/metadata` (e.g.
-/// `/metadata/labels`) lets it rewrite labels that drive policy decisions elsewhere
-/// (for Namespace, the pod-security.kubernetes.io/enforce label PSA reads).
+/// Apply a JSON Patch sent to a `/status` subresource. Upstream applies the ops to the whole
+/// object and then lets the status strategy reset what the subresource does not own, so a
+/// `/metadata` op is not an error: it takes effect for metadata the kind's strategy leaves
+/// writable (checked like any other write), and is dropped for what the strategy resets or
+/// protects. Only `status` and `metadata` are taken from the patched object.
 ///
-/// Returns 422 if any op path is outside `/status`.
+/// `kind` is the built-in kind; `None` is a custom resource, whose strategy resets all of
+/// `metadata`.
+pub(crate) fn apply_status_json_patch(
+    current: &mut serde_json::Value,
+    patch: &serde_json::Value,
+    kind: Option<&str>,
+    group: &str,
+) -> Result<(), crate::status::StatusError> {
+    validate_status_json_patch_paths(patch)?;
+    let mut patched = current.clone();
+    apply_json_patch(&mut patched, patch)?;
+    match patched["status"].take() {
+        serde_json::Value::Null => {
+            current.as_object_mut().map(|m| m.remove("status"));
+        }
+        status => current["status"] = status,
+    }
+    merge_incoming_metadata(current, &patched, kind, group, Write::JsonPatch)
+}
+
+/// Every op in a JSON Patch sent to a `/status` subresource must target `/status` or
+/// `/metadata`. `/spec` is refused (422): the status strategy would discard it.
 pub(crate) fn validate_status_json_patch_paths(
     patch: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
@@ -1308,9 +1343,11 @@ pub(crate) fn validate_status_json_patch_paths(
         let path = op["path"].as_str().ok_or_else(|| {
             Status::unprocessable_entity("JSON patch op missing 'path' field".into())
         })?;
-        if !path.starts_with("/status/") && path != "/status" {
+        let under = |root: &str| path == root || path.starts_with(&format!("{root}/"));
+        if !under("/status") && !under("/metadata") {
             return Err(Status::unprocessable_entity(format!(
-                "JSON patch on /status subresource may only target /status paths; got '{path}'"
+                "JSON patch on /status subresource may only target /status or /metadata \
+                 paths; got '{path}'"
             )));
         }
     }
@@ -5595,11 +5632,11 @@ mod tests {
         let store = Arc::new(SqliteStore::new(":memory:").unwrap());
         let csinode = serde_json::json!({
             "apiVersion": "storage.k8s.io/v1",
-            "kind": "CSINode",
+            "kind": "PersistentVolume",
             "metadata": { "name": "specguard-node", "resourceVersion": "1" },
-            "spec": { "drivers": [{"name": "csi.io"}] }
+            "spec": { "storageClassName": "keep" }
         });
-        let key = "/registry/storage.k8s.io/csinodes/specguard-node";
+        let key = "/registry/persistentvolumes/specguard-node";
         store
             .put(
                 key,
@@ -5617,17 +5654,17 @@ mod tests {
 
         let put_body = serde_json::json!({
             "apiVersion": "storage.k8s.io/v1",
-            "kind": "CSINode",
+            "kind": "PersistentVolume",
             "metadata": { "name": "specguard-node", "annotations": { "x": "y" }, "resourceVersion": "1" },
-            "spec": { "drivers": [] },
-            "status": { "ready": true }
+            "spec": { "storageClassName": "overwritten" },
+            "status": { "phase": "Bound" }
         });
         let result = put_resource_status(
             axum::extract::State(state),
             axum::extract::Path((
-                "storage.k8s.io".into(),
+                "".into(),
                 "v1".into(),
-                "csinodes".into(),
+                "persistentvolumes".into(),
                 "specguard-node".into(),
             )),
             axum::Extension(test_user()),
@@ -5640,14 +5677,14 @@ mod tests {
         let stored = store.get(key).await.unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
         assert_eq!(
-            v["spec"]["drivers"][0]["name"], "csi.io",
+            v["spec"]["storageClassName"], "keep",
             "spec from the stored object must survive a PUT /status that contains a different spec"
         );
         assert_eq!(
             v["metadata"]["annotations"]["x"], "y",
             "annotation from PUT body must be applied"
         );
-        assert_eq!(v["status"]["ready"], true, "status must be updated");
+        assert_eq!(v["status"]["phase"], "Bound", "status must be updated");
     }
 
     /// PUT /status must not let a status write overwrite immutable identity (uid).

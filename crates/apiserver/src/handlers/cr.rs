@@ -6385,9 +6385,7 @@ pub async fn patch_cr_status<S: Store>(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, crate::status::StatusError> {
-    use crate::handlers::json_patch::{
-        apply_json_patch, detect_patch_type, ssa_body_to_json, PatchType,
-    };
+    use crate::handlers::json_patch::{detect_patch_type, ssa_body_to_json, PatchType};
     use crate::{keys::group_object_key, types::ResourceKey, util::parse_resource_version};
 
     validate_path_segment("name", &name)?;
@@ -6464,8 +6462,12 @@ pub async fn patch_cr_status<S: Store>(
 
         match patch_type {
             PatchType::Json => {
-                crate::handlers::status::validate_status_json_patch_paths(&patch)?;
-                apply_json_patch(&mut current, &patch)?;
+                crate::handlers::status::apply_status_json_patch(
+                    &mut current,
+                    &patch,
+                    cr_ctx.is_none().then_some(kind.as_str()),
+                    &group,
+                )?;
             }
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
@@ -18561,7 +18563,10 @@ mod tests {
                 axum::Extension(crate::auth::UserInfo::default()),
                 Path((group.clone(), version.clone(), plural.clone(), name.clone())),
                 axum::http::HeaderMap::new(),
-                Bytes::from(serde_json::json!({ "status": { "ready": false } }).to_string()),
+                Bytes::from(
+                    serde_json::json!({ "metadata": { "name": &name }, "status": { "ready": false } })
+                        .to_string()
+                ),
             )
             .await
             .is_ok(),
