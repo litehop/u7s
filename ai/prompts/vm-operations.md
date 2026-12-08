@@ -27,7 +27,8 @@ the address rewrite automatically when given `--port <PORT>`.
 Each worker VM forwards to a different host port so parallel log/exec/attach requests
 don't collide. Always pass `--kubelet-port <KUBELET_PORT>` to `run-all.sh` and
 `u7s-start.sh` — `run-all.sh` (via `lima-start.sh`) provisions the VM with this port
-automatically on first run; no separate provisioning step is needed.
+automatically on first run. To change an existing VM's port, re-provision with
+`--reset --kubelet-port <N>`; never hand-edit `~/.lima/<vm>/lima.yaml` (generated).
 
 **When you finish**, reap your host processes with
 `scripts/conformance/reset.sh --host-only --workdir ./temp/u7s --port <PORT>`,
