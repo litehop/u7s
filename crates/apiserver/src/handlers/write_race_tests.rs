@@ -222,7 +222,7 @@ async fn namespaced_status_put_does_not_resurrect() {
         )),
         Some(Extension(user())),
         json_headers(),
-        bytes_of(&json!({"status": {"readyReplicas": 1}})),
+        bytes_of(&json!({"status": {"replicas": 3, "readyReplicas": 1}})),
     )
     .await;
     assert_stays_deleted(&mock, key, result).await;
@@ -383,7 +383,7 @@ async fn namespace_replace_finalize_and_status_do_not_resurrect() {
         Path("doomed".into()),
         Some(Extension(user())),
         json_headers(),
-        bytes_of(&json!({"status": {"phase": "Terminating"}})),
+        bytes_of(&json!({"status": {"phase": "Active"}})),
     )
     .await;
     assert_stays_deleted(&mock, key, result).await;

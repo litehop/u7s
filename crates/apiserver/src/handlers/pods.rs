@@ -20178,6 +20178,8 @@ mod handler_tests {
             "fin-pod",
             serde_json::json!({
                 "metadata": {
+                    "name": "fin-pod",
+                    "namespace": "default",
                     "finalizers": ["batch.kubernetes.io/job-tracking"],
                     "deletionTimestamp": "2024-01-01T00:00:00Z"
                 }
