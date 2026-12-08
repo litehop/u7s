@@ -1543,7 +1543,8 @@ async fn watch_generic_impl<S: Store>(
                                 // actually-requested version first (see convert_watched_cr_object)
                                 // — the same ordering as Added/Modified above, so a cross-version
                                 // field selector is evaluated against the shape the client asked
-                                // for. If no body is available, send unconditionally (conservative).
+                                // for. With no body available, a selector-less watch gets the event
+                                // unconditionally; a selector-scoped watch is ended with 410.
                                 // Also skip if we already emitted a synthetic DELETED for this key
                                 // (locally_deleted tracks keys for which DELETED was already sent).
                                 let emit_body = body.clone();
@@ -1552,6 +1553,8 @@ async fn watch_generic_impl<S: Store>(
                                 // serialize it once directly instead of round-tripping it back
                                 // to Bytes here just so encode_watch_event can reparse it.
                                 let mut prebuilt: Option<Bytes> = None;
+                                let mut unfilterable = false;
+                                let selector_scoped = watch_tracks_ever_matched(&label_selector, &field_selector);
                                 let should_send = if locally_deleted.contains(key.as_str()) {
                                     // Already sent a synthetic DELETED for this object; the real
                                     // DELETED is redundant for this watcher. Clear the tracking entry.
@@ -1613,14 +1616,36 @@ async fn watch_generic_impl<S: Store>(
                                                 }
                                             }
                                         } else {
+                                            unfilterable = selector_scoped;
                                             true
                                         }
                                     } else {
+                                        unfilterable = selector_scoped;
                                         true
                                     }
                                 } else {
+                                    unfilterable = selector_scoped;
                                     true
                                 };
+                                if unfilterable {
+                                    // A tombstone whose body is gone (or unreadable) cannot be
+                                    // checked against the selector, and sending it would leak
+                                    // other objects' names to a watcher that may only be
+                                    // authorized for the selected ones. Like the cacher when it
+                                    // cannot serve history, end the watch with 410 so the client
+                                    // relists through the filtered list path.
+                                    tracing::debug!(
+                                        prefix = %prefix,
+                                        key = %key,
+                                        "watch: DELETED tombstone cannot be selector-filtered, ending watch with 410"
+                                    );
+                                    let horizon = state_for_conversion.store.compaction_horizon();
+                                    u7s_store::metrics::WATCH_CLOSED_TOTAL
+                                        .with_label_values(&["compacted"])
+                                        .inc();
+                                    yield Ok::<Bytes, axum::BoxError>(Bytes::from(compacted_error_line(horizon)));
+                                    break;
+                                }
                                 tracing::debug!(
                                     prefix = %prefix,
                                     key = %key,
@@ -4461,6 +4486,229 @@ mod tests {
             "an object that still matches the selector must not receive a synthetic \
              DELETE just because it was modified"
         );
+    }
+
+    // -- lag-recovery replay of deletion tombstones vs selector-scoped watches --
+
+    const LEAK_KEEP: &str = "keep";
+
+    /// Opens a watch, then (without reading it) deletes other objects and churns enough writes
+    /// to overrun the broadcast channel and compact the shard ring, so the watcher takes the
+    /// lag-recovery path; with `stripped`, the oldest tombstones have lost their bodies.
+    /// Returns the NDJSON lines the watcher then receives.
+    async fn lag_replay_lines(
+        cluster_scoped: bool,
+        stripped: bool,
+        root_prefix: bool,
+        label_selector: Option<&str>,
+        field_selector: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        use crate::state::AppState;
+        use std::sync::Arc;
+        use u7s_store::SqliteStore;
+
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let (kind, root) = if cluster_scoped {
+            ("Namespace", "/registry/namespaces/")
+        } else {
+            ("ConfigMap", "/registry/configmaps/")
+        };
+        let victim_ns = if root_prefix { "other" } else { "default" };
+        let key = |ns: &str, name: &str| {
+            if cluster_scoped {
+                format!("{root}{name}")
+            } else {
+                format!("{root}{ns}/{name}")
+            }
+        };
+        let body = |ns: &str, name: &str, label: &str, v: usize| {
+            let mut meta = serde_json::json!({ "name": name, "labels": { "app": label } });
+            if !cluster_scoped {
+                meta["namespace"] = serde_json::json!(ns);
+            }
+            bytes::Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": "v1", "kind": kind, "metadata": meta, "data": { "v": v.to_string() }
+                }))
+                .unwrap(),
+            )
+        };
+
+        let prefix = if cluster_scoped || root_prefix {
+            root.to_string()
+        } else {
+            format!("{root}default/")
+        };
+        let keep_ns = "default";
+        store
+            .put(
+                key(keep_ns, LEAK_KEEP),
+                body(keep_ns, LEAK_KEEP, "keep", 0),
+                Some(0),
+            )
+            .await
+            .unwrap();
+        let state = AppState::new(
+            Arc::clone(&store),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let resp = watch_generic(
+            state,
+            WatchConfig {
+                prefix,
+                api_version: "v1".into(),
+                kind: kind.into(),
+                from_revision: 0,
+                initial_items: None,
+                explicit_no_initial_events: false,
+                label_selector: label_selector.map(Into::into),
+                field_selector: field_selector.map(Into::into),
+                allow_watch_bookmarks: false,
+                username: "test-user".into(),
+                as_partial_object_metadata: false,
+                group: "".into(),
+                plural: "".into(),
+                timeout_seconds: Some(1),
+            },
+        )
+        .await
+        .unwrap_or_else(|_| panic!("watch must open"));
+
+        let victims = if stripped { 600 } else { 3 };
+        for i in 0..victims {
+            let name = format!("other-{i}");
+            store
+                .put(
+                    key(victim_ns, &name),
+                    body(victim_ns, &name, "other", 0),
+                    Some(0),
+                )
+                .await
+                .unwrap();
+            store.delete(key(victim_ns, &name), None).await.unwrap();
+        }
+        if !stripped {
+            for i in 0..1100 {
+                store
+                    .put(
+                        key(keep_ns, LEAK_KEEP),
+                        body(keep_ns, LEAK_KEEP, "keep", i + 1),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        store.delete(key(keep_ns, LEAK_KEEP), None).await.unwrap();
+        read_watch_body_with_timeout(resp).await
+    }
+
+    fn deleted_names(lines: &[serde_json::Value]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l["type"] == "DELETED")
+            .map(|l| {
+                l["object"]["metadata"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect()
+    }
+
+    fn assert_no_foreign_deletes(lines: &[serde_json::Value], why: &str) {
+        let leaked: Vec<String> = deleted_names(lines)
+            .into_iter()
+            .filter(|n| n != LEAK_KEEP)
+            .collect();
+        assert!(leaked.is_empty(), "{why}: leaked DELETED for {leaked:?}");
+    }
+
+    fn assert_ends_with_410(lines: &[serde_json::Value]) {
+        let last = lines.last().expect("stream must not be empty");
+        assert_eq!(
+            (last["type"].as_str(), last["object"]["code"].as_u64()),
+            (Some("ERROR"), Some(410)),
+            "a watch that cannot be served faithfully must end in 410 so the client relists"
+        );
+    }
+
+    /// A name-selector watcher whose only grant is resourceNames=[keep] must not learn the
+    /// names of other objects deleted while it lagged, even when their tombstones lost their
+    /// bodies; it still gets its own object's DELETED.
+    #[tokio::test]
+    async fn lag_replay_of_stripped_tombstones_does_not_leak_names_past_name_selector() {
+        for cluster in [false, true] {
+            let lines =
+                lag_replay_lines(cluster, true, false, None, Some("metadata.name=keep")).await;
+            assert_no_foreign_deletes(&lines, &format!("cluster={cluster} stripped name selector"));
+            assert!(
+                deleted_names(&lines).contains(&LEAK_KEEP.to_string()),
+                "the watcher's own object's DELETED must still arrive: {lines:?}"
+            );
+            assert_ends_with_410(&lines);
+        }
+    }
+
+    /// Full-tier tombstones carry bodies and are filtered normally; the watcher keeps its own
+    /// object's DELETED and sees nothing foreign.
+    #[tokio::test]
+    async fn lag_replay_of_full_tombstones_is_filtered_by_name_selector() {
+        for cluster in [false, true] {
+            let lines =
+                lag_replay_lines(cluster, false, false, None, Some("metadata.name=keep")).await;
+            assert_no_foreign_deletes(&lines, &format!("cluster={cluster} full name selector"));
+            assert!(
+                deleted_names(&lines).contains(&LEAK_KEEP.to_string()),
+                "{lines:?}"
+            );
+        }
+    }
+
+    /// An all-namespaces watcher restricted to one namespace by fieldSelector must not learn of
+    /// deletes in other namespaces through body-less tombstones.
+    #[tokio::test]
+    async fn lag_replay_of_stripped_tombstones_does_not_leak_other_namespaces_past_namespace_selector(
+    ) {
+        let lines =
+            lag_replay_lines(false, true, true, None, Some("metadata.namespace=default")).await;
+        assert_no_foreign_deletes(&lines, "stripped namespace selector");
+        assert_ends_with_410(&lines);
+        let full =
+            lag_replay_lines(false, false, true, None, Some("metadata.namespace=default")).await;
+        assert_no_foreign_deletes(&full, "full namespace selector");
+    }
+
+    /// Same leak through a label selector: body-less tombstones carry no labels to match.
+    #[tokio::test]
+    async fn lag_replay_of_stripped_tombstones_does_not_leak_names_past_label_selector() {
+        for cluster in [false, true] {
+            let lines = lag_replay_lines(cluster, true, false, Some("app=keep"), None).await;
+            assert_no_foreign_deletes(
+                &lines,
+                &format!("cluster={cluster} stripped label selector"),
+            );
+            assert_ends_with_410(&lines);
+            let full = lag_replay_lines(cluster, false, false, Some("app=keep"), None).await;
+            assert_no_foreign_deletes(&full, &format!("cluster={cluster} full label selector"));
+        }
+    }
+
+    /// A watch with no selector has nothing to filter against, so stripped tombstones must still
+    /// be delivered; dropping them would hide deletes from informers.
+    #[tokio::test]
+    async fn lag_replay_of_stripped_tombstones_still_reaches_unselected_watch() {
+        for cluster in [false, true] {
+            let lines = lag_replay_lines(cluster, true, false, None, None).await;
+            let names = deleted_names(&lines);
+            assert!(
+                names.contains(&"other-0".to_string()),
+                "cluster={cluster}: the oldest (stripped) delete must reach a no-selector watch"
+            );
+            assert!(names.contains(&LEAK_KEEP.to_string()));
+        }
     }
 
     // -- watch_tracks_ever_matched --

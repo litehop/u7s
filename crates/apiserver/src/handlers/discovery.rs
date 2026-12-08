@@ -516,6 +516,7 @@ pub(crate) async fn refresh_discovery_cache<S: Store>(state: &AppState<S>) {
 /// so the cache can hold an owned, `Clone`-able snapshot without adding either derive there.
 fn typed_resource_to_cached(r: &APIResourceDiscovery) -> CachedDiscoveryResource {
     CachedDiscoveryResource {
+        categories: r.categories.clone(),
         resource: r.resource.clone(),
         kind: r.response_kind.kind.clone(),
         namespaced: r.scope == "Namespaced",
@@ -538,6 +539,7 @@ fn typed_resource_to_cached(r: &APIResourceDiscovery) -> CachedDiscoveryResource
 /// from a cached snapshot on every discovery request.
 fn cached_resource_to_typed(r: &CachedDiscoveryResource) -> APIResourceDiscovery {
     APIResourceDiscovery {
+        categories: r.categories.clone(),
         resource: r.resource.clone(),
         response_kind: DiscoveryResponseKind {
             kind: r.kind.clone(),
@@ -774,6 +776,7 @@ async fn crd_group_resources<S: Store>(
                 });
             }
             APIResourceDiscovery {
+                categories: crd.spec.names.categories.clone(),
                 resource: crd.spec.names.plural.clone(),
                 response_kind: DiscoveryResponseKind {
                     kind: crd.spec.names.kind.clone(),
@@ -843,6 +846,10 @@ fn api_resources_to_discovery_resources(
                 .get("shortNames")
                 .map(value_to_string_vec)
                 .unwrap_or_default();
+            let categories = r
+                .get("categories")
+                .map(value_to_string_vec)
+                .unwrap_or_default();
 
             // Find subresources that belong to this resource.
             let prefix = format!("{name}/");
@@ -868,6 +875,7 @@ fn api_resources_to_discovery_resources(
                 .collect();
 
             Some(APIResourceDiscovery {
+                categories,
                 resource: name.to_string(),
                 response_kind: DiscoveryResponseKind {
                     kind: kind.to_string(),
@@ -885,7 +893,52 @@ fn api_resources_to_discovery_resources(
 /// Return the core v1 resource list as a JSON value (for aggregated discovery).
 fn api_v1_resource_list_value() -> serde_json::Value {
     let list = crate::types::ApiResourceList::v1();
-    serde_json::to_value(&list).unwrap_or(serde_json::Value::Null)
+    with_categories(
+        "",
+        serde_json::to_value(&list).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Categories of the built-in `group`/`resource`, mirroring upstream's per-storage
+/// `Categories()` (`pkg/registry/**/storage/storage.go`, the apiextensions and kube-aggregator
+/// registries). Single source for legacy and aggregated discovery; `kubectl get all` expands
+/// `all` from this.
+fn builtin_categories(group: &str, resource: &str) -> &'static [&'static str] {
+    match (group, resource) {
+        ("", "pods" | "replicationcontrollers" | "services")
+        | ("apps", "daemonsets" | "deployments" | "replicasets" | "statefulsets")
+        | ("batch", "cronjobs" | "jobs")
+        | ("autoscaling", "horizontalpodautoscalers") => &["all"],
+        (
+            "admissionregistration.k8s.io",
+            "mutatingadmissionpolicies"
+            | "mutatingadmissionpolicybindings"
+            | "mutatingwebhookconfigurations"
+            | "validatingadmissionpolicies"
+            | "validatingadmissionpolicybindings"
+            | "validatingwebhookconfigurations",
+        )
+        | ("apiextensions.k8s.io", "customresourcedefinitions")
+        | ("apiregistration.k8s.io", "apiservices") => &["api-extensions"],
+        _ => &[],
+    }
+}
+
+/// Stamp `categories` on every top-level built-in resource of a legacy discovery list.
+fn with_categories(group: &str, mut list: serde_json::Value) -> serde_json::Value {
+    let Some(resources) = list["resources"].as_array_mut() else {
+        return list;
+    };
+    for r in resources {
+        let Some(name) = r["name"].as_str() else {
+            continue;
+        };
+        let categories = builtin_categories(group, name);
+        if !categories.is_empty() {
+            r["categories"] = serde_json::json!(categories);
+        }
+    }
+    list
 }
 
 /// Handler for `GET /discovery/v2` — always returns the aggregated discovery list.
@@ -909,6 +962,10 @@ pub async fn aggregated_discovery_v2<S: Store>(
 
 /// Return the static APIResourceList for a well-known group/version, or None if unknown.
 fn static_group_resources(group: &str, version: &str) -> Option<serde_json::Value> {
+    static_group_resources_uncategorized(group, version).map(|l| with_categories(group, l))
+}
+
+fn static_group_resources_uncategorized(group: &str, version: &str) -> Option<serde_json::Value> {
     match (group, version) {
         ("admissionregistration.k8s.io", "v1") => Some(admissionregistration_v1_resources()),
         ("apiextensions.k8s.io", "v1") => Some(apiextensions_v1_resources()),
@@ -1005,6 +1062,9 @@ pub async fn api_group_resources<S: Store>(
                     "shortNames": crd.spec.names.short_names,
                     "verbs": ["create", "delete", "deletecollection", "get", "list", "patch", "update", "watch"]
                 });
+                if !crd.spec.names.categories.is_empty() {
+                    main_entry["categories"] = serde_json::json!(crd.spec.names.categories);
+                }
                 if let Some(sv) = crd.spec.versions.iter().find(|v| v.served && v.storage) {
                     main_entry["storageVersionHash"] = serde_json::Value::String(
                         storage_version_hash(&crd.spec.group, &sv.name, &crd.spec.names.kind),
@@ -4560,6 +4620,171 @@ mod tests {
             "mutatingadmissionpolicies must be in admissionregistration.k8s.io/v1 — \
              GA since k8s 1.32; got: {names:?}"
         );
+    }
+
+    fn aggregated_categories(
+        doc: &crate::types::APIGroupDiscoveryList,
+    ) -> std::collections::BTreeSet<(String, String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for g in &doc.items {
+            for v in &g.versions {
+                for r in &v.resources {
+                    for c in &r.categories {
+                        out.insert((c.clone(), g.metadata.name.clone(), r.resource.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn expected_builtin_categories() -> std::collections::BTreeSet<(String, String, String)> {
+        let mut out = std::collections::BTreeSet::new();
+        for (g, r) in [
+            ("", "pods"),
+            ("", "replicationcontrollers"),
+            ("", "services"),
+            ("apps", "daemonsets"),
+            ("apps", "deployments"),
+            ("apps", "replicasets"),
+            ("apps", "statefulsets"),
+            ("batch", "cronjobs"),
+            ("batch", "jobs"),
+            ("autoscaling", "horizontalpodautoscalers"),
+        ] {
+            out.insert(("all".to_string(), g.to_string(), r.to_string()));
+        }
+        for (g, r) in [
+            ("admissionregistration.k8s.io", "mutatingadmissionpolicies"),
+            (
+                "admissionregistration.k8s.io",
+                "mutatingadmissionpolicybindings",
+            ),
+            (
+                "admissionregistration.k8s.io",
+                "mutatingwebhookconfigurations",
+            ),
+            (
+                "admissionregistration.k8s.io",
+                "validatingadmissionpolicies",
+            ),
+            (
+                "admissionregistration.k8s.io",
+                "validatingadmissionpolicybindings",
+            ),
+            (
+                "admissionregistration.k8s.io",
+                "validatingwebhookconfigurations",
+            ),
+            ("apiextensions.k8s.io", "customresourcedefinitions"),
+            ("apiregistration.k8s.io", "apiservices"),
+        ] {
+            out.insert(("api-extensions".to_string(), g.to_string(), r.to_string()));
+        }
+        out
+    }
+
+    // `kubectl get all` expands the `all` category from discovery; without it kubectl fails with
+    // `the server doesn't have a resource type "all"`. Upstream list: each storage's Categories().
+    #[tokio::test]
+    async fn kubectl_get_all_lists_workloads_because_aggregated_discovery_serves_upstream_categories(
+    ) {
+        let state = make_state();
+        let core =
+            build_aggregated_discovery(&state, "v2", true, &UserInfo::default(), "/api").await;
+        let apis =
+            build_aggregated_discovery(&state, "v2", false, &UserInfo::default(), "/apis").await;
+        let mut got = aggregated_categories(&core);
+        got.extend(aggregated_categories(&apis));
+        assert_eq!(
+            got,
+            expected_builtin_categories(),
+            "aggregated discovery categories must match upstream Categories() exactly"
+        );
+    }
+
+    // Older kubectl/client-go and `kubectl api-resources` fall back to the legacy
+    // APIResourceList; it must carry the same categories as aggregated discovery.
+    #[tokio::test]
+    async fn kubectl_get_all_works_via_legacy_discovery_because_resource_lists_carry_categories() {
+        let mut got = std::collections::BTreeSet::new();
+        let mut lists = vec![("", api_v1_resource_list_value())];
+        for (g, v) in STATIC_GROUPS {
+            lists.push((g, static_group_resources(g, v).unwrap()));
+        }
+        lists.push((
+            "autoscaling",
+            static_group_resources("autoscaling", "v1").unwrap(),
+        ));
+        for (g, list) in lists {
+            for r in list["resources"].as_array().unwrap() {
+                for c in r["categories"].as_array().into_iter().flatten() {
+                    got.insert((
+                        c.as_str().unwrap().to_string(),
+                        g.to_string(),
+                        r["name"].as_str().unwrap().to_string(),
+                    ));
+                }
+            }
+        }
+        assert_eq!(got, expected_builtin_categories());
+    }
+
+    // `kubectl get <category>` for a CRD that declares spec.names.categories must resolve in both
+    // discovery representations.
+    #[tokio::test]
+    async fn crd_declared_categories_are_served_in_legacy_and_aggregated_discovery() {
+        let state = make_state();
+        let body = Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "widgets.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": {
+                        "plural": "widgets", "singular": "widget", "kind": "Widget",
+                        "categories": ["all", "mine"]
+                    },
+                    "scope": "Namespaced",
+                    "versions": [{ "name": "v1", "served": true, "storage": true }]
+                }
+            })
+            .to_string(),
+        );
+        create_crd(
+            State(state.clone()),
+            test_user(),
+            axum::http::HeaderMap::new(),
+            body,
+        )
+        .await
+        .expect("create must succeed");
+
+        let resp = api_group_resources(
+            State(state.clone()),
+            Path(("example.io".to_string(), "v1".to_string())),
+        )
+        .await;
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            val["resources"][0]["categories"],
+            serde_json::json!(["all", "mine"])
+        );
+
+        let agg =
+            build_aggregated_discovery(&state, "v2", false, &UserInfo::default(), "/apis").await;
+        let got = aggregated_categories(&agg);
+        for c in ["all", "mine"] {
+            assert!(got.contains(&(
+                c.to_string(),
+                "example.io".to_string(),
+                "widgets".to_string()
+            )));
+        }
     }
 
     // A CRD whose spec.names.shortNames is non-empty must surface those short names in the
