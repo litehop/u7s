@@ -991,6 +991,14 @@ fn authorize_pod(
     }
 }
 
+/// Why `authorize_pod_create` refused. A missing Node is a 404 (upstream returns the lookup's
+/// NotFound as-is), everything else a 403.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PodCreateDenied {
+    Forbidden(String),
+    NodeNotFound(String),
+}
+
 /// Authorizes a pod CREATE for a `system:node:<name>` identity, porting upstream's
 /// NodeRestriction `admitPodCreate` (`plugin/pkg/admission/noderestriction`): only a mirror
 /// pod (carries the `kubernetes.io/config.mirror` annotation) bound to the requesting node,
@@ -1002,33 +1010,39 @@ fn authorize_pod(
 /// Not reachable from `authorize()`/`authorize_pod` above — see the `"create"` arm's comment
 /// for why the pod body can't reach that layer. Called directly by `create_pod`
 /// (`handlers/pods.rs`) once the create request's body has been parsed.
+///
+/// `node_uid` is the requesting Node's `metadata.uid`: `None` when the Node does not exist,
+/// `Some("")` when it exists without one.
 pub fn authorize_pod_create(
     username: &str,
     groups: &[String],
     pod_body: &serde_json::Value,
     node_uid: Option<&str>,
-) -> Result<(), String> {
+) -> Result<(), PodCreateDenied> {
+    use PodCreateDenied::{Forbidden, NodeNotFound};
     let Some(node_name) = node_identity(username, groups) else {
-        return Err("only a node identity may create mirror pods".to_owned());
+        return Err(Forbidden(
+            "only a node identity may create mirror pods".to_owned(),
+        ));
     };
     if pod_body["metadata"]["annotations"]
         .get(MIRROR_POD_ANNOTATION)
         .is_none()
     {
-        return Err(format!(
+        return Err(Forbidden(format!(
             "pod does not have \"{MIRROR_POD_ANNOTATION}\" annotation, node \"{node_name}\" can only create mirror pods"
-        ));
+        )));
     }
     if pod_body["spec"]["nodeName"].as_str() != Some(node_name) {
-        return Err(format!(
+        return Err(Forbidden(format!(
             "node \"{node_name}\" can only create pods with spec.nodeName set to itself"
-        ));
+        )));
     }
     let owners = pod_body["metadata"]["ownerReferences"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
     let [owner] = owners else {
-        return Err(if owners.is_empty() {
+        return Err(Forbidden(if owners.is_empty() {
             format!(
                 "node \"{node_name}\" can only create pods with an owner reference set to itself"
             )
@@ -1036,48 +1050,61 @@ pub fn authorize_pod_create(
             format!(
                 "node \"{node_name}\" can only create pods with a single owner reference set to itself"
             )
-        });
+        }));
     };
     if owner["apiVersion"].as_str() != Some("v1")
         || owner["kind"].as_str() != Some("Node")
         || owner["name"].as_str() != Some(node_name)
     {
-        return Err(format!(
+        return Err(Forbidden(format!(
             "node \"{node_name}\" can only create pods with an owner reference set to itself"
-        ));
+        )));
     }
     if owner["controller"].as_bool() != Some(true) {
-        return Err(format!(
+        return Err(Forbidden(format!(
             "node \"{node_name}\" can only create pods with a controller owner reference set to itself"
-        ));
+        )));
     }
     if owner["blockOwnerDeletion"].as_bool() == Some(true) {
-        return Err(format!(
+        return Err(Forbidden(format!(
             "node \"{node_name}\" must not set blockOwnerDeletion on an owner reference"
-        ));
+        )));
     }
     let owner_uid = owner["uid"].as_str().unwrap_or_default();
-    match node_uid.filter(|u| !u.is_empty()) {
+    match node_uid {
+        None => return Err(NodeNotFound(node_name.to_owned())),
+        Some("") => {
+            return Err(Forbidden(format!(
+                "node {node_name} has no uid to verify against"
+            )));
+        }
         Some(node_uid) if node_uid == owner_uid => {}
         Some(node_uid) => {
-            return Err(format!(
+            return Err(Forbidden(format!(
                 "node {node_name} UID mismatch: expected {owner_uid} got {node_uid}"
-            ));
+            )));
         }
-        None => return Err(format!("node {node_name} has no uid to verify against")),
     }
-    if let Some(resource) = pod_api_object_reference(pod_body) {
-        return Err(format!(
-            "node \"{node_name}\" can not create pods that reference {resource}"
-        ));
+    match pod_api_object_reference(pod_body) {
+        Err(e) => {
+            return Err(Forbidden(format!(
+                "error checking mirror pod for API references: {e}"
+            )));
+        }
+        Ok(Some(resource)) => {
+            return Err(Forbidden(format!(
+                "node \"{node_name}\" can not create pods that reference {resource}"
+            )));
+        }
+        Ok(None) => {}
     }
     Ok(())
 }
 
 /// Port of upstream `podutil.HasAPIObjectReference`: names the API resource a pod spec
-/// depends on, if any. Volume types outside upstream's allow-list are rejected, as upstream
-/// rejects unknown ones.
-fn pod_api_object_reference(pod: &serde_json::Value) -> Option<&'static str> {
+/// depends on, if any. A volume with no recognised source, or an unrecognised projected
+/// source, is an error with upstream's text.
+fn pod_api_object_reference(pod: &serde_json::Value) -> Result<Option<&'static str>, String> {
     const ALLOWED_VOLUMES: &[&str] = &[
         "awsElasticBlockStore",
         "azureDisk",
@@ -1108,10 +1135,13 @@ fn pod_api_object_reference(pod: &serde_json::Value) -> Option<&'static str> {
         .as_str()
         .is_some_and(|s| !s.is_empty())
     {
-        return Some("serviceaccounts");
+        return Ok(Some("serviceaccounts"));
     }
-    if non_empty(&spec["imagePullSecrets"]) {
-        return Some("secrets");
+    if spec["imagePullSecrets"].as_array().is_some_and(|a| {
+        a.iter()
+            .any(|r| r["name"].as_str().is_some_and(|n| !n.is_empty()))
+    }) {
+        return Ok(Some("secrets"));
     }
     let containers = ["containers", "initContainers", "ephemeralContainers"]
         .into_iter()
@@ -1120,13 +1150,13 @@ fn pod_api_object_reference(pod: &serde_json::Value) -> Option<&'static str> {
     for c in containers {
         for e in c["env"].as_array().into_iter().flatten() {
             if !e["valueFrom"]["secretKeyRef"].is_null() {
-                return Some("secrets");
+                return Ok(Some("secrets"));
             }
             has_config_map |= !e["valueFrom"]["configMapKeyRef"].is_null();
         }
         for e in c["envFrom"].as_array().into_iter().flatten() {
             if !e["secretRef"].is_null() {
-                return Some("secrets");
+                return Ok(Some("secrets"));
             }
             has_config_map |= !e["configMapRef"].is_null();
         }
@@ -1135,56 +1165,69 @@ fn pod_api_object_reference(pod: &serde_json::Value) -> Option<&'static str> {
     // A volume plugin's `secretRef` (rbd, cephfs, iscsi, flexVolume, ...) is a Secret
     // reference even on the types upstream otherwise allows.
     if volumes.iter().any(contains_secret_ref) {
-        return Some("secrets");
+        return Ok(Some("secrets"));
     }
     if has_config_map {
-        return Some("configmaps");
+        return Ok(Some("configmaps"));
     }
     if non_empty(&spec["resourceClaims"]) {
-        return Some("resourceclaims");
+        return Ok(Some("resourceclaims"));
     }
     for v in volumes {
         let Some(obj) = v.as_object() else {
-            return Some("volumes of unknown type");
+            return Err(unknown_volume_type(v));
         };
+        if obj.keys().all(|k| k == "name") {
+            return Err(unknown_volume_type(v));
+        }
         for (key, val) in obj {
             match key.as_str() {
                 "name" => {}
-                "configMap" => return Some("configmaps (via configmap volumes)"),
-                "secret" => return Some("secrets (via secret volumes)"),
-                "csi" => return Some("csidrivers (via CSI volumes)"),
-                "glusterfs" => return Some("endpoints (via glusterFS volumes)"),
-                "persistentVolumeClaim" => return Some("persistentvolumeclaims"),
-                "ephemeral" => return Some("persistentvolumeclaims (via ephemeral volumes)"),
-                "azureFile" => return Some("secrets (via azureFile volumes)"),
+                "configMap" => return Ok(Some("configmaps (via configmap volumes)")),
+                "secret" => return Ok(Some("secrets (via secret volumes)")),
+                "csi" => return Ok(Some("csidrivers (via CSI volumes)")),
+                "glusterfs" => return Ok(Some("endpoints (via glusterFS volumes)")),
+                "persistentVolumeClaim" => return Ok(Some("persistentvolumeclaims")),
+                "ephemeral" => return Ok(Some("persistentvolumeclaims (via ephemeral volumes)")),
+                "azureFile" => return Ok(Some("secrets (via azureFile volumes)")),
                 "projected" => {
                     for s in val["sources"].as_array().into_iter().flatten() {
                         if !s["configMap"].is_null() {
-                            return Some("configmaps (via projected volumes)");
+                            return Ok(Some("configmaps (via projected volumes)"));
                         }
                         if !s["secret"].is_null() {
-                            return Some("secrets (via projected volumes)");
+                            return Ok(Some("secrets (via projected volumes)"));
                         }
                         if !s["serviceAccountToken"].is_null() {
-                            return Some("serviceaccounts (via projected volumes)");
+                            return Ok(Some("serviceaccounts (via projected volumes)"));
                         }
                         if !s["clusterTrustBundle"].is_null() {
-                            return Some("clustertrustbundles");
+                            return Ok(Some("clustertrustbundles"));
                         }
                         if !s["podCertificate"].is_null() {
-                            return Some("podcertificates");
+                            return Ok(Some("podcertificates"));
                         }
                         if s["downwardAPI"].is_null() {
-                            return Some("projected volume sources of unknown type");
+                            return Err(format!(
+                                "unknown source for projected volume {:?}",
+                                v["name"].as_str().unwrap_or_default()
+                            ));
                         }
                     }
                 }
                 k if ALLOWED_VOLUMES.contains(&k) => {}
-                _ => return Some("volumes of unknown type"),
+                _ => return Err(unknown_volume_type(v)),
             }
         }
     }
-    None
+    Ok(None)
+}
+
+fn unknown_volume_type(v: &serde_json::Value) -> String {
+    format!(
+        "unknown volume type for volume  {:?}",
+        v["name"].as_str().unwrap_or_default()
+    )
 }
 
 fn contains_secret_ref(v: &serde_json::Value) -> bool {
@@ -2140,7 +2183,7 @@ mod tests {
         })
     }
 
-    fn create_result(body: &serde_json::Value) -> Result<(), String> {
+    fn create_result(body: &serde_json::Value) -> Result<(), PodCreateDenied> {
         authorize_pod_create(
             "system:node:node-a",
             &[NODES_GROUP.to_owned()],
@@ -2271,6 +2314,18 @@ mod tests {
                 serde_json::json!({"volumes": [{"name": "v", "projected": {"sources": [{"serviceAccountToken": {"path": "t"}}]}}]}),
             ),
             (
+                "volume glusterfs",
+                serde_json::json!({"volumes": [{"name": "v", "glusterfs": {"endpoints": "e", "path": "p"}}]}),
+            ),
+            (
+                "projected clusterTrustBundle",
+                serde_json::json!({"volumes": [{"name": "v", "projected": {"sources": [{"clusterTrustBundle": {"name": "b", "path": "p"}}]}}]}),
+            ),
+            (
+                "projected podCertificate",
+                serde_json::json!({"volumes": [{"name": "v", "projected": {"sources": [{"podCertificate": {"signerName": "s", "keyType": "ED25519"}}]}}]}),
+            ),
+            (
                 "env secretKeyRef",
                 serde_json::json!({"containers": [{"name": "c", "env": [{"name": "A", "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}}]}]}),
             ),
@@ -2326,6 +2381,93 @@ mod tests {
             rejected += 1;
         }
         assert_eq!(rejected, sites.len());
+    }
+
+    #[test]
+    fn mirror_pod_with_unrecognisable_volume_is_rejected_with_upstream_error_text() {
+        let cases: Vec<(&str, serde_json::Value, &str)> = vec![
+            (
+                "name-only volume",
+                serde_json::json!([{"name": "v"}]),
+                "unknown volume type for volume  \"v\"",
+            ),
+            (
+                "volume source this server does not know",
+                serde_json::json!([{"name": "v", "futureVolume": {}}]),
+                "unknown volume type for volume  \"v\"",
+            ),
+            (
+                "non-object volume",
+                serde_json::json!(["v"]),
+                "unknown volume type for volume  \"\"",
+            ),
+            (
+                "empty projected source",
+                serde_json::json!([{"name": "v", "projected": {"sources": [{}]}}]),
+                "unknown source for projected volume \"v\"",
+            ),
+        ];
+        for (name, volumes, want) in cases {
+            let mut body = mirror_pod_body("node-a");
+            body["spec"]["volumes"] = volumes;
+            let Err(PodCreateDenied::Forbidden(msg)) = create_result(&body) else {
+                panic!("{name} must be rejected: a source-less volume would let a node slip past the API-reference check");
+            };
+            assert_eq!(
+                msg,
+                format!("error checking mirror pod for API references: {want}"),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_pod_image_pull_secrets_with_only_empty_names_are_admitted_like_upstream() {
+        for pull_secrets in [
+            serde_json::json!([{}]),
+            serde_json::json!([{"name": ""}]),
+            serde_json::json!([]),
+        ] {
+            let mut body = mirror_pod_body("node-a");
+            body["spec"]["imagePullSecrets"] = pull_secrets.clone();
+            assert!(
+                create_result(&body).is_ok(),
+                "{pull_secrets}: a nameless pull secret references no Secret, so a mirror pod \
+                 carrying it must not be refused"
+            );
+        }
+        let mut body = mirror_pod_body("node-a");
+        body["spec"]["imagePullSecrets"] = serde_json::json!([{}, {"name": "s"}]);
+        assert!(
+            create_result(&body).is_err(),
+            "a named pull secret next to an empty one still references a Secret"
+        );
+    }
+
+    #[test]
+    fn mirror_pod_create_distinguishes_missing_node_from_uid_problems() {
+        let call = |uid: Option<&str>| {
+            authorize_pod_create(
+                "system:node:node-a",
+                &[NODES_GROUP.to_owned()],
+                &mirror_pod_body("node-a"),
+                uid,
+            )
+        };
+        assert_eq!(
+            call(None),
+            Err(PodCreateDenied::NodeNotFound("node-a".to_owned())),
+            "a missing Node is NotFound, as upstream returns the lookup error unchanged"
+        );
+        assert!(
+            matches!(call(Some("")), Err(PodCreateDenied::Forbidden(m)) if m.contains("no uid")),
+            "a Node without a uid cannot be verified against, so the owner reference is refused"
+        );
+        assert!(
+            matches!(call(Some("uid-2")), Err(PodCreateDenied::Forbidden(m)) if m.contains("UID mismatch")),
+            "an owner reference naming another uid must be refused"
+        );
+        assert_eq!(call(Some("uid-1")), Ok(()));
     }
 
     #[test]
