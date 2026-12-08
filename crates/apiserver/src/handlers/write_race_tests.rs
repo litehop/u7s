@@ -180,7 +180,7 @@ async fn status_put_keeps_a_concurrent_write_and_does_not_resurrect() {
             )),
             Extension(user()),
             json_headers(),
-            bytes_of(&json!({"status": {"phase": "Available"}})),
+            bytes_of(&json!({"metadata": {"name": "pv"}, "status": {"phase": "Available"}})),
         )
     };
 
@@ -222,7 +222,9 @@ async fn namespaced_status_put_does_not_resurrect() {
         )),
         Some(Extension(user())),
         json_headers(),
-        bytes_of(&json!({"status": {"replicas": 3, "readyReplicas": 1}})),
+        bytes_of(
+            &json!({"metadata": {"name": "d"}, "status": {"replicas": 3, "readyReplicas": 1}}),
+        ),
     )
     .await;
     assert_stays_deleted(&mock, key, result).await;
@@ -312,7 +314,7 @@ async fn csr_approval_put_and_patch_do_not_resurrect() {
             ..Default::default()
         })
     };
-    let approve = json!({"status": {"conditions": [{
+    let approve = json!({"metadata": {"name": "csr"}, "status": {"conditions": [{
         "type": "Approved", "status": "True", "reason": "r", "message": "m"
     }]}});
 
@@ -383,7 +385,7 @@ async fn namespace_replace_finalize_and_status_do_not_resurrect() {
         Path("doomed".into()),
         Some(Extension(user())),
         json_headers(),
-        bytes_of(&json!({"status": {"phase": "Active"}})),
+        bytes_of(&json!({"metadata": {"name": "doomed"}, "status": {"phase": "Active"}})),
     )
     .await;
     assert_stays_deleted(&mock, key, result).await;
@@ -416,7 +418,7 @@ async fn pod_replace_status_resize_and_ephemeral_do_not_resurrect() {
         ns_path(),
         Some(Extension(user())),
         json_headers(),
-        bytes_of(&json!({"status": {"phase": "Running"}})),
+        bytes_of(&json!({"metadata": {"name": "p"}, "status": {"phase": "Running"}})),
     )
     .await;
     assert_stays_deleted(&mock, &key, result).await;

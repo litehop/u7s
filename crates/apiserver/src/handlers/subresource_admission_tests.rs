@@ -409,7 +409,7 @@ pub(crate) mod cases {
 
     /// Every verb/content-type combination pods/status accepts.
     fn pod_status_writes(phase: &str) -> Vec<Write> {
-        let status = json!({"status": {"phase": phase}});
+        let status = json!({"metadata": {"name": "p"}, "status": {"phase": phase}});
         vec![
             ("PUT", "PUT", "application/json", status.clone()),
             ("merge-PATCH", "PATCH", MERGE, status.clone()),
@@ -1460,7 +1460,7 @@ pub(crate) mod cases {
             .await
             .unwrap();
         let uri = "/apis/certificates.k8s.io/v1/certificatesigningrequests/c1/approval";
-        let cond = json!({"status": {"conditions": [
+        let cond = json!({"metadata": {"name": "c1"}, "status": {"conditions": [
             {"type": "Approved", "status": "True", "reason": "ok"}]}});
         let cells: Vec<Cell> = vec![
             (
@@ -2447,7 +2447,7 @@ pub(crate) mod cases {
                 "UPDATE",
                 "/api/v1/namespaces/default/pods/p/status".into(),
                 "PUT",
-                json!({"status": {"phase": "Running"}}),
+                json!({"metadata": {"name": "p"}, "status": {"phase": "Running"}}),
                 "pod",
             ),
         ];

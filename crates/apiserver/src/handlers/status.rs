@@ -60,15 +60,15 @@ pub(crate) fn merge_incoming_metadata(
     let Some(kind) = kind else {
         return Ok(());
     };
+    if write == Write::Put {
+        check_put_identity(&current["metadata"], &incoming["metadata"])?;
+    }
     let mut incoming = incoming.clone();
     crate::field_manager::strip_paths(
         &mut incoming,
         crate::field_manager::reset_fields(Some(kind), Some("status")),
     );
     let incoming_meta = &incoming["metadata"];
-    if write == Write::Put {
-        check_put_identity(&current["metadata"], incoming_meta)?;
-    }
     if !incoming_meta.is_object() {
         return Ok(());
     }

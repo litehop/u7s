@@ -17241,7 +17241,7 @@ mod handler_tests {
         let put_with = |uid: &str| {
             let state = state.clone();
             let body = serde_json::json!({
-                "metadata": {"uid": uid},
+                "metadata": {"name": "my-pod", "uid": uid},
                 "status": {"phase": "Running"}
             });
             async move {
