@@ -64,7 +64,7 @@ fn object_conflicts(obj: &serde_json::Value, ns: &str) -> bool {
 /// is accepted like upstream, which defaults it from the request.
 fn patch_conflicts(patch: &serde_json::Value, ns: &str) -> bool {
     let Some(ops) = patch.as_array() else {
-        return object_conflicts(patch, ns) || patch.get("metadata").is_some_and(|m| m.is_null());
+        return object_conflicts(patch, ns);
     };
     ops.iter().any(|op| {
         let kind = op["op"].as_str().unwrap_or_default();
@@ -215,6 +215,13 @@ mod tests {
             json!([{"op":"replace","path":"/metadata","value":{"name":"x","namespace":"a"}}]),
             json!([{"op":"copy","from":"/data/x","path":"/metadata/namespace"}]),
             json!([{"op":"move","from":"/data/x","path":"/metadata/namespace"}]),
+            // Non-object values on non-add/replace ops would conflict if the op-kind gate were
+            // removed; the handler judges the patched result instead.
+            json!([{"op":"test","path":"/metadata","value":"x"}]),
+            json!([{"op":"test","path":"","value":"x"}]),
+            json!([{"op":"remove","path":"/metadata"}]),
+            json!([{"op":"remove","path":""}]),
+            json!([{"op":"move","from":"/data/x","path":"/metadata","value":"x"}]),
         ] {
             assert!(!c(accepted.clone()), "{accepted}");
         }
@@ -225,7 +232,10 @@ mod tests {
         let c = |p: serde_json::Value| patch_conflicts(&p, "a");
         assert!(c(json!({"metadata":{"namespace":"b"}})));
         assert!(!c(json!({"metadata":{"namespace":null}})));
-        assert!(c(json!({"metadata":null})));
+        assert!(
+            !c(json!({"metadata":null})),
+            "erasing metadata is the patch handler's name-mismatch 400, not a namespace mismatch"
+        );
         assert!(!c(json!({"metadata":{"namespace":"a","labels":{"x":"y"}}})));
         assert!(!c(json!({"data":{"namespace":"b"}})));
     }
@@ -798,6 +808,42 @@ mod tests {
                 StatusCode::NOT_FOUND,
                 "no patch form may have materialised the object in namespace b"
             );
+        }
+
+        /// Erasing metadata leaves the patched object with an empty name; upstream checkName
+        /// answers 400 with the name text, so a client must not be told about a namespace.
+        #[tokio::test]
+        async fn patches_erasing_metadata_get_upstreams_name_mismatch_400() {
+            let state = make_state();
+            seed_configmap(&state).await;
+            let url = "/api/v1/namespaces/a/configmaps/cm?fieldManager=m";
+            let forms = [
+                (
+                    "merge patch metadata null",
+                    "application/merge-patch+json",
+                    json!({"metadata":null}),
+                ),
+                (
+                    "strategic $patch: delete on metadata",
+                    "application/strategic-merge-patch+json",
+                    json!({"metadata":{"$patch":"delete"}}),
+                ),
+                (
+                    "json-patch remove /metadata",
+                    "application/json-patch+json",
+                    json!([{"op":"remove","path":"/metadata"}]),
+                ),
+            ];
+            for (what, ct, patch) in forms {
+                let (status, body) = send(&state, "PATCH", url, ct, patch).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {body}");
+                assert_eq!(
+                    body["message"],
+                    "the name of the object () does not match the name on the URL (cm)",
+                    "{what}"
+                );
+                assert_eq!(stored_namespace(&state, "a", "cm").await, "a", "{what}");
+            }
         }
 
         #[tokio::test]

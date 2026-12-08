@@ -947,7 +947,11 @@ pub(crate) fn enforce_patch_identity(
     let meta = body
         .get_mut("metadata")
         .and_then(|m| m.as_object_mut())
-        .ok_or_else(|| Status::bad_request("metadata must be an object".into()))?;
+        .ok_or_else(|| {
+            Status::bad_request(format!(
+                "the name of the object () does not match the name on the URL ({name})"
+            ))
+        })?;
     let body_ns = meta
         .get("namespace")
         .and_then(|v| v.as_str())
