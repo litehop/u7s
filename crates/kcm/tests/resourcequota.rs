@@ -149,8 +149,9 @@ async fn status_is_written_under_the_upstream_role_without_a_live_get() {
     .await;
     let log = kcm.log();
     assert!(
-        !log.contains("is not allowed") && !log.contains("403"),
-        "the controller must not need a verb its upstream role lacks:\n{log}"
+        !log.contains("is not allowed") && !log.contains("HTTP 403"),
+        "the controller must not need a verb its upstream role lacks (a bare \"403\" would match a \
+         log timestamp such as .140386Z):\n{log}"
     );
 }
 
