@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use regex::{Regex, RegexBuilder};
+use regex_automata::meta::Regex;
 
 use super::interp::Evaluator;
 use super::value::{CelError, MapKey, Value, R};
@@ -12,28 +12,57 @@ use crate::field_manager::go_quote;
 type V<'a> = Value<'a>;
 
 const REGEX_CACHE_MAX: usize = 256;
+const REGEX_CACHE_MAX_BYTES: usize = 32 << 20;
 
-/// Compiles `pattern` with a bounded program size, through a small shared cache.
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<String, Arc<Regex>>,
+    bytes: usize,
+}
+
+impl RegexCache {
+    /// Evicts everything first when `weight` more bytes or one more entry would pass a bound.
+    fn insert(&mut self, pattern: &str, re: Arc<Regex>, weight: usize) {
+        if self.entries.len() >= REGEX_CACHE_MAX || self.bytes + weight > REGEX_CACHE_MAX_BYTES {
+            self.entries.clear();
+            self.bytes = 0;
+        }
+        self.bytes += weight;
+        self.entries.insert(pattern.to_string(), re);
+    }
+}
+
+/// Compiles `pattern` with a bounded program size, through a shared cache bounded by entry
+/// count and by the compiled regexes' real memory.
 fn compile(pattern: &str) -> Result<Arc<Regex>, CelError> {
-    static CACHE: Mutex<Option<HashMap<String, Arc<Regex>>>> = Mutex::new(None);
+    static CACHE: Mutex<Option<RegexCache>> = Mutex::new(None);
     if let Some(re) = CACHE
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|m| m.get(pattern))
+        .and_then(|c| c.entries.get(pattern))
     {
         return Ok(re.clone());
     }
     let re = Arc::new(
-        super::format::on_compile_stack(|| RegexBuilder::new(pattern).size_limit(1 << 20).build())
-            .map_err(|e| CelError::new(format!("Illegal regex: error parsing regexp: {e}")))?,
+        super::format::on_compile_stack(|| {
+            Regex::builder()
+                .configure(Regex::config().nfa_size_limit(Some(1 << 20)))
+                .build(pattern)
+        })
+        .map_err(|e| {
+            let detail = e
+                .syntax_error()
+                .map_or_else(|| e.to_string(), |s| s.to_string());
+            CelError::new(format!("Illegal regex: error parsing regexp: {detail}"))
+        })?,
     );
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let m = guard.get_or_insert_with(HashMap::new);
-    if m.len() >= REGEX_CACHE_MAX {
-        m.clear();
-    }
-    m.insert(pattern.to_string(), re.clone());
+    let weight = pattern.len() + re.memory_usage();
+    CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(RegexCache::default)
+        .insert(pattern, re.clone(), weight);
     Ok(re)
 }
 
@@ -118,7 +147,8 @@ pub(crate) fn call_method<'a>(
         ("trim", []) => Ok(V::str(s.trim())),
         ("format", [list]) if list.is_list() => format(ev, s, list),
         ("find", [V::Str(re)]) => {
-            compile(re).map(|re| V::str(re.find(s).map_or("", |m| m.as_str())))
+            let s: &str = s;
+            compile(re).map(|re| V::str(re.find(s).map_or("", |m| &s[m.range()])))
         }
         ("findAll", [V::Str(re)]) => find_all(ev, s, re, -1),
         ("findAll", [V::Str(re), V::Int(n)]) => find_all(ev, s, re, *n),
@@ -304,7 +334,7 @@ fn find_all<'a>(ev: &Evaluator<'a, '_>, s: &str, re: &str, n: i64) -> R<V<'a>> {
         return Ok(V::list(vec![]));
     }
     let re = compile(re)?;
-    let it = re.find_iter(s).map(|m| V::str(m.as_str()));
+    let it = re.find_iter(s).map(|m| V::str(&s[m.range()]));
     let out: Vec<V<'a>> = if n < 0 {
         it.collect()
     } else {
@@ -642,4 +672,33 @@ fn format_map(v: &V<'_>) -> Result<String, String> {
             .collect::<Vec<_>>()
             .join(", ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A policy cycling through large patterns must not pin 256 of them: the byte bound
+    /// evicts well before the entry bound, so memory stays under the cap.
+    #[test]
+    fn regex_cache_is_bounded_by_bytes_not_only_entries() {
+        let re = Arc::new(Regex::new("a").unwrap());
+        let mut cache = RegexCache::default();
+        let weight = REGEX_CACHE_MAX_BYTES / 4;
+        for i in 0..20 {
+            cache.insert(&format!("p{i}"), re.clone(), weight);
+            assert!(cache.bytes <= REGEX_CACHE_MAX_BYTES);
+            assert!(cache.entries.len() <= 4);
+        }
+    }
+
+    #[test]
+    fn compiled_regex_weight_reflects_real_memory() {
+        let small = Regex::new("a").unwrap().memory_usage();
+        let big = Regex::new("(a{50}){50}").unwrap().memory_usage();
+        assert!(
+            big > 10 * small,
+            "weight must grow with compiled size, not pattern length"
+        );
+    }
 }
