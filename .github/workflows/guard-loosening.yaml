@@ -1,0 +1,33 @@
+name: Guard loosening
+
+# Not a required check. A failing run means a pinned conformance input loosened a locked target
+# and needs the operator's OK; the PR otherwise merges on green.
+on:
+  pull_request:
+    paths:
+      - 'scripts/conformance/sonobuoy-plugin-e2e.yaml'
+      - 'scripts/conformance/06-run-sonobuoy.sh'
+      - 'scripts/conformance/kcm-mode.sh'
+      - 'scripts/conformance/kcm-pod-bytes.txt'
+      - 'scripts/conformance/kcm-baseline-specs.txt'
+      - 'scripts/conformance/kcm-baseline-failures.txt'
+      - '.githooks/sensitive-conformance-focus.yaml'
+      - 'scripts/conformance/guard-loosening-check.sh'
+      - '.github/workflows/guard-loosening.yaml'
+
+permissions:
+  contents: read
+
+jobs:
+  guard-loosening-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Compare pinned files with the PR base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: scripts/conformance/guard-loosening-check.sh --base "$BASE_SHA"
