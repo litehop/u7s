@@ -589,6 +589,53 @@ async fn status_json_patch_on_metadata_labels_is_accepted_and_follows_the_status
     );
 }
 
+/// csiNodeStatusStrategy resets all of metadata, so a whole-object diff sent to CSINode
+/// /status that touches labels must succeed and be ignored; without the reset the label would
+/// be persisted (or the write refused), diverging from upstream for CSI health reporters.
+#[tokio::test]
+async fn csinode_status_patch_adding_metadata_labels_is_accepted_and_ignored() {
+    let state = make_state();
+    let key = "/registry/storage.k8s.io/csinodes/n1";
+    seed(
+        &state,
+        key,
+        &json!({"apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
+            "metadata": {"name": "n1", "labels": {"a": "1"}}, "spec": {"drivers": []}}),
+    )
+    .await;
+
+    let (code, msg) = json_patch_cluster_status(
+        &state,
+        "storage.k8s.io",
+        "csinodes",
+        "n1",
+        json!([{"op": "add", "path": "/metadata/labels/b", "value": "2"}]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{msg}");
+    assert_eq!(stored_labels(&state, key).await, json!({"a": "1"}), "{msg}");
+
+    let route = Path((
+        "storage.k8s.io".to_string(),
+        "v1".to_string(),
+        "csinodes".to_string(),
+        "n1".to_string(),
+    ));
+    let (code, msg) = outcome(
+        patch_resource_status(
+            State(state.clone()),
+            route,
+            Extension(user()),
+            headers(WritePath::Merge),
+            Bytes::from(json!({"metadata": {"labels": {"c": "3"}}}).to_string()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{msg}");
+    assert_eq!(stored_labels(&state, key).await, json!({"a": "1"}), "{msg}");
+}
+
 /// pods/status RESETS deletionTimestamp (strategy) rather than validating it: stamping one on a
 /// live pod is dropped with a 200, not a 422.
 #[tokio::test]
