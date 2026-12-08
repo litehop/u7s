@@ -8,7 +8,7 @@
 use axum::{
     body::Body,
     extract::Request,
-    http::{Method, StatusCode},
+    http::Method,
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -127,7 +127,7 @@ fn read_error_response(err: &axum::Error) -> Response {
     let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
     while let Some(e) = cur {
         if e.is::<http_body_util::LengthLimitError>() {
-            return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            return crate::body_budget::too_large(crate::MAX_BODY_BYTES);
         }
         cur = e.source();
     }
@@ -163,6 +163,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use serde_json::json;
 
     #[test]
@@ -216,6 +217,25 @@ mod tests {
         assert!(c(json!({"metadata":null})));
         assert!(!c(json!({"metadata":{"namespace":"a","labels":{"x":"y"}}})));
         assert!(!c(json!({"data":{"namespace":"b"}})));
+    }
+
+    #[tokio::test]
+    async fn oversize_namespaced_write_gets_a_protobuf_413_status_for_a_protobuf_client() {
+        use tower::ServiceExt as _;
+        let router = axum::Router::new()
+            .fallback(|| async { StatusCode::CREATED })
+            .layer(axum::middleware::from_fn(guard))
+            .layer(axum::middleware::from_fn(
+                crate::status_negotiation::negotiate_errors,
+            ));
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/namespaces/a/configmaps")
+            .header("accept", "application/vnd.kubernetes.protobuf")
+            .body(Body::from(vec![b'x'; crate::MAX_BODY_BYTES + 1]))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        crate::status_negotiation::tests::assert_oversize_status_is_protobuf(resp).await;
     }
 
     #[tokio::test]
