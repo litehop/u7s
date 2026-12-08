@@ -3808,7 +3808,7 @@ pub async fn resolve_service_proxy_target<S: Store>(
         .store
         .list(&eps_prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     for item in &eps_list.items {
         let eps: serde_json::Value = match serde_json::from_slice(&item.value) {

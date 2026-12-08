@@ -526,7 +526,7 @@ async fn list_current_state<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
     let items: Vec<serde_json::Value> = resp
         .items
         .iter()
@@ -3091,30 +3091,6 @@ mod tests {
     }
 
     // -- fetch_initial_events and watch_generic store error paths --
-
-    /// fetch_initial_events maps StoreError → StatusError(500) via Status::internal.
-    /// This test verifies the error conversion so that if the map_err is accidentally
-    /// removed or changed to a different status code, the test fails.
-    ///
-    /// The path cannot be triggered with SqliteStore (which never errors after
-    /// construction on :memory:), so we test the Status::internal constructor directly —
-    /// it must produce INTERNAL_SERVER_ERROR. The production code has exactly one
-    /// `map_err(|e| Status::internal(e.to_string()))` in fetch_initial_events.
-    #[test]
-    fn fetch_initial_events_store_error_maps_to_500() {
-        use axum::response::IntoResponse;
-
-        // Simulate what fetch_initial_events does on store.list() failure:
-        // it calls Status::internal(e.to_string()). Verify the StatusCode is 500.
-        let err = crate::status::Status::internal("simulated list failure".to_string());
-        let resp: axum::response::Response = err.into_response();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "fetch_initial_events must map store list() errors to HTTP 500 via Status::internal; \
-             changing this to another code would break client error handling"
-        );
-    }
 
     /// watch_generic maps store.watch() errors → StatusError(500) via Status::internal.
     /// The path cannot be triggered with SqliteStore (watch() always returns Ok after

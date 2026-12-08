@@ -434,6 +434,7 @@ pub(crate) struct MockStore {
     churn_before_every_delete: std::sync::Mutex<Option<String>>,
     churns: std::sync::atomic::AtomicU64,
     delete_before_next_delete: std::sync::Mutex<Option<String>>,
+    list_scan_over_budget: std::sync::atomic::AtomicBool,
 }
 
 impl MockStore {
@@ -447,6 +448,7 @@ impl MockStore {
             churn_before_every_delete: std::sync::Mutex::new(None),
             churns: std::sync::atomic::AtomicU64::new(0),
             delete_before_next_delete: std::sync::Mutex::new(None),
+            list_scan_over_budget: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -478,6 +480,12 @@ impl MockStore {
         *self.churn_before_every_delete.lock().unwrap() = Some(key.to_string());
     }
 
+    /// Every LIST fails as if its scan ran past the store budget.
+    pub(crate) fn arm_list_scan_over_budget(&self) {
+        self.list_scan_over_budget
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn arm(&self) {
         self.inject_next
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -500,9 +508,17 @@ impl u7s_store::Store for MockStore {
         prefix: impl Into<String> + Send,
         opts: u7s_store::ListOptions,
     ) -> impl std::future::Future<Output = u7s_store::Result<u7s_store::ListResponse>> + Send {
+        let over_budget = self
+            .list_scan_over_budget
+            .load(std::sync::atomic::Ordering::SeqCst);
         let inner = self.inner.clone();
         let prefix: String = prefix.into();
-        async move { inner.list(&prefix, opts).await }
+        async move {
+            if over_budget {
+                return Err(u7s_store::StoreError::ScanBudgetExceeded);
+            }
+            inner.list(&prefix, opts).await
+        }
     }
 
     fn put(

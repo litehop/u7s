@@ -298,7 +298,7 @@ pub async fn find_crd<S: Store>(
         .store
         .list(prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     for obj in &resp.items {
         let crd: CustomResourceDefinition = match serde_json::from_slice(&obj.value) {
@@ -4088,7 +4088,7 @@ pub async fn delete_collection_cr<S: Store>(
         .store
         .list(&prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector
@@ -5158,7 +5158,7 @@ pub async fn delete_collection_cr_namespaced<S: Store>(
         .store
         .list(&prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector
