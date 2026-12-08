@@ -675,10 +675,6 @@ kubectl --kubeconfig="$KUBECONFIG" apply -f "$REPO/scripts/conformance/manifests
 # lima-start.sh starts KCM itself (--with-kcm): the kubelet joins through a CSR that only
 # KCM approves and signs.
 banner "Steps 3-4/6: Start lima VM + kube-controller-manager, join kubelet"
-if [ "$RUST_KCM" -eq 1 ]; then
-  # The Rust KCM authenticates as system:kube-controller-manager, which cannot write ConfigMaps.
-  kubectl --kubeconfig="$KUBECONFIG" apply -f "$REPO/scripts/conformance/rust-kcm-rbac.yaml"
-fi
 # shellcheck disable=SC2086
 bash "$DIR/lima-start.sh" --with-kcm ${_PORT_ARG} ${_KUBELET_PORT_ARG} ${_KONNECTIVITY_SERVER_PORT_ARG} ${_WORKDIR_ARG} ${_NETWORK_ARG} ${_VERBOSE_ARG} ${_DUAL_STACK_ARG} ${_KCM_V_ARG} ${_KCM_SIGNING_ARG} ${_KCM_MODE_ARG} ${_RUST_KCM_ARG}
 

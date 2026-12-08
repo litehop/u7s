@@ -113,6 +113,10 @@ struct KubernetesClaimsExt {
     /// `authentication.kubernetes.io/node-{name,uid}` extra fields.
     #[serde(skip_serializing_if = "Option::is_none")]
     node: Option<ClaimRef>,
+    /// Present only for tokens bound to a Secret; the authenticator rejects the token once
+    /// that Secret is deleted or recreated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<ClaimRef>,
     /// Unix timestamp of the *originally requested* expiration, present only when the
     /// POD_BOUND_TOKEN_EXTENSION_SECS safety net has extended the real `exp` beyond it.
     /// The token authenticator does not reject a token past this timestamp (the real
@@ -218,6 +222,7 @@ pub async fn create_token<S: Store>(
     }
     let mut pod_ref: Option<ClaimRef> = None;
     let mut node_ref: Option<ClaimRef> = None;
+    let mut secret_ref: Option<ClaimRef> = None;
     if let Some(bor) = spec.bound_object_ref.as_ref() {
         let kind = bor["kind"].as_str().unwrap_or_default();
         let api_version = bor["apiVersion"].as_str().unwrap_or_default();
@@ -302,6 +307,12 @@ pub async fn create_token<S: Store>(
                     uid: stored_uid.to_owned(),
                 });
             }
+            "Secret" => {
+                secret_ref = Some(ClaimRef {
+                    name: ref_name.to_owned(),
+                    uid: stored_uid.to_owned(),
+                });
+            }
             _ => {}
         }
     }
@@ -352,6 +363,7 @@ pub async fn create_token<S: Store>(
             },
             pod: pod_ref,
             node: node_ref,
+            secret: secret_ref,
             warnafter,
         },
     };
@@ -525,6 +537,7 @@ mod tests {
                 },
                 pod: None,
                 node: None,
+                secret: None,
                 warnafter: None,
             },
         };
@@ -571,6 +584,7 @@ mod tests {
                 },
                 pod: None,
                 node: None,
+                secret: None,
                 warnafter: None,
             },
         };
@@ -1415,6 +1429,44 @@ mod handler_tests {
 
     fn pod_ref(name: &str, uid: &str) -> serde_json::Value {
         serde_json::json!({"apiVersion": "v1", "kind": "Pod", "name": name, "uid": uid})
+    }
+
+    /// A Secret-bound token must carry `kubernetes.io.secret` with the stored UID: without the
+    /// claim the authenticator has nothing to check, so deleting the Secret would not revoke it.
+    #[tokio::test]
+    async fn secret_bound_token_carries_secret_claim_with_stored_uid() {
+        let body = bound_request(
+            anon(),
+            serde_json::json!({"apiVersion": "v1", "kind": "Secret", "name": "my-secret"}),
+        )
+        .await
+        .expect("secret-bound token request must succeed");
+        let claims = decode_jwt_claims(body["status"]["token"].as_str().unwrap());
+        assert_eq!(claims["kubernetes.io"]["secret"]["name"], "my-secret");
+        assert_eq!(claims["kubernetes.io"]["secret"]["uid"], "secret-uid-1");
+        assert!(
+            claims["kubernetes.io"]["pod"].is_null() && claims["kubernetes.io"]["node"].is_null(),
+            "a Secret binding must not also claim a pod or node"
+        );
+    }
+
+    /// A Node-bound token must carry `kubernetes.io.node` and no pod claim, so the
+    /// authenticator validates the Node itself rather than treating it as informational.
+    #[tokio::test]
+    async fn node_bound_token_carries_node_claim_without_pod() {
+        let body = bound_request(
+            anon(),
+            serde_json::json!({"apiVersion": "v1", "kind": "Node", "name": "node-a"}),
+        )
+        .await
+        .expect("node-bound token request must succeed");
+        let claims = decode_jwt_claims(body["status"]["token"].as_str().unwrap());
+        assert_eq!(claims["kubernetes.io"]["node"]["name"], "node-a");
+        assert_eq!(claims["kubernetes.io"]["node"]["uid"], "node-uid-a");
+        assert!(
+            claims["kubernetes.io"]["pod"].is_null() && claims["kubernetes.io"]["secret"].is_null(),
+            "a Node binding must not also claim a pod or secret"
+        );
     }
 
     /// A token bound to a pod that does not exist would be minted unbound and outlive any pod;

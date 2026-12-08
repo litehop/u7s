@@ -567,7 +567,7 @@ pub async fn proxy_middleware<S: Store>(
             if std::error::Error::source(&e)
                 .is_some_and(|s| s.is::<http_body_util::LengthLimitError>())
             {
-                return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+                return crate::body_budget::too_large(crate::MAX_BODY_BYTES);
             }
             return Status::bad_request(format!("failed to read request body: {e}"))
                 .into_response();
@@ -2248,18 +2248,17 @@ mod tests {
             .await
             .expect("seed apiservice");
 
-        let router = make_router(state);
+        let router = make_router(state).layer(axum::middleware::from_fn(
+            crate::status_negotiation::negotiate_errors,
+        ));
         let req = axum::http::Request::builder()
             .method("POST")
             .uri("/apis/wardle.example.com/v1alpha1/namespaces/default/flunders")
+            .header("accept", "application/vnd.kubernetes.protobuf")
             .body(Body::from(vec![b'x'; crate::MAX_BODY_BYTES + 1]))
             .unwrap();
         let resp = router.oneshot(req).await.unwrap();
-        assert_eq!(
-            resp.status(),
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            "a body over the apiserver-wide cap must be refused, not buffered"
-        );
+        crate::status_negotiation::tests::assert_oversize_status_is_protobuf(resp).await;
     }
 
     #[test]

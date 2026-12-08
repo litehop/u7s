@@ -58,17 +58,19 @@ pub async fn jwks<S: Store>(State(state): State<AppState<S>>) -> impl IntoRespon
         Some(keys) => Json(build_jwks(&keys.jwks())).into_response(),
         None => {
             tracing::warn!("JWKS requested but SA keys are not available");
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(serde_json::json!({
-                    "kind": "Status",
-                    "apiVersion": "v1",
-                    "status": "Failure",
-                    "message": "SA signing key not available",
-                    "code": 503
-                })),
+            crate::status::mark_api_error(
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "kind": "Status",
+                        "apiVersion": "v1",
+                        "status": "Failure",
+                        "message": "SA signing key not available",
+                        "code": 503
+                    })),
+                )
+                    .into_response(),
             )
-                .into_response()
         }
     }
 }

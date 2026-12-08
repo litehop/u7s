@@ -195,6 +195,7 @@ wipe_guest_state() {
   vm_status="$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk "/^${vm} / {print \$2}")"
   if [ "$vm_status" != "Running" ]; then
     echo "[reset] Starting stopped $vm VM to wipe its guest state ..."
+    lima_assert_pin_stamp "$vm" "$(dirname "${BASH_SOURCE[0]}")/../../lima/kubelet.yaml" || exit 1
     limactl start "$vm"
   fi
   echo "[reset] Wiping kubelet/pod state inside $vm ..."
@@ -284,6 +285,12 @@ main() {
   if ! workdir_allowed "$WORKDIR"; then
     echo "[reset] ERROR: refusing --workdir $WORKDIR: it must be a strict subdirectory of <checkout>/temp/ for a checkout of this repo (git worktree list), with no '..' or symlink escape" >&2
     exit 1
+  fi
+
+  # A full reset deletes the slot VM and the next bring-up can only re-clone lima-golden, so
+  # a stale golden must stop it before anything is deleted.
+  if [ "$HOST_ONLY" -eq 0 ] && [ "$STORE_ONLY" -eq 0 ]; then
+    lima_assert_pin_stamp lima-golden "$(dirname "${BASH_SOURCE[0]}")/../../lima/kubelet.yaml" || exit 1
   fi
 
   echo "=== [reset] Conformance teardown ==="

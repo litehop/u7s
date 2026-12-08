@@ -241,12 +241,11 @@ whoami_with() { # whoami_with <tag>
 if [ -n "$VM" ]; then
   rust_kcm_snapshot
   kcm_client before
-  [ "$(cert_count <"$TMP/before.pem")" = 2 ] ||
-    fail "the KCM-signed client cert carries $(cert_count <"$TMP/before.pem") certificate(s), expected leaf + intermediate"
-  chain_verifies "$TMP/root.pem" "$TMP/before.pem" || fail "the KCM-signed client cert does not verify to the root"
+  [ "$(cert_count <"$TMP/before.pem")" = 1 ] ||
+    fail "the KCM-signed client cert carries $(cert_count <"$TMP/before.pem") certificate(s), expected the bare leaf like upstream"
   [ "$(whoami_with before)" = "system:node:$NAME-before" ] ||
-    fail "the KCM-signed client cert does not authenticate against a root-only trust store"
-  echo "PASS: KCM-signed node client cert carries the chain and authenticates (root-only trust)"
+    fail "the leaf-only KCM-signed client cert does not authenticate against a root-only trust store"
+  echo "PASS: KCM-signed node client cert is leaf-only and authenticates (apiserver completes the chain)"
 fi
 
 SHA_CA="$(sha "$ABS_WORKDIR/ca.crt")"
@@ -324,14 +323,12 @@ if [ -n "$VM" ]; then
   kcm_on_new_intermediate() {
     attempt=$((attempt + 1))
     kcm_client "after$attempt"
-    [ "$(cert_count <"$TMP/after$attempt.pem")" = 2 ] ||
-      fail "a KCM-signed cert carries $(cert_count <"$TMP/after$attempt.pem") certificate(s), expected leaf + intermediate"
-    chain_verifies "$TMP/root.pem" "$TMP/after$attempt.pem" ||
-      fail "a KCM-signed client cert issued across the rotation does not verify to the root"
-    [ "$(cert_field 2 "$TMP/after$attempt.pem" -serial)" = "$I1" ]
+    [ "$(cert_count <"$TMP/after$attempt.pem")" = 1 ] ||
+      fail "a KCM-signed cert carries $(cert_count <"$TMP/after$attempt.pem") certificate(s), expected the bare leaf"
+    [ "$(cert_field 1 "$TMP/after$attempt.pem" -issuer)" = "$(cert_field 2 "$TMP/chain1.pem" -subject | sed 's/^subject=/issuer=/')" ]
   }
   poll 150 kcm_on_new_intermediate ||
-    fail "KCM never switched to the new signing intermediate: its newest client cert chains to $(cert_field 2 "$TMP/after$attempt.pem" -serial), not $I1"
+    fail "KCM never switched to the new signing intermediate: its newest client cert has $(cert_field 1 "$TMP/after$attempt.pem" -issuer), not the one serving $I1"
   mv "$TMP/after$attempt.pem" "$TMP/after.pem"
   mv "$TMP/after$attempt.key" "$TMP/after.key"
   [ "$(whoami_with after)" = "system:node:$NAME-after$attempt" ] ||

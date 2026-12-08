@@ -60,15 +60,25 @@ run_one() {
   rc=$?
   # One printf per block keeps concurrent workers from interleaving.
   printf -- '--- %s (%s, %ss) ---\n%s\n' "$t" "$([ "$rc" -eq 0 ] && echo ok || echo "FAILED rc=$rc")" "$((SECONDS - start))" "$(cat "$log")"
+  echo "$t" >> "$out_dir/ran"
   [ "$rc" -eq 0 ] || echo "$t" >> "$out_dir/failed"
   return "$rc"
 }
 export -f run_one
 
-# xargs exits 123 if any invocation failed.
+: > "$out_dir/ran"; : > "$out_dir/failed"
 tr '\n' '\0' < "$out_dir/list" | xargs -0 -n1 -P "$jobs" bash -c 'run_one "$1"' _
 rc=$?
-if [ "$rc" -ne 0 ]; then
-  echo "script-tests: at least one script failed (xargs rc=$rc): $(sort "$out_dir/failed" 2>/dev/null | tr '\n' ' ')" >&2
+
+# The counts come from the per-script records, not from xargs, so the summary and the exit status
+# cannot disagree: a script that failed, or never ran, is never reported as passed.
+ran=$(wc -l < "$out_dir/ran" | tr -d ' ')
+failed=$(wc -l < "$out_dir/failed" | tr -d ' ')
+not_run=$((count - ran))
+bad=$((failed + not_run))
+[ "$rc" -eq 0 ] || [ "$bad" -ne 0 ] || bad=1
+echo "script-tests: $((ran - failed)) passed, $bad failed"
+if [ "$bad" -ne 0 ]; then
+  echo "script-tests: failed (xargs rc=$rc, $not_run not run): $(sort "$out_dir/failed" | tr '\n' ' ')" >&2
   exit 1
 fi

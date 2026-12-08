@@ -2071,6 +2071,9 @@ STUB_GH_B="$SANDBOX_ROOT/stub-gh-b"
 mkdir -p "$STUB_GH_B"
 printf '#!/usr/bin/env bash\n' > "$STUB_GH_B/gh"
 chmod +x "$STUB_GH_B/gh"
+# df reports STUB_DF_AVAIL_KIB as available space when set; otherwise the real df.
+printf '#!/usr/bin/env bash\nif [ -n "${STUB_DF_AVAIL_KIB:-}" ]; then printf "Filesystem 1024-blocks Used Available Capacity Mounted\\nstub 1 1 %%s 1%%%% /\\n" "$STUB_DF_AVAIL_KIB"; else exec /bin/df "$@"; fi\n' > "$STUB_GH_B/df"
+chmod +x "$STUB_GH_B/df"
 
 # Pushed clean non-live worktree with target/, every mtime aged past the busy window.
 mk_b() {  # id
@@ -2159,13 +2162,30 @@ mkdir -p "$B/ai/worktrees/agent-bspace/temp/e2e-big"
 echo evidence > "$B/ai/worktrees/agent-bspace/temp/e2e-big/result.txt"
 age_b "$B/ai/worktrees/agent-bspace"
 B_RC=0
-B_OUT=$(MIN_FREE_GIB=999999999 run_b step_g_fix_round_worktrees) || B_RC=$?
-assert "STEP G keeps a worktree and skips the temp salvage when the copy would leave less than --min-free-gib free -- the copy itself must not fill the disk" \
+B_OUT=$(STUB_DF_AVAIL_KIB=52428800 MIN_FREE_GIB=50 run_b step_g_fix_round_worktrees) || B_RC=$?
+assert "STEP G keeps a worktree and skips the temp salvage when the copy would newly cross --min-free-gib -- the copy itself must not fill the disk" \
   "$([ -f "$B/ai/worktrees/agent-bspace/temp/e2e-big/result.txt" ] && [ "$B_RC" -eq 1 ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE SKIPPED' && ! ls -d "$B"/temp/hygiene-salvage/bspace-* >/dev/null 2>&1 && echo 1 || echo 0)"
 age_b "$B/ai/worktrees/agent-bspace"
 run_b step_g_fix_round_worktrees >/dev/null || true
 assert "...and salvages and removes it once the floor is satisfiable (the keep above was due to free space)" \
   "$([ ! -d "$B/ai/worktrees/agent-bspace" ] && ls -d "$B"/temp/hygiene-salvage/bspace-*-temp >/dev/null 2>&1 && echo 1 || echo 0)"
+
+# Volume already under the floor: reclaiming must still happen.
+mk_b blow
+mkdir -p "$B/ai/worktrees/agent-blow/temp/e2e-low"
+echo evidence > "$B/ai/worktrees/agent-blow/temp/e2e-low/result.txt"
+age_b "$B/ai/worktrees/agent-blow"
+STUB_DF_AVAIL_KIB=10485760 MIN_FREE_GIB=50 run_b step_g_fix_round_worktrees >/dev/null || true
+assert "STEP G still salvages and removes a stale worktree when the volume is already below --min-free-gib -- otherwise checkouts pile up exactly when disk is short" \
+  "$([ ! -d "$B/ai/worktrees/agent-blow" ] && ls -d "$B"/temp/hygiene-salvage/blow-*-temp >/dev/null 2>&1 && echo 1 || echo 0)"
+
+mk_b btiny
+mkdir -p "$B/ai/worktrees/agent-btiny/temp/e2e-tiny"
+echo evidence > "$B/ai/worktrees/agent-btiny/temp/e2e-tiny/result.txt"
+age_b "$B/ai/worktrees/agent-btiny"
+B_OUT=$(STUB_DF_AVAIL_KIB=524288 MIN_FREE_GIB=50 run_b step_g_fix_round_worktrees) || true
+assert "STEP G still refuses a salvage copy that leaves under 1 GiB free even when already below the floor -- the copy must not fill the disk" \
+  "$([ -f "$B/ai/worktrees/agent-btiny/temp/e2e-tiny/result.txt" ] && printf '%s\n' "$B_OUT" | drain_grep -q 'SALVAGE SKIPPED' && echo 1 || echo 0)"
 
 # A failed copy leaves no partial destination, and a worktree that turns busy
 # during the copy is neither removed nor stripped of target/.

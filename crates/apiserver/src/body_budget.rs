@@ -110,7 +110,7 @@ pub(crate) fn is_metered(req: &Request<Body>) -> bool {
         || is_proxy_request(req.uri().path())
 }
 
-fn too_large(limit: usize) -> Response<Body> {
+pub(crate) fn too_large(limit: usize) -> Response<Body> {
     Status::request_entity_too_large(format!("Request entity too large: limit is {limit} bytes"))
         .into_response()
 }

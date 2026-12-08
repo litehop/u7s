@@ -169,10 +169,8 @@ STUBBIN="$TMPROOT/bin"
 # complete teardown_vm() without a real Lima install -- the script-tests CI job runs
 # on ubuntu-latest with no limactl. Every subcommand exits 0, matching an absent VM.
 mkdir -p "$STUBBIN"
-cat > "$STUBBIN/limactl" <<'STUB'
-#!/usr/bin/env bash
-exit 0
-STUB
+STAMP="$(bash -c 'source "$1/scripts/conformance/_lib.sh"; lima_pin_stamp "$1/lima/kubelet.yaml"' _ "$REPO")"
+printf '#!/bin/sh\ncase "$1 $2" in "template yq") echo %s ;; esac\nexit 0\n' "$STAMP" > "$STUBBIN/limactl"
 chmod +x "$STUBBIN/limactl"
 
 IMMUNE_PID3="$(spawn_sigterm_immune_process "u7s-scheduler --db ${WORKDIR3}/sched.db --kubeconfig ${WORKDIR3}/kubeconfig-scheduler --other ${WORKDIR3}/kubeconfig")"

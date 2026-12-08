@@ -31,7 +31,8 @@ for cmd in rm pkill pgrep; do
   printf '#!/bin/sh\necho "%s $*" >>"%s"\nexit 0\n' "$cmd" "$CALLS" >"$STUBS/$cmd"
   chmod +x "$STUBS/$cmd"
 done
-printf '#!/bin/sh\necho "limactl $*" >>"%s"\nexit 0\n' "$CALLS" >"$STUBS/limactl"
+STAMP="$(bash -c 'source "$1/scripts/conformance/_lib.sh"; lima_pin_stamp "$1/lima/kubelet.yaml"' _ "$REPO")"
+printf '#!/bin/sh\necho "limactl $*" >>"%s"\ncase "$1 $2" in "template yq") echo %s ;; esac\nexit 0\n' "$CALLS" "$STAMP" >"$STUBS/limactl"
 chmod +x "$STUBS/limactl"
 
 OUTER="$TMPROOT/outer"

@@ -40,6 +40,7 @@ case "\$1" in
       *Status*) echo "lima-node \${FAKE_VM_STATUS:-Running}" ;;
       *) echo "lima-node" ;;
     esac ;;
+  template) [ "\$2" = yq ] && echo "\${FAKE_VM_STAMP:-\$(. "$REPO/scripts/conformance/_lib.sh"; lima_pin_stamp "$REPO/lima/kubelet.yaml")}" ;;
   shell) shift 2; echo "GUEST: \$*" >>"$CALLS" ;;
 esac
 exit 0
@@ -105,6 +106,15 @@ if grep -q '^limactl start lima-node' "$CALLS" && grep -q '^GUEST:' "$CALLS"; th
   ok "--store-only starts a stopped VM so its guest state is wiped too"
 else
   bad "--store-only skipped the guest wipe on a stopped VM; stale pods would survive"
+fi
+
+seed
+rc=0
+(cd "$SB" && FAKE_VM_STATUS=Stopped FAKE_VM_STAMP=old PATH="$STUBS:$PATH" bash "$SCRIPT" --store-only --vm lima-node --workdir "$WD" >"$TMPROOT/out" 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && ! grep -q '^limactl start' "$CALLS" && grep -q 'is stale' "$TMPROOT/out"; then
+  ok "--store-only refuses to boot a stopped VM with a stale pin stamp (its old provision script would run apt)"
+else
+  bad "--store-only booted or accepted a stale-stamped stopped VM (rc=$rc): $(cat "$CALLS") $(cat "$TMPROOT/out")"
 fi
 
 if grep -q 'reset.sh" --store-only' "$RUN_ALL" && grep -q '^elif \[ "\$KEEP_STORE" -eq 0 \]' "$RUN_ALL"; then

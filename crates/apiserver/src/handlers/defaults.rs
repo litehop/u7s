@@ -1183,6 +1183,231 @@ pub fn validate_resource(group: &str, plural: &str, obj: &serde_json::Value) -> 
     Ok(())
 }
 
+const EVENT_REPORTING_INSTANCE_LENGTH_LIMIT: usize = 128;
+const EVENT_ACTION_LENGTH_LIMIT: usize = 128;
+const EVENT_REASON_LENGTH_LIMIT: usize = 128;
+const EVENT_NOTE_LENGTH_LIMIT: usize = 1024;
+
+/// Upstream `ValidateEventCreate`/`ValidateEventUpdate`. `group` stands in for upstream's request
+/// version: only core/v1 and events.k8s.io/v1 are served, and only events.k8s.io/v1 gets the
+/// strict checks (core/v1 and events.k8s.io/v1beta1 stop after `legacyValidateEvent`).
+///
+/// A timestamp counts as set whenever it is present and non-null: upstream compares the decoded
+/// value with `time.Time{}`, and `MicroTime`/`Time.UnmarshalJSON` return `pt.Local()`, which
+/// never equals the zero struct (its location pointer is non-nil) even for year 0001. Only an
+/// absent field or JSON `null` decodes to the zero time.
+fn validate_event(
+    group: &str,
+    old: Option<&serde_json::Value>,
+    obj: &serde_json::Value,
+) -> Vec<crate::status::FieldError> {
+    use crate::status::FieldError;
+    let mut errs = legacy_validate_event(group, obj);
+    if group.is_empty() {
+        return errs;
+    }
+    match old {
+        None => {
+            validate_event_series(obj, &mut errs);
+            if obj["eventTime"].is_null() {
+                errs.push(FieldError::required("eventTime", ""));
+            }
+            let ty = obj["type"].as_str().unwrap_or("");
+            if ty != "Normal" && ty != "Warning" {
+                errs.push(FieldError::invalid(
+                    "type",
+                    "\"\"",
+                    format!("has invalid value: {ty}"),
+                ));
+            }
+            let unset = |field: &str| FieldError::invalid(field, "\"\"", "needs to be unset");
+            if !obj["firstTimestamp"].is_null() {
+                errs.push(unset("firstTimestamp"));
+            }
+            if !obj["lastTimestamp"].is_null() {
+                errs.push(unset("lastTimestamp"));
+            }
+            if obj["count"].as_i64().unwrap_or(0) != 0 {
+                errs.push(unset("count"));
+            }
+            let source = |k: &str| obj["source"][k].as_str().unwrap_or("");
+            if !source("component").is_empty() || !source("host").is_empty() {
+                errs.push(unset("source"));
+            }
+        }
+        Some(old) => {
+            if old["series"] != obj["series"] {
+                validate_event_series(obj, &mut errs);
+            }
+            // `reason` is listed twice upstream; both errors are emitted.
+            for field in [
+                "involvedObject",
+                "reason",
+                "message",
+                "source",
+                "firstTimestamp",
+                "lastTimestamp",
+                "count",
+                "reason",
+                "type",
+            ] {
+                push_if_immutable_changed(&mut errs, field, &old[field], &obj[field]);
+            }
+            let micros = |v: &serde_json::Value| {
+                v.as_str()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .map(|t| t.timestamp_micros())
+            };
+            let (new_t, old_t) = (&obj["eventTime"], &old["eventTime"]);
+            let same_time = match (micros(new_t), micros(old_t)) {
+                (Some(a), Some(b)) => a == b,
+                _ => new_t == old_t,
+            };
+            if !same_time {
+                errs.push(immutable_error("eventTime", new_t));
+            }
+            for field in ["action", "related"] {
+                push_if_immutable_changed(&mut errs, field, &old[field], &obj[field]);
+            }
+            for (field, old_v, new_v) in [
+                (
+                    "reportingController",
+                    event_controller(old),
+                    event_controller(obj),
+                ),
+                (
+                    "reportingInstance",
+                    &old["reportingInstance"],
+                    &obj["reportingInstance"],
+                ),
+            ] {
+                push_if_immutable_changed(&mut errs, field, old_v, new_v);
+            }
+        }
+    }
+    errs
+}
+
+fn event_controller(obj: &serde_json::Value) -> &serde_json::Value {
+    if obj["reportingController"].is_null() {
+        &obj["reportingComponent"]
+    } else {
+        &obj["reportingController"]
+    }
+}
+
+fn immutable_error(field: &str, new: &serde_json::Value) -> crate::status::FieldError {
+    crate::status::FieldError::invalid(field, new, "field is immutable")
+}
+
+fn push_if_immutable_changed(
+    errs: &mut Vec<crate::status::FieldError>,
+    field: &str,
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+) {
+    // Absent, null, "", {} and 0 all decode to the Go zero value.
+    let zero = |v: &serde_json::Value| {
+        v.is_null()
+            || v.as_str() == Some("")
+            || v.as_i64() == Some(0)
+            || v.as_object().is_some_and(|o| o.is_empty())
+    };
+    if old != new && !(zero(old) && zero(new)) {
+        errs.push(immutable_error(field, new));
+    }
+}
+
+fn validate_event_series(obj: &serde_json::Value, errs: &mut Vec<crate::status::FieldError>) {
+    use crate::status::FieldError;
+    let series = &obj["series"];
+    if series.is_null() {
+        return;
+    }
+    if series["count"].as_i64().unwrap_or(0) < 2 {
+        errs.push(FieldError::invalid(
+            "series.count",
+            "\"\"",
+            "should be at least 2",
+        ));
+    }
+    if series["lastObservedTime"].is_null() {
+        errs.push(FieldError::required("series.lastObservedTime", ""));
+    }
+}
+
+/// Upstream `legacyValidateEvent`: runs on create and update for both groups. `note` is aliased
+/// to `message` by `translate_event_shape`. Lengths count bytes (Go `len`). An Event is "new"
+/// (stricter reporting-field checks) when `eventTime` is set.
+fn legacy_validate_event(group: &str, obj: &serde_json::Value) -> Vec<crate::status::FieldError> {
+    use crate::status::FieldError;
+    let mut errs = Vec::new();
+    let ns = obj["metadata"]["namespace"].as_str().unwrap_or("");
+    let involved_ns = obj["involvedObject"]["namespace"].as_str().unwrap_or("");
+    let ns_mismatch = || {
+        FieldError::invalid(
+            "involvedObject.namespace",
+            format!("{involved_ns:?}"),
+            "does not match event.namespace",
+        )
+    };
+    if obj["eventTime"].is_null() {
+        if involved_ns.is_empty() {
+            if !ns.is_empty() && ns != "default" {
+                errs.push(ns_mismatch());
+            }
+        } else if ns != involved_ns {
+            errs.push(ns_mismatch());
+        }
+        return errs;
+    }
+    if involved_ns.is_empty() && ns != "default" && ns != "kube-system" {
+        errs.push(ns_mismatch());
+    }
+    let controller_field = if group.is_empty() {
+        "reportingComponent"
+    } else {
+        "reportingController"
+    };
+    let controller = event_controller(obj).as_str().unwrap_or("");
+    if controller.is_empty() {
+        errs.push(FieldError::required(controller_field, ""));
+    }
+    for m in crate::cel_runtime::format::Format::QualifiedName.validate(controller) {
+        errs.push(FieldError::invalid(
+            controller_field,
+            format!("{controller:?}"),
+            m,
+        ));
+    }
+    let too_long = |field: &str, limit: usize| {
+        FieldError::invalid(
+            field,
+            "\"\"",
+            format!("can have at most {limit} characters"),
+        )
+    };
+    for (field, limit, required) in [
+        (
+            "reportingInstance",
+            EVENT_REPORTING_INSTANCE_LENGTH_LIMIT,
+            true,
+        ),
+        ("action", EVENT_ACTION_LENGTH_LIMIT, true),
+        ("reason", EVENT_REASON_LENGTH_LIMIT, true),
+        ("message", EVENT_NOTE_LENGTH_LIMIT, false),
+    ] {
+        let v = obj[field].as_str().unwrap_or("");
+        if required && v.is_empty() {
+            errs.push(FieldError::required(field, ""));
+        }
+        if v.len() > limit {
+            errs.push(too_long(field, limit));
+        }
+    }
+    errs
+}
+
 fn batch_invalid(
     kind: &str,
     obj: &serde_json::Value,
@@ -1215,6 +1440,7 @@ pub fn validate_resource_or_invalid(
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
     validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)?;
+    event_invalid(group, plural, None, obj)?;
     if (group, plural) == ("batch", "cronjobs") {
         return batch_invalid(
             "CronJob",
@@ -1225,6 +1451,35 @@ pub fn validate_resource_or_invalid(
     Ok(())
 }
 
+type UpdateValidator = fn(
+    &str,
+    &str,
+    &serde_json::Value,
+    &serde_json::Value,
+) -> Result<(), crate::status::StatusError>;
+
+/// The kinds whose main-resource update validation compares against the stored object. The
+/// single table behind both the dispatch in `validate_resource_update_or_invalid` and the
+/// callers' decision to load the stored object, so a kind cannot gain a validator without
+/// the stored object being supplied to it.
+fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
+    match (group, plural) {
+        ("batch", "jobs") => Some(|_, _, old, new| {
+            job_invalid(new, &super::job_validation::validate_job_update(old, new))
+        }),
+        ("" | "events.k8s.io", "events") => Some(|group, plural, old, new| {
+            validate_resource(group, plural, new)
+                .map_err(crate::status::Status::unprocessable_entity)?;
+            event_invalid(group, plural, Some(old), new)
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn update_validation_needs_old_object(group: &str, plural: &str) -> bool {
+    update_validator(group, plural).is_some()
+}
+
 /// `validate_resource_or_invalid` for a main-resource update, where the stored object is
 /// known: a Job additionally enforces `ValidateJobUpdate`'s immutability rules.
 pub fn validate_resource_update_or_invalid(
@@ -1233,12 +1488,29 @@ pub fn validate_resource_update_or_invalid(
     old: Option<&serde_json::Value>,
     new: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
-    match ((group, plural), old) {
-        (("batch", "jobs"), Some(old)) => {
-            job_invalid(new, &super::job_validation::validate_job_update(old, new))
-        }
+    match (update_validator(group, plural), old) {
+        (Some(validate), Some(old)) => validate(group, plural, old, new),
         _ => validate_resource_or_invalid(group, plural, new),
     }
+}
+
+fn event_invalid(
+    group: &str,
+    plural: &str,
+    old: Option<&serde_json::Value>,
+    obj: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
+    if plural != "events" || !(group.is_empty() || group == "events.k8s.io") {
+        return Ok(());
+    }
+    let errs = validate_event(group, old, obj);
+    if errs.is_empty() {
+        return Ok(());
+    }
+    let name = obj["metadata"]["name"].as_str().unwrap_or_default();
+    Err(crate::status::Status::invalid_fields(
+        group, "Event", name, &errs,
+    ))
 }
 
 const HIGHEST_USER_DEFINABLE_PRIORITY: i64 = 1_000_000_000;
@@ -7223,6 +7495,244 @@ mod typed_struct_migration_tests {
                 t, &template,
                 "{kind} must store the pod template exactly as sent"
             );
+        }
+    }
+
+    fn event_with_message(
+        group: &str,
+        message: String,
+        event_time: Option<&str>,
+    ) -> serde_json::Value {
+        let mut obj = serde_json::json!({
+            "metadata": { "name": "ev", "namespace": "default" },
+            "involvedObject": { "kind": "Pod", "name": "p", "namespace": "default" },
+            "reportingController": "c",
+            "reportingInstance": "i",
+            "action": "a",
+            "reason": "r",
+            "type": "Normal",
+        });
+        let field = if group.is_empty() { "message" } else { "note" };
+        obj[field] = serde_json::Value::String(message);
+        if let Some(t) = event_time {
+            obj["eventTime"] = serde_json::Value::String(t.to_owned());
+        }
+        apply_defaults(group, "events", &mut obj);
+        obj
+    }
+
+    /// A message over 1024 bytes must be a 422 on both Event groups, or a client can store
+    /// arbitrarily large messages that every watcher then receives; exactly 1024 stays valid.
+    #[test]
+    fn event_message_over_1024_bytes_is_rejected_on_both_groups_but_1024_is_accepted() {
+        let t = Some("2026-01-01T00:00:00.000000Z");
+        for group in ["", "events.k8s.io"] {
+            let ok = event_with_message(group, "x".repeat(1024), t);
+            validate_resource_or_invalid(group, "events", &ok)
+                .unwrap_or_else(|_| panic!("{group:?}: 1024-byte message must be accepted"));
+
+            let bad = event_with_message(group, "x".repeat(1025), t);
+            let err = validate_resource_or_invalid(group, "events", &bad)
+                .expect_err("1025-byte message must be rejected");
+            assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                err.1
+                    .message
+                    .contains("message: Invalid value: \"\": can have at most 1024 characters"),
+                "{group:?}: {}",
+                err.1.message
+            );
+        }
+    }
+
+    /// The limit counts bytes like Go `len`: 513 two-byte characters (1026 bytes) is too long
+    /// even though it is far under 1024 characters.
+    #[test]
+    fn event_message_limit_counts_bytes_not_characters() {
+        let t = Some("2026-01-01T00:00:00.000000Z");
+        let bad = event_with_message("", "é".repeat(513), t);
+        assert!(validate_resource_or_invalid("", "events", &bad).is_err());
+        let ok = event_with_message("", "é".repeat(512), t);
+        assert!(validate_resource_or_invalid("", "events", &ok).is_ok());
+    }
+
+    /// Upstream only applies the limit to events with eventTime set; rejecting legacy
+    /// (eventTime-less) core/v1 events would break clients upstream accepts.
+    #[test]
+    fn event_message_limit_is_not_enforced_without_event_time() {
+        let obj = event_with_message("", "x".repeat(2000), None);
+        assert!(validate_resource_or_invalid("", "events", &obj).is_ok());
+    }
+
+    const ZERO_MICRO_TIME: &str = "0001-01-01T00:00:00.000000Z";
+    const SET_TIME: &str = "2026-01-01T00:00:00.000000Z";
+
+    fn matrix_event(group: &str, event_time: Option<&str>) -> serde_json::Value {
+        event_with_message(group, "hello".to_owned(), event_time)
+    }
+
+    /// Cells: (group, verb, eventTime of the request) -> accepted. Upstream dispatches strict
+    /// validation on the request version, and decodes any eventTime string (even year 0001)
+    /// to a non-zero `time.Time`. If this regresses, events.k8s.io/v1 clients can create
+    /// time-less Events that every consumer then mis-orders, or lose valid year-0001 stamps.
+    #[test]
+    fn event_validation_matrix_matches_upstream_by_group_verb_and_event_time() {
+        let existing = |group| matrix_event(group, Some(SET_TIME));
+        // (group, eventTime, create accepted, update-from-set-eventTime accepted)
+        let cells: [(&str, Option<&str>, bool, bool); 6] = [
+            ("", None, true, true),
+            ("", Some(ZERO_MICRO_TIME), true, true),
+            ("", Some(SET_TIME), true, true),
+            ("events.k8s.io", None, false, false),
+            ("events.k8s.io", Some(ZERO_MICRO_TIME), true, false),
+            ("events.k8s.io", Some(SET_TIME), true, true),
+        ];
+        for (group, t, create_ok, update_ok) in cells {
+            let obj = matrix_event(group, t);
+            let created = validate_resource_or_invalid(group, "events", &obj);
+            assert_eq!(
+                created.is_ok(),
+                create_ok,
+                "create {group:?} eventTime={t:?}"
+            );
+            let old = existing(group);
+            let updated = validate_resource_update_or_invalid(group, "events", Some(&old), &obj);
+            assert_eq!(
+                updated.is_ok(),
+                update_ok,
+                "update {group:?} eventTime={t:?}"
+            );
+        }
+    }
+
+    /// The PATCH/SSA callers load the stored object only when this says so; a kind whose
+    /// update outcome differs from its create outcome but is missing here would silently get
+    /// create validation, letting immutable fields change. The event cell below is such a
+    /// kind: the zero eventTime is valid on create but rejected on update, so it can only be
+    /// rejected if the validator is dispatched with the stored object.
+    #[test]
+    fn kinds_whose_update_differs_from_create_are_flagged_as_needing_the_stored_object() {
+        let old = matrix_event("events.k8s.io", Some(SET_TIME));
+        let new = matrix_event("events.k8s.io", Some(ZERO_MICRO_TIME));
+        let differs = validate_resource_or_invalid("events.k8s.io", "events", &new).is_ok()
+            && validate_resource_update_or_invalid("events.k8s.io", "events", Some(&old), &new)
+                .is_err();
+        assert!(differs, "fixture must exercise an update-only rule");
+        assert!(update_validation_needs_old_object(
+            "events.k8s.io",
+            "events"
+        ));
+        assert!(update_validation_needs_old_object("", "events"));
+        assert!(update_validation_needs_old_object("batch", "jobs"));
+        assert!(!update_validation_needs_old_object("", "pods"));
+    }
+
+    fn event_errs(
+        group: &str,
+        old: Option<&serde_json::Value>,
+        obj: &serde_json::Value,
+    ) -> Vec<String> {
+        validate_event(group, old, obj)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn events_v1_create_without_event_time_is_required_error_but_core_v1_is_accepted() {
+        let errs = event_errs("events.k8s.io", None, &matrix_event("events.k8s.io", None));
+        assert_eq!(errs, ["eventTime: Required value"]);
+        assert!(event_errs("", None, &matrix_event("", None)).is_empty());
+    }
+
+    #[test]
+    fn events_v1_create_rejects_deprecated_fields_bad_type_and_bad_series() {
+        let mut obj = matrix_event("events.k8s.io", Some(SET_TIME));
+        obj["type"] = "Bogus".into();
+        obj["deprecatedFirstTimestamp"] = SET_TIME.into();
+        obj["deprecatedLastTimestamp"] = SET_TIME.into();
+        obj["deprecatedCount"] = 3.into();
+        obj["deprecatedSource"] = serde_json::json!({"component": "c"});
+        obj["series"] = serde_json::json!({"count": 1});
+        apply_defaults("events.k8s.io", "events", &mut obj);
+        let errs = event_errs("events.k8s.io", None, &obj);
+        for want in [
+            "series.count: Invalid value: \"\": should be at least 2",
+            "series.lastObservedTime: Required value",
+            "type: Invalid value: \"\": has invalid value: Bogus",
+            "firstTimestamp: Invalid value: \"\": needs to be unset",
+            "lastTimestamp: Invalid value: \"\": needs to be unset",
+            "count: Invalid value: \"\": needs to be unset",
+            "source: Invalid value: \"\": needs to be unset",
+        ] {
+            assert!(
+                errs.iter().any(|e| e == want),
+                "missing {want:?} in {errs:?}"
+            );
+        }
+    }
+
+    /// core/v1 stays lenient (no strict checks) so legacy clients keep working.
+    #[test]
+    fn core_v1_create_keeps_legacy_fields_accepted() {
+        let mut obj = matrix_event("", None);
+        obj["type"] = "Bogus".into();
+        obj["count"] = 3.into();
+        obj["firstTimestamp"] = SET_TIME.into();
+        assert!(event_errs("", None, &obj).is_empty());
+    }
+
+    #[test]
+    fn events_v1_update_makes_reporting_fields_and_series_immutable() {
+        let old = matrix_event("events.k8s.io", Some(SET_TIME));
+        let mut new = old.clone();
+        new["reportingInstance"] = "other".into();
+        new["action"] = "other".into();
+        new["type"] = "Warning".into();
+        new["series"] = serde_json::json!({"count": 1});
+        let errs = event_errs("events.k8s.io", Some(&old), &new);
+        for want in [
+            "series.count: Invalid value: \"\": should be at least 2",
+            "reportingInstance: Invalid value: \"other\": field is immutable",
+            "action: Invalid value: \"other\": field is immutable",
+            "type: Invalid value: \"Warning\": field is immutable",
+        ] {
+            assert!(
+                errs.iter().any(|e| e == want),
+                "missing {want:?} in {errs:?}"
+            );
+        }
+    }
+
+    /// Sub-microsecond eventTime changes are tolerated upstream (truncating clients).
+    #[test]
+    fn events_v1_update_tolerates_sub_microsecond_event_time_change() {
+        let old = matrix_event("events.k8s.io", Some(SET_TIME));
+        let mut new = old.clone();
+        new["eventTime"] = "2026-01-01T00:00:00.000000999Z".into();
+        assert!(event_errs("events.k8s.io", Some(&old), &new).is_empty());
+    }
+
+    /// Upstream's `legacyValidateEvent` on a "new" Event (eventTime set): core/v1 names the
+    /// controller field `reportingComponent`.
+    #[test]
+    fn new_event_requires_reporting_fields_with_group_specific_controller_name() {
+        for (group, name) in [
+            ("", "reportingComponent"),
+            ("events.k8s.io", "reportingController"),
+        ] {
+            let mut obj = matrix_event(group, Some(SET_TIME));
+            obj.as_object_mut().unwrap().remove("reportingController");
+            obj.as_object_mut().unwrap().remove("reportingInstance");
+            obj.as_object_mut().unwrap().remove("action");
+            obj.as_object_mut().unwrap().remove("reason");
+            let errs = event_errs(group, None, &obj);
+            for want in [name, "reportingInstance", "action", "reason"] {
+                assert!(
+                    errs.iter().any(|e| e == &format!("{want}: Required value")),
+                    "{group:?}: missing {want} in {errs:?}"
+                );
+            }
         }
     }
 }
