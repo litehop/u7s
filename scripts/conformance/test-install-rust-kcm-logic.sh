@@ -57,6 +57,9 @@ RUST_UNIT="$(rust_unit /usr/local/bin/u7s-kcm "$PORTED" "$IPAM")"
 grep -q -- '--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/56' <<<"$RUST_UNIT" \
   && ok "Rust unit carries the node-ipam flags, so podCIDRs are allocated with the cluster's ranges" || bad "Rust unit lacks node-ipam flags"
 
+grep -q -- '--use-service-account-credentials=true' <<<"$RUST_UNIT" \
+  && ok "Rust unit runs per-controller ServiceAccounts, so no shared-identity RBAC grant is needed" || bad "Rust unit lacks --use-service-account-credentials=true"
+
 SIGN="$(cluster_signing_flags <<<"$GO_UNIT_IN --cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h --leader-elect=false")"
 [ "$SIGN" = "--cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h" ] \
   && ok "cluster-signing flags are lifted from the Go unit, so the Rust signer uses the same CA" || bad "cluster-signing flags not extracted: $SIGN"

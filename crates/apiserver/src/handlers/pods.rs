@@ -153,7 +153,7 @@ pub(crate) async fn list_pods<S: Store>(
                     },
                 )
                 .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+                .map_err(|e| Status::list_failure(&e))?;
             let mut pods: Vec<serde_json::Value> = resp
                 .items
                 .iter()
@@ -1076,7 +1076,7 @@ pub(crate) async fn delete_collection_pods<S: Store>(
             },
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector
@@ -5824,7 +5824,7 @@ async fn admit_pod_priority<S: Store>(
             .store
             .list(&prefix, ListOptions::default())
             .await
-            .map_err(|e| internal(e.to_string()))?
+            .map_err(|e| Status::list_failure(&e))?
             .items;
         let mut classes = Vec::new();
         for item in items {
@@ -5886,7 +5886,7 @@ pub(crate) async fn admit_priority_class<S: Store>(
         .store
         .list(&prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(format!("failed to get default priority class: {e}")))?
+        .map_err(|e| Status::list_failure(&e))?
         .items;
     let classes: Vec<serde_json::Value> = items
         .iter()

@@ -58,6 +58,16 @@ fn redacted_message(status: &Status) -> Option<&'static str> {
     }
 }
 
+/// Response extension set on every apiserver-generated error body. Only marked responses are
+/// re-encoded per `Accept`; a proxied backend's own Status is passed through verbatim, as upstream does.
+#[derive(Clone, Copy)]
+pub(crate) struct ApiError;
+
+pub(crate) fn mark_api_error<B>(mut resp: Response<B>) -> Response<B> {
+    resp.extensions_mut().insert(ApiError);
+    resp
+}
+
 impl IntoResponse for StatusError {
     fn into_response(mut self) -> Response {
         if let Some(generic) = redacted_message(&self.1) {
@@ -78,7 +88,7 @@ impl IntoResponse for StatusError {
             .as_ref()
             .and_then(|d| d.get("retryAfterSeconds"))
             .and_then(|v| v.as_u64());
-        let mut resp = (self.0, axum::Json(self.1)).into_response();
+        let mut resp = mark_api_error((self.0, axum::Json(self.1)).into_response());
         if let Some(secs) = retry_after {
             resp.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, secs.into());
@@ -613,7 +623,7 @@ impl Status {
     pub fn list_failure(e: &u7s_store::StoreError) -> StatusError {
         match e {
             u7s_store::StoreError::ScanBudgetExceeded => Status::gateway_timeout(
-                "Timeout: request did not complete within requested timeout 1m0s".to_string(),
+                "Timeout: request did not complete within the allotted timeout".to_string(),
             ),
             other => Status::internal(other.to_string()),
         }
@@ -705,6 +715,20 @@ mod tests {
         assert_eq!(e.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(e.1.reason, "Timeout");
         assert_eq!(e.1.code, 504);
+        assert_eq!(
+            e.1.message, "Timeout: request did not complete within the allotted timeout",
+            "clients match upstream's request-timeout filter text"
+        );
+    }
+
+    // Only a budget overrun is retryable; any other store failure is a real server fault and
+    // must stay a 500 so it is not retried away.
+    #[test]
+    fn list_failure_keeps_non_budget_store_errors_as_500() {
+        let io = std::io::Error::other("disk gone");
+        let e = Status::list_failure(&u7s_store::StoreError::Io(io));
+        assert_eq!(e.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(e.1.reason, "InternalError");
     }
 
     // A 500 built from a store/sqlite error must not reach the client (key layout, SQL

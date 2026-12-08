@@ -2,8 +2,9 @@
 # Verifies (or, with --update, rewrites) scripts/conformance/guard.sha256: the pin over the files
 # that decide which conformance specs run, what the KCM trim excludes, and the committed
 # baseline spec/failure sets. A change to any pinned file fails the check until the pin is
-# regenerated in the same PR, and CODEOWNERS routes pin changes to the operator, so a spec set
-# cannot be narrowed silently to make a port look green.
+# regenerated in the same PR. Pin changes merge on green unless they loosen a locked target; those
+# need the operator's OK (see guard-loosening-check.sh), so a spec set cannot be narrowed silently
+# to make a port look green.
 #
 # Not pinned yet because they do not exist: the memory projection script and a committed
 # kcm-mem.json.

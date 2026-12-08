@@ -14,11 +14,10 @@ protocol and trim validation: `kcm-rust-port-gates.md`.
 
 ## Operator decision (2026-11-25) and what follows
 
-Wording and the mapping to D1-D8: `kcm-rust-port-gates.md`. Gates and phases
-are a local verification regime, not a shipping plan.
+Wording and D1-D8 mapping: `kcm-rust-port-gates.md`. Gates and phases are local verification, not a shipping plan.
 
-Ship gate: measured benefit versus the shipped Go KCM, full 2-node
-conformance, plus three independent audits of the ship candidate: security
+Ship gate: measured benefit versus shipped Go KCM, full 2-node
+conformance, plus three audits of the ship candidate: security
 (red-team, apiserver method of `mayor-s851y`), performance (Pss_Anon, CPU) and
 code quality (epic `mayor-rq5k7`). Until then nothing ships in `install.sh` or
 releases.
@@ -133,17 +132,16 @@ after Phase 4: unmeasured guess, 20-40 MiB.
 
 ## Open
 
-- Measure memory with paired alternating starts (noise 1-2 MiB). Cached sizes
-  and limits: `kcm-rust-port-history.md`.
+- Measure memory with paired alternating starts (noise 1-2 MiB). Sizes: `kcm-rust-port-history.md`.
 - Pod projection (`narrow::Pod`): labels are packed into one string and
   namespace, node, labels, controller ref and container names are interned
   (`Arc<str>`): 2300 to 757 B/pod Pss_Anon. A new Pod field must be derived or
   interned, never a `String` or `BTreeMap`.
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
-  `scripts/conformance/kcm-ported-controllers.txt` and excludes them from Go's
-  `--controllers`.
-- Embedded-in-apiserver alternative: re-measure each phase end; tell the
-  operator if the saving is at least 4 MiB.
+  `scripts/conformance/kcm-ported-controllers.txt`, excludes them from Go's
+  `--controllers`, and passes `--use-service-account-credentials=true` (per-controller
+  SA tokens under the seeded `system:controller:*` roles, as Go); `rust-kcm-rbac.yaml` is gone.
+- Embedded-in-apiserver alternative: re-measure each phase end; tell operator if saving >= 4 MiB.
 - Wedged-controller detection: `mayor-n6njd`. Nightly multi-node job: `mayor-iv2yg`.
 
 ## Kubelet

@@ -33,6 +33,16 @@ fn released<'a>(old: &'a Pvc, new: &'a Pvc) -> impl Iterator<Item = &'a str> {
     old.vac_names().filter(move |n| !keep.contains(n))
 }
 
+fn is_referenced<'a>(
+    pvs: impl IntoIterator<Item = &'a Pv>,
+    pvcs: impl IntoIterator<Item = &'a Pvc>,
+    name: &str,
+) -> bool {
+    pvs.into_iter()
+        .any(|p| p.spec.volume_attributes_class_name.as_deref() == Some(name))
+        || pvcs.into_iter().any(|c| c.vac_names().any(|n| n == name))
+}
+
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let q = workqueue::queue();
     let vacs = ctx.informers.informer::<Vac>(Config::new(
@@ -85,13 +95,11 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         let Some(vac) = vacs.get("", &name) else {
             return Ok(());
         };
-        let step = plan(&vac, || {
-            pvs.with(|s| {
-                s.iter()
-                    .any(|p| p.spec.volume_attributes_class_name.as_deref() == Some(&name))
-            }) || pvcs.with(|s| s.iter().any(|c| c.vac_names().any(|n| n == name)))
-        });
         let m = &vac.metadata;
+        let step = plan(&vac, || {
+            pvs.with(|s| is_referenced(s.iter(), std::iter::empty(), &name))
+                || pvcs.with(|s| is_referenced(std::iter::empty(), s.iter(), &name))
+        });
         protection::apply(
             client,
             &format!("/apis/storage.k8s.io/v1/volumeattributesclasses/{name}"),
@@ -146,6 +154,21 @@ mod tests {
             ["a", "b", "c"],
             "a class mid-modification must stay protected or the resizer loses its target"
         );
+    }
+
+    #[test]
+    fn a_claim_or_volume_naming_the_class_keeps_its_finalizer() {
+        let claim = pvc(json!({"spec": {"volumeAttributesClassName": "gold"}, "status": {}}));
+        let pv: Pv = serde_json::from_value(json!({"metadata": {"name": "v"},
+            "spec": {"volumeAttributesClassName": "silver"}}))
+        .unwrap();
+        let deleted = vac(true, &[VAC_FINALIZER]);
+        let step = |name: &str| {
+            plan(&deleted, || is_referenced([&pv], [&claim], name))
+        };
+        assert_eq!(step("gold"), Step::None, "claim-referenced class must be kept");
+        assert_eq!(step("silver"), Step::None, "pv-referenced class must be kept");
+        assert_eq!(step("bronze"), Step::Remove, "unreferenced class is released");
     }
 
     #[test]

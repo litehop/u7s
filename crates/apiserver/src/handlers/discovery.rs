@@ -2157,15 +2157,16 @@ pub async fn openapi_v3_group<S: Store>(
     State(state): State<AppState<S>>,
     Path((group, version)): Path<(String, String)>,
 ) -> Response {
-    let Ok(resp) = state
+    let resp = match state
         .store
         .list(
             "/registry/apiextensions.k8s.io/customresourcedefinitions/",
             ListOptions::default(),
         )
         .await
-    else {
-        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    {
+        Ok(resp) => resp,
+        Err(e) => return crate::status::Status::list_failure(&e).into_response(),
     };
 
     let mut schemas = serde_json::Map::new();

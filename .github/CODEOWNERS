@@ -1,5 +1,8 @@
 # Files pinned by scripts/conformance/guard.sha256 decide which conformance specs run and what the
-# KCM trim excludes; a change to any of them needs the operator's review. Keep in sync with PINNED
+# KCM trim excludes. Changes merge on green unless they loosen a locked target (fewer specs, wider
+# skips, more expected failures, a higher pod-bytes budget, a weaker focus gate or pass/fail logic),
+# which needs the operator's OK; reviewers state loosen/tighten/neutral per target. The
+# guard-loosening-check CI job flags the mechanically detectable cases. Keep in sync with PINNED
 # in scripts/conformance/guard-check.sh.
 /scripts/conformance/guard.sha256                    @valerauko
 /scripts/conformance/guard-check.sh                  @valerauko
