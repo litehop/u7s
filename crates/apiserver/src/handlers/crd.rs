@@ -345,12 +345,75 @@ pub(crate) fn walk_schema_dos_bounds(
 /// ~30 ms and ~15 MiB resident; a 200-property CRD of them cost ~6 s and ~2.9 GiB.
 pub(crate) const MAX_CRD_PATTERN_NFA_BYTES: usize = 1 << 20;
 
+/// Upstream's `Checked value must be of type integer with format int32`; the field path is
+/// appended where the error is rendered.
+pub(crate) const INT32_FORMAT_MESSAGE: &str =
+    "Checked value must be of type integer with format int32";
+
+fn fits_int32(n: &serde_json::Number) -> bool {
+    match n.as_i64() {
+        Some(i) => i32::try_from(i).is_ok(),
+        None => n.as_f64().is_some_and(|f| {
+            f.fract() == 0.0 && f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX)
+        }),
+    }
+}
+
+struct Int32Format;
+
+impl<'i> jsonschema::Keyword<'i> for Int32Format {
+    fn validate(
+        &self,
+        instance: &'i serde_json::Value,
+    ) -> Result<(), jsonschema::ValidationError<'i>> {
+        if self.is_valid(instance) {
+            Ok(())
+        } else {
+            Err(jsonschema::ValidationError::custom(INT32_FORMAT_MESSAGE))
+        }
+    }
+
+    fn is_valid(&self, instance: &'i serde_json::Value) -> bool {
+        !matches!(instance, serde_json::Value::Number(n) if !fits_int32(n))
+    }
+}
+
+struct NoopFormat;
+
+impl<'i> jsonschema::Keyword<'i> for NoopFormat {
+    fn validate(&self, _: &'i serde_json::Value) -> Result<(), jsonschema::ValidationError<'i>> {
+        Ok(())
+    }
+
+    fn is_valid(&self, _: &'i serde_json::Value) -> bool {
+        true
+    }
+}
+
+/// kube-openapi range-checks `type: integer, format: int32`. No other format is validated
+/// here, so replacing the `format` keyword drops nothing.
+fn format_keyword<'a>(
+    parent: &'a serde_json::Map<String, serde_json::Value>,
+    value: &'a serde_json::Value,
+    _: jsonschema::paths::Location,
+) -> Result<Box<dyn for<'i> jsonschema::Keyword<'i>>, jsonschema::ValidationError<'a>> {
+    let int32 = parent.get("type").and_then(|t| t.as_str()) == Some("integer")
+        && value.as_str() == Some("int32");
+    Ok(if int32 {
+        Box::new(Int32Format)
+    } else {
+        Box::new(NoopFormat)
+    })
+}
+
 /// Patterns use jsonschema's ECMA-262 syntax translated once, linearly, to the `regex`
 /// crate: `\d`/`\w` stay ASCII as in Go's `regexp` (the engine's own syntax makes them
 /// Unicode, so `^\w{1,253}$` alone needs ~16 MiB), and matching is linear-time.
 fn validator_options(size_limit: usize) -> jsonschema::ValidationOptions<'static> {
     use jsonschema::PatternOptions;
-    jsonschema::options().with_pattern_options(PatternOptions::regex().size_limit(size_limit))
+    jsonschema::options()
+        .with_pattern_options(PatternOptions::regex().size_limit(size_limit))
+        .with_keyword("format", format_keyword)
 }
 
 /// Compiles a CRD `openAPIV3Schema` into a validator whose every `pattern` is bounded by
