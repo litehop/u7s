@@ -57,12 +57,12 @@ pub(crate) fn merge_incoming_metadata(
     group: &str,
     write: Write,
 ) -> Result<(), crate::status::StatusError> {
-    let Some(kind) = kind else {
-        return Ok(());
-    };
     if write == Write::Put {
         check_put_identity(&current["metadata"], &incoming["metadata"])?;
     }
+    let Some(kind) = kind else {
+        return Ok(());
+    };
     let mut incoming = incoming.clone();
     crate::field_manager::strip_paths(
         &mut incoming,

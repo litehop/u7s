@@ -18470,7 +18470,10 @@ mod tests {
                 axum::Extension(crate::auth::UserInfo::default()),
                 Path((group.clone(), version.clone(), plural.clone(), name.clone())),
                 axum::http::HeaderMap::new(),
-                Bytes::from(serde_json::json!({ "status": { "ready": false } }).to_string()),
+                Bytes::from(
+                    serde_json::json!({ "metadata": { "name": &name }, "status": { "ready": false } })
+                        .to_string()
+                ),
             )
             .await
             .is_ok(),

@@ -519,7 +519,7 @@ async fn cr_status_and_scale_do_not_resurrect() {
         Extension(user()),
         path(),
         json_headers(),
-        bytes_of(&json!({"metadata": {"resourceVersion": stored.revision.to_string()}, "status": {"ready": true}})),
+        bytes_of(&json!({"metadata": {"name": "w", "resourceVersion": stored.revision.to_string()}, "status": {"ready": true}})),
     )
     .await;
     assert_stays_deleted(&mock, &key, result).await;
@@ -1116,6 +1116,55 @@ async fn patch_pod_status_stale_pinned_resource_version_is_409() {
         );
         assert_eq!(code(patch(current).await), StatusCode::OK, "{ct}");
     }
+}
+
+/// Upstream runs `checkName` on every PUT, custom resources' /status included: a body naming
+/// another object (or none) must be a 400, not a write to the URL's object that hides the
+/// client's bug.
+#[tokio::test]
+async fn cr_status_put_naming_another_object_is_400() {
+    let mock = Arc::new(MockStore::new());
+    let (state, key) = install_cluster_cr(&mock).await;
+    let put = |meta: Value| {
+        crate::handlers::cr::put_cr_status(
+            State(state.clone()),
+            Extension(user()),
+            Path((
+                "example.io".to_string(),
+                "v1".to_string(),
+                "widgets".to_string(),
+                "w".to_string(),
+            )),
+            json_headers(),
+            bytes_of(&json!({"apiVersion": "example.io/v1", "kind": "Widget",
+                "metadata": meta, "status": {"ready": true}})),
+        )
+    };
+    for meta in [json!({"name": "other"}), json!({})] {
+        let err = put(meta.clone())
+            .await
+            .map(|_| ())
+            .expect_err("a CR status PUT with the wrong name must be refused");
+        crate::handlers::test_support::assert_identity_mismatch(&err, &meta.to_string(), "name");
+    }
+    let stored: Value =
+        serde_json::from_slice(&mock.inner.get(&key).await.unwrap().unwrap().value).unwrap();
+    assert!(
+        stored["status"].is_null(),
+        "a refused PUT must not write: {stored}"
+    );
+    let rv = mock
+        .inner
+        .get(&key)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision
+        .to_string();
+    let ok = put(json!({"name": "w", "resourceVersion": rv}))
+        .await
+        .map(|_| ());
+    assert!(ok.is_ok(), "control: a matching name succeeds: {ok:?}");
 }
 
 fn job_with_selector(uid: &str) -> Value {

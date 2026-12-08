@@ -411,6 +411,57 @@ async fn status_put_naming_another_object_is_400_not_a_silent_write_to_the_url_o
     assert!(msg.contains("does not match the name on the URL"), "{msg}");
 }
 
+async fn put_flowschema_status(state: &AppState, body: Value) -> (StatusCode, String) {
+    let route = Path((
+        "flowcontrol.apiserver.k8s.io".to_string(),
+        "v1".to_string(),
+        "flowschemas".to_string(),
+        "fs".to_string(),
+    ));
+    outcome(
+        put_resource_status(
+            State(state.clone()),
+            route,
+            Extension(user()),
+            headers(WritePath::Put),
+            Bytes::from(body.to_string()),
+        )
+        .await,
+    )
+    .await
+}
+
+/// FlowSchema's status strategy resets all of `metadata`, so the URL-name check must read the
+/// raw body: run after the reset it would 400 every correct PUT (the name is gone) and a
+/// kubectl-replace of a FlowSchema status would never succeed, while a wrong name would still
+/// have to be refused rather than silently written to the URL's object.
+#[tokio::test]
+async fn status_put_identity_is_checked_on_the_raw_body_for_kinds_whose_strategy_resets_metadata() {
+    let state = make_state();
+    seed(
+        &state,
+        "/registry/flowcontrol.apiserver.k8s.io/flowschemas/fs",
+        &json!({"apiVersion": "flowcontrol.apiserver.k8s.io/v1", "kind": "FlowSchema",
+            "metadata": {"name": "fs", "resourceVersion": "1"}, "spec": {}, "status": {}}),
+    )
+    .await;
+    let named = |name: Option<&str>| {
+        let mut b = json!({"apiVersion": "flowcontrol.apiserver.k8s.io/v1", "kind": "FlowSchema",
+            "metadata": {}, "status": {}});
+        if let Some(n) = name {
+            b["metadata"]["name"] = n.into();
+        }
+        b
+    };
+    for wrong in [Some("other"), None] {
+        let (code, msg) = put_flowschema_status(&state, named(wrong)).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{wrong:?}: {msg}");
+        assert!(msg.contains("does not match the name on the URL"), "{msg}");
+    }
+    let (code, msg) = put_flowschema_status(&state, named(Some("fs"))).await;
+    assert_eq!(code, StatusCode::OK, "{msg}");
+}
+
 /// pods/status RESETS deletionTimestamp (strategy) rather than validating it: stamping one on a
 /// live pod is dropped with a 200, not a 422.
 #[tokio::test]
