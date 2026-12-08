@@ -44,6 +44,69 @@ fn rows() -> Vec<Row> {
             json!({"type":"string","nullable":true}),
             json!(null),
             true,
+            Valid,
+        ),
+        row(
+            "nullable_nested_property_null",
+            json!({"type":"object","properties":{"a":{"type":"object","properties":{"b":{"type":"string","nullable":true}}}}}),
+            json!({"a":{"b":null}}),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_array_item_null",
+            json!({"type":"array","items":{"type":"string","nullable":true}}),
+            json!(["x", null]),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_additional_properties_value_null",
+            json!({"type":"object","additionalProperties":{"type":"string","nullable":true}}),
+            json!({"k":null}),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_object_null",
+            json!({"type":"object","nullable":true,"properties":{"a":{"type":"string"}},"required":["a"]}),
+            json!(null),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_int_or_string_null",
+            json!({"nullable":true,"x-kubernetes-int-or-string":true,"anyOf":[{"type":"integer"},{"type":"string"}]}),
+            json!(null),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_still_checks_non_null_type",
+            json!({"type":"string","nullable":true}),
+            json!(5),
+            false,
+            Invalid,
+        ),
+        row(
+            "nullable_enum_without_null_rejects_null",
+            json!({"type":"string","nullable":true,"enum":["a"]}),
+            json!(null),
+            false,
+            Invalid,
+        ),
+        row(
+            "nullable_enum_listing_null_accepts_null",
+            json!({"type":"string","nullable":true,"enum":["a",null]}),
+            json!(null),
+            true,
+            Valid,
+        ),
+        row(
+            "nullable_false_rejects_null",
+            json!({"type":"string","nullable":false}),
+            json!(null),
+            false,
             Invalid,
         ),
         row(
@@ -191,7 +254,6 @@ fn rows() -> Vec<Row> {
 
 /// Gaps shared with the previous validator (boon gave identical verdicts on every row).
 const KNOWN_GAPS: &[&str] = &[
-    "nullable_null",
     "format_date_time_bad",
     "format_byte_bad",
     "exclusive_minimum_boolean_form",

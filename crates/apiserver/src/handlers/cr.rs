@@ -1276,6 +1276,11 @@ fn collect_cel_rule_errors(
     run: &CelRun<'_>,
     errors: &mut Vec<String>,
 ) -> bool {
+    // Upstream validates rules only against non-null values; a rule that cares about a null
+    // must sit on the surrounding schema.
+    if obj.is_null() {
+        return true;
+    }
     if let Some(rules) = schema
         .get("x-kubernetes-validations")
         .and_then(|v| v.as_array())
@@ -14149,6 +14154,28 @@ mod tests {
             "an empty string must fail the size() rule (got: {})",
             err.1.message
         );
+    }
+
+    #[test]
+    fn cel_rule_on_nullable_field_is_skipped_for_explicit_null() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "nullable": true,
+                    "x-kubernetes-validations": [{
+                        "rule": "size(self) > 0",
+                        "message": "name must not be empty"
+                    }]
+                }
+            }
+        });
+        assert!(
+            check_schema(&serde_json::json!({ "name": null }), schema.clone()).is_ok(),
+            "upstream only runs rules on non-null values; a null in a nullable field must not fail them"
+        );
+        assert!(check_schema(&serde_json::json!({ "name": "" }), schema).is_err());
     }
 
     // .matches(): regex checks CRD authors express in CEL rather than JSON-Schema

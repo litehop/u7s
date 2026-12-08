@@ -416,14 +416,54 @@ fn validator_options(size_limit: usize) -> jsonschema::ValidationOptions<'static
         .with_keyword("format", format_keyword)
 }
 
+/// kube-openapi validates a null value against only the type check (which `nullable: true`
+/// waives) and `enum`, skipping every other keyword. JSON Schema has no `nullable`, so each
+/// `nullable: true` schema becomes `if null then {enum} else <schema>`; the else branch keeps
+/// the original error messages for non-null values.
+fn apply_nullable(schema: &mut serde_json::Value) {
+    use serde_json::Value;
+    let Value::Object(map) = schema else { return };
+    for key in ["properties", "patternProperties", "definitions", "$defs"] {
+        if let Some(Value::Object(children)) = map.get_mut(key) {
+            children.values_mut().for_each(apply_nullable);
+        }
+    }
+    for key in ["items", "additionalProperties", "not"] {
+        if let Some(child) = map.get_mut(key) {
+            match child {
+                Value::Array(list) => list.iter_mut().for_each(apply_nullable),
+                _ => apply_nullable(child),
+            }
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(Value::Array(list)) = map.get_mut(key) {
+            list.iter_mut().for_each(apply_nullable);
+        }
+    }
+    if map.get("nullable") != Some(&Value::Bool(true)) {
+        return;
+    }
+    let on_null = match map.get("enum") {
+        Some(e) => serde_json::json!({ "enum": e }),
+        None => Value::Bool(true),
+    };
+    let inner = std::mem::take(map);
+    map.insert("if".into(), serde_json::json!({ "type": "null" }));
+    map.insert("then".into(), on_null);
+    map.insert("else".into(), Value::Object(inner));
+}
+
 /// Compiles a CRD `openAPIV3Schema` into a validator whose every `pattern` is bounded by
 /// `MAX_CRD_PATTERN_NFA_BYTES`.
 pub(crate) fn build_schema_validator(
     schema: &serde_json::Value,
 ) -> Result<jsonschema::Validator, String> {
+    let mut schema = schema.clone();
+    apply_nullable(&mut schema);
     crate::cel_runtime::format::on_compile_stack(|| {
         validator_options(MAX_CRD_PATTERN_NFA_BYTES)
-            .build(schema)
+            .build(&schema)
             .map_err(|e| e.to_string())
     })
 }
