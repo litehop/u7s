@@ -138,5 +138,31 @@ PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=
 check "sonobuoy delete --wait runs under timeout with the drain budget -- an unbounded delete hangs the run before the drain deadline applies" 1 \
   "$(grep -c 'sudo timeout 42 sonobuoy delete --all --wait' "$T/calls")"
 
+# A hung `sonobuoy status` must be killed by its per-call in-VM timeout and count as
+# not drained (never as drained), else the EXIT path blocks past the deadline.
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy delete"*) ;;
+  *"sonobuoy status"*)
+    a="$*"; n=${a#*timeout }; n=${n%% *}
+    case "$*" in *"sudo timeout "*) timeout "$n" sleep 120; exit $? ;; *) sleep 120 ;; esac ;;
+esac
+STUB
+START=$SECONDS
+OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 _TEARDOWN_SONOBUOY=1 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
+  timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
+ELAPSED=$(( SECONDS - START ))
+check "hung sonobuoy status preserves the script's exit status instead of blocking the EXIT path" 7 "$RC"
+[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
+check "hung sonobuoy status returns within the drain deadline -- an unbounded status call hangs every run's exit" 1 "$BOUNDED"
+check "hung sonobuoy status is reported as not drained, never as drained" 1 "$(printf '%s\n' "$OUT" | grep -c 'did not drain within 3s')"
+OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 \
+  timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
+check "pre-run hung sonobuoy status exits 1 -- a timed-out status must not read as drained" 1 "$RC"
+check "pre-run hung sonobuoy status does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

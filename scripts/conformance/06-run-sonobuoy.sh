@@ -255,8 +255,9 @@ log_sonobuoy_namespace_gone() {
 
 # Bounds delete and the drain wait: both also run on the EXIT path, where a hang
 # would swallow the script's exit status. The delete runs under an in-VM timeout
-# (as retrieve does) and the status poll under a deadline, each given the full
-# budget. $1 is the mode: "pre" (before a run) fails the script on a drain
+# (as retrieve does) given the full budget; each status call runs under an in-VM
+# timeout of min(30s, time left before the deadline), and a timed-out call (124)
+# counts as not drained yet. $1 is the mode: "pre" (before a run) fails the script on a drain
 # timeout so no run reaches a verdict on an undrained namespace; "post" (EXIT
 # trap) logs and continues so the original exit status survives.
 SONOBUOY_DRAIN_TIMEOUT_SECONDS="${SONOBUOY_DRAIN_TIMEOUT_SECONDS:-300}"
@@ -265,12 +266,24 @@ teardown_sonobuoy_namespace() {
   echo "$2"
   limactl shell "$VM_NAME" sudo timeout "$SONOBUOY_DRAIN_TIMEOUT_SECONDS" \
     sonobuoy delete --all --wait \
-    --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
+    --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || {
+    [ $? -eq 124 ] && echo "warn: sonobuoy delete timed out after ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s" >&2
+    true
+  }
 
   echo "Waiting for sonobuoy namespace to fully drain..."
   local deadline=$(( SECONDS + SONOBUOY_DRAIN_TIMEOUT_SECONDS ))
-  until ! limactl shell "$VM_NAME" sudo sonobuoy status \
-    --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
+  local bound rc
+  while true; do
+    bound=$(( deadline - SECONDS ))
+    [ "$bound" -gt 30 ] && bound=30
+    [ "$bound" -lt 1 ] && bound=1
+    rc=0
+    limactl shell "$VM_NAME" sudo timeout "$bound" sonobuoy status \
+      --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+      break
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       if [ "$mode" = "pre" ]; then
         echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; refusing to start a run" >&2
