@@ -273,9 +273,12 @@ async fn create_pod_from_object<S: Store>(
     if let Some(node_name) = crate::node_authz::node_identity(&user.username, &user.groups) {
         let node_key = group_object_key("", "nodes", None, node_name);
         let node_uid = match state.store.get(&node_key).await {
-            Ok(Some(stored)) => serde_json::from_slice::<serde_json::Value>(&stored.value)
-                .ok()
-                .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_owned)),
+            Ok(Some(stored)) => Some(
+                serde_json::from_slice::<serde_json::Value>(&stored.value)
+                    .ok()
+                    .and_then(|n| n["metadata"]["uid"].as_str().map(str::to_owned))
+                    .unwrap_or_default(),
+            ),
             Ok(None) => None,
             Err(e) => {
                 return Err(Status::forbidden(format!(
@@ -289,7 +292,12 @@ async fn create_pod_from_object<S: Store>(
             &obj.body,
             node_uid.as_deref(),
         )
-        .map_err(Status::forbidden)?;
+        .map_err(|denied| match denied {
+            crate::node_authz::PodCreateDenied::Forbidden(msg) => Status::forbidden(msg),
+            crate::node_authz::PodCreateDenied::NodeNotFound(name) => {
+                Status::not_found("", "nodes", &name)
+            }
+        })?;
     }
 
     // Captured before resolve_name mutates metadata.name, so a store collision below
@@ -3893,6 +3901,29 @@ pub(crate) fn apply_ephemeral_containers_patch(
     result
 }
 
+/// Apply `patch` of `patch_type` to the whole pod, as upstream does before the
+/// ephemeralcontainers strategy keeps only `spec.ephemeralContainers`.
+fn patch_pod_body(
+    stored: &serde_json::Value,
+    patch: &serde_json::Value,
+    patch_type: super::json_patch::PatchType,
+    is_ssa: bool,
+) -> Result<serde_json::Value, crate::status::StatusError> {
+    use super::json_patch::PatchType;
+    let mut pod = stored.clone();
+    match patch_type {
+        PatchType::StrategicMerge if is_ssa => {
+            crate::patch::strategic_merge_patch_ssa(&mut pod, patch).map_err(Status::patch_error)?
+        }
+        PatchType::StrategicMerge => {
+            crate::patch::strategic_merge_patch(&mut pod, patch).map_err(Status::patch_error)?
+        }
+        PatchType::Merge => crate::patch::merge_patch(&mut pod, patch),
+        PatchType::Json => super::json_patch::apply_json_patch(&mut pod, patch)?,
+    }
+    Ok(pod)
+}
+
 /// Run the admission chain for an ephemeralcontainers update and return the pod to persist.
 ///
 /// Mutating admission runs first; afterwards only `spec.ephemeralContainers` is carried over onto
@@ -4111,6 +4142,7 @@ pub(crate) async fn patch_ephemeral_containers<S: Store>(
         .get(axum::http::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+    let patch_type = super::json_patch::detect_patch_type(&headers)?;
     let is_ssa = ct.contains("apply-patch+yaml");
     let body = extract_body(&body, ct)?;
     let patch: serde_json::Value = if is_ssa {
@@ -4157,7 +4189,7 @@ pub(crate) async fn patch_ephemeral_containers<S: Store>(
             user.as_ref().map(|u| &u.0),
             super::json_patch::is_dry_run_header(&headers),
             &before_write,
-            apply_ephemeral_containers_patch(&current_obj.body, &patch),
+            patch_pod_body(&before_write, &patch, patch_type, is_ssa)?,
         )
         .await?;
         increment_pod_generation_if_spec_changed(&mut current_obj.body, &spec_before);
@@ -11150,6 +11182,41 @@ mod handler_tests {
         );
     }
 
+    /// Upstream returns the Node lookup's NotFound as-is; a 403 here would tell the kubelet it
+    /// lacks permission rather than that its Node object is gone.
+    #[tokio::test]
+    async fn create_pod_returns_404_when_the_requesting_nodes_object_is_missing() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+
+        let resp = post_pod_as(state, node_user("node-a"), &node_a_mirror_pod()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(store
+            .get("/registry/pods/default/mirror-pod")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A node cannot mint a mirror pod owned by a different (or stale) Node UID: GC would
+    /// tie the pod's lifetime to an object the node does not own.
+    #[tokio::test]
+    async fn create_pod_denies_mirror_pod_whose_owner_uid_is_not_the_nodes_uid() {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        seed_node_a(&store).await;
+
+        let mut pod = node_a_mirror_pod();
+        pod["metadata"]["ownerReferences"][0]["uid"] = "someone-elses-uid".into();
+        let resp = post_pod_as(state, node_user("node-a"), &pod).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(store
+            .get("/registry/pods/default/mirror-pod")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     async fn seed_node_a(store: &Arc<SqliteStore>) {
         let val =
             serde_json::json!({"kind": "Node", "metadata": {"name": "node-a", "uid": "uid-a"}});
@@ -17217,7 +17284,7 @@ mod handler_tests {
         let put_with = |uid: &str| {
             let state = state.clone();
             let body = serde_json::json!({
-                "metadata": {"uid": uid},
+                "metadata": {"name": "my-pod", "uid": uid},
                 "status": {"phase": "Running"}
             });
             async move {
@@ -20154,6 +20221,8 @@ mod handler_tests {
             "fin-pod",
             serde_json::json!({
                 "metadata": {
+                    "name": "fin-pod",
+                    "namespace": "default",
                     "finalizers": ["batch.kubernetes.io/job-tracking"],
                     "deletionTimestamp": "2024-01-01T00:00:00Z"
                 }
@@ -23762,7 +23831,7 @@ mod ephemeral_containers_route_tests {
         let req = Request::builder()
             .method("PATCH")
             .uri("/api/v1/namespaces/default/pods/ephemeral-target/ephemeralcontainers")
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/merge-patch+json")
             .body(json_body(&patch_body))
             .unwrap();
 
@@ -23791,6 +23860,90 @@ mod ephemeral_containers_route_tests {
             ecs[0]["name"], "debugger",
             "the new ephemeral container must appear in the response spec.ephemeralContainers"
         );
+    }
+
+    async fn patch_ephemeral_containers_with(
+        content_type: &str,
+        patch_body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let (state, store) = make_state();
+        seed_namespace(&store, "default").await;
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "ec-pod", "namespace": "default", "resourceVersion": "1"},
+            "spec": {"containers": [{"name": "app", "image": "nginx"}]},
+            "status": {"phase": "Running"}
+        });
+        store
+            .put(
+                "/registry/pods/default/ec-pod",
+                Bytes::from(serde_json::to_vec(&pod).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/{ns}/pods/{name}/ephemeralcontainers",
+                patch(patch_ephemeral_containers),
+            )
+            .with_state(state);
+        let req = Request::builder()
+            .method("PATCH")
+            .uri("/api/v1/namespaces/default/pods/ec-pod/ephemeralcontainers")
+            .header(header::CONTENT_TYPE, content_type)
+            .body(json_body(&patch_body))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or_default())
+    }
+
+    /// A JSON Patch array used to parse as a merge-like object and become a silent 200 no-op,
+    /// so `kubectl patch --type=json` on ephemeralcontainers appeared to succeed while adding
+    /// no debug container.
+    #[tokio::test]
+    async fn patch_ephemeral_containers_json_patch_adds_the_container_instead_of_silent_noop() {
+        let (status, body) = patch_ephemeral_containers_with(
+            "application/json-patch+json",
+            serde_json::json!([{
+                "op": "add",
+                "path": "/spec/ephemeralContainers",
+                "value": [{"name": "dbg", "image": "busybox"}]
+            }]),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["spec"]["ephemeralContainers"][0]["name"], "dbg",
+            "JSON Patch must take effect on ephemeralcontainers"
+        );
+    }
+
+    #[tokio::test]
+    async fn patch_ephemeral_containers_merge_patch_adds_the_container() {
+        let (status, body) = patch_ephemeral_containers_with(
+            "application/merge-patch+json",
+            serde_json::json!({"spec": {"ephemeralContainers": [{"name": "dbg", "image": "busybox"}]}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["spec"]["ephemeralContainers"][0]["name"], "dbg");
+    }
+
+    /// An unknown content type used to be parsed as JSON anyway; upstream answers 415.
+    #[tokio::test]
+    async fn patch_ephemeral_containers_unknown_content_type_is_415() {
+        let (status, _) = patch_ephemeral_containers_with(
+            "text/plain",
+            serde_json::json!({"spec": {"ephemeralContainers": []}}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
 
     /// `PATCH /ephemeralcontainers?dryRun=All` must return the would-be patched pod but leave
@@ -23831,7 +23984,7 @@ mod ephemeral_containers_route_tests {
         let req = Request::builder()
             .method("PATCH")
             .uri("/api/v1/namespaces/default/pods/ephemeral-dry-run/ephemeralcontainers?dryRun=All")
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/merge-patch+json")
             .body(json_body(&patch_body))
             .unwrap();
 
@@ -23871,7 +24024,7 @@ mod ephemeral_containers_route_tests {
         let req = Request::builder()
             .method("PATCH")
             .uri("/api/v1/namespaces/default/pods/nonexistent/ephemeralcontainers")
-            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/merge-patch+json")
             .body(Body::from(
                 r#"{"spec":{"ephemeralContainers":[{"name":"d","image":"busybox"}]}}"#,
             ))
@@ -24079,7 +24232,14 @@ mod ephemeral_containers_route_tests {
                 Request::builder()
                     .method(method)
                     .uri(uri)
-                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(
+                        header::CONTENT_TYPE,
+                        if method == "PATCH" {
+                            "application/strategic-merge-patch+json"
+                        } else {
+                            "application/json"
+                        },
+                    )
                     .header(header::USER_AGENT, user_agent)
                     .body(json_body(body))
                     .unwrap(),
@@ -24226,7 +24386,14 @@ mod ephemeral_containers_route_tests {
                     .uri(format!(
                         "/api/v1/namespaces/default/pods/{name}/ephemeralcontainers"
                     ))
-                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(
+                        header::CONTENT_TYPE,
+                        if method == "PATCH" {
+                            "application/strategic-merge-patch+json"
+                        } else {
+                            "application/json"
+                        },
+                    )
                     .body(json_body(&body))
                     .unwrap(),
             )

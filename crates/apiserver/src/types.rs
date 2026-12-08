@@ -339,10 +339,7 @@ pub struct APIGroupDiscoveryList {
 }
 
 #[derive(Debug, Serialize)]
-pub struct APIGroupDiscoveryListMeta {
-    #[serde(rename = "resourceVersion")]
-    pub resource_version: String,
-}
+pub struct APIGroupDiscoveryListMeta {}
 
 #[derive(Debug, Serialize)]
 pub struct APIGroupDiscovery {

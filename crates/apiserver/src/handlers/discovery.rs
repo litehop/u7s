@@ -72,6 +72,45 @@ fn aggregated_content_type(version: &str) -> String {
     format!("application/json;g=apidiscovery.k8s.io;v={version};as=APIGroupDiscoveryList")
 }
 
+/// Serves an aggregated discovery document with an ETag that is the quoted upper-hex SHA-512
+/// of its JSON serialization and answers a matching `If-None-Match` with 304, as upstream's
+/// aggregated discovery handler does, so any content change yields a new ETag.
+fn serve_discovery_with_etag(
+    doc: &APIGroupDiscoveryList,
+    content_type: &str,
+    request_headers: &HeaderMap,
+) -> Response {
+    use axum::http::header;
+    use sha2::{Digest, Sha512};
+    let Ok(body) = serde_json::to_vec(doc) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let hex: String = Sha512::digest(&body)
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    let etag = format!("\"{hex}\"");
+    let mut resp = if request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        == Some(etag.as_str())
+    {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        let mut r = body.into_response();
+        r.headers_mut().insert(
+            header::CONTENT_TYPE,
+            content_type.parse().expect("static content type"),
+        );
+        r
+    };
+    let h = resp.headers_mut();
+    h.insert(header::ETAG, etag.parse().expect("hex etag"));
+    h.insert(header::VARY, "Accept".parse().expect("static"));
+    h.insert(header::CACHE_CONTROL, "public".parse().expect("static"));
+    resp
+}
+
 pub async fn api_versions<S: Store>(
     State(state): State<AppState<S>>,
     Extension(user): Extension<UserInfo>,
@@ -96,14 +135,7 @@ pub async fn api_versions<S: Store>(
             items: core_only,
             ..body
         };
-        return (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                aggregated_content_type(version),
-            )],
-            Json(core_body),
-        )
-            .into_response();
+        return serve_discovery_with_etag(&core_body, &aggregated_content_type(version), &headers);
     }
 
     Json(APIVersions::v1(state.server_address.clone())).into_response()
@@ -159,14 +191,7 @@ pub async fn api_group_list<S: Store>(
         // The core group is returned by /api; client-go merges both separately.
         // Including core here would cause duplicate kind registrations (Namespace, Pod, etc.).
         let body = build_aggregated_discovery(&state, version, false, &user, "/apis").await;
-        return (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                aggregated_content_type(version),
-            )],
-            Json(body),
-        )
-            .into_response();
+        return serve_discovery_with_etag(&body, &aggregated_content_type(version), &headers);
     }
 
     Json(api_group_list_inner(&state).await).into_response()
@@ -442,14 +467,11 @@ pub(crate) async fn build_aggregated_discovery<S: Store>(
         });
     items.extend(futures_util::future::join_all(group_futures).await);
 
-    // Compute a simple ETag from the number of items (sufficient for conformance).
-    let resource_version = format!("{}", items.len());
-
     APIGroupDiscoveryList {
         api_version: format!("apidiscovery.k8s.io/{discovery_version}"),
         items,
         kind: "APIGroupDiscoveryList",
-        metadata: APIGroupDiscoveryListMeta { resource_version },
+        metadata: APIGroupDiscoveryListMeta {},
     }
 }
 
@@ -945,15 +967,14 @@ fn with_categories(group: &str, mut list: serde_json::Value) -> serde_json::Valu
 pub async fn aggregated_discovery_v2<S: Store>(
     State(state): State<AppState<S>>,
     Extension(user): Extension<UserInfo>,
+    headers: HeaderMap,
 ) -> Response {
-    (
-        [(
-            axum::http::header::CONTENT_TYPE,
-            "application/json;g=apidiscovery.k8s.io;v=v2beta1",
-        )],
-        Json(build_aggregated_discovery(&state, "v2beta1", true, &user, "/discovery/v2").await),
+    let body = build_aggregated_discovery(&state, "v2beta1", true, &user, "/discovery/v2").await;
+    serve_discovery_with_etag(
+        &body,
+        "application/json;g=apidiscovery.k8s.io;v=v2beta1",
+        &headers,
     )
-        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -2217,22 +2238,23 @@ pub async fn openapi_v3_group<S: Store>(
     State(state): State<AppState<S>>,
     Path((group, version)): Path<(String, String)>,
 ) -> Response {
-    let resp = match state
+    // Upstream serves OpenAPI v3 specs from an in-memory cache with no storage read, so a
+    // store failure never surfaces as an error: it degrades to "no CRD specs" (static group
+    // document or 404), like every sibling discovery/OpenAPI handler here.
+    let items = state
         .store
         .list(
             "/registry/apiextensions.k8s.io/customresourcedefinitions/",
             ListOptions::default(),
         )
         .await
-    {
-        Ok(resp) => resp,
-        Err(e) => return crate::status::Status::list_failure(&e).into_response(),
-    };
+        .map(|resp| resp.items)
+        .unwrap_or_default();
 
     let mut schemas = serde_json::Map::new();
     let mut paths = serde_json::Map::new();
 
-    for obj in &resp.items {
+    for obj in &items {
         let Ok(crd) = serde_json::from_slice::<CustomResourceDefinition>(&obj.value) else {
             continue;
         };
@@ -5228,7 +5250,6 @@ mod tests {
 
         assert_eq!(val["kind"], "APIGroupDiscoveryList");
         assert_eq!(val["apiVersion"], "apidiscovery.k8s.io/v2beta1");
-        assert!(val["metadata"]["resourceVersion"].as_str().is_some());
 
         let items = val["items"].as_array().expect("items must be an array");
 
@@ -6813,6 +6834,161 @@ mod tests {
             widgets.verbs,
             vec!["get".to_string(), "list".to_string()],
             "recognized fields must still be extracted correctly alongside ignored ones"
+        );
+    }
+
+    fn widget_crd(version: &str, categories: &[&str]) -> Bytes {
+        Bytes::from(
+            serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1",
+                "kind": "CustomResourceDefinition",
+                "metadata": { "name": "widgets.example.io" },
+                "spec": {
+                    "group": "example.io",
+                    "names": {
+                        "plural": "widgets", "singular": "widget", "kind": "Widget",
+                        "categories": categories
+                    },
+                    "scope": "Namespaced",
+                    "versions": [{ "name": version, "served": true, "storage": true }]
+                }
+            })
+            .to_string(),
+        )
+    }
+
+    async fn recreate_widget_crd(
+        state: &AppState<u7s_store::SqliteStore>,
+        version: &str,
+        categories: &[&str],
+        delete_first: bool,
+    ) {
+        if delete_first {
+            delete_crd(
+                State(state.clone()),
+                Path("widgets.example.io".to_string()),
+                test_user(),
+                HeaderMap::new(),
+                Bytes::new(),
+            )
+            .await
+            .expect("delete must succeed");
+        }
+        create_crd(
+            State(state.clone()),
+            test_user(),
+            HeaderMap::new(),
+            widget_crd(version, categories),
+        )
+        .await
+        .expect("create must succeed");
+    }
+
+    async fn get_discovery(
+        state: &AppState<u7s_store::SqliteStore>,
+        uri: &str,
+        if_none_match: Option<&str>,
+    ) -> Response {
+        let app = Router::new()
+            .route(
+                "/discovery/v2",
+                get(aggregated_discovery_v2::<u7s_store::SqliteStore>),
+            )
+            .route("/apis", get(api_group_list::<u7s_store::SqliteStore>))
+            .layer(test_user())
+            .with_state(state.clone());
+        let mut req = Request::builder().uri(uri).header(
+            "accept",
+            "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+        );
+        if let Some(e) = if_none_match {
+            req = req.header("if-none-match", e);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    fn etag_of(resp: &Response) -> String {
+        resp.headers()
+            .get("etag")
+            .expect("discovery must carry an ETag")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn etag_changes_when_content_changes_with_item_count_unchanged_so_clients_refetch() {
+        for uri in ["/discovery/v2", "/apis"] {
+            let state = make_state();
+            recreate_widget_crd(&state, "v1", &["all"], false).await;
+            let old = etag_of(&get_discovery(&state, uri, None).await);
+            assert!(
+                old.starts_with('"') && old.ends_with('"') && old.len() == 130,
+                "ETag must be the quoted 128-hex-digit SHA-512 upstream emits; got {old}"
+            );
+
+            recreate_widget_crd(&state, "v1", &["all", "mine"], true).await;
+            let after_category = get_discovery(&state, uri, Some(&old)).await;
+            assert_eq!(
+                after_category.status(),
+                StatusCode::OK,
+                "{uri}: a category change with the same group count must not be 304 or kubectl keeps stale categories"
+            );
+            let cat_etag = etag_of(&after_category);
+            assert_ne!(cat_etag, old, "{uri}: category change must change the ETag");
+
+            recreate_widget_crd(&state, "v2", &["all", "mine"], true).await;
+            let after_version = get_discovery(&state, uri, Some(&cat_etag)).await;
+            assert_eq!(after_version.status(), StatusCode::OK);
+            let new = etag_of(&after_version);
+            assert_ne!(
+                new, cat_etag,
+                "{uri}: CRD version change must change the ETag"
+            );
+            let body = axum::body::to_bytes(after_version.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).contains("\"version\":\"v2\""),
+                "{uri}: a stale ETag must be answered with the new body"
+            );
+
+            let same = get_discovery(&state, uri, Some(&new)).await;
+            assert_eq!(
+                same.status(),
+                StatusCode::NOT_MODIFIED,
+                "{uri}: unchanged content with matching If-None-Match must be 304"
+            );
+            assert_eq!(etag_of(&same), new);
+        }
+    }
+
+    #[tokio::test]
+    async fn openapi_v3_group_store_failure_fails_open_like_upstream_cache_serving() {
+        let mock = Arc::new(crate::handlers::test_support::MockStore::new());
+        mock.arm_list_scan_over_budget();
+        let state = crate::handlers::write_race_tests::state_of(&mock);
+
+        let builtin = openapi_v3_group(
+            State(state.clone()),
+            Path(("apps".to_string(), "v1".to_string())),
+        )
+        .await;
+        assert_eq!(
+            builtin.status(),
+            StatusCode::OK,
+            "built-in group specs need no storage read, so a store failure must not 504 them"
+        );
+
+        let unknown = openapi_v3_group(
+            State(state),
+            Path(("example.io".to_string(), "v1".to_string())),
+        )
+        .await;
+        assert_eq!(
+            unknown.status(),
+            StatusCode::NOT_FOUND,
+            "upstream has no storage list here: an unavailable CRD spec is a 404, not a 504"
         );
     }
 }

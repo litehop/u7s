@@ -58,6 +58,11 @@ mod server_owned_metadata_admission_tests;
 #[cfg(test)]
 mod stack_budget_tests;
 pub mod status;
+mod status_validation;
+#[cfg(test)]
+mod status_validation_kind_tests;
+#[cfg(test)]
+mod status_validation_tests;
 pub mod storage_versions;
 pub mod storagemigration;
 pub mod stream;
