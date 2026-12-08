@@ -263,7 +263,7 @@ pub(crate) mod tests {
             s.message.as_deref(),
             Some(
                 format!(
-                    "Request entity too large: limit is {} bytes",
+                    "Request entity too large: limit is {}",
                     crate::MAX_BODY_BYTES
                 )
                 .as_str()
