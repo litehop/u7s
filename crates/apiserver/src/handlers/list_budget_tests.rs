@@ -62,3 +62,62 @@ async fn patch_collection_list_over_budget_is_504_timeout_not_500() {
     );
     assert_eq!(err.1.reason, "Timeout");
 }
+
+fn query_of(json: &str) -> CollectionQuery {
+    serde_json::from_str(json).unwrap()
+}
+
+#[tokio::test]
+async fn pods_watch_initial_list_over_budget_is_504_timeout_not_500() {
+    let err = super::pods::list_pods(
+        State(over_budget_state()),
+        Path(("default".to_string(),)),
+        Query(query_of(r#"{"watch":"true","sendInitialEvents":true}"#)),
+        axum::http::HeaderMap::new(),
+        Extension(user()),
+    )
+    .await
+    .expect_err("a LIST over budget must fail the pods WATCH initial list");
+    assert_eq!(
+        err.0,
+        StatusCode::GATEWAY_TIMEOUT,
+        "an informer retries a 504 Timeout but treats a 500 on its pod WATCH initial list as a server bug"
+    );
+    assert_eq!(err.1.reason, "Timeout");
+}
+
+#[tokio::test]
+async fn delete_collection_pods_over_budget_is_504_timeout_not_500() {
+    let err = super::pods::delete_collection_pods(
+        State(over_budget_state()),
+        Path(("default".to_string(),)),
+        Extension(user()),
+        Query(query_of("{}")),
+        json_headers(),
+        bytes::Bytes::new(),
+    )
+    .await
+    .err()
+    .expect("a LIST over budget must fail the pods delete-collection");
+    assert_eq!(
+        err.0,
+        StatusCode::GATEWAY_TIMEOUT,
+        "a namespace cleanup that cannot list its pods must be retryable (504), not a 500"
+    );
+    assert_eq!(err.1.reason, "Timeout");
+}
+
+#[tokio::test]
+async fn find_crd_over_budget_is_504_timeout_not_500() {
+    let state = over_budget_state();
+    let err = super::cr::find_crd(&state, "example.com", "v1", "widgets")
+        .await
+        .err()
+        .expect("a CRD LIST over budget must fail every custom-resource request");
+    assert_eq!(
+        err.0,
+        StatusCode::GATEWAY_TIMEOUT,
+        "every CR request starts with a CRD LIST; a slow scan must be retryable (504), not a 500"
+    );
+    assert_eq!(err.1.reason, "Timeout");
+}

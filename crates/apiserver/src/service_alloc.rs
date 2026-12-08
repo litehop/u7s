@@ -291,7 +291,7 @@ impl<S: Store> Reserver<'_, S> {
             .store
             .list(NODE_PORT_PREFIX, ListOptions::default())
             .await
-            .map_err(|e| Status::list_failure(&e))?;
+            .map_err(|e| Status::internal(e.to_string()))?;
         Ok(resp
             .items
             .iter()

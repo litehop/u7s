@@ -1818,7 +1818,7 @@ pub async fn delete_collection_crds<S: Store>(
         .store
         .list(&prefix, ListOptions::default())
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| Status::list_failure(&e))?;
 
     let label_pairs = query
         .label_selector

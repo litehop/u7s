@@ -613,7 +613,7 @@ impl Status {
     pub fn list_failure(e: &u7s_store::StoreError) -> StatusError {
         match e {
             u7s_store::StoreError::ScanBudgetExceeded => Status::gateway_timeout(
-                "Timeout: request did not complete within requested timeout 1m0s".to_string(),
+                "Timeout: request did not complete within the allotted timeout".to_string(),
             ),
             other => Status::internal(other.to_string()),
         }
@@ -705,6 +705,20 @@ mod tests {
         assert_eq!(e.0, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(e.1.reason, "Timeout");
         assert_eq!(e.1.code, 504);
+        assert_eq!(
+            e.1.message, "Timeout: request did not complete within the allotted timeout",
+            "clients match upstream's request-timeout filter text"
+        );
+    }
+
+    // Only a budget overrun is retryable; any other store failure is a real server fault and
+    // must stay a 500 so it is not retried away.
+    #[test]
+    fn list_failure_keeps_non_budget_store_errors_as_500() {
+        let io = std::io::Error::other("disk gone");
+        let e = Status::list_failure(&u7s_store::StoreError::Io(io));
+        assert_eq!(e.0, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(e.1.reason, "InternalError");
     }
 
     // A 500 built from a store/sqlite error must not reach the client (key layout, SQL
