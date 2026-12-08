@@ -58,6 +58,16 @@ fn redacted_message(status: &Status) -> Option<&'static str> {
     }
 }
 
+/// Response extension set on every apiserver-generated error body. Only marked responses are
+/// re-encoded per `Accept`; a proxied backend's own Status is passed through verbatim, as upstream does.
+#[derive(Clone, Copy)]
+pub(crate) struct ApiError;
+
+pub(crate) fn mark_api_error<B>(mut resp: Response<B>) -> Response<B> {
+    resp.extensions_mut().insert(ApiError);
+    resp
+}
+
 impl IntoResponse for StatusError {
     fn into_response(mut self) -> Response {
         if let Some(generic) = redacted_message(&self.1) {
@@ -78,7 +88,7 @@ impl IntoResponse for StatusError {
             .as_ref()
             .and_then(|d| d.get("retryAfterSeconds"))
             .and_then(|v| v.as_u64());
-        let mut resp = (self.0, axum::Json(self.1)).into_response();
+        let mut resp = mark_api_error((self.0, axum::Json(self.1)).into_response());
         if let Some(secs) = retry_after {
             resp.headers_mut()
                 .insert(axum::http::header::RETRY_AFTER, secs.into());

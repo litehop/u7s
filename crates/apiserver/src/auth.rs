@@ -1197,11 +1197,13 @@ fn unauthorized_response() -> Response<Body> {
         details: None,
     };
     let body = serde_json::to_vec(&status).unwrap_or_default();
-    Response::builder()
-        .status(StatusCode::UNAUTHORIZED)
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .unwrap()
+    crate::status::mark_api_error(
+        Response::builder()
+            .status(StatusCode::UNAUTHORIZED)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
 /// Coarse cause of a rejected bearer token, safe to use as a metric label and log field.
@@ -1282,11 +1284,13 @@ fn forbidden_response(user: &str, verb: &str, resource: &str) -> Response<Body> 
         details: None,
     };
     let body = serde_json::to_vec(&status).unwrap_or_default();
-    Response::builder()
-        .status(StatusCode::FORBIDDEN)
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .unwrap()
+    crate::status::mark_api_error(
+        Response::builder()
+            .status(StatusCode::FORBIDDEN)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
 /// Malformed impersonation request — e.g. `Impersonate-Group`/`-Uid`/`-Extra-*` without
@@ -1304,11 +1308,13 @@ fn bad_request_response(message: String) -> Response<Body> {
         details: None,
     };
     let body = serde_json::to_vec(&status).unwrap_or_default();
-    Response::builder()
-        .status(StatusCode::BAD_REQUEST)
-        .header("content-type", "application/json")
-        .body(Body::from(body))
-        .unwrap()
+    crate::status::mark_api_error(
+        Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap(),
+    )
 }
 
 /// Splits a `system:serviceaccount:<namespace>:<name>` username into its namespace and

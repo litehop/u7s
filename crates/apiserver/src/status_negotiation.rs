@@ -2,8 +2,9 @@
 //! `responsewriters.ErrorNegotiated` / `WriteObjectNegotiated`.
 //!
 //! Handlers, the auth layer and the 404 fallback all build error responses as JSON. This
-//! outermost layer re-encodes any such `Status` according to the request's `Accept` header, so
-//! every error path is negotiated in one place instead of per handler:
+//! outermost layer re-encodes those `Status` bodies according to the request's `Accept` header,
+//! so every error path is negotiated in one place instead of per handler. Only responses
+//! carrying the `status::ApiError` marker qualify; proxied backend bodies pass through verbatim:
 //!
 //! * the first acceptable clause (by `q`, then specificity) among JSON and protobuf wins;
 //!   `*/*` and `application/*` pick JSON, the first serializer upstream registers;
@@ -148,28 +149,21 @@ pub(crate) async fn negotiate_errors(req: Request, next: Next) -> Response {
     let resp = next.run(req).await;
     if negotiated == Negotiated::Json
         || !resp.status().is_client_error() && !resp.status().is_server_error()
+        || resp.extensions().get::<crate::status::ApiError>().is_none()
     {
         return resp;
     }
-    let is_json = resp
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.starts_with("application/json"));
-    if !is_json {
+    if hyper::body::Body::size_hint(resp.body())
+        .upper()
+        .is_none_or(|n| n > MAX_ERROR_BODY as u64)
+    {
         return resp;
     }
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_ERROR_BODY).await else {
-        return Response::builder()
-            .status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)
-            .body(Body::empty())
-            .expect("static response parts are valid");
-    };
-    let status: Option<serde_json::Value> = serde_json::from_slice(&bytes)
-        .ok()
-        .filter(|v: &serde_json::Value| v.get("kind").and_then(|k| k.as_str()) == Some("Status"));
-    let Some(status) = status else {
+    let bytes = axum::body::to_bytes(body, MAX_ERROR_BODY)
+        .await
+        .expect("body size was bounded by its size hint");
+    let Ok(status) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return Response::from_parts(parts, Body::from(bytes));
     };
     let (content_type, out) = match negotiated {
@@ -353,6 +347,86 @@ mod tests {
             text.contains("\n  \"reason\""),
             "indented like WriteRawJSON: {text}"
         );
+    }
+
+    const BACKEND_STATUS: &str =
+        r#"{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}"#;
+
+    async fn proxied_backend_status() -> axum::response::Response {
+        axum::response::Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(BACKEND_STATUS))
+            .unwrap()
+    }
+
+    async fn oversize_error() -> axum::response::Response {
+        let body = format!(
+            r#"{{"kind":"Status","message":"{}"}}"#,
+            "x".repeat(MAX_ERROR_BODY)
+        );
+        crate::status::mark_api_error(
+            axum::response::Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    }
+
+    async fn get_protobuf(app: Router, path: &str) -> axum::response::Response {
+        app.oneshot(
+            HttpRequest::builder()
+                .uri(path)
+                .header("accept", "application/vnd.kubernetes.protobuf")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    // A backend behind the aggregation/pod/service/node proxy owns its error body; re-encoding
+    // it would hand a protobuf client bytes the backend never sent.
+    #[tokio::test]
+    async fn proxied_backend_status_is_passed_through_verbatim_under_protobuf_accept() {
+        let app = Router::new()
+            .route("/proxied", get(proxied_backend_status))
+            .layer(axum::middleware::from_fn(negotiate_errors));
+        let resp = get_protobuf(app, "/proxied").await;
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], BACKEND_STATUS.as_bytes());
+    }
+
+    // The marker must survive the error constructors, or negotiation silently stops working.
+    #[tokio::test]
+    async fn apiserver_generated_404_stays_protobuf_under_protobuf_accept() {
+        let resp = get_protobuf(app(), "/missing").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], PROTOBUF);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        decode_status(&bytes);
+    }
+
+    // An error body over the cap must reach the client as the original JSON, not an empty 500
+    // that hides why the request failed.
+    #[tokio::test]
+    async fn oversize_error_body_passes_through_unchanged() {
+        let app = Router::new()
+            .route("/huge", get(oversize_error))
+            .layer(axum::middleware::from_fn(negotiate_errors));
+        let resp = get_protobuf(app, "/huge").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "application/json");
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(bytes.len() > MAX_ERROR_BODY);
     }
 
     #[test]
