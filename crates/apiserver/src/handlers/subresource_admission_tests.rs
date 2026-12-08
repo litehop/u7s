@@ -2060,7 +2060,6 @@ pub(crate) mod cases {
     #[tokio::test]
     async fn vap_request_reports_matched_and_original_versions_for_an_equivalent_match() {
         let c = widgets_cluster().await;
-        put_widget_vap(&c, widget_rules(&["v1"], &["CREATE"]), None, "false").await;
         put_registry(
             &c.store,
             "validatingadmissionpolicies/p",
@@ -2295,6 +2294,61 @@ pub(crate) mod cases {
         );
     }
 
+    /// An UPDATE at a non-storage version is stored at the storage version, but the webhook's
+    /// `object` and `oldObject` must both be at the version `kind` names, or a webhook diffing
+    /// the two sees different schemas.
+    #[tokio::test]
+    async fn update_at_a_non_storage_version_shows_the_webhook_an_old_object_matching_its_kind() {
+        let c = Cluster::new().await;
+        let url = spawn_size_count_converter().await;
+        c.create(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            widgets_v1_v2_crd(Some(&url)),
+        )
+        .await;
+        c.create(&widgets_at("v1"), widget_at("v1", json!({"size": 4})))
+            .await;
+        let hook = spawn_hook(|_| json!({"allowed": true})).await;
+        register_webhook_for(
+            &c.store,
+            false,
+            "v2update",
+            &hook.url,
+            "example.com",
+            "v2",
+            Some("Exact"),
+            &["widgets"],
+            &["UPDATE"],
+        )
+        .await;
+
+        let mut body = widget_at("v2", json!({"count": 5}));
+        body["metadata"]["resourceVersion"] = c
+            .stored_rv("/registry/cr/example.com/widgets/default/w")
+            .await;
+        let (status, resp) = c
+            .call(
+                "PUT",
+                &format!("{}/w", widgets_at("v2")),
+                "application/json",
+                body,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{resp}");
+
+        let reqs = hook.requests();
+        assert_eq!(reqs.len(), 1, "{reqs:?}");
+        let r = &reqs[0];
+        assert_eq!(r["kind"]["version"], "v2", "{r}");
+        assert_eq!(r["object"]["apiVersion"], "example.com/v2", "{r}");
+        assert_eq!(r["oldObject"]["apiVersion"], "example.com/v2", "{r}");
+        assert_eq!(
+            r["oldObject"]["spec"],
+            json!({"count": 4}),
+            "oldObject must be converted to the version kind names: {r}"
+        );
+    }
+
     /// Every cell of {mutating, validating} x {Exact, Equivalent} x {request at the rule's
     /// version, at an equivalent version} x {main resource, /status, /scale} x {CREATE, UPDATE,
     /// DELETE} (subresources only have UPDATE) must be called exactly when upstream calls it,
@@ -2441,6 +2495,13 @@ pub(crate) mod cases {
                         if op != "DELETE" && sub.is_none() {
                             assert_eq!(r["object"]["apiVersion"], "example.com/v1", "{label}");
                             assert_eq!(r["object"]["spec"], json!({"size": 2}), "{label}: {r}");
+                        }
+                        if op == "DELETE" {
+                            assert!(
+                                r["object"].is_null(),
+                                "{label}: webhooks detect DELETE by a null object, so a converted \
+                                 copy of the stored object must not fill it: {r}"
+                            );
                         }
                     }
                 }
