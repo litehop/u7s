@@ -966,7 +966,12 @@ pub(crate) async fn replace_resource<S: Store>(
             stamp_metadata(&mut obj);
         }
         super::defaults::apply_defaults(&group, &plural, &mut obj.body);
-        super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
+        super::defaults::validate_resource_update_or_invalid(
+            &group,
+            &plural,
+            old_object.as_ref(),
+            &obj.body,
+        )?;
         if let (true, Some(old)) = (super::csr::is_csr(&group, &plural), old_object.as_ref()) {
             super::csr::preserve_csr_spec(old, &mut obj.body);
         }
