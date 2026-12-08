@@ -5632,11 +5632,11 @@ mod tests {
         let store = Arc::new(SqliteStore::new(":memory:").unwrap());
         let csinode = serde_json::json!({
             "apiVersion": "storage.k8s.io/v1",
-            "kind": "CSINode",
+            "kind": "PersistentVolume",
             "metadata": { "name": "specguard-node", "resourceVersion": "1" },
-            "spec": { "drivers": [{"name": "csi.io"}] }
+            "spec": { "storageClassName": "keep" }
         });
-        let key = "/registry/storage.k8s.io/csinodes/specguard-node";
+        let key = "/registry/persistentvolumes/specguard-node";
         store
             .put(
                 key,
@@ -5654,17 +5654,17 @@ mod tests {
 
         let put_body = serde_json::json!({
             "apiVersion": "storage.k8s.io/v1",
-            "kind": "CSINode",
+            "kind": "PersistentVolume",
             "metadata": { "name": "specguard-node", "annotations": { "x": "y" }, "resourceVersion": "1" },
-            "spec": { "drivers": [] },
-            "status": { "ready": true }
+            "spec": { "storageClassName": "overwritten" },
+            "status": { "phase": "Bound" }
         });
         let result = put_resource_status(
             axum::extract::State(state),
             axum::extract::Path((
-                "storage.k8s.io".into(),
+                "".into(),
                 "v1".into(),
-                "csinodes".into(),
+                "persistentvolumes".into(),
                 "specguard-node".into(),
             )),
             axum::Extension(test_user()),
@@ -5677,14 +5677,14 @@ mod tests {
         let stored = store.get(key).await.unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
         assert_eq!(
-            v["spec"]["drivers"][0]["name"], "csi.io",
+            v["spec"]["storageClassName"], "keep",
             "spec from the stored object must survive a PUT /status that contains a different spec"
         );
         assert_eq!(
             v["metadata"]["annotations"]["x"], "y",
             "annotation from PUT body must be applied"
         );
-        assert_eq!(v["status"]["ready"], true, "status must be updated");
+        assert_eq!(v["status"]["phase"], "Bound", "status must be updated");
     }
 
     /// PUT /status must not let a status write overwrite immutable identity (uid).
