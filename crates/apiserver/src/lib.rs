@@ -289,7 +289,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
         args.kube_dns_cluster_ip.as_deref(),
     )
     .await?;
-    service_alloc::repair(&*store).await?;
+    service_alloc::repair(
+        &*store,
+        &service_range_allocators(&args.service_cluster_ip_range)?,
+        None,
+    )
+    .await?;
     seed_serviceaccounts(&store).await?;
     seed_servicecidrs(&store, &args.service_cluster_ip_range).await?;
 
@@ -591,6 +596,12 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     tokio::spawn(cert_expiry::run_monitor(
         Arc::clone(&store),
         state.cert_watch.clone(),
+    ));
+
+    // 10c-pre5. Periodic Service IP/nodePort reservation repair (boot pass ran before serving).
+    tokio::spawn(service_alloc::run_repair(
+        Arc::clone(&store),
+        service_range_allocators(&args.service_cluster_ip_range)?,
     ));
 
     // 10c. Keep the kubernetes Endpoints in sync with the kubernetes EndpointSlice.
