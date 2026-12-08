@@ -2296,9 +2296,13 @@ pub async fn patch_crd_status<S: Store>(
         PatchType::Json => {
             // /status is a separate RBAC subresource from the main CRD endpoint — a
             // caller with only `customresourcedefinitions/status` must not be able to
-            // write /spec or /metadata via a JSON Patch on this endpoint.
-            crate::handlers::status::validate_status_json_patch_paths(&patch)?;
-            apply_json_patch(&mut current.body, &patch)?;
+            // write /spec via a JSON Patch on this endpoint.
+            crate::handlers::status::apply_status_json_patch(
+                &mut current.body,
+                &patch,
+                Some(KIND),
+                GROUP,
+            )?;
         }
         _ => {
             if let Some(status_patch) = patch.get("status") {
@@ -5253,12 +5257,11 @@ mod tests {
         );
     }
 
-    /// A JSON Patch to .../customresourcedefinitions/{name}/status targeting
-    /// /metadata/labels must be REJECTED — same RBAC-isolation rule as /spec. Metadata
-    /// labels can gate policy elsewhere (e.g. namespace selectors), so a status-only
-    /// grant must not be able to rewrite them via this endpoint.
+    /// A JSON Patch to .../customresourcedefinitions/{name}/status targeting /metadata/labels
+    /// applies them like the merge patch: upstream applies the ops to the whole object and
+    /// the CRD status strategy resets only `spec`.
     #[tokio::test]
-    async fn patch_crd_status_json_patch_rejects_metadata_labels() {
+    async fn patch_crd_status_json_patch_applies_metadata_labels() {
         let state = make_state();
         let name = "widgets.example.io";
         let body = minimal_crd_bytes_with_group(name, "example.io", "widgets");
@@ -5276,19 +5279,29 @@ mod tests {
             "application/json-patch+json".parse().unwrap(),
         );
 
-        let err = match patch_crd_status(
-            State(state),
+        patch_crd_status(
+            State(state.clone()),
             Path(name.to_string()),
             None,
             headers,
             patch_bytes,
         )
         .await
-        {
-            Ok(_) => panic!("a JSON Patch on /status targeting /metadata/labels must be rejected"),
-            Err(e) => e,
-        };
-        assert_eq!(serde_json::to_value(&err.1).unwrap()["code"], 422);
+        .map(|_| ())
+        .expect("a /metadata/labels JSON Patch on /status is accepted, as the merge patch is");
+        let stored = state
+            .store
+            .get(&crate::keys::group_object_key(
+                "apiextensions.k8s.io",
+                "customresourcedefinitions",
+                None,
+                name,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(v["metadata"]["labels"]["attacker"], "true");
     }
 
     /// A JSON Patch touching only /status must still be accepted on the CRD /status

@@ -970,11 +970,13 @@ pub(crate) async fn patch_namespace_status<S: Store>(
     match patch_type {
         PatchType::Json => {
             // /status is a separate RBAC subresource from the main Namespace endpoint —
-            // for Namespace this also guards Pod Security Admission: a caller with only
-            // `namespaces/status` must not be able to rewrite the enforce/warn/audit
-            // labels under /metadata/labels via a JSON Patch on this endpoint.
-            crate::handlers::status::validate_status_json_patch_paths(&patch)?;
-            apply_json_patch(&mut current.body, &patch)?;
+            // a caller with only `namespaces/status` must not be able to write /spec.
+            crate::handlers::status::apply_status_json_patch(
+                &mut current.body,
+                &patch,
+                Some("Namespace"),
+                "",
+            )?;
         }
         _ => {
             if let Some(status_patch) = patch.get("status") {
@@ -5549,14 +5551,11 @@ mod tests {
         );
     }
 
-    /// A JSON Patch to .../namespaces/{ns}/status targeting /metadata/labels must be
-    /// REJECTED — /status is a separate RBAC subresource from the main Namespace
-    /// endpoint, and for Namespace this is a concrete Pod Security Admission bypass:
-    /// a caller with only `namespaces/status` rights could otherwise rewrite the
-    /// pod-security.kubernetes.io/enforce label to weaken or disable PSA for the
-    /// namespace without ever touching the main PATCH/PUT endpoint.
+    /// A JSON Patch to .../namespaces/{ns}/status targeting /metadata/labels applies them,
+    /// exactly as the merge patch does: upstream applies the ops to the whole object and
+    /// `namespaceStatusStrategy` resets only `spec`.
     #[tokio::test]
-    async fn patch_namespace_status_json_patch_rejects_metadata_labels() {
+    async fn patch_namespace_status_json_patch_applies_metadata_labels() {
         let state = make_state();
 
         assert!(
@@ -5587,7 +5586,7 @@ mod tests {
             "application/json-patch+json".parse().unwrap(),
         );
 
-        let err = match patch_namespace_status(
+        patch_namespace_status(
             State(state.clone()),
             Path("psa-bypass-ns".to_string()),
             None,
@@ -5595,19 +5594,8 @@ mod tests {
             patch_body,
         )
         .await
-        {
-            Ok(_) => panic!(
-                "a JSON Patch on /status targeting /metadata/labels must be rejected — \
-                 otherwise a status-only grant lets a caller rewrite the PSA enforce \
-                 label and bypass Pod Security Admission for the namespace"
-            ),
-            Err(e) => e,
-        };
-        let json = serde_json::to_value(&err.1).unwrap();
-        assert_eq!(
-            json["code"], 422,
-            "rejection must be 422 Unprocessable Entity (same as status.rs's generic guard)"
-        );
+        .map(|_| ())
+        .expect("a /metadata/labels JSON Patch on /status is accepted, as the merge patch is");
 
         let stored = state
             .store
@@ -5619,9 +5607,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
-        assert!(
-            body["metadata"]["labels"]["pod-security.kubernetes.io/enforce"].is_null(),
-            "the PSA enforce label must NOT have been written by the rejected status patch"
+        assert_eq!(
+            body["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "privileged",
+            "namespaceStatusStrategy resets only spec, so labels written via /status persist; \
+             gating them is RBAC on namespaces/status"
         );
     }
 

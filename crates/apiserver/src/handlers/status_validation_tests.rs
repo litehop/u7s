@@ -462,6 +462,133 @@ async fn status_put_identity_is_checked_on_the_raw_body_for_kinds_whose_strategy
     assert_eq!(code, StatusCode::OK, "{msg}");
 }
 
+async fn json_patch_cluster_status(
+    state: &AppState,
+    group: &str,
+    plural: &str,
+    name: &str,
+    ops: Value,
+) -> (StatusCode, String) {
+    let route = Path((
+        group.to_string(),
+        "v1".to_string(),
+        plural.to_string(),
+        name.to_string(),
+    ));
+    outcome(
+        patch_resource_status(
+            State(state.clone()),
+            route,
+            Extension(user()),
+            headers(WritePath::JsonPatch),
+            Bytes::from(ops.to_string()),
+        )
+        .await,
+    )
+    .await
+}
+
+async fn stored_labels(state: &AppState, key: &str) -> Value {
+    let stored = state.store.get(key).await.unwrap().unwrap();
+    serde_json::from_slice::<Value>(&stored.value).unwrap()["metadata"]["labels"].clone()
+}
+
+/// Upstream applies a JSON Patch to the whole object and then the status strategy resets what
+/// the subresource does not own, so a `/metadata/labels` op is accepted: ignored where the
+/// strategy resets metadata (FlowSchema) or labels (Deployment), applied where labels stay
+/// writable (Node, which kubelet relies on to publish its labels). A 422 here would break
+/// clients that send a whole-object diff to `/status`.
+#[tokio::test]
+async fn status_json_patch_on_metadata_labels_is_accepted_and_follows_the_status_strategy() {
+    let state = make_state();
+    seed_namespace(&state, "default").await;
+    let fs_key = "/registry/flowcontrol.apiserver.k8s.io/flowschemas/fs";
+    let node_key = "/registry/nodes/n1";
+    seed(
+        &state,
+        fs_key,
+        &json!({"apiVersion": "flowcontrol.apiserver.k8s.io/v1", "kind": "FlowSchema",
+            "metadata": {"name": "fs", "labels": {"a": "1"}}, "spec": {}, "status": {}}),
+    )
+    .await;
+    seed(
+        &state,
+        node_key,
+        &json!({"apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": "n1", "labels": {"a": "1", "gone": "x"}}}),
+    )
+    .await;
+    let ops = json!([
+        {"op": "add", "path": "/metadata/labels/b", "value": "2"},
+        {"op": "remove", "path": "/metadata/labels/gone"},
+        {"op": "add", "path": "/status/conditions", "value": []},
+    ]);
+
+    let (code, msg) = json_patch_cluster_status(
+        &state,
+        "flowcontrol.apiserver.k8s.io",
+        "flowschemas",
+        "fs",
+        json!([
+            {"op": "add", "path": "/metadata/labels/b", "value": "2"},
+            {"op": "add", "path": "/status/conditions", "value": []},
+        ]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{msg}");
+    assert_eq!(
+        stored_labels(&state, fs_key).await,
+        json!({"a": "1"}),
+        "FlowSchema's status strategy resets metadata, so the op must be ignored"
+    );
+
+    let (code, msg) = json_patch_cluster_status(&state, "", "nodes", "n1", ops).await;
+    assert_eq!(code, StatusCode::OK, "{msg}");
+    assert_eq!(
+        stored_labels(&state, node_key).await,
+        json!({"a": "1", "b": "2"}),
+        "Node's status strategy leaves labels writable: the add and the remove both apply"
+    );
+
+    let (code, msg) = json_patch_cluster_status(
+        &state,
+        "",
+        "nodes",
+        "n1",
+        json!([{"op": "replace", "path": "/metadata/uid", "value": "forged"}]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{msg}");
+
+    let (code, msg) = json_patch_cluster_status(
+        &state,
+        "",
+        "nodes",
+        "n1",
+        json!([{"op": "replace", "path": "/metadata/name", "value": "other"}]),
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "a patch renaming the object must be upstream's checkName 400: {msg}"
+    );
+
+    let (code, msg) = json_patch_cluster_status(
+        &state,
+        "",
+        "nodes",
+        "n1",
+        json!([{"op": "add", "path": "/spec/unschedulable", "value": true}]),
+    )
+    .await;
+    assert_eq!(
+        code,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "/spec stays refused: {msg}"
+    );
+}
+
 /// pods/status RESETS deletionTimestamp (strategy) rather than validating it: stamping one on a
 /// live pod is dropped with a 200, not a 422.
 #[tokio::test]
