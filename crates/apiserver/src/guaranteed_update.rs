@@ -614,6 +614,7 @@ mod tests {
         ("service_alloc.rs", "put_committing", Put::Conditional, 1),
         ("service_alloc.rs", "repair", Put::CreateOnly, 1),
         ("service_alloc.rs", "reserve", Put::CreateOnly, 1),
+        ("service_alloc.rs", "upsert_event", Put::Blind, 1),
         ("service_resolver.rs", "put_loopback_service", Put::Blind, 1),
         ("state.rs", "allocate_service_ip", Put::CreateOnly, 1),
         ("state.rs", "seed_immortal_namespaces", Put::CreateOnly, 1),
@@ -845,6 +846,7 @@ mod tests {
         ("handlers/crd.rs", "purge_crd", Put::Conditional, 1),
         ("handlers/crd.rs", "replace_crd", Put::Blind, 1),
         ("service_alloc.rs", "delete_sentinel", Put::Blind, 1),
+        ("service_alloc.rs", "repair", Put::Snapshot, 1),
         ("state.rs", "release_service_ip", Put::Blind, 1),
     ];
 
