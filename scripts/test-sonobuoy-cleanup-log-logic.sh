@@ -84,9 +84,17 @@ OUT=$(PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM
 check "SIGTERM before evacuation leaves the sonobuoy namespace undeleted -- deleting it would lose the pod logs" "" "$(cat "$T/calls")"
 ARM_LINES=$(grep -n '^_TEARDOWN_SONOBUOY=1$' "$SCRIPT" | cut -d: -f1)
 EVAC_END=$(grep -n 'pod-logs-evacuation.tar.gz 2>/dev/null || true$' "$SCRIPT" | tail -1 | cut -d: -f1)
+RETRIEVE_FAIL=$(grep -n 'sonobuoy retrieve produced no results tarball" >&2; exit 1' "$SCRIPT" | tail -1 | cut -d: -f1)
+COPY_FAIL=$(grep -n 'failed to copy results tarball' "$SCRIPT" | tail -1 | cut -d: -f1)
 check "flag is armed exactly once" 1 "$(printf '%s\n' "$ARM_LINES" | wc -l | tr -d ' ')"
 [ "$ARM_LINES" -gt "$EVAC_END" ] && ARMED_AFTER=1 || ARMED_AFTER=0
 check "flag is armed only after pod-log evacuation, an interrupt must not delete unevacuated logs" 1 "$ARMED_AFTER"
+[ -n "$RETRIEVE_FAIL" ] && [ "$ARM_LINES" -gt "$RETRIEVE_FAIL" ] && ARMED_AFTER=1 || ARMED_AFTER=0
+check "flag is armed only after a successful retrieve, a failed retrieve must not delete the only copy of the results" 1 "$ARMED_AFTER"
+[ -n "$COPY_FAIL" ] && [ "$ARM_LINES" -gt "$COPY_FAIL" ] && ARMED_AFTER=1 || ARMED_AFTER=0
+check "flag is armed only after the tarball is copied to the host, a failed copy must not delete the only copy of the results" 1 "$ARMED_AFTER"
+grep -q 'copied results tarball .* is missing or empty' "$SCRIPT" && VERIFIED=1 || VERIFIED=0
+check "host copy is verified present before arming" 1 "$VERIFIED"
 
 # A drain that never completes must not hang the EXIT path or change its status.
 cat > "$T/bin/limactl" <<'STUB'
@@ -106,6 +114,29 @@ check "never-draining namespace preserves the script's exit status (not a timeou
 [ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
 check "drain wait returns within its deadline -- an unbounded wait hangs every run's exit" 1 "$BOUNDED"
 check "drain timeout is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'did not drain within 3s')"
+
+# Pre-run: an undrained namespace must abort, never let a run reach a verdict.
+OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 \
+  timeout 30 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
+check "pre-run drain timeout exits non-zero -- continuing would grade a run against a dirty namespace" 1 "$RC"
+check "pre-run drain timeout does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
+check "pre-run drain timeout says it refuses to start a run" 1 "$(printf '%s\n' "$OUT" | grep -c 'refusing to start a run')"
+
+# The delete itself runs under the same budget: --wait can block forever on a stuck finalizer.
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy delete"*) echo "$*" >> "$CALLS" ;;
+  *"sonobuoy status"*) exit 1 ;;
+esac
+STUB
+: > "$T/calls"
+PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=42 \
+  bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'" >/dev/null 2>&1
+check "sonobuoy delete --wait runs under timeout with the drain budget -- an unbounded delete hangs the run before the drain deadline applies" 1 \
+  "$(grep -c 'sudo timeout 42 sonobuoy delete --all --wait' "$T/calls")"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

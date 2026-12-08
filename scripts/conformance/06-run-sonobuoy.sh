@@ -253,13 +253,18 @@ log_sonobuoy_namespace_gone() {
   fi
 }
 
-# Bounds the drain wait: it also runs on the EXIT path, where a hang would
-# swallow the script's exit status. Delete --wait already blocks on deletion, so
-# a few minutes is ample for the status poll to flip.
+# Bounds delete and the drain wait: both also run on the EXIT path, where a hang
+# would swallow the script's exit status. The delete runs under an in-VM timeout
+# (as retrieve does) and the status poll under a deadline, each given the full
+# budget. $1 is the mode: "pre" (before a run) fails the script on a drain
+# timeout so no run reaches a verdict on an undrained namespace; "post" (EXIT
+# trap) logs and continues so the original exit status survives.
 SONOBUOY_DRAIN_TIMEOUT_SECONDS="${SONOBUOY_DRAIN_TIMEOUT_SECONDS:-300}"
 teardown_sonobuoy_namespace() {
-  echo "$1"
-  limactl shell "$VM_NAME" sudo sonobuoy delete --all --wait \
+  local mode="$1"
+  echo "$2"
+  limactl shell "$VM_NAME" sudo timeout "$SONOBUOY_DRAIN_TIMEOUT_SECONDS" \
+    sonobuoy delete --all --wait \
     --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
 
   echo "Waiting for sonobuoy namespace to fully drain..."
@@ -267,6 +272,10 @@ teardown_sonobuoy_namespace() {
   until ! limactl shell "$VM_NAME" sudo sonobuoy status \
     --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
     if [ "$SECONDS" -ge "$deadline" ]; then
+      if [ "$mode" = "pre" ]; then
+        echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; refusing to start a run" >&2
+        exit 1
+      fi
       echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; continuing" >&2
       break
     fi
@@ -275,16 +284,17 @@ teardown_sonobuoy_namespace() {
   log_sonobuoy_namespace_gone
 }
 
-# Armed once pod logs are evacuated; the EXIT trap then deletes the namespace
-# on success and failure alike. An interrupt before evacuation leaves it in
-# place so the pod logs survive. The trap does not call exit, so the exit status
-# is unchanged.
+# Armed only once the results tarball is on the host (pod logs are evacuated
+# before that); the EXIT trap then deletes the namespace on success and failure
+# alike. Any exit before that point (interrupt, failed retrieve or copy) leaves
+# the namespace in place, since it holds the only copy of the results. The trap
+# does not call exit, so the exit status is unchanged.
 _TEARDOWN_SONOBUOY=0
 _exit_cleanup() {
   rm -f "$REWRITTEN"
   [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true
   if [ "$_TEARDOWN_SONOBUOY" -eq 1 ]; then
-    teardown_sonobuoy_namespace "Tearing down sonobuoy namespace after run..." || true
+    teardown_sonobuoy_namespace post "Tearing down sonobuoy namespace after run..." || true
   fi
 }
 
@@ -303,7 +313,7 @@ fi
 limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-plugin-e2e.yaml
 limactl copy scripts/conformance/sonobuoy-plugin-e2e.yaml "${VM_NAME}:/tmp/sonobuoy-plugin-e2e.yaml"
 
-teardown_sonobuoy_namespace "Cleaning up any previous sonobuoy run..."
+teardown_sonobuoy_namespace pre "Cleaning up any previous sonobuoy run..."
 
 # Pre-seed the sonobuoy namespace + a LimitRange (see
 # sonobuoy-namespace-limitrange.yaml for the full rationale) so u7s's own
@@ -552,7 +562,6 @@ for NODE in "${NODES[@]}"; do
   limactl copy "${NODE}:/tmp/pod-logs-evacuation.tar.gz" "$WORKDIR/pod-logs-evacuation-${NODE}.tar.gz" 2>/dev/null || true
   limactl shell "$NODE" sudo rm -f /tmp/pod-logs-evacuation.tar.gz 2>/dev/null || true
 done
-_TEARDOWN_SONOBUOY=1
 
 echo "Retrieving results..."
 # sonobuoy retrieve runs in-VM against the aggregator (SPDY exec, passed through
@@ -609,6 +618,8 @@ mkdir -p "$WORKDIR/../e2e"
 if ! limactl copy "${VM_NAME}:/tmp/sonobuoy-results.tar.gz" "$OUTFILE"; then
   echo "error: failed to copy results tarball from $VM_NAME to host" >&2; exit 1
 fi
+[ -s "$OUTFILE" ] || { echo "error: copied results tarball $OUTFILE is missing or empty" >&2; exit 1; }
+_TEARDOWN_SONOBUOY=1
 echo "Results: $OUTFILE"
 
 # Collect host-side and VM-side logs into <run>/host-logs/ for post-run diagnosis.
