@@ -36,6 +36,10 @@ fn ndjson_event_raw(event_type: &str, raw_object_json: &str) -> Bytes {
     Bytes::from(buf)
 }
 
+fn too_old_message(requested: u64, horizon: u64) -> String {
+    format!("too old resource version: {requested} ({horizon})")
+}
+
 /// In-stream 410 ERROR line sent when a watcher falls behind the retained history.
 /// Must be valid JSON: a client that cannot parse it never learns it has to relist.
 ///
@@ -1093,9 +1097,7 @@ async fn watch_generic_impl<S: Store>(
                 "410",
                 metric_user,
             );
-            return Err(Status::expired(format!(
-                "too old resource version: {from_revision} ({horizon})"
-            )));
+            return Err(Status::expired(too_old_message(from_revision, horizon)));
         }
     }
 
@@ -3037,6 +3039,13 @@ mod tests {
             compacted_error_line(7, 500),
             "{\"type\":\"ERROR\",\"object\":{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"too old resource version: 7 (500)\",\"reason\":\"Expired\",\"code\":410}}\n"
         );
+    }
+
+    /// The synchronous watch-start 410 must carry upstream's text with the requested RV
+    /// first and the horizon in parentheses; clients and e2e checks match on it.
+    #[test]
+    fn too_old_message_matches_upstream_text_and_argument_order() {
+        assert_eq!(too_old_message(7, 500), "too old resource version: 7 (500)");
     }
 
     /// The (MAX_WATCHES_PER_CLIENT + 1)th watch from the same user returns 429.
