@@ -5815,6 +5815,50 @@ mod tests {
         out
     }
 
+    /// A JSON body wrapped in a protobuf `Unknown` envelope (content type `application/json`)
+    /// is a create like any other: a client-supplied deletionTimestamp must not be stored, or
+    /// the namespace is born Terminating and the namespace controller deletes it at once.
+    #[tokio::test]
+    async fn create_namespace_from_json_in_proto_envelope_clears_client_deletion_fields() {
+        use u7s_store::Store;
+        let state = make_state();
+        let json = serde_json::json!({
+            "apiVersion": "v1", "kind": "Namespace",
+            "metadata": {"name": "env-ns", "deletionTimestamp": "2030-01-01T00:00:00Z",
+                "deletionGracePeriodSeconds": 0}
+        })
+        .to_string();
+        let mut body = vec![0x6b, 0x38, 0x73, 0x00];
+        body.extend(encode_ld(2, json.as_bytes()));
+        body.extend(encode_ld(4, b"application/json"));
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/vnd.kubernetes.protobuf".parse().unwrap(),
+        );
+        create_namespace(
+            State(state.clone()),
+            test_user(),
+            headers,
+            Bytes::from(body),
+        )
+        .await
+        .map(|_| ())
+        .expect("create from a JSON envelope must succeed");
+        let stored = state
+            .store
+            .get(&crate::keys::cluster_object_key("namespaces", "env-ns"))
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["deletionTimestamp"].is_null()
+                && v["metadata"]["deletionGracePeriodSeconds"].is_null(),
+            "a create must never be born Terminating: {v}"
+        );
+    }
+
     /// Build a k8s proto envelope for a PUT `.../namespaces/{name}/status` body carrying
     /// two conditions — the exact shape client-go's typed clientset sends for
     /// `nsClient.UpdateStatus(...)` once the e2e "should apply changes to a namespace
