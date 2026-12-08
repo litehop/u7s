@@ -28951,6 +28951,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_null_counts_as_no_default_so_explicit_null_is_pruned() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "a": { "type": "string", "default": null } }
+        });
+        let mut obj = serde_json::json!({ "a": null });
+        apply_crd_schema_defaults(&schema, &mut obj);
+        assert!(
+            obj.get("a").is_none(),
+            "`default: null` is no default upstream (Default.Object == nil), so the non-nullable \
+             null must be pruned rather than kept as a null the schema forbids: {obj}"
+        );
+    }
+
     /// End-to-end: create_cr must apply the schema default to the CREATE response, and the
     /// defaulted value must be persisted (still present after the schema default is later
     /// removed) — matching the second phase of the conformance test where CR "cr-2" keeps
