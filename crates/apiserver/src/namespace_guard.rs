@@ -573,6 +573,224 @@ mod tests {
             }
         }
 
+        async fn stored_namespace(state: &crate::state::AppState, ns: &str, name: &str) -> String {
+            let (status, got) = send(
+                state,
+                "GET",
+                &format!("/api/v1/namespaces/{ns}/configmaps/{name}"),
+                "application/json",
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            got["metadata"]["namespace"].as_str().unwrap().to_owned()
+        }
+
+        async fn seed_configmap(state: &crate::state::AppState) {
+            seed_namespace(state, "a").await;
+            seed_namespace(state, "b").await;
+            let (status, body) = send(
+                state,
+                "POST",
+                "/api/v1/namespaces/a/configmaps",
+                "application/json",
+                json!({"apiVersion": "v1", "kind": "ConfigMap",
+                       "metadata": {"name": "cm"}, "data": {"x": "b"}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+
+        async fn send_raw(
+            state: &crate::state::AppState,
+            method: &str,
+            uri: &str,
+            content_type: &str,
+            body: Vec<u8>,
+        ) -> (StatusCode, serde_json::Value) {
+            let app =
+                crate::build_router(state.clone()).layer(axum::Extension(crate::auth::UserInfo {
+                    username: "carol".into(),
+                    ..Default::default()
+                }));
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        /// Every PATCH form must leave the object in the URL namespace: rejected with the
+        /// mismatch 400, or accepted with the namespace restored from the URL (upstream fills an
+        /// emptied namespace from the request). None may move the object to another namespace.
+        #[tokio::test]
+        async fn no_patch_form_can_move_a_namespaced_object_into_another_namespace() {
+            let state = make_state();
+            seed_configmap(&state).await;
+            let url = "/api/v1/namespaces/a/configmaps/cm?fieldManager=m";
+            let jp = "application/json-patch+json";
+            let merge = "application/merge-patch+json";
+            let sm = "application/strategic-merge-patch+json";
+            let forms: Vec<(&str, &str, serde_json::Value, bool)> = vec![
+                (
+                    "json-patch replace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata/namespace","value":"b"}]),
+                    true,
+                ),
+                (
+                    "json-patch remove",
+                    jp,
+                    json!([{"op":"remove","path":"/metadata/namespace"}]),
+                    true,
+                ),
+                (
+                    "json-patch copy of a foreign namespace string",
+                    jp,
+                    json!([{"op":"copy","from":"/data/x","path":"/metadata/namespace"}]),
+                    true,
+                ),
+                (
+                    "json-patch move of a foreign namespace string in",
+                    jp,
+                    json!([{"op":"move","from":"/data/x","path":"/metadata/namespace"}]),
+                    true,
+                ),
+                (
+                    "json-patch move of the namespace away",
+                    jp,
+                    json!([{"op":"move","from":"/metadata/namespace","path":"/data/ns"}]),
+                    false,
+                ),
+                (
+                    "json-patch metadata replaced without namespace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata","value":{"name":"cm"}}]),
+                    false,
+                ),
+                (
+                    "merge patch foreign namespace",
+                    merge,
+                    json!({"metadata":{"namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "merge patch metadata without namespace",
+                    merge,
+                    json!({"metadata":{"name":"cm","labels":{"k":"v"}}}),
+                    false,
+                ),
+                (
+                    "strategic patch foreign namespace",
+                    sm,
+                    json!({"metadata":{"namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "strategic $patch: replace with foreign namespace",
+                    sm,
+                    json!({"metadata":{"$patch":"replace","name":"cm","namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "strategic $patch: replace dropping namespace",
+                    sm,
+                    json!({"metadata":{"$patch":"replace","name":"cm"}}),
+                    false,
+                ),
+                (
+                    "server-side apply foreign namespace",
+                    "application/apply-patch+yaml",
+                    json!({"apiVersion":"v1","kind":"ConfigMap",
+                           "metadata":{"name":"cm","namespace":"b"}}),
+                    true,
+                ),
+            ];
+            for (what, ct, patch, rejected) in forms {
+                let (status, body) = send(&state, "PATCH", url, ct, patch).await;
+                if rejected {
+                    assert_mismatch((status, body), what);
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{what}: {body}");
+                }
+                assert_eq!(
+                    stored_namespace(&state, "a", "cm").await,
+                    "a",
+                    "{what}: the object must stay in the URL namespace"
+                );
+            }
+            let (status, _) = send(
+                &state,
+                "GET",
+                "/api/v1/namespaces/b/configmaps/cm",
+                "application/json",
+                json!({}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "no patch form may have materialised the object in namespace b"
+            );
+        }
+
+        #[tokio::test]
+        async fn multiline_yaml_apply_body_cannot_smuggle_a_foreign_namespace() {
+            let state = make_state();
+            seed_configmap(&state).await;
+            let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n  labels:\n    k: v\n  namespace: b\ndata:\n  x: b\n";
+            let r = send_raw(
+                &state,
+                "PATCH",
+                "/api/v1/namespaces/a/configmaps/cm?fieldManager=m",
+                "application/apply-patch+yaml",
+                yaml.as_bytes().to_vec(),
+            )
+            .await;
+            assert_mismatch(r, "multi-line YAML apply");
+            assert_eq!(stored_namespace(&state, "a", "cm").await, "a");
+        }
+
+        #[tokio::test]
+        async fn protobuf_body_cannot_smuggle_a_foreign_namespace() {
+            let state = make_state();
+            seed_namespace(&state, "a").await;
+            install_namespaced_crd(&state, "ex.io", "v1", "widgets", "Widget").await;
+            let raw = br#"{"apiVersion":"ex.io/v1","kind":"Widget","metadata":{"name":"w","namespace":"b"}}"#;
+            let r = send_raw(
+                &state,
+                "POST",
+                "/apis/ex.io/v1/namespaces/a/widgets",
+                "application/vnd.kubernetes.protobuf",
+                envelope("Widget", raw),
+            )
+            .await;
+            assert_mismatch(r, "protobuf create");
+        }
+
+        #[tokio::test]
+        async fn oversized_patch_body_is_413_and_leaves_the_object_in_place() {
+            let state = make_state();
+            seed_configmap(&state).await;
+            let (status, body) = send_raw(
+                &state,
+                "PATCH",
+                "/api/v1/namespaces/a/configmaps/cm",
+                "application/merge-patch+json",
+                vec![b' '; crate::MAX_BODY_BYTES + 1],
+            )
+            .await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+            assert_eq!(stored_namespace(&state, "a", "cm").await, "a");
+        }
+
         #[tokio::test]
         async fn namespace_admin_cannot_bind_a_clusterrole_in_another_namespace() {
             let state = make_state();
