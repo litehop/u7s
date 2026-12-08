@@ -102,7 +102,8 @@ fi
 #   --enable-controller / U7S_ENABLE_CONTROLLERS
 #                                 Comma-separated KCM controllers to run that
 #                                 u7s disables by default; see usage. Control
-#                                 plane only; pass it on every re-run.
+#                                 plane only; saved in the config file and
+#                                 replaced by a later value (empty resets).
 #   U7S_READY_TIMEOUT_SECONDS     How long the control-plane install waits for
 #                                 the node and the vendored kube-system
 #                                 workloads to be Ready before failing
@@ -165,7 +166,8 @@ Usage:
   --enable-controller <name>[,<name>]
                          Run a kube-controller-manager controller u7s turns off
                          by default (repeatable; also U7S_ENABLE_CONTROLLERS).
-                         Control plane only; pass it on every re-run. Names:
+                         Control plane only; saved and reused by re-runs, a
+                         new value replaces it, "" resets. Names:
 EOF
   echo "${KCM_DISABLED_CONTROLLERS// /, }" | fold -s -w 60 | sed 's/ *$//; s/^/                         /' >&2
   cat >&2 <<'EOF'
@@ -235,6 +237,8 @@ ALLOW_SERVICE_EXTERNAL_IPS=0
 # to KCM, so every name here must exist in the pinned KCM's registry.
 KCM_DISABLED_CONTROLLERS="certificatesigningrequest-cleaner persistentvolume-expander resourceclaim device-taint-eviction ttl legacy-serviceaccount-token-cleaner validatingadmissionpolicy-status storage-version-migrator storageversion-garbage-collector kube-apiserver-serving-clustertrustbundle-publisher podcertificaterequest-cleaner podgroup-protection"
 ENABLE_CONTROLLERS="${U7S_ENABLE_CONTROLLERS:-}"
+ENABLE_CONTROLLERS_EXPLICIT=0
+[ -z "${U7S_ENABLE_CONTROLLERS+x}" ] || ENABLE_CONTROLLERS_EXPLICIT=1
 
 # BEGIN kcm_controller_excludes
 # $1: comma-separated names to re-enable. stdout: the ",-<name>-controller" suffix
@@ -283,7 +287,7 @@ while [ $# -gt 0 ]; do
     --tarball-dir) TARBALL_DIR="$2"; shift 2 ;;
     --tarball-url) TARBALL_URL="$2"; TARBALL_URL_EXPLICIT=1; shift 2 ;;
     --allow-service-external-ips) ALLOW_SERVICE_EXTERNAL_IPS=1; shift ;;
-    --enable-controller) ENABLE_CONTROLLERS="${ENABLE_CONTROLLERS:+$ENABLE_CONTROLLERS,}$2"; shift 2 ;;
+    --enable-controller) ENABLE_CONTROLLERS="${ENABLE_CONTROLLERS:+$ENABLE_CONTROLLERS,}$2"; ENABLE_CONTROLLERS_EXPLICIT=1; shift 2 ;;
     --mint-join-token) MINT_JOIN_TOKEN=1; shift ;;
     --join) JOIN_SERVER="$2"; shift 2 ;;
     --token) JOIN_TOKEN="$2"; shift 2 ;;
@@ -2177,6 +2181,7 @@ PERSISTED_POD_CLUSTER_CIDR=""
 PERSISTED_CLUSTER_DNS=""
 PERSISTED_CLUSTER_FAMILIES=""
 PERSISTED_POD_MTU=""
+PERSISTED_ENABLE_CONTROLLERS=""
 normalize_node_name() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'; }
 NODE_NAME="$(normalize_node_name "$NODE_NAME")"
 # The kubelet stamps the node name into the kubernetes.io/hostname label, whose
@@ -2212,6 +2217,8 @@ if [ -f "$CONFIG_FILE" ]; then
   PERSISTED_CLUSTER_FAMILIES="$(. "$CONFIG_FILE"; printf '%s' "${CLUSTER_FAMILIES:-}")"
   # shellcheck disable=SC1090
   PERSISTED_POD_MTU="$(. "$CONFIG_FILE"; printf '%s' "${POD_MTU:-}")"
+  # shellcheck disable=SC1090
+  PERSISTED_ENABLE_CONTROLLERS="$(. "$CONFIG_FILE"; printf '%s' "${ENABLE_CONTROLLERS:-}")"
 fi
 
 # On an upgrade, an unset --iface/--node-name defaults to what was persisted
@@ -2276,6 +2283,12 @@ else
   # An explicit pod MTU outlives a bare re-run (which would otherwise reset the
   # cluster-wide flannel ConfigMap to the derived value); a new flag overwrites.
   [ -n "$POD_MTU" ] || POD_MTU="$PERSISTED_POD_MTU"
+  # Same for re-enabled controllers; an explicit empty value (--enable-controller ""
+  # or U7S_ENABLE_CONTROLLERS="") clears them back to the default.
+  if [ "$ENABLE_CONTROLLERS_EXPLICIT" -eq 0 ]; then
+    ENABLE_CONTROLLERS="$PERSISTED_ENABLE_CONTROLLERS"
+    KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")" || exit 1
+  fi
 fi
 validate_network_config "$WORKER_MODE" || exit 1
 [ "$WORKER_MODE" -eq 1 ] || CLUSTER_FAMILIES="$(cluster_families_from_cidrs "$SERVICE_CIDR" "$POD_CLUSTER_CIDR")"
@@ -2580,6 +2593,7 @@ install -d -m 0755 /etc/u7s/static-pods
   if [ "$WORKER_MODE" -eq 0 ]; then
     printf 'SERVICE_CIDR="%s"\nPOD_CLUSTER_CIDR="%s"\n' "$SERVICE_CIDR" "$POD_CLUSTER_CIDR"
     if [ "$POD_MTU_EXPLICIT" -eq 1 ]; then printf 'POD_MTU="%s"\n' "$POD_MTU"; fi
+    if [ -n "$ENABLE_CONTROLLERS" ]; then printf 'ENABLE_CONTROLLERS="%s"\n' "${ENABLE_CONTROLLERS//[[:space:]]/}"; fi
   else
     printf 'CLUSTER_FAMILIES="%s"\n' "$CLUSTER_FAMILIES"
   fi

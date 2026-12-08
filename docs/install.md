@@ -107,9 +107,14 @@ or set `U7S_ENABLE_CONTROLLERS`:
 sudo bash install.sh --tarball <path> --enable-controller storage-version-migrator,resourceclaim
 ```
 
-The flag applies to the control plane only and is not saved: pass it on every
-re-run, or the controller goes off again. A name outside the table fails the
-install with the list of valid names, before anything is changed.
+The flag applies to the control plane only. The set is saved in
+`/var/lib/u7s/config` (like `--pod-mtu`), so a bare re-run or upgrade keeps the
+controllers you enabled. A flag or `U7S_ENABLE_CONTROLLERS` value on a re-run
+replaces the saved set (it does not add to it), so list every controller you
+want. To go back to the default of all 12 off, pass an empty value:
+`--enable-controller ""` (or `U7S_ENABLE_CONTROLLERS=`). A name outside the
+table fails the install with the list of valid names, before anything is
+changed.
 
 ## Pod MTU
 
