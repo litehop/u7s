@@ -1524,6 +1524,24 @@ mod tests {
         )
     }
 
+    /// Stamp `deletionTimestamp` the way a delete does: upstream accepts a `Terminating`
+    /// phase on `/status` only once the namespace is being deleted.
+    async fn mark_deleting<S: Store>(state: &AppState<S>, name: &str) {
+        let key = crate::keys::cluster_object_key("namespaces", name);
+        let stored = state.store.get(&key).await.unwrap().unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        v["metadata"]["deletionTimestamp"] = serde_json::json!("2024-01-01T00:00:00Z");
+        state
+            .store
+            .put(
+                &key,
+                Bytes::from(serde_json::to_vec(&v).unwrap()),
+                Some(stored.revision),
+            )
+            .await
+            .unwrap();
+    }
+
     // create_namespace must return 201 with the name set and a non-empty UID assigned.
     // A missing UID would break owner references and garbage collection.
     #[tokio::test]
@@ -2146,6 +2164,7 @@ mod tests {
             "create must succeed"
         );
 
+        mark_deleting(&state, "status-ns").await;
         // Set status.phase=Terminating via the /status subresource, as the real
         // namespace controller does mid-drain.
         let stored = state
@@ -2635,6 +2654,7 @@ mod tests {
             "create must succeed"
         );
 
+        mark_deleting(&state, "patch-status-ns").await;
         let stored = state
             .store
             .get(&crate::keys::cluster_object_key(
@@ -4643,6 +4663,7 @@ mod tests {
             "create must succeed"
         );
 
+        mark_deleting(&state, "status-put-ns").await;
         let stored_before = state
             .store
             .get(&crate::keys::cluster_object_key(
@@ -4808,6 +4829,7 @@ mod tests {
         .await
         .is_ok());
 
+        mark_deleting(&state, "status-put-dry-run-ns").await;
         let status_body = Bytes::from(
             serde_json::json!({
                 "apiVersion": "v1",
@@ -4880,6 +4902,7 @@ mod tests {
             "create must succeed"
         );
 
+        mark_deleting(&state, "status-fields-ns").await;
         let stored_before = state
             .store
             .get(&crate::keys::cluster_object_key(
@@ -5402,6 +5425,7 @@ mod tests {
             "apiVersion": "v1", "kind": "Namespace",
             "metadata": {
                 "name": "owned-ns",
+                "deletionTimestamp": "2024-01-01T00:00:00Z",
                 "managedFields": [update_entry(
                     "kcm", "v1", Some("status"),
                     serde_json::json!({"f:status": {"f:phase": {}}}),
@@ -7178,7 +7202,7 @@ mod namespace_status_cas_tests {
         let ns = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Namespace",
-            "metadata": { "name": "cas-ns" },
+            "metadata": { "name": "cas-ns", "deletionTimestamp": "2024-01-01T00:00:00Z" },
             "spec": { "finalizers": ["kubernetes"] },
             "status": {}
         });

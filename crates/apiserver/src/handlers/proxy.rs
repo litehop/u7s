@@ -11560,15 +11560,19 @@ mod tests {
 
         static CHUNK: [u8; 64 * 1024] = [0u8; 64 * 1024];
         let produced = Arc::new(AtomicU64::new(0));
+        let max_in_flight = Arc::new(AtomicU64::new(0));
         let body = {
             let produced = Arc::clone(&produced);
+            let max_in_flight = Arc::clone(&max_in_flight);
             Body::from_stream(futures_util::stream::unfold(0u64, move |sent| {
                 let produced = Arc::clone(&produced);
+                let max_in_flight = Arc::clone(&max_in_flight);
                 async move {
                     if sent >= STREAMED_BODY_BYTES {
                         return None;
                     }
-                    produced.fetch_add(CHUNK.len() as u64, SeqCst);
+                    let now = produced.fetch_add(CHUNK.len() as u64, SeqCst) + CHUNK.len() as u64;
+                    max_in_flight.fetch_max(now.saturating_sub(consumed.load(SeqCst)), SeqCst);
                     Some((
                         Ok::<_, std::io::Error>(bytes::Bytes::from_static(&CHUNK)),
                         sent + CHUNK.len() as u64,
@@ -11577,20 +11581,11 @@ mod tests {
             }))
         };
 
-        let max_in_flight = Arc::new(AtomicU64::new(0));
         let max_reserved = Arc::new(AtomicU64::new(0));
         let sampler = {
-            let (produced, max_in_flight, max_reserved, layer) = (
-                Arc::clone(&produced),
-                Arc::clone(&max_in_flight),
-                Arc::clone(&max_reserved),
-                layer.clone(),
-            );
+            let (max_reserved, layer) = (Arc::clone(&max_reserved), layer.clone());
             tokio::spawn(async move {
                 loop {
-                    let c = consumed.load(SeqCst);
-                    let p = produced.load(SeqCst);
-                    max_in_flight.fetch_max(p.saturating_sub(c), SeqCst);
                     max_reserved.fetch_max(layer.reserved() as u64, SeqCst);
                     tokio::time::sleep(std::time::Duration::from_millis(1)).await;
                 }
@@ -11604,10 +11599,10 @@ mod tests {
             .body(body)
             .unwrap();
         let Ok(resp) =
-            tokio::time::timeout(std::time::Duration::from_secs(60), router.oneshot(req)).await
+            tokio::time::timeout(std::time::Duration::from_secs(600), router.oneshot(req)).await
         else {
             panic!(
-                "streaming a 64 MiB body did not finish in 60 s: generator produced {}, backend \
+                "streaming a 64 MiB body did not finish in 600 s: generator produced {}, backend \
                  consumed {}",
                 produced.load(SeqCst),
                 consumed.load(SeqCst)

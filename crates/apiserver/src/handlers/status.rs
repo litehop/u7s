@@ -60,6 +60,9 @@ pub(crate) fn merge_incoming_metadata(
     let Some(kind) = kind else {
         return Ok(());
     };
+    if write == Write::Put {
+        check_put_identity(&current["metadata"], &incoming["metadata"])?;
+    }
     let mut incoming = incoming.clone();
     crate::field_manager::strip_paths(
         &mut incoming,
@@ -86,10 +89,85 @@ pub(crate) fn merge_incoming_metadata(
         }
     }
     super::generic::check_immutable_metadata(group, kind, &current["metadata"], incoming_meta)?;
+    check_no_new_finalizers(group, kind, &current["metadata"], incoming_meta)?;
     let saved = protected_metadata(&current["metadata"], kind);
     crate::patch::merge_patch(&mut current["metadata"], incoming_meta);
     restore_metadata(&mut current["metadata"], saved);
     Ok(())
+}
+
+/// Upstream's 400 for a PUT body naming another object than the URL (`checkName` and
+/// `EnsureObjectNamespaceMatchesRequestNamespace`): an omitted name mismatches the URL's, while
+/// a cluster-scoped object's body namespace is cleared (by the protected-metadata restore), not
+/// rejected.
+fn check_put_identity(
+    stored: &serde_json::Value,
+    incoming: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
+    let n = incoming["name"].as_str().unwrap_or_default();
+    let url_name = stored["name"].as_str().unwrap_or_default();
+    if n != url_name {
+        return Err(Status::bad_request(format!(
+            "the name of the object ({n}) does not match the name on the URL ({url_name})"
+        )));
+    }
+    if let Some(ns) = incoming["namespace"].as_str().filter(|s| !s.is_empty()) {
+        if stored["namespace"].is_string() && Some(ns) != stored["namespace"].as_str() {
+            return Err(Status::bad_request(
+                "the namespace of the provided object does not match the namespace sent on the \
+                 request"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Upstream's `ValidateNoNewFinalizers`: 422 for a finalizer the write adds to an object that
+/// is already being deleted. Removal is not rejected, and the status path keeps the stored
+/// finalizers regardless (`restore_metadata`).
+fn check_no_new_finalizers(
+    group: &str,
+    kind: &str,
+    stored: &serde_json::Value,
+    new: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
+    if stored["deletionTimestamp"].is_null() {
+        return Ok(());
+    }
+    let existing: Vec<&str> = stored["finalizers"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|f| f.as_str()).collect())
+        .unwrap_or_default();
+    let added = new["finalizers"].as_array().is_some_and(|a| {
+        a.iter()
+            .filter_map(|f| f.as_str())
+            .any(|f| !existing.contains(&f))
+    });
+    if !added {
+        return Ok(());
+    }
+    let name = stored["name"].as_str().unwrap_or_default();
+    let qualified = if group.is_empty() {
+        kind.to_owned()
+    } else {
+        format!("{kind}.{group}")
+    };
+    let cause = "no new finalizers can be added if the object is being deleted";
+    let mut err = Status::unprocessable_entity(format!(
+        "{qualified} \"{name}\" is invalid: metadata.finalizers: Forbidden: {cause}"
+    ));
+    err.1.details = Some(Box::new(serde_json::json!({
+        "name": name,
+        "group": group,
+        "kind": kind,
+        "causes": [{
+            "reason": "FieldValueForbidden",
+            "message": format!("Forbidden: {cause}"),
+            "field": "metadata.finalizers",
+        }],
+    })));
+    Err(err)
 }
 
 /// Whether a status write is a PUT (its body `uid` is a storage precondition upstream) or a
@@ -192,11 +270,18 @@ pub(crate) async fn admit_status_write<S: Store>(
         };
         // Upstream validates the status after mutating admission, so a webhook cannot
         // persist a status the validation would have refused.
-        if target.group == "batch" && kind == "Job" {
-            let errs = super::job_validation::validate_job_status_update(old, &admitted);
-            if !errs.is_empty() {
-                return Err(Status::invalid_fields("batch", "Job", target.name, &errs));
-            }
+        let errs = if target.group == "batch" && kind == "Job" {
+            super::job_validation::validate_job_status_update(old, &admitted)
+        } else {
+            super::status_validation::validate_status_update(target.group, kind, old, &admitted)
+        };
+        if !errs.is_empty() {
+            return Err(Status::invalid_fields(
+                target.group,
+                kind,
+                target.name,
+                &errs,
+            ));
         }
         Ok(admitted)
     })
@@ -356,6 +441,7 @@ pub async fn put_resource_status<S: Store>(
     );
     let (mut current, rv) = loop {
         let stored = gu.read_existing().await?;
+        gu.check_client_pin()?;
         let mut current = Object::from_bytes(&stored.value)
             .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
         let before_write = current.body.clone();
@@ -772,6 +858,7 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
     );
     let (mut current, kind, rv) = loop {
         let stored = gu.read_existing().await?;
+        gu.check_client_pin()?;
         let mut current = Object::from_bytes(&stored.value)
             .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
         if let Some(ctx) = &cr_ctx {
@@ -2709,12 +2796,12 @@ mod tests {
         );
 
         let after_second =
-            apply_deployment_status(&state, "applier", "status:\n  availableReplicas: 2\n").await;
+            apply_deployment_status(&state, "applier", "status:\n  availableReplicas: 0\n").await;
         assert!(
             after_second["status"].get("readyReplicas").is_none(),
             "a field the status-scoped applier stopped applying must be removed: {after_second}"
         );
-        assert_eq!(after_second["status"]["availableReplicas"], 2);
+        assert_eq!(after_second["status"]["availableReplicas"], 0);
         assert_eq!(
             after_second["status"]["replicas"], 3,
             "status fields the applier never owned must survive its apply"
@@ -2767,7 +2854,7 @@ mod tests {
                 )]
             },
             "spec": { "replicas": 3 },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         store
             .put(
@@ -2785,7 +2872,7 @@ mod tests {
         );
         assert_status_apply_conflicts_without_force(
             |m, f, y| deployment_status_apply(&state, m, f, y),
-            "status:\n  readyReplicas: 2\n",
+            "status:\n  replicas: 3\n  readyReplicas: 2\n",
             "readyReplicas",
         )
         .await;
@@ -2829,7 +2916,7 @@ mod tests {
             &state,
             "ctrl",
             false,
-            "metadata:\n  annotations:\n    deployment.kubernetes.io/revision: \"2\"\n  labels:\n    app: hijacked\nspec:\n  replicas: 9\nstatus:\n  readyReplicas: 1\n".into(),
+            "metadata:\n  annotations:\n    deployment.kubernetes.io/revision: \"2\"\n  labels:\n    app: hijacked\nspec:\n  replicas: 9\nstatus:\n  replicas: 3\n  readyReplicas: 1\n".into(),
         )
         .await
         .unwrap_or_else(|e| panic!("status apply must succeed: {e:?}"));
@@ -2862,7 +2949,7 @@ mod tests {
             &state,
             "ctrl",
             false,
-            "status:\n  readyReplicas: 1\n".into(),
+            "status:\n  replicas: 3\n  readyReplicas: 1\n".into(),
         )
         .await
         .unwrap();
@@ -3148,6 +3235,116 @@ mod tests {
             "dryRun=All must NOT persist the patched status — if this fails, \
              patch_namespaced_resource_status's dry-run guard was removed and \
              status.phase was actually flipped to Expired in the store"
+        );
+    }
+
+    async fn put_node_status(
+        store: &Arc<SqliteStore>,
+        body: serde_json::Value,
+    ) -> Result<(), crate::status::StatusError> {
+        let state = crate::state::AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        put_resource_status(
+            axum::extract::State(state),
+            axum::extract::Path(("".into(), "v1".into(), "nodes".into(), "n1".into())),
+            axum::Extension(test_user()),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn seed_node(store: &Arc<SqliteStore>) -> u64 {
+        let key = "/registry/nodes/n1";
+        let ns = serde_json::json!({
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": { "name": "n1" }
+        });
+        store
+            .put(key, bytes::Bytes::from(ns.to_string()), None)
+            .await
+            .unwrap();
+        store.get(key).await.unwrap().unwrap().revision
+    }
+
+    /// Upstream's store Update returns the resourceVersion 409 before the strategy validates, so
+    /// a client retrying on conflict must see 409 even when its body is also invalid.
+    #[tokio::test]
+    async fn put_status_stale_resource_version_is_409_before_validation_422() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        let rev = seed_node(&store).await;
+        let bad = |rv: String| {
+            serde_json::json!({
+                "metadata": { "name": "n1", "resourceVersion": rv },
+                "status": { "capacity": { "cpu": "-1" } }
+            })
+        };
+        let err = put_node_status(&store, bad((rev + 7).to_string()))
+            .await
+            .expect_err("stale pin with invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::CONFLICT,
+            "a stale resourceVersion must be 409 even when the status is invalid"
+        );
+        let err = put_node_status(&store, bad(rev.to_string()))
+            .await
+            .expect_err("current pin with invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "a current resourceVersion still reaches validation"
+        );
+        let err = put_node_status(&store, bad(String::new()))
+            .await
+            .expect_err("unpinned invalid status must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "an empty body resourceVersion is an unconditional write that reaches validation"
+        );
+    }
+
+    /// Upstream's `checkName` compares the body name to the URL, so an omitted name is a 400.
+    #[tokio::test]
+    async fn put_status_omitted_name_is_400() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        seed_node(&store).await;
+        let err = put_node_status(&store, serde_json::json!({ "metadata": {}, "status": {} }))
+            .await
+            .expect_err("omitted metadata.name must fail");
+        assert_eq!(
+            err.0,
+            axum::http::StatusCode::BAD_REQUEST,
+            "an omitted name must not slip past the URL-name check"
+        );
+    }
+
+    /// Upstream clears a body namespace on a cluster-scoped PUT instead of rejecting it, so a
+    /// client sending the field is not broken.
+    #[tokio::test]
+    async fn put_status_cluster_scoped_body_namespace_is_cleared_not_rejected() {
+        let store = Arc::new(SqliteStore::new(":memory:").unwrap());
+        seed_node(&store).await;
+        put_node_status(
+            &store,
+            serde_json::json!({
+                "metadata": { "name": "n1", "namespace": "default" },
+                "status": {}
+            }),
+        )
+        .await
+        .expect("cluster-scoped PUT with a body namespace must be accepted");
+        let stored = store.get("/registry/nodes/n1").await.unwrap().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            v["metadata"]["namespace"].is_null(),
+            "the body namespace must not be persisted on a cluster-scoped object: {v}"
         );
     }
 
@@ -4798,7 +4995,7 @@ mod tests {
             )),
             Some(axum::Extension(test_user())),
             merge_patch_headers(),
-            bytes::Bytes::from(r#"{"status":{"readyReplicas":1}}"#),
+            bytes::Bytes::from(r#"{"status":{"replicas":3,"readyReplicas":1}}"#),
         )
         .await;
 
@@ -4852,7 +5049,7 @@ mod tests {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": { "name": "myapp", "namespace": "default", "resourceVersion": "1" },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         let result = put_namespaced_resource_status(
             axum::extract::State(state),
@@ -4925,7 +5122,7 @@ mod tests {
         // Patch with a custom condition — exactly what the conformance test does.
         let patch = serde_json::json!({
             "status": {
-                "conditions": [{"type": "PatchStatusFailed", "status": "False", "reason": "Test"}]
+                "conditions": [{"type": "PatchStatusFailed", "status": "False", "reason": "Test", "lastTransitionTime": "2024-01-01T00:00:00Z"}]
             }
         });
         let result = patch_resource_status(
@@ -5363,7 +5560,7 @@ mod tests {
 
         let patch = serde_json::json!({
             "spec": { "replicas": 99 },
-            "status": { "readyReplicas": 3 }
+            "status": { "replicas": 3, "readyReplicas": 3 }
         });
         let result = patch_namespaced_resource_status(
             axum::extract::State(state),
@@ -5486,7 +5683,7 @@ mod tests {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": { "name": "uid-guard", "namespace": "default", "uid": "attacker-uid", "annotations": { "safe": "yes" } },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         let result = put_namespaced_resource_status(
             axum::extract::State(state),
@@ -5552,7 +5749,7 @@ mod tests {
             "apiVersion": "apps/v1",
             "kind": "Deployment",
             "metadata": { "name": "uid-ok", "namespace": "default", "uid": "real-uid-1", "annotations": { "safe": "yes" } },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         let result = put_namespaced_resource_status(
             axum::extract::State(state),
@@ -5701,7 +5898,7 @@ mod tests {
                 "finalizers": [],
                 "deletionTimestamp": "2099-01-01T00:00:00Z"
             },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         let result = put_namespaced_resource_status(
             axum::extract::State(state),
@@ -6522,7 +6719,7 @@ mod tests {
         );
 
         let patch = serde_json::json!([
-            {"op": "add", "path": "/status/readyReplicas", "value": 1}
+            {"op": "add", "path": "/status/replicas", "value": 1}
         ]);
         let result = patch_namespaced_resource_status(
             axum::extract::State(state),
@@ -6730,7 +6927,7 @@ mod tests {
         // Patch carries the stale rv1.
         let patch = serde_json::json!({
             "metadata": { "resourceVersion": rv1.to_string() },
-            "status": { "readyReplicas": 0 }
+            "status": { "replicas": 3, "readyReplicas": 0 }
         });
         let result = patch_namespaced_resource_status(
             axum::extract::State(state),
@@ -6791,7 +6988,7 @@ mod tests {
             "https://localhost:6443".into(),
         );
 
-        let patch = serde_json::json!({"status": {"readyReplicas": 1}});
+        let patch = serde_json::json!({"status": {"replicas": 3, "readyReplicas": 1}});
         let result = patch_namespaced_resource_status(
             axum::extract::State(state),
             axum::extract::Path((
@@ -6855,7 +7052,7 @@ mod tests {
         // PUT body also omits kind/apiVersion — the server must stamp TypeMeta regardless.
         let put_body = serde_json::json!({
             "metadata": { "name": "notm-deploy", "namespace": "default" },
-            "status": { "readyReplicas": 1 }
+            "status": { "replicas": 3, "readyReplicas": 1 }
         });
         let put_result = put_namespaced_resource_status(
             axum::extract::State(state.clone()),
@@ -6886,7 +7083,7 @@ mod tests {
         );
 
         // PATCH body also omits kind/apiVersion.
-        let patch = serde_json::json!({"status": {"readyReplicas": 2}});
+        let patch = serde_json::json!({"status": {"replicas": 3, "readyReplicas": 2}});
         let patch_result = patch_namespaced_resource_status(
             axum::extract::State(state),
             axum::extract::Path((
