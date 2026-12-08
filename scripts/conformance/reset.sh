@@ -195,6 +195,7 @@ wipe_guest_state() {
   vm_status="$(limactl list --format '{{.Name}} {{.Status}}' 2>/dev/null | awk "/^${vm} / {print \$2}")"
   if [ "$vm_status" != "Running" ]; then
     echo "[reset] Starting stopped $vm VM to wipe its guest state ..."
+    lima_assert_pin_stamp "$vm" "$(dirname "${BASH_SOURCE[0]}")/../../lima/kubelet.yaml" || exit 1
     limactl start "$vm"
   fi
   echo "[reset] Wiping kubelet/pod state inside $vm ..."

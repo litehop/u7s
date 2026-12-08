@@ -36,6 +36,10 @@ assert "changing a sha256 pin changes the stamp" \
   "$([ "$(stamp_with 's/^\( *KUBELET_SHA256_ARM64="\)./\10/')" != "$base" ] && echo 1 || echo 0)"
 assert "editing a comment does not change the stamp (no 9min rebake for prose)" \
   "$([ "$(stamp_with 's/^\( *\)# CNI config is not touched here/\1# edited: CNI config is not touched here/')" = "$base" ] && echo 1 || echo 0)"
+assert "editing a provision command changes the stamp (a golden baked with the old script must be refused)" \
+  "$([ "$(stamp_with 's/^\( *\)set -euo pipefail$/\1set -eu/')" != "$base" ] && echo 1 || echo 0)"
+assert "editing a line outside the provision script (cpus) does not change the stamp" \
+  "$([ "$(stamp_with 's/^cpus: 8$/cpus: 4/')" = "$base" ] && echo 1 || echo 0)"
 
 # --- stamp check --------------------------------------------------------------------------
 # Fake limactl: `template yq FILE EXPR` answers the recorded stamp from $TMP/recorded.
@@ -62,6 +66,26 @@ assert "a stale slot VM fails loud, naming the VM and how to recreate it" \
 assert "a VM with no stamp (predates stamping) is refused rather than trusted" \
   "$([ "$(check vm-x)" = 1 ] && grep -q "stamp 'none'" "$TMP/err" && echo 1 || echo 0)"
 
+# --- clone invocation ---------------------------------------------------------------------
+# A source grep cannot tell that the flag reaches limactl; record the real clone call.
+cat > "$TMP/bin/limactl" <<EOF
+#!/bin/sh
+echo "limactl \$*" >> "$TMP/calls"
+case "\$1 \$2" in
+  "template yq") echo "$base" ;;
+  "list --format") echo "lima-golden Stopped" ;;
+esac
+EOF
+: > "$TMP/calls"
+HOME="$TMP/home" lima_clone_from_golden vm-x lima-net 6447 "$LIMA_YAML" >/dev/null 2>&1 || true
+clone_call="$(grep '^limactl clone ' "$TMP/calls" || true)"
+assert "the clone invocation passes --set .provision = [] (booting a clone must not run apt)" \
+  "$([[ "$clone_call" == *'--set .provision = []'* ]] && echo 1 || echo 0)"
+assert "the clone invocation clones lima-golden into the slot VM" \
+  "$([[ "$clone_call" == 'limactl clone lima-golden vm-x '* ]] && echo 1 || echo 0)"
+assert "the clone is started only after the clone call (it never boots the golden's provision script)" \
+  "$([ "$(grep -n '^limactl clone ' "$TMP/calls" | cut -d: -f1)" -lt "$(grep -n '^limactl start ' "$TMP/calls" | cut -d: -f1)" ] && echo 1 || echo 0)"
+
 # --- structure ----------------------------------------------------------------------------
 LIMA_START="$DIR/lima-start.sh"
 BRINGUP="$DIR/install-bringup.sh"
@@ -80,8 +104,6 @@ for f in "$LIMA_START" "$BRINGUP"; do
 done
 assert "_lib.sh runs no package manager (rig_apply_vm_rig_setup is config only)" \
   "$(has_e "$DIR/_lib.sh" 'apt-get|dpkg' && echo 0 || echo 1)"
-assert "the clone helper empties the clone's provision script, so booting it installs nothing" \
-  "$(has_f "$DIR/_lib.sh" '--set ".provision = []"' && echo 1 || echo 0)"
 assert "the bake records the stamp in the golden's lima.yaml" \
   "$(has_f "$BAKE" 'U7S_PIN_STAMP' && has_f "$BAKE" 'lima_pin_stamp' && echo 1 || echo 0)"
 assert "the post-boot repair path is gone (lima_sync_provision / assert_vm_package_pins)" \
