@@ -140,6 +140,7 @@ cat > "$STUB/kubectl" <<'STUBEOF'
 case "$*" in
   *"-f -") cat > /dev/null ;;
   *" get nodes"*) echo node/lima-node ;;
+  *" get namespace sonobuoy"*) echo 'Error from server (NotFound): namespaces "sonobuoy" not found' >&2; exit 1 ;;
 esac
 STUBEOF
 chmod +x "$STUB/limactl" "$STUB/kubectl"

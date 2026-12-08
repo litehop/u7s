@@ -239,10 +239,118 @@ watchdog_loop() {
   done
 }
 
+# Runs "$@" in its own process group and, after $1 seconds, kills the whole
+# group (TERM, 2s grace, KILL): `limactl shell` forks ssh, and killing only the
+# direct child leaves ssh holding the caller's stdout. Returns 124 on timeout,
+# else the command's status. macOS has neither `timeout` nor `setsid`; job
+# control (`set -m`) gives the background job its own group.
+run_bounded() {
+  local secs="$1" pid killer flag rc=0
+  shift
+  flag=$(mktemp)
+  set -m
+  "$@" </dev/null &
+  pid=$!
+  {
+    sleep "$secs"
+    kill -TERM -- "-$pid" 2>/dev/null || exit 0
+    echo timeout > "$flag"
+    sleep 2
+    kill -KILL -- "-$pid" 2>/dev/null
+  } >/dev/null 2>&1 &
+  killer=$!
+  set +m
+  wait "$pid" 2>/dev/null || rc=$?
+  kill -TERM -- "-$killer" 2>/dev/null || true
+  wait "$killer" 2>/dev/null || true
+  [ -s "$flag" ] && rc=124
+  rm -f "$flag"
+  return "$rc"
+}
+
+# `sonobuoy delete` prints nothing useful when no previous run exists, so the
+# mayor's cleanup evidence is logged here, only once the namespace is verifiably gone.
+log_sonobuoy_namespace_gone() {
+  local err
+  if err=$(run_bounded $(( ${SONOBUOY_KUBECTL_TIMEOUT_SECONDS:-30} + 5 )) kubectl --kubeconfig="$KUBECONFIG" --request-timeout="${SONOBUOY_KUBECTL_TIMEOUT_SECONDS:-30}s" get namespace sonobuoy 2>&1 >/dev/null); then
+    return 0
+  fi
+  if [[ "$err" == *"Error from server (NotFound)"* ]]; then
+    echo 'Namespace "sonobuoy" has been deleted'
+  else
+    echo "WARN: could not verify sonobuoy namespace deletion: ${err%%$'\n'*}"
+  fi
+}
+
+# Bounds delete and the drain wait: both also run on the EXIT path, where a hang
+# would swallow the script's exit status. Every host-side limactl/kubectl call
+# runs under run_bounded, so a wedged ssh transport or kubectl cannot outlive the
+# deadline (plus a few seconds of grace). The in-VM timeouts additionally stop
+# the sonobuoy process inside the VM. One deadline covers delete and drain; each
+# status call gets min(30s, time left), and a timed-out call (124) counts as not
+# drained yet. $1 is the mode: "pre" (before a run) fails the script on a drain
+# timeout so no run reaches a verdict on an undrained namespace; "post" (EXIT
+# trap) logs and continues so the original exit status survives.
+SONOBUOY_DRAIN_TIMEOUT_SECONDS="${SONOBUOY_DRAIN_TIMEOUT_SECONDS:-300}"
+SONOBUOY_HOST_GRACE_SECONDS="${SONOBUOY_HOST_GRACE_SECONDS:-5}"
+teardown_sonobuoy_namespace() {
+  local mode="$1"
+  echo "$2"
+  local deadline=$(( SECONDS + SONOBUOY_DRAIN_TIMEOUT_SECONDS ))
+  local bound rc err
+  rc=0
+  run_bounded $(( SONOBUOY_DRAIN_TIMEOUT_SECONDS + SONOBUOY_HOST_GRACE_SECONDS )) \
+    limactl shell "$VM_NAME" sudo timeout "$SONOBUOY_DRAIN_TIMEOUT_SECONDS" \
+    sonobuoy delete --all --wait \
+    --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || rc=$?
+  [ "$rc" -eq 124 ] && echo "warn: sonobuoy delete timed out after ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s" >&2
+
+  echo "Waiting for sonobuoy namespace to fully drain..."
+  while true; do
+    bound=$(( deadline - SECONDS ))
+    [ "$bound" -gt 30 ] && bound=30
+    [ "$bound" -lt 1 ] && bound=1
+    rc=0
+    run_bounded $(( bound + SONOBUOY_HOST_GRACE_SECONDS )) \
+      limactl shell "$VM_NAME" sudo timeout "$bound" sonobuoy status \
+      --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null || rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
+      [ "$mode" != "pre" ] && break
+      # limactl exits 255 on an ssh transport failure, which says nothing about the namespace.
+      err=$(run_bounded $(( ${SONOBUOY_KUBECTL_TIMEOUT_SECONDS:-30} + 5 )) kubectl --kubeconfig="$KUBECONFIG" --request-timeout="${SONOBUOY_KUBECTL_TIMEOUT_SECONDS:-30}s" get namespace sonobuoy 2>&1 >/dev/null) || true
+      [[ "$err" == *"Error from server (NotFound)"* ]] && break
+    fi
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      if [ "$mode" = "pre" ]; then
+        echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; refusing to start a run" >&2
+        exit 1
+      fi
+      echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; continuing" >&2
+      break
+    fi
+    sleep 2
+  done
+  log_sonobuoy_namespace_gone
+}
+
+# Armed only once the results tarball is on the host (pod logs are evacuated
+# before that); the EXIT trap then deletes the namespace on success and failure
+# alike. Any exit before that point (interrupt, failed retrieve or copy) leaves
+# the namespace in place, since it holds the only copy of the results. The trap
+# does not call exit, so the exit status is unchanged.
+_TEARDOWN_SONOBUOY=0
+_exit_cleanup() {
+  rm -f "$REWRITTEN"
+  [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true
+  if [ "$_TEARDOWN_SONOBUOY" -eq 1 ]; then
+    teardown_sonobuoy_namespace post "Tearing down sonobuoy namespace after run..." || true
+  fi
+}
+
 # Rewrite kubeconfig server address for in-VM use
 REWRITTEN=$(mktemp)
 _WATCHDOG_PID=""
-trap 'rm -f "$REWRITTEN"; [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true' EXIT
+trap _exit_cleanup EXIT
 sed "s|https://127.0.0.1:${PORT}|https://host.lima.internal:${PORT}|g" "$KUBECONFIG" > "$REWRITTEN"
 limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-kubeconfig
 if [ "$TOPOLOGY" = "install" ]; then
@@ -254,29 +362,7 @@ fi
 limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-plugin-e2e.yaml
 limactl copy scripts/conformance/sonobuoy-plugin-e2e.yaml "${VM_NAME}:/tmp/sonobuoy-plugin-e2e.yaml"
 
-echo "Cleaning up any previous sonobuoy run..."
-limactl shell "$VM_NAME" sudo sonobuoy delete --all --wait \
-  --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
-
-echo "Waiting for sonobuoy namespace to fully drain..."
-until ! limactl shell "$VM_NAME" sudo sonobuoy status \
-  --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
-  sleep 2
-done
-# `sonobuoy delete` prints nothing useful when no previous run exists, so the
-# mayor's cleanup evidence is logged here, only once the namespace is verifiably gone.
-log_sonobuoy_namespace_gone() {
-  local err
-  if err=$(kubectl --kubeconfig="$KUBECONFIG" get namespace sonobuoy 2>&1 >/dev/null); then
-    return 0
-  fi
-  if [[ "$err" == *"Error from server (NotFound)"* ]]; then
-    echo 'Namespace "sonobuoy" has been deleted'
-  else
-    echo "WARN: could not verify sonobuoy namespace deletion: ${err%%$'\n'*}"
-  fi
-}
-log_sonobuoy_namespace_gone
+teardown_sonobuoy_namespace pre "Cleaning up any previous sonobuoy run..."
 
 # Pre-seed the sonobuoy namespace + a LimitRange (see
 # sonobuoy-namespace-limitrange.yaml for the full rationale) so u7s's own
@@ -581,6 +667,8 @@ mkdir -p "$WORKDIR/../e2e"
 if ! limactl copy "${VM_NAME}:/tmp/sonobuoy-results.tar.gz" "$OUTFILE"; then
   echo "error: failed to copy results tarball from $VM_NAME to host" >&2; exit 1
 fi
+[ -s "$OUTFILE" ] || { echo "error: copied results tarball $OUTFILE is missing or empty" >&2; exit 1; }
+_TEARDOWN_SONOBUOY=1
 echo "Results: $OUTFILE"
 
 # Collect host-side and VM-side logs into <run>/host-logs/ for post-run diagnosis.
