@@ -364,6 +364,8 @@ pub struct APIVersionDiscovery {
 
 #[derive(Debug, Serialize)]
 pub struct APIResourceDiscovery {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     pub resource: String,
     #[serde(rename = "responseKind")]
     pub response_kind: DiscoveryResponseKind,
