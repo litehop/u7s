@@ -110,7 +110,7 @@ Specs that depend on the add-ons pass only when the add-ons are present.
 
 `install.sh` installs no add-on. `manifests/` doesn't carry them. If you need NetworkPolicy enforcement, resource metrics (`metrics.k8s.io`, HPA) or volume snapshots, install the upstream components yourself.
 
-The `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest` kubelet gates are GA and on by default in Kubernetes 1.37, so u7s installs have them too.
+The `ClusterTrustBundle`, `ClusterTrustBundleProjection` and `PodCertificateRequest` kubelet gates are GA and on by default in Kubernetes 1.37, so u7s installs have them too. The controllers that publish the apiserver-serving `ClusterTrustBundle` and clean up finished `PodCertificateRequest`s are off by default; see [Controllers that are off by default](install.md#controllers-that-are-off-by-default) (`--enable-controller`).
 
 Dependent spec groups, from the upstream `release-1.37` e2e sources:
 

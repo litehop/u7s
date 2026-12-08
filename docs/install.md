@@ -78,6 +78,44 @@ embed them first:
 sudo kubectl --kubeconfig=/var/lib/u7s/kubeconfig config view --raw --flatten
 ```
 
+## Controllers that are off by default
+
+`install.sh` starts kube-controller-manager with these 12 controllers off. A
+two-node Conformance run passes without them, and each saves memory on a small
+host. The apiserver still serves the APIs they belong to; only the
+reconciliation loop is missing.
+
+| Controller (`--enable-controller` name) | What stops working while it is off |
+| --- | --- |
+| `validatingadmissionpolicy-status` | `ValidatingAdmissionPolicy` `status.typeChecking` stays empty |
+| `storage-version-migrator` | `StorageVersionMigration` objects are accepted but never migrate anything |
+| `storageversion-garbage-collector` | stale `StorageVersion` objects are not garbage-collected |
+| `kube-apiserver-serving-clustertrustbundle-publisher` | no `kubernetes.io/kube-apiserver-serving` `ClusterTrustBundle` is published |
+| `podcertificaterequest-cleaner` | finished `PodCertificateRequest` objects are not deleted |
+| `certificatesigningrequest-cleaner` | old CSRs are never deleted |
+| `persistentvolume-expander` | in-tree PVC expansion; CSI expansion is done by the CSI resizer sidecar and is unaffected |
+| `resourceclaim` | `ResourceClaim`s are not created from pod `resourceClaimTemplates` (dynamic resource allocation) |
+| `device-taint-eviction` | `DeviceTaintRule`s do not evict pods |
+| `ttl` | the `node.alpha.kubernetes.io/ttl` node annotation is not set |
+| `legacy-serviceaccount-token-cleaner` | unused legacy ServiceAccount token Secrets are not removed (u7s creates none) |
+| `podgroup-protection` | `PodGroup` objects get no deletion protection (needs the `GenericWorkload` gate) |
+
+To run one, pass `--enable-controller <name>` (repeatable, or comma-separated)
+or set `U7S_ENABLE_CONTROLLERS`:
+
+```bash
+sudo bash install.sh --tarball <path> --enable-controller storage-version-migrator,resourceclaim
+```
+
+The flag applies to the control plane only. The set is saved in
+`/var/lib/u7s/config` (like `--pod-mtu`), so a bare re-run or upgrade keeps the
+controllers you enabled. A flag or `U7S_ENABLE_CONTROLLERS` value on a re-run
+replaces the saved set (it does not add to it), so list every controller you
+want. To go back to the default of all 12 off, pass an empty value:
+`--enable-controller ""` (or `U7S_ENABLE_CONTROLLERS=`). A name outside the
+table fails the install with the list of valid names, before anything is
+changed.
+
 ## Pod MTU
 
 `install.sh` sets the pod MTU to the `--iface` MTU minus 74 bytes, or minus 94
