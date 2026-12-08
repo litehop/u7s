@@ -57,8 +57,8 @@ const MAX_RECLAIMED_HORIZONS: usize = 4096;
 ///   fidelity is actually consumed by real traffic, not just a theoretical need.
 /// - Stripped: revision only, body discarded to bound memory once a tombstone has aged past
 ///   the Full tier. Replay degrades to `body: None`, which watch.rs's `encode_watch_event`
-///   already handles today via `build_tombstone_object`'s "no body available, send
-///   unconditionally" fallback (`watch.rs:295-298`) — no new wire-format code needed.
+///   already handles for selector-less watches via `build_tombstone_object`; a selector-scoped
+///   watch cannot evaluate its selector against `body: None` and is ended with 410 instead.
 #[derive(Debug)]
 enum DeletionLogEntry {
     Full(Arc<InternalEvent>),
