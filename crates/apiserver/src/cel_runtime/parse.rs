@@ -8,10 +8,11 @@ use cel::common::ast::{EntryExpr, Expr, IdedExpr};
 
 use super::stdlib;
 
-/// Expressions parsed (and so cached) at most this long, in bytes.
-const CACHE_MAX_EXPR_LEN: usize = 4096;
 const CACHE_MAX_ENTRIES: usize = 1024;
-const CACHE_MAX_TOTAL_BYTES: usize = 256 * 1024;
+/// Cache budget in estimated AST bytes; an expression weighs its source length times
+/// `AST_BYTES_PER_SOURCE_BYTE`, so even a 100k-code-point expression is cacheable.
+const CACHE_MAX_TOTAL_BYTES: usize = 16 << 20;
+const AST_BYTES_PER_SOURCE_BYTE: usize = 32;
 
 /// The check verdict for one set of declared roots.
 type Verdict = (Vec<&'static str>, Result<(), String>);
@@ -290,16 +291,15 @@ pub(crate) fn parse_cached(expr: &str, roots: &[&'static str]) -> Result<Arc<Par
                 ast: parse(expr)?,
                 verdicts: Mutex::new(Vec::new()),
             });
-            if expr.len() <= CACHE_MAX_EXPR_LEN {
-                let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-                let (m, total) = guard.get_or_insert_with(|| (HashMap::new(), 0));
-                if m.len() >= CACHE_MAX_ENTRIES || *total + expr.len() > CACHE_MAX_TOTAL_BYTES {
-                    m.clear();
-                    *total = 0;
-                }
-                *total += expr.len();
-                m.insert(expr.into(), p.clone());
+            let weight = expr.len().saturating_mul(AST_BYTES_PER_SOURCE_BYTE);
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let (m, total) = guard.get_or_insert_with(|| (HashMap::new(), 0));
+            if m.len() >= CACHE_MAX_ENTRIES || *total + weight > CACHE_MAX_TOTAL_BYTES {
+                m.clear();
+                *total = 0;
             }
+            *total += weight;
+            m.insert(expr.into(), p.clone());
             p
         }
     };

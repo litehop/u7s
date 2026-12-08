@@ -646,6 +646,7 @@ pub struct CachedDiscoveryVersion {
 
 #[derive(Clone)]
 pub struct CachedDiscoveryResource {
+    pub categories: Vec<String>,
     pub resource: String,
     pub kind: String,
     pub namespaced: bool,
