@@ -44,6 +44,16 @@ check "API failure warns instead of claiming deletion -- an unreachable API is n
 check "logs nothing while the sonobuoy namespace still exists -- false evidence would hide a stuck cleanup" \
   "" "$(run present)"
 
+# run_bounded reports a timeout as 124 the moment the child is gone; the kill and the timeout
+# marker must not race, or callers see 143 and mistake a hang for a plain failure.
+for _ in 1 2 3 4 5; do
+  rb=0; bash -c "source '$T/fn.sh'; run_bounded 1 sleep 30" || rb=$?
+  [ "$rb" = 124 ] || break
+done
+check "run_bounded returns 124 for a timed-out child on every attempt -- a lost marker turns a hang into an unreported plain failure" 124 "$rb"
+rb=0; bash -c "source '$T/fn.sh'; run_bounded 30 true" || rb=$?
+check "run_bounded returns 0 for a child that finishes in time -- a stray timeout marker would fail healthy teardowns" 0 "$rb"
+
 # Post-run teardown: without it a --focus gate leaves the sonobuoy namespace
 # behind (cleanup used to run only before a run). It must fire from the EXIT
 # trap so failures are covered too, and must not alter the script's exit status.
@@ -146,12 +156,23 @@ HANG_STUB='#!/usr/bin/env bash
 sleep 120 &
 echo $! >> "$GC"
 wait'
+pid_alive() { # a zombie awaiting reaping is dead
+  local st
+  st=$(ps -o stat= -p "$1" 2>/dev/null) || return 1
+  [ -n "$st" ] && [[ "$st" != Z* ]]
+}
+# SIGTERM delivery is asynchronous: under load the grandchild can outlive the teardown's return
+# by a scheduling quantum, so poll for its death instead of sampling once.
 grandchildren_dead() {
-  local p n=0 alive=0
+  local p n=0 alive=0 tries
   [ -s "$GC" ] || { echo "no-grandchild-recorded"; return; }
   while read -r p; do
     n=$(( n + 1 ))
-    kill -0 "$p" 2>/dev/null && alive=$(( alive + 1 ))
+    for tries in $(seq 1 100); do
+      pid_alive "$p" || break
+      sleep 0.1
+    done
+    pid_alive "$p" && alive=$(( alive + 1 ))
   done < "$GC"
   [ "$alive" -eq 0 ] && echo "dead" || echo "$alive-of-$n-alive"
 }

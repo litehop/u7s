@@ -253,8 +253,8 @@ run_bounded() {
   pid=$!
   {
     sleep "$secs"
-    kill -TERM -- "-$pid" 2>/dev/null || exit 0
     echo timeout > "$flag"
+    kill -TERM -- "-$pid" 2>/dev/null || { : > "$flag"; exit 0; }
     sleep 2
     kill -KILL -- "-$pid" 2>/dev/null
   } >/dev/null 2>&1 &

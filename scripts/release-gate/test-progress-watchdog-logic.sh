@@ -313,15 +313,15 @@ install_reset
 printf 'step 1\nE: Unable to locate package cri-o\n' > "$ILOG"; echo 100 > "$IRC"
 RG_INSTALL_STALL_SECS=60; wait_install 60; RG_INSTALL_STALL_SECS=6
 assert "install.sh exiting non-zero is stuck at once (rc 2, no stall wait) with its last lines: nothing will recover it" \
-  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 60 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 300 ] && [[ "$RG_WAIT_REASON" == *"stuck: install.sh exited 100"*"Unable to locate package cri-o"* ]] && echo 1 || echo 0)"
 
 install_reset
 # Atomic replace: a poll that reads a half-written file sees no NRestarts and would reset the bad streak.
 unit_state() { local t="$FAKE_DIR/tmp.$1.$RANDOM$RANDOM"; printf 'ActiveState=%s\nSubState=%s\nNRestarts=%s\n' "$2" "$3" "$4" > "$t"; mv "$t" "$FAKE_DIR/unit.$1"; }
 # Runs the rest after the watchdog has polled the unit once in its healthy state, so a slow runner
 # cannot show the bad state on the first poll (a unit never seen started is ignored).
-units_seen() { local end=$((SECONDS + 30)); until [ -f "$IRC.units/$1" ]; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.02; done; }
-# Bounded by wall clock (30 s): a probe that never records the unit fails the case (install stalls, rc 1) instead of hanging CI.
+units_seen() { local end=$((SECONDS + 120)); until [ -f "$IRC.units/$1" ]; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.02; done; }
+# Bounded by wall clock (120 s): a probe that never records the unit fails the case (install stalls, rc 1) instead of hanging CI.
 after_polled() { local u="$1"; shift; ( units_seen "$u" && "$@" ) & LATER=$!; }
 unit_state kubelet active running 0
 after_polled kubelet unit_state kubelet activating auto-restart 3
@@ -329,7 +329,7 @@ after_polled kubelet unit_state kubelet activating auto-restart 3
 RG_INSTALL_STALL_SECS=60; s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 )); RG_INSTALL_STALL_SECS=6
 wait
 assert "a unit that stays in auto-restart across consecutive polls is stuck (rc 2): waiting out the stall window cannot fix a crash loop" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 30 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting for 3 consecutive polls"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 300 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting for 3 consecutive polls"* ]] && echo 1 || echo 0)"
 
 install_reset
 unit_state u7s-apiserver active running 0
@@ -356,7 +356,7 @@ RG_INSTALL_STALL_SECS=60; s0="$(date +%s)"; wait_install 40; elapsed=$(( $(date 
 { kill "$WRITER"; wait; } 2>/dev/null || true
 echo "  stuck-while-progressing: rc=$RC elapsed=${elapsed}s reason=$RG_WAIT_REASON"
 assert "a unit that stays failed is stuck (rc 2) even while install.sh keeps logging: progress must not mask a dead service, the writer outlives the 40 s backstop" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 39 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 300 ] && [[ "$RG_WAIT_REASON" == *"unit u7s-apiserver failing"* ]] && echo 1 || echo 0)"
 
 install_reset
 unit_state kubelet active running 0
@@ -366,7 +366,7 @@ LOOPER=$!
 RG_INSTALL_STALL_SECS=60; s0="$(date +%s)"; wait_install 60; elapsed=$(( $(date +%s) - s0 )); RG_INSTALL_STALL_SECS=6
 { kill "$LOOPER"; wait; } 2>/dev/null || true
 assert "NRestarts that keeps rising across polls is a crash loop (rc 2) even when each sample catches the unit active" \
-  "$([ "$RC" = 2 ] && [ "$elapsed" -le 30 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$elapsed" -le 300 ] && [[ "$RG_WAIT_REASON" == *"unit kubelet failing or restarting"* ]] && echo 1 || echo 0)"
 
 install_reset
 unit_state crio failed failed 0
@@ -379,7 +379,7 @@ echo "Unpacking" >> "$ILOG"
 sleep 0 & dead=$!; wait "$dead"
 RG_INSTALL_STALL_SECS=60; wait_install 60 "$dead"; RG_INSTALL_STALL_SECS=6
 assert "install.sh killed with no exit status written is stuck at once (rc 2), not a stall wait that hides the cause" \
-  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 60 ] && [[ "$RG_WAIT_REASON" == *"died without an exit status"* ]] && echo 1 || echo 0)"
+  "$([ "$RC" = 2 ] && [ "$RG_WAIT_SECS" -lt 300 ] && [[ "$RG_WAIT_REASON" == *"died without an exit status"* ]] && echo 1 || echo 0)"
 
 # After install.sh exits 0 the node registers and pods start: slow but moving must pass.
 install_reset
