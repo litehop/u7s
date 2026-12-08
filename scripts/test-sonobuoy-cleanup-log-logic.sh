@@ -44,5 +44,36 @@ check "API failure warns instead of claiming deletion -- an unreachable API is n
 check "logs nothing while the sonobuoy namespace still exists -- false evidence would hide a stuck cleanup" \
   "" "$(run present)"
 
+# Post-run teardown: without it a --focus gate leaves the sonobuoy namespace
+# behind (cleanup used to run only before a run). It must fire from the EXIT
+# trap so failures are covered too, and must not alter the script's exit status.
+sed -n '/^teardown_sonobuoy_namespace() {/,/^}/p;/^_exit_cleanup() {/,/^}/p' "$SCRIPT" > "$T/teardown.sh"
+grep -q '^trap _exit_cleanup EXIT$' "$SCRIPT" && TRAP_WIRED=1 || TRAP_WIRED=0
+check "06-run-sonobuoy.sh wires _exit_cleanup as its EXIT trap" 1 "$TRAP_WIRED"
+
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy delete"*) echo "limactl-delete" >> "$CALLS" ;;
+  *"sonobuoy status"*) exit 1 ;;
+esac
+STUB
+chmod +x "$T/bin/limactl"
+
+run_exit_cleanup() {
+  : > "$T/calls"
+  PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+    _TEARDOWN_SONOBUOY="$1" REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
+    bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7"
+}
+
+OUT=$(run_exit_cleanup 1) && RC=0 || RC=$?
+check "armed EXIT trap deletes the sonobuoy namespace and logs it after the run" \
+  'Namespace "sonobuoy" has been deleted' "$(printf '%s\n' "$OUT" | grep 'has been deleted' || true)"
+check "armed EXIT trap issues sonobuoy delete" "limactl-delete" "$(cat "$T/calls")"
+check "teardown preserves the script's exit status -- a failed spec run must stay failed" 7 "$RC"
+OUT=$(run_exit_cleanup 0) && RC=0 || RC=$?
+check "unarmed EXIT trap (script died before the run) deletes nothing" "" "$(cat "$T/calls")"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

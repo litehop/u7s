@@ -239,30 +239,6 @@ watchdog_loop() {
   done
 }
 
-# Rewrite kubeconfig server address for in-VM use
-REWRITTEN=$(mktemp)
-_WATCHDOG_PID=""
-trap 'rm -f "$REWRITTEN"; [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true' EXIT
-sed "s|https://127.0.0.1:${PORT}|https://host.lima.internal:${PORT}|g" "$KUBECONFIG" > "$REWRITTEN"
-limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-kubeconfig
-if [ "$TOPOLOGY" = "install" ]; then
-  # The apiserver lives in the VM: use the kubeconfig install.sh wrote there.
-  limactl shell "$VM_NAME" sudo cp "$U7S_SONOBUOY_VM_KUBECONFIG" /tmp/sonobuoy-kubeconfig
-else
-  limactl copy "$REWRITTEN" "${VM_NAME}:/tmp/sonobuoy-kubeconfig"
-fi
-limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-plugin-e2e.yaml
-limactl copy scripts/conformance/sonobuoy-plugin-e2e.yaml "${VM_NAME}:/tmp/sonobuoy-plugin-e2e.yaml"
-
-echo "Cleaning up any previous sonobuoy run..."
-limactl shell "$VM_NAME" sudo sonobuoy delete --all --wait \
-  --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
-
-echo "Waiting for sonobuoy namespace to fully drain..."
-until ! limactl shell "$VM_NAME" sudo sonobuoy status \
-  --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
-  sleep 2
-done
 # `sonobuoy delete` prints nothing useful when no previous run exists, so the
 # mayor's cleanup evidence is logged here, only once the namespace is verifiably gone.
 log_sonobuoy_namespace_gone() {
@@ -276,7 +252,49 @@ log_sonobuoy_namespace_gone() {
     echo "WARN: could not verify sonobuoy namespace deletion: ${err%%$'\n'*}"
   fi
 }
-log_sonobuoy_namespace_gone
+
+teardown_sonobuoy_namespace() {
+  echo "$1"
+  limactl shell "$VM_NAME" sudo sonobuoy delete --all --wait \
+    --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
+
+  echo "Waiting for sonobuoy namespace to fully drain..."
+  until ! limactl shell "$VM_NAME" sudo sonobuoy status \
+    --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
+    sleep 2
+  done
+  log_sonobuoy_namespace_gone
+}
+
+# Armed once the pre-run cleanup is done; the EXIT trap then deletes the
+# namespace after results and pod logs are retrieved, on success and failure
+# alike. The trap does not call exit, so the script's exit status is unchanged.
+_TEARDOWN_SONOBUOY=0
+_exit_cleanup() {
+  rm -f "$REWRITTEN"
+  [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true
+  if [ "$_TEARDOWN_SONOBUOY" -eq 1 ]; then
+    teardown_sonobuoy_namespace "Tearing down sonobuoy namespace after run..." || true
+  fi
+}
+
+# Rewrite kubeconfig server address for in-VM use
+REWRITTEN=$(mktemp)
+_WATCHDOG_PID=""
+trap _exit_cleanup EXIT
+sed "s|https://127.0.0.1:${PORT}|https://host.lima.internal:${PORT}|g" "$KUBECONFIG" > "$REWRITTEN"
+limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-kubeconfig
+if [ "$TOPOLOGY" = "install" ]; then
+  # The apiserver lives in the VM: use the kubeconfig install.sh wrote there.
+  limactl shell "$VM_NAME" sudo cp "$U7S_SONOBUOY_VM_KUBECONFIG" /tmp/sonobuoy-kubeconfig
+else
+  limactl copy "$REWRITTEN" "${VM_NAME}:/tmp/sonobuoy-kubeconfig"
+fi
+limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-plugin-e2e.yaml
+limactl copy scripts/conformance/sonobuoy-plugin-e2e.yaml "${VM_NAME}:/tmp/sonobuoy-plugin-e2e.yaml"
+
+teardown_sonobuoy_namespace "Cleaning up any previous sonobuoy run..."
+_TEARDOWN_SONOBUOY=1
 
 # Pre-seed the sonobuoy namespace + a LimitRange (see
 # sonobuoy-namespace-limitrange.yaml for the full rationale) so u7s's own
