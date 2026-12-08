@@ -1799,11 +1799,9 @@ pub(crate) async fn do_patch<S: Store>(
                 let pcr_before = (group == "certificates.k8s.io"
                     && plural == "podcertificaterequests")
                     .then(|| current.body.clone());
-                let validation_before = matches!(
-                    (group, plural),
-                    ("batch", "jobs") | ("" | "events.k8s.io", "events")
-                )
-                .then(|| current.body.clone());
+                let validation_before =
+                    super::defaults::update_validation_needs_old_object(group, plural)
+                        .then(|| current.body.clone());
                 let svm_before = (group == "storagemigration.k8s.io"
                     && plural == "storageversionmigrations")
                     .then(|| current.body.clone());
@@ -2363,8 +2361,8 @@ pub(crate) async fn do_patch<S: Store>(
             ) | ("storagemigration.k8s.io", "storageversionmigrations")
                 | ("resource.k8s.io", "devicetaintrules")
                 | ("scheduling.k8s.io", "priorityclasses")
-                | ("batch", "jobs")
-                | ("" | "events.k8s.io", "events")
+        ) || super::defaults::update_validation_needs_old_object(
+            group, plural,
         ) || super::csr::is_csr(group, plural)
             || super::defaults::generation_tracked_field(group, plural).is_some();
         let old_object = if kind_reads_old_object {

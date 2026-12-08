@@ -1451,6 +1451,35 @@ pub fn validate_resource_or_invalid(
     Ok(())
 }
 
+type UpdateValidator = fn(
+    &str,
+    &str,
+    &serde_json::Value,
+    &serde_json::Value,
+) -> Result<(), crate::status::StatusError>;
+
+/// The kinds whose main-resource update validation compares against the stored object. The
+/// single table behind both the dispatch in `validate_resource_update_or_invalid` and the
+/// callers' decision to load the stored object, so a kind cannot gain a validator without
+/// the stored object being supplied to it.
+fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
+    match (group, plural) {
+        ("batch", "jobs") => Some(|_, _, old, new| {
+            job_invalid(new, &super::job_validation::validate_job_update(old, new))
+        }),
+        ("" | "events.k8s.io", "events") => Some(|group, plural, old, new| {
+            validate_resource(group, plural, new)
+                .map_err(crate::status::Status::unprocessable_entity)?;
+            event_invalid(group, plural, Some(old), new)
+        }),
+        _ => None,
+    }
+}
+
+pub(crate) fn update_validation_needs_old_object(group: &str, plural: &str) -> bool {
+    update_validator(group, plural).is_some()
+}
+
 /// `validate_resource_or_invalid` for a main-resource update, where the stored object is
 /// known: a Job additionally enforces `ValidateJobUpdate`'s immutability rules.
 pub fn validate_resource_update_or_invalid(
@@ -1459,15 +1488,8 @@ pub fn validate_resource_update_or_invalid(
     old: Option<&serde_json::Value>,
     new: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
-    match ((group, plural), old) {
-        (("batch", "jobs"), Some(old)) => {
-            job_invalid(new, &super::job_validation::validate_job_update(old, new))
-        }
-        (("" | "events.k8s.io", "events"), Some(old)) => {
-            validate_resource(group, plural, new)
-                .map_err(crate::status::Status::unprocessable_entity)?;
-            event_invalid(group, plural, Some(old), new)
-        }
+    match (update_validator(group, plural), old) {
+        (Some(validate), Some(old)) => validate(group, plural, old, new),
         _ => validate_resource_or_invalid(group, plural, new),
     }
 }
@@ -7581,6 +7603,28 @@ mod typed_struct_migration_tests {
                 "update {group:?} eventTime={t:?}"
             );
         }
+    }
+
+    /// The PATCH/SSA callers load the stored object only when this says so; a kind whose
+    /// update outcome differs from its create outcome but is missing here would silently get
+    /// create validation, letting immutable fields change. The event cell below is such a
+    /// kind: the zero eventTime is valid on create but rejected on update, so it can only be
+    /// rejected if the validator is dispatched with the stored object.
+    #[test]
+    fn kinds_whose_update_differs_from_create_are_flagged_as_needing_the_stored_object() {
+        let old = matrix_event("events.k8s.io", Some(SET_TIME));
+        let new = matrix_event("events.k8s.io", Some(ZERO_MICRO_TIME));
+        let differs = validate_resource_or_invalid("events.k8s.io", "events", &new).is_ok()
+            && validate_resource_update_or_invalid("events.k8s.io", "events", Some(&old), &new)
+                .is_err();
+        assert!(differs, "fixture must exercise an update-only rule");
+        assert!(update_validation_needs_old_object(
+            "events.k8s.io",
+            "events"
+        ));
+        assert!(update_validation_needs_old_object("", "events"));
+        assert!(update_validation_needs_old_object("batch", "jobs"));
+        assert!(!update_validation_needs_old_object("", "pods"));
     }
 
     fn event_errs(
