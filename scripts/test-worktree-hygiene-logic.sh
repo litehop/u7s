@@ -2051,7 +2051,7 @@ assert "STEP G still keeps the dirty worktree when nothing is live -- an empty l
 BUSY_PIDS=()
 cleanup_busy() {
   local p
-  for p in ${BUSY_PIDS[@]+"${BUSY_PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
+  for p in ${BUSY_PIDS[@]+"${BUSY_PIDS[@]}"}; do kill -KILL "$p" 2>/dev/null || true; done
   rm -rf "$SANDBOX_ROOT"
 }
 trap cleanup_busy EXIT
@@ -2304,6 +2304,86 @@ assert "STEP F keeps the origin branch when the archive tag is not visible on or
   "$(git -C "$V" ls-remote --exit-code origin refs/heads/worker/agent-vfind >/dev/null 2>&1 && echo 1 || echo 0)"
 assert "...and warns that the tag is not on origin" \
   "$(printf '%s\n' "$V_OUT" | drain_grep -q 'is not on origin after push' && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
+# STEP M -- orphaned sleeps pinning non-live worktrees. Real sleeps with real
+# cwds; only `ps` is stubbed so a test process can present as ppid 1.
+# ---------------------------------------------------------------------------
+M="$SANDBOX_ROOT/m"
+M_BIN="$SANDBOX_ROOT/psbin"
+mkdir -p "$M/ai/worktrees/agent-mdead/sub" "$M/ai/worktrees/agent-mlive" "$M/elsewhere" "$M_BIN"
+M_PIDS=()
+spawn_m() { (cd "$1" && exec sleep 300) & M_PIDS+=("$!"); BUSY_PIDS+=("$!"); }
+spawn_m "$M/ai/worktrees/agent-mdead/sub"; P_DEAD=$!
+spawn_m "$M/ai/worktrees/agent-mlive"; P_LIVE=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_CHILD=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_LIMA=$!
+spawn_m "$M/elsewhere"; P_ELSE=$!
+spawn_m "$M/ai/worktrees/agent-mdead"; P_OTHER=$!
+printf '#!/usr/bin/env bash\ncat "%s/ps.out"\n' "$SANDBOX_ROOT" > "$M_BIN/ps"
+chmod +x "$M_BIN/ps"
+cat > "$SANDBOX_ROOT/ps.out" <<PS
+$P_DEAD 1 sleep 3300
+$P_LIVE 1 sleep 3300
+$P_CHILD 4242 sleep 3300
+$P_LIMA 1 /opt/homebrew/bin/limactl usernet -p /x/y.pid
+$P_ELSE 1 sleep 3300
+$P_OTHER 1 sleep 3300 --extra
+PS
+sleep 1
+M_OUT=$(LIVE_AGENTS="mlive" WORKTREE_HYGIENE_REPO_ROOT="$M" PATH="$M_BIN:$PATH" call step_m_orphaned_worktree_sleeps 2>&1 || true)
+sleep 0.3
+alive() { if kill -0 "$1" 2>/dev/null; then echo 1; else echo 0; fi; }
+assert "STEP M kills an orphaned sleep whose cwd (even a subdirectory) is a non-live worktree -- it pins the worktree BUSY forever" \
+  "$([ "$(alive "$P_DEAD")" = 0 ] && echo 1 || echo 0)"
+assert "...and logs the kill" \
+  "$(printf '%s\n' "$M_OUT" | drain_grep -q "STEP M: killing.*pid=$P_DEAD" && echo 1 || echo 0)"
+assert "STEP M keeps an orphaned sleep in a live-agent worktree -- the live worker may own it" \
+  "$(alive "$P_LIVE")"
+assert "STEP M keeps a sleep that still has a parent (ppid != 1) -- a running worker's own wait" \
+  "$(alive "$P_CHILD")"
+assert "STEP M keeps limactl usernet even with cwd in a worktree -- killing it breaks VM networking" \
+  "$(alive "$P_LIMA")"
+assert "STEP M keeps a ppid-1 sleep outside ai/worktrees -- not ours to reap" \
+  "$(alive "$P_ELSE")"
+assert "STEP M keeps a ppid-1 command that is not exactly 'sleep <N>'" \
+  "$(alive "$P_OTHER")"
+kill "${M_PIDS[@]}" 2>/dev/null || true
+
+# Edge fixtures: each runs the step against one ps line for a fresh sleep.
+m_run() {  # <repo-root-as-passed> <live-agents> <cwd> -> sets MP (pid) and M_RC; ps shows it as ppid 1
+  local root="$1" live="$2" cwd="$3"
+  mkdir -p "$cwd"
+  spawn_m "$cwd"; MP=$!
+  printf '%s 1 sleep 3300\n' "$MP" > "$SANDBOX_ROOT/ps.out"
+  sleep 0.5
+  M_RC=0
+  M_OUT=$(LIVE_AGENTS="$live" WORKTREE_HYGIENE_REPO_ROOT="$root" PATH="$M_BIN:$PATH" call step_m_orphaned_worktree_sleeps 2>&1) || M_RC=$?
+  sleep 0.3
+}
+m_run "$M" "" "$M/ai/worktrees/agent-mspace/dir with space"
+assert "STEP M reaps a sleep whose worktree path contains a space -- an unquoted path would skip it and leave the worktree BUSY" \
+  "$([ "$(alive "$MP")" = 0 ] && echo 1 || echo 0)"
+ln -sfn "$M" "$SANDBOX_ROOT/m-link"
+m_run "$SANDBOX_ROOT/m-link" "" "$M/ai/worktrees/agent-mlink"
+assert "STEP M reaps when the repo root is passed as a symlink -- lsof reports the real cwd, so an unresolved root would never match" \
+  "$([ "$(alive "$MP")" = 0 ] && echo 1 || echo 0)"
+m_run "$M" "" "$M/ai/worktrees/agent-mnolive"
+assert "STEP M reaps under --no-live-workers (empty live set) -- no worker can own the sleep" \
+  "$([ "$(alive "$MP")" = 0 ] && echo 1 || echo 0)"
+m_run "$M" "mlive" "$M/ai/worktrees/agent-"
+assert "STEP M keeps a sleep whose cwd is 'agent-' with an empty id -- an empty id can't be proven non-live" \
+  "$(alive "$MP")"
+kill "$MP" 2>/dev/null || true
+(cd "$M/ai/worktrees/agent-mdead" && trap '' TERM && exec sleep 300) & M_FAIL_PID=$!
+BUSY_PIDS+=("$M_FAIL_PID")
+printf '%s 1 sleep 3300\n' "$M_FAIL_PID" > "$SANDBOX_ROOT/ps.out"
+sleep 0.5
+M_RC=0
+M_OUT=$(LIVE_AGENTS="" WORKTREE_HYGIENE_REPO_ROOT="$M" PATH="$M_BIN:$PATH" call step_m_orphaned_worktree_sleeps 2>&1) || M_RC=$?
+assert "STEP M exits non-zero and reports kill-FAILED when the sleep survives the kill -- a silent failure would hide the pinned worktree" \
+  "$([ "$M_RC" = 1 ] && printf '%s\n' "$M_OUT" | drain_grep -q 'kill-FAILED' && echo 1 || echo 0)"
+kill -KILL "$M_FAIL_PID" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
 # Summary

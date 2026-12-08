@@ -154,7 +154,7 @@ if vm_bg vm_create "$VM" "$OUT"; then
   fi
   gate_pid=$!
   tail -n +1 -f "$OUT/upgrade-vm.log" & tail_pid=$!
-  ( sleep "$UG_WALL_SECS"; echo "run wall-clock cap ${UG_WALL_SECS}s hit; killing" >&2
+  ( rg_watchdog_sleep "$UG_WALL_SECS"; echo "run wall-clock cap ${UG_WALL_SECS}s hit; killing" >&2
     vm_shell "$VM" sudo pkill -KILL -f "$RG_VM_KILL_PATTERN" 2>/dev/null
     rg_kill_tree "$gate_pid" ) & wd_pid=$!
   wait "$gate_pid" 2>/dev/null

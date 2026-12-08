@@ -62,6 +62,14 @@ rg_kill_tree() {
   return 0
 }
 
+# Sleeps like `sleep`, but TERM to the calling subshell also kills the sleep. A plain `sleep`
+# inside a backgrounded `( ... ) &` is orphaned (and keeps running) when only the subshell is killed.
+rg_watchdog_sleep() {
+  sleep "$1" & local s=$!
+  trap 'kill "$s" 2>/dev/null; exit 143' TERM
+  wait "$s"
+}
+
 rg_get() {
   local file="$1" key="$2"
   grep -m1 "^${key}=" "$file" 2>/dev/null | cut -d= -f2-

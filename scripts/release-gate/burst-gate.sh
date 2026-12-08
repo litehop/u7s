@@ -227,7 +227,7 @@ pull_pending_evidence() {
   [ -n "$PENDING_VM" ] || return 0
   echo "run interrupted: pulling /var/tmp/rg/out from $PENDING_VM (up to ${EVIDENCE_COPY_SECS}s)" >&2
   vm_copy_from "$PENDING_VM" /var/tmp/rg/out "$PENDING_OUT" 2>/dev/null & cp=$!
-  ( sleep "$EVIDENCE_COPY_SECS"; rg_kill_tree "$cp" ) & wd=$!
+  ( rg_watchdog_sleep "$EVIDENCE_COPY_SECS"; rg_kill_tree "$cp" ) & wd=$!
   wait "$cp" 2>/dev/null || echo "warning: evidence copy from $PENDING_VM failed or timed out" >&2
   kill "$wd" 2>/dev/null
   [ ! -d "$PENDING_OUT" ] || rg_fill_tally "$PENDING_OUT/results.env" "$PENDING_OUT/node-ready.log"
@@ -384,7 +384,7 @@ while [ "$valid" -lt "$RUNS" ] && [ $((invalid + preempted)) -lt "$MAX_INVALID_R
     gate_pid=$!
     tail -n +1 -f "$RUN_OUT/vm-gate.log" & tail_pid=$!
     # The host-side client dying leaves the workload running in the VM, so kill it there first.
-    ( sleep "$RUN_WALL_SECS"; echo "run wall-clock cap ${RUN_WALL_SECS}s hit; killing" >&2
+    ( rg_watchdog_sleep "$RUN_WALL_SECS"; echo "run wall-clock cap ${RUN_WALL_SECS}s hit; killing" >&2
       vm_shell "$VM" sudo pkill -KILL -f "$RG_VM_KILL_PATTERN" 2>/dev/null
       rg_kill_tree "$gate_pid" ) &
     wd_pid=$!

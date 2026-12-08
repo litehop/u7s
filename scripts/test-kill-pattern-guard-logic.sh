@@ -44,6 +44,7 @@ ALLOW=(
   'release-gate/burst-gate.sh::pkill -KILL -f "\$RG_VM_KILL_PATTERN"::runs inside the gate'"'"'s dedicated VM against a line-anchored fixed /var/tmp/rg/*.sh pattern, no host workdir'
   'release-gate/upgrade-gate.sh::pkill -KILL -f "\$RG_VM_KILL_PATTERN"::runs inside the gate'"'"'s dedicated VM against a line-anchored fixed /var/tmp/rg/*.sh pattern, no host workdir'
   'release-gate/test-burst-gate-logic.sh::for cmd in .bash -c sudo pkill::fixture command strings fed to the kill pattern regex; no pkill is run'
+  'release-gate/test-watchdog-sleep.sh::sleep \$SECS::pattern is the test'"'"'s own unique sleep duration, no workdir'
   'test-kill-pattern-guard-logic.sh::.::fixtures for this guard'
 )
 

@@ -105,6 +105,8 @@
 #   origin/main or an open PR's head and whose agent-id is not live (see below).
 # STEP L: reap clean worker/agent-<id> worktrees (fix-round workers) whose branch
 #   is a strict ancestor of origin/main, so STEP C can delete the branch (see below).
+# STEP M: kill ppid-1 `sleep N` processes whose cwd is a non-live worker worktree
+#   (they pin it BUSY for STEP G/L); runs before them. Nothing else is killed.
 # STEP I: kill `until|while ... pgrep -f "<pattern>"` wait loops whose pattern matches
 #   nothing but wait loops (they match themselves and never exit). Only
 #   shell `-c` loops older than 10 minutes with no limactl/ssh/exec involvement
@@ -1452,6 +1454,55 @@ step_i_orphaned_wait_loops() {
 }
 
 # ---------------------------------------------------------------------------
+# STEP M -- orphaned `sleep N` processes pinning a non-live worker worktree.
+# A finished worker's background wait (`sleep 3300`) is reparented to init and
+# keeps its cwd inside ai/worktrees/agent-<id>, so STEP G/L report that
+# worktree BUSY on every run. Kill only a process that is provably inert: ppid
+# 1, command exactly `sleep <digits>`, cwd under this repo's ai/worktrees/
+# agent-<id> whose id is not in --live-agents. Anything else (limactl usernet,
+# a sleep with a parent, a sleep elsewhere) is kept. Runs before the BUSY checks.
+# ---------------------------------------------------------------------------
+# Args: pid ppid command live_agents repo_root. Exit 0 = reapable. The cwd
+# lookup (lsof) comes after the cheap ppid/command guards so it runs only for
+# candidate sleeps.
+orphan_sleep_reapable() {
+  local pid="$1" ppid="$2" cmd="$3" live_agents="$4" root="$5" cwd rest agent_id
+  [ "$ppid" = "1" ] || return 1
+  [[ "$cmd" =~ ^([^[:space:]]*/)?sleep\ [0-9]+$ ]] || return 1
+  [ -n "$root" ] || return 1
+  cwd=$(process_cwd "$pid")
+  case "$cwd" in
+    "$root"/ai/worktrees/agent-*) ;;
+    *) return 1 ;;
+  esac
+  rest="${cwd#"$root"/ai/worktrees/agent-}"
+  agent_id="${rest%%/*}"
+  [ -n "$agent_id" ] || return 1
+  agent_id_is_live "$agent_id" "$live_agents" && return 1
+  return 0
+}
+
+step_m_orphaned_worktree_sleeps() {
+  local root pid ppid cmd i rc=0
+  root=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P) || return 0
+  while read -r pid ppid cmd; do
+    orphan_sleep_reapable "$pid" "$ppid" "$cmd" "$LIVE_AGENTS" "$root" || continue
+    echo "worktree-hygiene: STEP M: killing orphaned '$cmd' pid=$pid (ppid 1, cwd $(process_cwd "$pid") is a non-live worker worktree)"
+    run_cmd kill "$pid" || true
+    [ "${DRY_RUN:-0}" = "1" ] && continue
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "worktree-hygiene: STEP M: kill-FAILED: pid=$pid '$cmd' still alive" >&2
+      rc=1
+    fi
+  done < <(ps -axww -o pid=,ppid=,command= 2>/dev/null || true)
+  return $rc
+}
+
+# ---------------------------------------------------------------------------
 # STEP J -- guarded bd Dolt GC.
 # The embedded Dolt store bloats (1.3G for 9M of data) and every bd read slows
 # with it; `bd gc --skip-decay --full --force` reclaims it in seconds. The store
@@ -1670,6 +1721,7 @@ main() {
   local rc=0
   step_a_orphaned_processes || rc=1
   step_b_prune_worktrees
+  step_m_orphaned_worktree_sleeps || rc=1
   step_l_merged_fix_round_worktrees || rc=1
   step_g_fix_round_worktrees || rc=1
   step_c_stale_worker_branches
