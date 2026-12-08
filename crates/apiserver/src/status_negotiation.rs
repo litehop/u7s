@@ -447,19 +447,19 @@ struct YamlSink<'a> {
 }
 
 impl YamlSink<'_> {
-    fn put(&mut self, c: char) {
+    fn push_char(&mut self, c: char) {
         self.out.push(c);
         self.col += 1;
     }
 
-    fn put_break(&mut self) {
+    fn push_break(&mut self) {
         self.out.push('\n');
         self.col = 0;
     }
 
     fn write_break(&mut self, c: char) {
         if c == '\n' {
-            self.put_break();
+            self.push_break();
         } else {
             self.out.push(c);
             self.col = 0;
@@ -468,10 +468,10 @@ impl YamlSink<'_> {
 
     fn write_indent(&mut self, indent: usize, indention: bool) {
         if !indention || self.col > indent {
-            self.put_break();
+            self.push_break();
         }
         while self.col < indent {
-            self.put(' ');
+            self.push_char(' ');
         }
     }
 
@@ -487,11 +487,11 @@ impl YamlSink<'_> {
                 if self.can_fold(allow_breaks, spaces) && chars.get(i + 1) != Some(&' ') {
                     self.write_indent(indent, false);
                 } else {
-                    self.put(c);
+                    self.push_char(c);
                 }
                 spaces = true;
             } else {
-                self.put(c);
+                self.push_char(c);
                 spaces = false;
             }
         }
@@ -499,7 +499,7 @@ impl YamlSink<'_> {
 
     fn single_quoted(&mut self, s: &str, indent: usize, allow_breaks: bool) {
         let chars: Vec<char> = s.chars().collect();
-        self.put('\'');
+        self.push_char('\'');
         let (mut spaces, mut breaks, mut indention) = (false, false, false);
         for (i, &c) in chars.iter().enumerate() {
             if c == ' ' {
@@ -511,12 +511,12 @@ impl YamlSink<'_> {
                     self.write_indent(indent, indention);
                     indention = true;
                 } else {
-                    self.put(c);
+                    self.push_char(c);
                 }
                 spaces = true;
             } else if yaml_is_break(c) {
                 if !breaks && c == '\n' {
-                    self.put_break();
+                    self.push_break();
                 }
                 self.write_break(c);
                 indention = true;
@@ -526,50 +526,50 @@ impl YamlSink<'_> {
                     self.write_indent(indent, indention);
                 }
                 if c == '\'' {
-                    self.put('\'');
+                    self.push_char('\'');
                 }
-                self.put(c);
+                self.push_char(c);
                 indention = false;
                 spaces = false;
                 breaks = false;
             }
         }
-        self.put('\'');
+        self.push_char('\'');
     }
 
     fn double_quoted(&mut self, s: &str, indent: usize, allow_breaks: bool) {
         let chars: Vec<char> = s.chars().collect();
-        self.put('"');
+        self.push_char('"');
         let mut spaces = false;
         let mut indention = false;
         for (i, &c) in chars.iter().enumerate() {
             if !yaml_is_printable(c) || yaml_is_break(c) || c == '"' || c == '\\' {
-                self.put('\\');
+                self.push_char('\\');
                 let v = c as u32;
                 match v {
-                    0x00 => self.put('0'),
-                    0x07 => self.put('a'),
-                    0x08 => self.put('b'),
-                    0x09 => self.put('t'),
-                    0x0a => self.put('n'),
-                    0x0b => self.put('v'),
-                    0x0c => self.put('f'),
-                    0x0d => self.put('r'),
-                    0x1b => self.put('e'),
-                    0x22 => self.put('"'),
-                    0x5c => self.put('\\'),
-                    0x85 => self.put('N'),
-                    0x2028 => self.put('L'),
-                    0x2029 => self.put('P'),
+                    0x00 => self.push_char('0'),
+                    0x07 => self.push_char('a'),
+                    0x08 => self.push_char('b'),
+                    0x09 => self.push_char('t'),
+                    0x0a => self.push_char('n'),
+                    0x0b => self.push_char('v'),
+                    0x0c => self.push_char('f'),
+                    0x0d => self.push_char('r'),
+                    0x1b => self.push_char('e'),
+                    0x22 => self.push_char('"'),
+                    0x5c => self.push_char('\\'),
+                    0x85 => self.push_char('N'),
+                    0x2028 => self.push_char('L'),
+                    0x2029 => self.push_char('P'),
                     _ => {
                         let (marker, width) = match v {
                             0..=0xff => ('x', 2),
                             0x100..=0xffff => ('u', 4),
                             _ => ('U', 8),
                         };
-                        self.put(marker);
+                        self.push_char(marker);
                         for d in format!("{v:0width$X}").chars() {
-                            self.put(d);
+                            self.push_char(d);
                         }
                     }
                 }
@@ -579,33 +579,33 @@ impl YamlSink<'_> {
                     self.write_indent(indent, indention);
                     indention = true;
                     if chars[i + 1] == ' ' {
-                        self.put('\\');
+                        self.push_char('\\');
                     }
                 } else {
-                    self.put(c);
+                    self.push_char(c);
                 }
                 spaces = true;
             } else {
-                self.put(c);
+                self.push_char(c);
                 spaces = false;
             }
         }
-        self.put('"');
+        self.push_char('"');
     }
 
     fn literal(&mut self, s: &str, indent: usize) {
         let chars: Vec<char> = s.chars().collect();
-        self.put('|');
+        self.push_char('|');
         if chars.first().is_some_and(|&c| c == ' ' || yaml_is_break(c)) {
-            self.put('2');
+            self.push_char('2');
         }
         match chars.as_slice() {
-            [.., last] if !yaml_is_break(*last) => self.put('-'),
-            [only] if yaml_is_break(*only) => self.put('+'),
-            [.., prev, last] if yaml_is_break(*last) && yaml_is_break(*prev) => self.put('+'),
+            [.., last] if !yaml_is_break(*last) => self.push_char('-'),
+            [only] if yaml_is_break(*only) => self.push_char('+'),
+            [.., prev, last] if yaml_is_break(*last) && yaml_is_break(*prev) => self.push_char('+'),
             _ => {}
         }
-        self.put_break();
+        self.push_break();
         let (mut breaks, mut indention) = (true, true);
         for &c in &chars {
             if yaml_is_break(c) {
@@ -616,7 +616,7 @@ impl YamlSink<'_> {
                 if breaks {
                     self.write_indent(indent, indention);
                 }
-                self.put(c);
+                self.push_char(c);
                 indention = false;
                 breaks = false;
             }
