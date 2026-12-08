@@ -139,38 +139,510 @@ fn encode_status_proto(v: &serde_json::Value) -> Vec<u8> {
     crate::proto::encode_k8s_envelope("Status", "v1", status.encode_to_vec())
 }
 
-fn yaml_scalar(s: &str, indent: usize, out: &mut String) {
-    let lower = s.to_ascii_lowercase();
-    let non_string = matches!(
-        lower.as_str(),
-        "" | "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
-    ) || s.parse::<f64>().is_ok()
-        || lower.starts_with("0x")
-        || s.starts_with('.');
-    let has_control = s.chars().any(|c| c.is_control() && c != '\n');
-    if non_string || has_control || s.ends_with('\n') {
-        out.push_str(&serde_json::to_string(s).expect("a string serializes"));
-    } else if s.contains('\n') && !s.starts_with([' ', '\n']) {
-        out.push_str("|-");
-        for line in s.split('\n') {
-            out.push('\n');
-            if !line.is_empty() {
-                out.push_str(&" ".repeat(indent + 2));
-                out.push_str(line);
+const YAML_BEST_WIDTH: usize = 80;
+
+fn yaml_is_printable(c: char) -> bool {
+    matches!(c, '\n' | ' '..='~' | '\u{a0}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}')
+        && c != '\u{feff}'
+}
+
+fn yaml_is_break(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+fn yaml_is_blank(c: char) -> bool {
+    matches!(c, ' ' | '\t')
+}
+
+/// go-yaml `resolve("", s)` keeps `s` a string (resolve.go, v2.4.4).
+fn yaml_resolves_to_str(s: &str) -> bool {
+    const NON_STRING: [&str; 38] = [
+        "y", "Y", "yes", "Yes", "YES", "true", "True", "TRUE", "on", "On", "ON", "n", "N", "no",
+        "No", "NO", "false", "False", "FALSE", "off", "Off", "OFF", "~", "null", "Null", "NULL",
+        ".nan", ".NaN", ".NAN", ".inf", ".Inf", ".INF", "+.inf", "+.Inf", "+.INF", "-.inf",
+        "-.Inf", "-.INF",
+    ];
+    let Some(&first) = s.as_bytes().first() else {
+        return false;
+    };
+    if NON_STRING.contains(&s) {
+        return false;
+    }
+    match first {
+        b'.' => s.parse::<f64>().is_err(),
+        b'+' | b'-' | b'0'..=b'9' => !(yaml_is_timestamp(s) || yaml_is_number(&s.replace('_', ""))),
+        _ => true,
+    }
+}
+
+fn yaml_is_number(plain: &str) -> bool {
+    let (neg, rest) = match plain.as_bytes().first() {
+        Some(b'-') => (true, &plain[1..]),
+        Some(b'+') => (false, &plain[1..]),
+        _ => (false, plain),
+    };
+    let prefixed = |lower: &str, upper: &str| rest.strip_prefix(lower).or(rest.strip_prefix(upper));
+    let (radix, digits) = if let Some(d) = prefixed("0x", "0X") {
+        (16, d)
+    } else if let Some(d) = prefixed("0b", "0B") {
+        (2, d)
+    } else if let Some(d) = prefixed("0o", "0O") {
+        (8, d)
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        (8, &rest[1..])
+    } else {
+        (10, rest)
+    };
+    if !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_alphanumeric())
+        && u128::from_str_radix(digits, radix).is_ok_and(|m| {
+            if neg {
+                m <= 1 << 63
+            } else {
+                m <= u128::from(u64::MAX)
+            }
+        })
+    {
+        return true;
+    }
+    // ^[-+]?(\.[0-9]+|[0-9]+(\.[0-9]*)?)([eE][-+]?[0-9]+)?$
+    let b = rest.as_bytes();
+    let digits_at = |mut i: usize| {
+        let start = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        (i, i > start)
+    };
+    let (mut i, int_digits) = digits_at(0);
+    let mut shape_ok = int_digits;
+    if b.get(i) == Some(&b'.') {
+        let (j, frac_digits) = digits_at(i + 1);
+        shape_ok = int_digits || frac_digits;
+        i = j;
+    }
+    if shape_ok && matches!(b.get(i), Some(b'e' | b'E')) {
+        let mut j = i + 1;
+        if matches!(b.get(j), Some(b'+' | b'-')) {
+            j += 1;
+        }
+        let (k, exp_digits) = digits_at(j);
+        shape_ok = exp_digits;
+        i = k;
+    }
+    shape_ok && i == b.len() && plain.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// The formats go-yaml accepts (resolve.go `allowedTimestampFormats`), parsed like Go's `time.Parse`.
+fn yaml_is_timestamp(s: &str) -> bool {
+    let b = s.as_bytes();
+    if !(b.len() > 4 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-') {
+        return false;
+    }
+    fn num(b: &[u8], i: &mut usize, fixed: bool) -> Option<u32> {
+        let d = |k: usize| {
+            b.get(k)
+                .filter(|c| c.is_ascii_digit())
+                .map(|c| u32::from(c - b'0'))
+        };
+        let first = d(*i)?;
+        match d(*i + 1) {
+            Some(second) => {
+                *i += 2;
+                Some(first * 10 + second)
+            }
+            None if fixed => None,
+            None => {
+                *i += 1;
+                Some(first)
             }
         }
-    } else if s.starts_with(|c: char| " -?:,[]{}#&*!|>'\"%@`".contains(c))
-        || s.ends_with(' ')
-        || s.ends_with(':')
-        || s.contains(": ")
-        || s.contains(" #")
-        || s.contains('\n')
+    }
+    fn eat(b: &[u8], i: &mut usize, c: u8) -> Option<()> {
+        (b.get(*i) == Some(&c)).then(|| *i += 1)
+    }
+    let year: u32 = s[..4].parse().unwrap_or(0);
+    let mut i = 5;
+    let Some(month) = num(b, &mut i, false).filter(|m| (1..=12).contains(m)) else {
+        return false;
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if eat(b, &mut i, b'-').is_none()
+        || !num(b, &mut i, false).is_some_and(|d| (1..=days).contains(&d))
     {
-        out.push('\'');
-        out.push_str(&s.replace('\'', "''"));
-        out.push('\'');
+        return false;
+    }
+    if i == b.len() {
+        return true;
+    }
+    let with_zone = match b[i] {
+        b'T' | b't' => true,
+        b' ' => false,
+        _ => return false,
+    };
+    i += 1;
+    let clock = (|| {
+        num(b, &mut i, false).filter(|h| *h < 24)?;
+        eat(b, &mut i, b':')?;
+        num(b, &mut i, false).filter(|m| *m < 60)?;
+        eat(b, &mut i, b':')?;
+        num(b, &mut i, false).filter(|s| *s < 60)?;
+        Some(())
+    })();
+    if clock.is_none() {
+        return false;
+    }
+    if matches!(b.get(i), Some(b'.' | b',')) && b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+    }
+    if !with_zone {
+        return i == b.len();
+    }
+    if b.get(i) == Some(&b'Z') {
+        return i + 1 == b.len();
+    }
+    if !matches!(b.get(i), Some(b'+' | b'-')) {
+        return false;
+    }
+    i += 1;
+    let zone = (|| {
+        num(b, &mut i, true).filter(|h| *h <= 24)?;
+        eat(b, &mut i, b':')?;
+        num(b, &mut i, true).filter(|m| *m <= 60)?;
+        Some(())
+    })();
+    zone.is_some() && i == b.len()
+}
+
+/// go-yaml `isBase60Float`: `^[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?$`.
+fn yaml_is_base60_float(s: &str) -> bool {
+    let b = s.strip_prefix(['-', '+']).unwrap_or(s).as_bytes();
+    if !b.first().is_some_and(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut i = 1;
+    while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'_') {
+        i += 1;
+    }
+    let mut groups = 0;
+    while b.get(i) == Some(&b':') {
+        i += 1;
+        match (b.get(i), b.get(i + 1)) {
+            (Some(x), Some(y)) if (b'0'..=b'5').contains(x) && y.is_ascii_digit() => i += 2,
+            (Some(x), _) if x.is_ascii_digit() => i += 1,
+            _ => return false,
+        }
+        groups += 1;
+    }
+    if groups == 0 {
+        return false;
+    }
+    if b.get(i) == Some(&b'.') {
+        i += 1;
+        while b.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'_') {
+            i += 1;
+        }
+    }
+    i == b.len()
+}
+
+#[derive(PartialEq)]
+enum YamlStyle {
+    Plain,
+    Single,
+    Double,
+    Literal,
+}
+
+/// emitterc.go `yaml_emitter_analyze_scalar` + `yaml_emitter_select_scalar_style`, with the
+/// style go-yaml's `stringv` requests.
+fn yaml_scalar_style(s: &str, simple_key: bool) -> YamlStyle {
+    let chars: Vec<char> = s.chars().collect();
+    let mut block_indicators = s.starts_with("---") || s.starts_with("...");
+    let mut line_breaks = false;
+    let mut special = false;
+    let (mut leading_space, mut leading_break) = (false, false);
+    let (mut trailing_space, mut trailing_break) = (false, false);
+    let (mut break_space, mut space_break) = (false, false);
+    let (mut prev_space, mut prev_break) = (false, false);
+    let mut preceded_by_blank = true;
+    for (i, &c) in chars.iter().enumerate() {
+        let last = i + 1 == chars.len();
+        let followed_by_blank = last || yaml_is_blank(chars[i + 1]);
+        if i == 0 {
+            match c {
+                '#' | ',' | '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"'
+                | '%' | '@' | '`' => block_indicators = true,
+                '?' | ':' | '-' => block_indicators |= followed_by_blank,
+                _ => {}
+            }
+        } else {
+            match c {
+                ':' => block_indicators |= followed_by_blank,
+                '#' => block_indicators |= preceded_by_blank,
+                _ => {}
+            }
+        }
+        if !yaml_is_printable(c) {
+            special = true;
+        }
+        if c == ' ' {
+            leading_space |= i == 0;
+            trailing_space |= last;
+            break_space |= prev_break;
+            (prev_space, prev_break) = (true, false);
+        } else if yaml_is_break(c) {
+            line_breaks = true;
+            leading_break |= i == 0;
+            trailing_break |= last;
+            space_break |= prev_space;
+            (prev_space, prev_break) = (false, true);
+        } else {
+            (prev_space, prev_break) = (false, false);
+        }
+        preceded_by_blank = yaml_is_blank(c) || yaml_is_break(c);
+    }
+
+    let plain_allowed = !(leading_space
+        || leading_break
+        || trailing_space
+        || trailing_break
+        || break_space
+        || space_break
+        || special
+        || line_breaks
+        || block_indicators);
+    let single_allowed = !(break_space || space_break || special);
+    let block_allowed = !(trailing_space || space_break || special);
+    let requested = if s.contains('\n') {
+        YamlStyle::Literal
+    } else if yaml_resolves_to_str(s) && !yaml_is_base60_float(s) {
+        YamlStyle::Plain
     } else {
-        out.push_str(s);
+        YamlStyle::Double
+    };
+    if simple_key && line_breaks {
+        return YamlStyle::Double;
+    }
+    match requested {
+        YamlStyle::Plain if !plain_allowed && single_allowed => YamlStyle::Single,
+        YamlStyle::Plain if !plain_allowed => YamlStyle::Double,
+        YamlStyle::Literal if !block_allowed => YamlStyle::Double,
+        other => other,
+    }
+}
+
+struct YamlSink<'a> {
+    out: &'a mut String,
+    col: usize,
+}
+
+impl YamlSink<'_> {
+    fn put(&mut self, c: char) {
+        self.out.push(c);
+        self.col += 1;
+    }
+
+    fn put_break(&mut self) {
+        self.out.push('\n');
+        self.col = 0;
+    }
+
+    fn write_break(&mut self, c: char) {
+        if c == '\n' {
+            self.put_break();
+        } else {
+            self.out.push(c);
+            self.col = 0;
+        }
+    }
+
+    fn write_indent(&mut self, indent: usize, indention: bool) {
+        if !indention || self.col > indent {
+            self.put_break();
+        }
+        while self.col < indent {
+            self.put(' ');
+        }
+    }
+
+    fn can_fold(&self, allow_breaks: bool, spaces: bool) -> bool {
+        allow_breaks && !spaces && self.col > YAML_BEST_WIDTH
+    }
+
+    fn plain(&mut self, s: &str, indent: usize, allow_breaks: bool) {
+        let chars: Vec<char> = s.chars().collect();
+        let mut spaces = false;
+        for (i, &c) in chars.iter().enumerate() {
+            if c == ' ' {
+                if self.can_fold(allow_breaks, spaces) && chars.get(i + 1) != Some(&' ') {
+                    self.write_indent(indent, false);
+                } else {
+                    self.put(c);
+                }
+                spaces = true;
+            } else {
+                self.put(c);
+                spaces = false;
+            }
+        }
+    }
+
+    fn single_quoted(&mut self, s: &str, indent: usize, allow_breaks: bool) {
+        let chars: Vec<char> = s.chars().collect();
+        self.put('\'');
+        let (mut spaces, mut breaks, mut indention) = (false, false, false);
+        for (i, &c) in chars.iter().enumerate() {
+            if c == ' ' {
+                if self.can_fold(allow_breaks, spaces)
+                    && i > 0
+                    && i + 1 < chars.len()
+                    && chars[i + 1] != ' '
+                {
+                    self.write_indent(indent, indention);
+                    indention = true;
+                } else {
+                    self.put(c);
+                }
+                spaces = true;
+            } else if yaml_is_break(c) {
+                if !breaks && c == '\n' {
+                    self.put_break();
+                }
+                self.write_break(c);
+                indention = true;
+                breaks = true;
+            } else {
+                if breaks {
+                    self.write_indent(indent, indention);
+                }
+                if c == '\'' {
+                    self.put('\'');
+                }
+                self.put(c);
+                indention = false;
+                spaces = false;
+                breaks = false;
+            }
+        }
+        self.put('\'');
+    }
+
+    fn double_quoted(&mut self, s: &str, indent: usize, allow_breaks: bool) {
+        let chars: Vec<char> = s.chars().collect();
+        self.put('"');
+        let mut spaces = false;
+        let mut indention = false;
+        for (i, &c) in chars.iter().enumerate() {
+            if !yaml_is_printable(c) || yaml_is_break(c) || c == '"' || c == '\\' {
+                self.put('\\');
+                let v = c as u32;
+                match v {
+                    0x00 => self.put('0'),
+                    0x07 => self.put('a'),
+                    0x08 => self.put('b'),
+                    0x09 => self.put('t'),
+                    0x0a => self.put('n'),
+                    0x0b => self.put('v'),
+                    0x0c => self.put('f'),
+                    0x0d => self.put('r'),
+                    0x1b => self.put('e'),
+                    0x22 => self.put('"'),
+                    0x5c => self.put('\\'),
+                    0x85 => self.put('N'),
+                    0x2028 => self.put('L'),
+                    0x2029 => self.put('P'),
+                    _ => {
+                        let (marker, width) = match v {
+                            0..=0xff => ('x', 2),
+                            0x100..=0xffff => ('u', 4),
+                            _ => ('U', 8),
+                        };
+                        self.put(marker);
+                        for d in format!("{v:0width$X}").chars() {
+                            self.put(d);
+                        }
+                    }
+                }
+                spaces = false;
+            } else if c == ' ' {
+                if self.can_fold(allow_breaks, spaces) && i > 0 && i + 1 < chars.len() {
+                    self.write_indent(indent, indention);
+                    indention = true;
+                    if chars[i + 1] == ' ' {
+                        self.put('\\');
+                    }
+                } else {
+                    self.put(c);
+                }
+                spaces = true;
+            } else {
+                self.put(c);
+                spaces = false;
+            }
+        }
+        self.put('"');
+    }
+
+    fn literal(&mut self, s: &str, indent: usize) {
+        let chars: Vec<char> = s.chars().collect();
+        self.put('|');
+        if chars.first().is_some_and(|&c| c == ' ' || yaml_is_break(c)) {
+            self.put('2');
+        }
+        match chars.as_slice() {
+            [.., last] if !yaml_is_break(*last) => self.put('-'),
+            [only] if yaml_is_break(*only) => self.put('+'),
+            [.., prev, last] if yaml_is_break(*last) && yaml_is_break(*prev) => self.put('+'),
+            _ => {}
+        }
+        self.put_break();
+        let (mut breaks, mut indention) = (true, true);
+        for &c in &chars {
+            if yaml_is_break(c) {
+                self.write_break(c);
+                indention = true;
+                breaks = true;
+            } else {
+                if breaks {
+                    self.write_indent(indent, indention);
+                }
+                self.put(c);
+                indention = false;
+                breaks = false;
+            }
+        }
+    }
+}
+
+/// Writes `s` as go-yaml would. `indent` is the enclosing block's indent; continuation lines of a
+/// scalar sit two columns deeper.
+fn yaml_scalar(s: &str, indent: usize, simple_key: bool, out: &mut String) {
+    let col = out
+        .rfind('\n')
+        .map_or(out.chars().count(), |nl| out[nl + 1..].chars().count());
+    let mut sink = YamlSink { out, col };
+    let (indent, allow_breaks) = (indent + 2, !simple_key);
+    match yaml_scalar_style(s, simple_key) {
+        YamlStyle::Plain => sink.plain(s, indent, allow_breaks),
+        YamlStyle::Single => sink.single_quoted(s, indent, allow_breaks),
+        YamlStyle::Double => sink.double_quoted(s, indent, allow_breaks),
+        YamlStyle::Literal => sink.literal(s, indent),
+    }
+}
+
+fn end_line(out: &mut String) {
+    if !out.ends_with('\n') {
+        out.push('\n');
     }
 }
 
@@ -180,7 +652,7 @@ fn yaml_inline(v: &serde_json::Value, indent: usize, out: &mut String) {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(&b.to_string()),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => yaml_scalar(s, indent, out),
+        Value::String(s) => yaml_scalar(s, indent, false, out),
         Value::Array(_) => out.push_str("[]"),
         Value::Object(_) => out.push_str("{}"),
     }
@@ -195,7 +667,7 @@ fn yaml_block(v: &serde_json::Value, indent: usize, out: &mut String) {
             keys.sort();
             for k in keys {
                 out.push_str(&pad);
-                yaml_scalar(k, indent, out);
+                yaml_scalar(k, indent, true, out);
                 out.push(':');
                 match &m[k] {
                     Value::Object(c) if !c.is_empty() => {
@@ -209,7 +681,7 @@ fn yaml_block(v: &serde_json::Value, indent: usize, out: &mut String) {
                     scalar => {
                         out.push(' ');
                         yaml_inline(scalar, indent, out);
-                        out.push('\n');
+                        end_line(out);
                     }
                 }
             }
@@ -226,7 +698,7 @@ fn yaml_block(v: &serde_json::Value, indent: usize, out: &mut String) {
                     }
                     _ => {
                         yaml_inline(item, indent, out);
-                        out.push('\n');
+                        end_line(out);
                     }
                 }
             }
@@ -234,12 +706,20 @@ fn yaml_block(v: &serde_json::Value, indent: usize, out: &mut String) {
         _ => {
             out.push_str(&pad);
             yaml_inline(v, indent, out);
-            out.push('\n');
+            end_line(out);
         }
     }
 }
 
-/// Mirrors sigs.k8s.io/yaml `JSONToYAML`: sorted keys, 2-space maps, unindented sequences.
+/// Mirrors sigs.k8s.io/yaml `JSONToYAML` (go-yaml v2.4.4): sorted keys, 2-space maps, unindented
+/// sequences, go-yaml's scalar quoting and 80-column folding.
+///
+/// yaml-rust2's `YamlEmitter` cannot be used: it emits a `---` header, indents sequences, keeps
+/// insertion order, leaves `1_000`/`2020-01-01`/`1:30` plain, writes multi-line text as escaped
+/// double-quoted strings and never folds.
+///
+/// Not ported (never occur in a Status): go-yaml's natural key ordering, `? ` complex keys
+/// (multi-line or >128-byte keys) and the `...` end marker after a trailing `|+` scalar.
 fn encode_status_yaml(v: &serde_json::Value) -> Vec<u8> {
     let mut out = String::new();
     yaml_block(v, 0, &mut out);
@@ -598,6 +1078,131 @@ pub(crate) mod tests {
         assert_eq!(
             String::from_utf8(encode_status_yaml(&v)).unwrap(),
             "code: 422\ndetails:\n  causes:\n  - field: x\n    message: \"true\"\n    reason: FieldValueInvalid\nkind: Status\nmessage: 'a: b'\nmetadata: {}\n"
+        );
+    }
+
+    // Expected bytes were produced by sigs.k8s.io/yaml v1.6.0 (go.yaml.in/yaml/v2 v2.4.4)
+    // `JSONToYAML`. A Status message that sigs.k8s.io/yaml quotes but we leave plain (or the
+    // reverse) makes `kubectl -o yaml` output and golden-file diffs disagree with upstream.
+    #[test]
+    fn yaml_scalars_match_go_yaml_bytes() {
+        let long =
+            "aaaaaaaaa bbbbbbbbb ccccccccc ddddddddd eeeeeeeee fffffffff ggggggggg hhhhhhhhh";
+        let table: Vec<(String, String)> = [
+            // resolves to a non-string: go-yaml double-quotes
+            ("1_000", "\"1_000\""),
+            ("2020-01-01", "\"2020-01-01\""),
+            ("2020-1-1", "\"2020-1-1\""),
+            ("2001-12-14 21:59:43.10", "\"2001-12-14 21:59:43.10\""),
+            ("1:30", "\"1:30\""),
+            ("1:30:45.5", "\"1:30:45.5\""),
+            ("0x1F", "\"0x1F\""),
+            ("0b101", "\"0b101\""),
+            ("0o17", "\"0o17\""),
+            ("0755", "\"0755\""),
+            ("08", "\"08\""),
+            ("-0x10", "\"-0x10\""),
+            ("+1", "\"+1\""),
+            ("1e3", "\"1e3\""),
+            ("99999999999999999999", "\"99999999999999999999\""),
+            (".5", "\".5\""),
+            (".inf", "\".inf\""),
+            ("~", "\"~\""),
+            ("Null", "\"Null\""),
+            ("Yes", "\"Yes\""),
+            ("y", "\"y\""),
+            ("off", "\"off\""),
+            ("", "\"\""),
+            // looks special but go-yaml leaves it plain
+            ("2001-12-14T21:59:43", "2001-12-14T21:59:43"),
+            ("2020-13-01", "2020-13-01"),
+            ("1:60", "1:60"),
+            ("1e400", "1e400"),
+            ("-?x", "-?x"),
+            (":x", ":x"),
+            ("?x", "?x"),
+            (".iNf", ".iNf"),
+            ("nULL", "nULL"),
+            ("yEs", "yEs"),
+            ("<<", "<<"),
+            ("a:b", "a:b"),
+            ("a#b", "a#b"),
+            ("a,b[c]{d}", "a,b[c]{d}"),
+            ("1.2.3", "1.2.3"),
+            ("--1", "--1"),
+            ("é ü", "é ü"),
+            // indicator characters force single quotes
+            ("- x", "'- x'"),
+            ("-", "'-'"),
+            (":", "':'"),
+            ("#a", "'#a'"),
+            ("a #b", "'a #b'"),
+            ("a: b", "'a: b'"),
+            (" lead", "' lead'"),
+            ("trail ", "'trail '"),
+            ("[a]", "'[a]'"),
+            ("%x", "'%x'"),
+            ("'x", "'''x'"),
+            ("\"x", "'\"x'"),
+            ("it's: ok", "'it''s: ok'"),
+            ("---", "'---'"),
+            ("日本語: x", "'日本語: x'"),
+            // characters go-yaml cannot print force double quotes with escapes
+            ("a\tb", "\"a\\tb\""),
+            ("a\rb", "\"a\\rb\""),
+            ("emoji 😀", "\"emoji \\U0001F600\""),
+            ("a \nb", "\"a \\nb\""),
+            ("a\nb ", "\"a\\nb \""),
+            // multi-line text becomes a literal block, with chomping and indent hints
+            ("a\nb", "|-\n  a\n  b"),
+            ("a\n", "|\n  a"),
+            ("a\n\n", "|+\n  a\n"),
+            ("\na", "|2-\n\n  a"),
+            (" a\nb", "|2-\n   a\n  b"),
+            ("a\n\nb", "|-\n  a\n\n  b"),
+        ]
+        .into_iter()
+        .map(|(i, o)| (i.to_string(), format!("v: {o}\n")))
+        .chain([
+            // go-yaml folds plain, single- and double-quoted scalars at column 80
+            (
+                format!("{long} iiiiiiiii jjjjjjjjj kkkkkkkkk"),
+                format!("v: {long}\n  iiiiiiiii jjjjjjjjj kkkkkkkkk\n"),
+            ),
+            (
+                format!("{long} iiiiiiiii: jjjjjjjjj kkkkkkkkk lll"),
+                format!("v: '{long}\n  iiiiiiiii: jjjjjjjjj kkkkkkkkk lll'\n"),
+            ),
+            (
+                format!("{long} iiiiiiiii\ttab jjjjjjjjj  kkkkkkkkk lll"),
+                format!("v: \"{long}\n  iiiiiiiii\\ttab jjjjjjjjj  kkkkkkkkk lll\"\n"),
+            ),
+        ])
+        .collect();
+        assert!(table.len() >= 25);
+        for (input, want) in table {
+            let got =
+                String::from_utf8(encode_status_yaml(&serde_json::json!({ "v": input }))).unwrap();
+            assert_eq!(got, want, "scalar {input:?}");
+        }
+    }
+
+    #[test]
+    fn yaml_keys_and_nesting_match_go_yaml_bytes() {
+        let v = serde_json::json!({
+            "details": {"causes": [{"message": "a: b", "field": "1:30"}, {"message": "2020-01-01"}], "kind": "x"},
+            "empty": {}, "list": [], "n": null, "t": true, "f": 1.5, "i": -3,
+            "seq": ["a: b", "true", "x\ny"],
+            "true": "x", "1_000": "y", "-x": 1, "2020-01-01": 3, "": 4, "x: y": 6,
+        });
+        assert_eq!(
+            String::from_utf8(encode_status_yaml(&v)).unwrap(),
+            concat!(
+                "\"\": 4\n-x: 1\n\"1_000\": \"y\"\n\"2020-01-01\": 3\n",
+                "details:\n  causes:\n  - field: \"1:30\"\n    message: 'a: b'\n  - message: \"2020-01-01\"\n  kind: x\n",
+                "empty: {}\nf: 1.5\ni: -3\nlist: []\n\"n\": null\nseq:\n- 'a: b'\n- \"true\"\n- |-\n  x\n  y\n",
+                "t: true\n\"true\": x\n'x: y': 6\n",
+            )
         );
     }
 
