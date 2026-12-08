@@ -31,6 +31,8 @@ pub mod job_validation;
 mod job_validation_tests;
 pub mod json_patch;
 pub(crate) mod jsonpath;
+#[cfg(test)]
+mod list_budget_tests;
 pub(crate) mod list_items;
 #[cfg(test)]
 mod list_pagination_tests;
