@@ -47,7 +47,7 @@ check "logs nothing while the sonobuoy namespace still exists -- false evidence 
 # Post-run teardown: without it a --focus gate leaves the sonobuoy namespace
 # behind (cleanup used to run only before a run). It must fire from the EXIT
 # trap so failures are covered too, and must not alter the script's exit status.
-sed -n '/^teardown_sonobuoy_namespace() {/,/^}/p;/^_exit_cleanup() {/,/^}/p' "$SCRIPT" > "$T/teardown.sh"
+sed -n '/^SONOBUOY_[A-Z_]*=/p;/^teardown_sonobuoy_namespace() {/,/^}/p;/^teardown_sonobuoy_namespace_bounded() {/,/^}/p;/^_exit_cleanup() {/,/^}/p' "$SCRIPT" > "$T/teardown.sh"
 grep -q '^trap _exit_cleanup EXIT$' "$SCRIPT" && TRAP_WIRED=1 || TRAP_WIRED=0
 check "06-run-sonobuoy.sh wires _exit_cleanup as its EXIT trap" 1 "$TRAP_WIRED"
 
@@ -146,7 +146,7 @@ case "$*" in
   *"sonobuoy delete"*) ;;
   *"sonobuoy status"*)
     a="$*"; n=${a#*timeout }; n=${n%% *}
-    case "$*" in *"sudo timeout "*) timeout "$n" sleep 120; exit $? ;; *) sleep 120 ;; esac ;;
+    case "$*" in *"sudo timeout "*) timeout "$n" sleep 120; exit $? ;; *) exec sleep 120 ;; esac ;;
 esac
 STUB
 START=$SECONDS
@@ -163,6 +163,65 @@ OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_
   timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
 check "pre-run hung sonobuoy status exits 1 -- a timed-out status must not read as drained" 1 "$RC"
 check "pre-run hung sonobuoy status does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
+
+# The whole post-run teardown is bounded by a host-side watchdog: in-VM timeouts
+# do not cover a hung host kubectl or a wedged limactl/ssh transport, and either
+# would swallow the script's exit status on the EXIT path.
+run_hang() {
+  START=$SECONDS
+  OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+    SONOBUOY_DRAIN_TIMEOUT_SECONDS=2 SONOBUOY_WATCHDOG_MARGIN_SECONDS=2 \
+    _TEARDOWN_SONOBUOY=1 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
+    timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
+  ELAPSED=$(( SECONDS - START ))
+}
+
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy status"*) exit 1 ;;
+esac
+STUB
+cat > "$T/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+exec sleep 120
+STUB
+run_hang
+check "hung host kubectl on the EXIT path preserves the script's exit status" 7 "$RC"
+[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
+check "hung host kubectl cannot hold the EXIT path past the watchdog deadline" 1 "$BOUNDED"
+check "watchdog kill is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'teardown exceeded 4s and was killed')"
+
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+exec sleep 120
+STUB
+run_hang
+check "hung limactl transport on the EXIT path preserves the script's exit status" 7 "$RC"
+[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
+check "hung limactl transport cannot hold the EXIT path past the watchdog deadline" 1 "$BOUNDED"
+check "watchdog kill of hung limactl is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'teardown exceeded 4s and was killed')"
+
+# Pre-run: a limactl transport failure (rc 255) is not evidence the namespace drained.
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy status"*) exit 255 ;;
+esac
+STUB
+cat > "$T/bin/kubectl" <<'STUB'
+#!/usr/bin/env bash
+echo "NAME      STATUS   AGE"
+STUB
+START=$SECONDS
+OUT=$(PATH="$T/bin:$PATH" CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 \
+  timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
+ELAPSED=$(( SECONDS - START ))
+check "pre-run limactl rc 255 with the namespace still present exits 1 -- a transient ssh error must not start a run on an undrained namespace" 1 "$RC"
+check "pre-run limactl rc 255 does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
+[ "$ELAPSED" -ge 3 ] && WAITED=1 || WAITED=0
+check "pre-run limactl rc 255 keeps polling until the deadline" 1 "$WAITED"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

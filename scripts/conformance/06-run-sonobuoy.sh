@@ -273,7 +273,7 @@ teardown_sonobuoy_namespace() {
 
   echo "Waiting for sonobuoy namespace to fully drain..."
   local deadline=$(( SECONDS + SONOBUOY_DRAIN_TIMEOUT_SECONDS ))
-  local bound rc
+  local bound rc err
   while true; do
     bound=$(( deadline - SECONDS ))
     [ "$bound" -gt 30 ] && bound=30
@@ -282,7 +282,10 @@ teardown_sonobuoy_namespace() {
     limactl shell "$VM_NAME" sudo timeout "$bound" sonobuoy status \
       --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null || rc=$?
     if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then
-      break
+      [ "$mode" != "pre" ] && break
+      # limactl exits 255 on an ssh transport failure, which says nothing about the namespace.
+      err=$(kubectl --kubeconfig="$KUBECONFIG" --request-timeout=30s get namespace sonobuoy 2>&1 >/dev/null) || true
+      [[ "$err" == *"Error from server (NotFound)"* ]] && break
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
       if [ "$mode" = "pre" ]; then
@@ -297,6 +300,37 @@ teardown_sonobuoy_namespace() {
   log_sonobuoy_namespace_gone
 }
 
+# The in-VM timeouts do not cover the host-side limactl/ssh transport or host
+# kubectl, so the whole post-run teardown also runs in a background subshell
+# that a sleeper kills (with its children) at the deadline plus a margin. macOS
+# has no `timeout`. Logs and returns on a kill; the caller's exit status is untouched.
+SONOBUOY_WATCHDOG_MARGIN_SECONDS="${SONOBUOY_WATCHDOG_MARGIN_SECONDS:-30}"
+teardown_sonobuoy_namespace_bounded() {
+  local limit=$(( SONOBUOY_DRAIN_TIMEOUT_SECONDS + SONOBUOY_WATCHDOG_MARGIN_SECONDS ))
+  ( teardown_sonobuoy_namespace post "$1" ) &
+  local pid=$!
+  local flag
+  flag=$(mktemp)
+  (
+    sleep "$limit" &
+    wait $!
+    kids=$(pgrep -P "$pid" || true)
+    kill -TERM "$pid" 2>/dev/null || exit 0
+    [ -n "$kids" ] && kill -TERM $kids 2>/dev/null
+    echo killed > "$flag"
+  ) &
+  local sleeper=$!
+  wait "$pid" 2>/dev/null || true
+  local kids
+  kids=$(pgrep -P "$sleeper" || true)
+  kill -TERM "$sleeper" $kids 2>/dev/null || true
+  wait "$sleeper" 2>/dev/null || true
+  if [ -s "$flag" ]; then
+    echo "error: sonobuoy teardown exceeded ${limit}s and was killed; the namespace may remain" >&2
+  fi
+  rm -f "$flag"
+}
+
 # Armed only once the results tarball is on the host (pod logs are evacuated
 # before that); the EXIT trap then deletes the namespace on success and failure
 # alike. Any exit before that point (interrupt, failed retrieve or copy) leaves
@@ -307,7 +341,7 @@ _exit_cleanup() {
   rm -f "$REWRITTEN"
   [ -n "$_WATCHDOG_PID" ] && kill "$_WATCHDOG_PID" 2>/dev/null || true
   if [ "$_TEARDOWN_SONOBUOY" -eq 1 ]; then
-    teardown_sonobuoy_namespace post "Tearing down sonobuoy namespace after run..." || true
+    teardown_sonobuoy_namespace_bounded "Tearing down sonobuoy namespace after run..." || true
   fi
 }
 
