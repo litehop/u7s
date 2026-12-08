@@ -270,7 +270,9 @@ impl Drop for Apiserver {
     }
 }
 
-/// The real `u7s-kcm` binary running `controllers` against `api`; killed on drop.
+/// The real `u7s-kcm` binary running `controllers` against `api`; killed on drop. Runs with
+/// per-controller ServiceAccount credentials like production; a test of the shared-identity mode
+/// passes `--use-service-account-credentials=false` in `extra_args` (the last occurrence wins).
 pub struct Kcm {
     child: Child,
     log: PathBuf,
@@ -315,6 +317,7 @@ impl Kcm {
                 .args(["--kubeconfig", &d("kcm-kubeconfig")])
                 .args(["--root-ca-file", &d("ca-bundle.pem")])
                 .args(["--controllers", &controllers.join(",")])
+                .arg("--use-service-account-credentials")
                 .args(extra_args)
                 .stdout(Stdio::null())
                 .stderr(stderr)
