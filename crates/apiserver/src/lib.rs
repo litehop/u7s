@@ -63,6 +63,7 @@ mod service_resolver;
 mod state;
 mod status;
 mod status_dispatch;
+mod status_negotiation;
 mod storage_node_flow_gen_adapter;
 mod storagemigration_gen_adapter;
 #[cfg(test)]
@@ -808,7 +809,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     }
 
     // 11. Build axum router and attach tower layers.
-    //     Order (outermost first): body_limit → auth → inflight → content_type → handler.
+    //     Order (outermost first): negotiate_errors → body_limit → auth → inflight → content_type → handler.
     //     DefaultBodyLimit must be outermost so unauthenticated requests are rejected before
     //     auth processing — this prevents OOM via large unauthenticated request bodies.
     //     Inflight sits inside auth because its reserved seats and per-user share are keyed
@@ -835,7 +836,10 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
             Arc::clone(&state.resource_registry),
             Arc::clone(&state.discovery_cache),
         ))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES));
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(axum::middleware::from_fn(
+            status_negotiation::negotiate_errors,
+        ));
 
     // 12. Bind TLS listener and serve. Uses bind_listener (socket2) rather than
     //     TcpListener::bind so we can set an explicit accept-queue backlog — see

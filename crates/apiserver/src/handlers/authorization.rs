@@ -129,18 +129,20 @@ pub async fn self_subject_access_review<S: Store>(
     let req: SelfSubjectAccessReviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": format!("invalid request body: {e}"),
-                    "reason": "BadRequest",
-                    "code": 400
-                })),
-            )
-                .into_response();
+            return crate::status::mark_api_error(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": format!("invalid request body: {e}"),
+                        "reason": "BadRequest",
+                        "code": 400
+                    })),
+                )
+                    .into_response(),
+            );
         }
     };
     let allowed = if let Some(attrs) = req.spec.resource_attributes {
@@ -269,18 +271,20 @@ pub async fn self_subject_rules_review<S: Store>(
     let req: SelfSubjectRulesReviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": format!("invalid request body: {e}"),
-                    "reason": "BadRequest",
-                    "code": 400
-                })),
-            )
-                .into_response();
+            return crate::status::mark_api_error(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": format!("invalid request body: {e}"),
+                        "reason": "BadRequest",
+                        "code": 400
+                    })),
+                )
+                    .into_response(),
+            );
         }
     };
     let namespace = &req.spec.namespace;
@@ -378,18 +382,20 @@ pub async fn subject_access_review<S: Store>(
     let parsed: SubjectAccessReviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": format!("invalid request body: {e}"),
-                    "reason": "BadRequest",
-                    "code": 400
-                })),
-            )
-                .into_response();
+            return crate::status::mark_api_error(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": format!("invalid request body: {e}"),
+                        "reason": "BadRequest",
+                        "code": 400
+                    })),
+                )
+                    .into_response(),
+            );
         }
     };
 
@@ -422,7 +428,7 @@ pub async fn subject_access_review<S: Store>(
         );
 
     if !caller_allowed {
-        return (
+        return crate::status::mark_api_error((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "apiVersion": "v1",
@@ -433,7 +439,7 @@ pub async fn subject_access_review<S: Store>(
                 "code": 403
             })),
         )
-            .into_response();
+            .into_response());
     }
 
     let spec = parsed.spec;
@@ -539,18 +545,20 @@ pub async fn local_subject_access_review<S: Store>(
     let parsed: SubjectAccessReviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": format!("invalid request body: {e}"),
-                    "reason": "BadRequest",
-                    "code": 400
-                })),
-            )
-                .into_response();
+            return crate::status::mark_api_error(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": format!("invalid request body: {e}"),
+                        "reason": "BadRequest",
+                        "code": 400
+                    })),
+                )
+                    .into_response(),
+            );
         }
     };
 
@@ -574,7 +582,7 @@ pub async fn local_subject_access_review<S: Store>(
         );
 
     if !caller_allowed {
-        return (
+        return crate::status::mark_api_error((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
                 "apiVersion": "v1",
@@ -585,7 +593,7 @@ pub async fn local_subject_access_review<S: Store>(
                 "code": 403
             })),
         )
-            .into_response();
+            .into_response());
     }
 
     // Upstream ValidateLocalSubjectAccessReview: the body namespace must equal the URL
@@ -714,18 +722,20 @@ pub async fn token_review<S: Store>(
     let req: TokenReviewRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "apiVersion": "v1",
-                    "kind": "Status",
-                    "status": "Failure",
-                    "message": format!("invalid request body: {e}"),
-                    "reason": "BadRequest",
-                    "code": 400
-                })),
-            )
-                .into_response();
+            return crate::status::mark_api_error(
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "Status",
+                        "status": "Failure",
+                        "message": format!("invalid request body: {e}"),
+                        "reason": "BadRequest",
+                        "code": 400
+                    })),
+                )
+                    .into_response(),
+            );
         }
     };
     let token = req.spec.token;
