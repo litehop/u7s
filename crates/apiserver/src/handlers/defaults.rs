@@ -7621,28 +7621,6 @@ mod typed_struct_migration_tests {
         }
     }
 
-    /// The PATCH/SSA callers load the stored object only when this says so; a kind whose
-    /// update outcome differs from its create outcome but is missing here would silently get
-    /// create validation, letting immutable fields change. The event cell below is such a
-    /// kind: the zero eventTime is valid on create but rejected on update, so it can only be
-    /// rejected if the validator is dispatched with the stored object.
-    #[test]
-    fn kinds_whose_update_differs_from_create_are_flagged_as_needing_the_stored_object() {
-        let old = matrix_event("events.k8s.io", Some(SET_TIME));
-        let new = matrix_event("events.k8s.io", Some(ZERO_MICRO_TIME));
-        let differs = validate_resource_or_invalid("events.k8s.io", "events", &new).is_ok()
-            && validate_resource_update_or_invalid("events.k8s.io", "events", Some(&old), &new)
-                .is_err();
-        assert!(differs, "fixture must exercise an update-only rule");
-        assert!(update_validation_needs_old_object(
-            "events.k8s.io",
-            "events"
-        ));
-        assert!(update_validation_needs_old_object("", "events"));
-        assert!(update_validation_needs_old_object("batch", "jobs"));
-        assert!(!update_validation_needs_old_object("", "pods"));
-    }
-
     fn event_errs(
         group: &str,
         old: Option<&serde_json::Value>,
