@@ -2638,6 +2638,7 @@ golden_scenario='SERVICE_CIDR=10.96.0.0/12; POD_CLUSTER_CIDR=10.244.0.0/16; CLUS
 BIN_DIR=/usr/local/bin; STATE_DIR=/var/lib/u7s; IFACE=eth0; IFACE_IP=192.168.1.5; IFACE_IP_HOST=192.168.1.5; APISERVER_LISTEN=192.168.1.5:6443; NODE_IPS=192.168.1.5; APISERVER_EXTRA_SANS_FLAG=""; NODE_NAME=n1; KUBE_VERSION=1.37.3
 validate_network_config 0 || exit 1
 KCM_NODE_CIDR_MASK_FLAGS="$(kcm_node_cidr_mask_flags)"
+KCM_CONTROLLER_EXCLUDES=""
 '
 for allow in 0 1; do
   golden_scenario+="ALLOW_SERVICE_EXTERNAL_IPS=$allow
@@ -3665,6 +3666,27 @@ assert "write_private stages through a dotfile beside the destination, so no hal
 assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"
+
+# --- --enable-controller / KCM_DISABLED_CONTROLLERS ---------------------------
+eval "$(sed -n '/^# BEGIN kcm_controller_excludes$/,/^# END kcm_controller_excludes$/p' "$INSTALL")"
+KCM_DISABLED_CONTROLLERS="$(sed -n 's/^KCM_DISABLED_CONTROLLERS="\(.*\)"$/\1/p' "$INSTALL")"
+assert_true "install.sh exposes KCM_DISABLED_CONTROLLERS and kcm_controller_excludes to the test" \
+  test -n "$KCM_DISABLED_CONTROLLERS"
+all_excl="$(kcm_controller_excludes "")"
+assert "with nothing re-enabled every disabled controller is excluded as -<name>-controller -- a wrong suffix is an unknown name and crash-loops KCM" \
+  "$([ "$all_excl" = "$(for d in $KCM_DISABLED_CONTROLLERS; do printf ',-%s-controller' "$d"; done)" ] && echo 1 || echo 0)"
+one_excl="$(kcm_controller_excludes "storage-version-migrator, resourceclaim")"
+assert "--enable-controller drops exactly the named controllers from the exclusions, so the feature's controller really runs" \
+  "$([[ "$one_excl" != *storage-version-migrator* && "$one_excl" != *resourceclaim* && "$one_excl" == *-ttl-controller* ]] && echo 1 || echo 0)"
+assert_false "an unknown --enable-controller name fails at install time, not as a KCM crash-loop" \
+  kcm_controller_excludes "not-a-controller" 2>/dev/null
+assert_false "a controller u7s does not disable (ttl-after-finished) is rejected rather than silently ignored" \
+  kcm_controller_excludes "ttl-after-finished" 2>/dev/null
+assert_true "the kcm unit splices KCM_CONTROLLER_EXCLUDES into --controllers" \
+  grep -qF -- '-service-cidr-controller$KCM_CONTROLLER_EXCLUDES ' "$INSTALL"
+rig_excl="$(sed -n 's/^KCM_TRIM_EXCLUDE="${KCM_TRIM_EXCLUDE:-\(.*\)}"$/\1/p' "$ROOT_DIR/scripts/conformance/kcm-mode.sh")"
+assert "the conformance rig's trim set equals what install.sh disables, so the gate validates what ships" \
+  "$([ "$(tr ',' '\n' <<<"$rig_excl" | sort)" = "$(tr ',' '\n' <<<"$all_excl" | sed '/^$/d' | sort)" ] && echo 1 || echo 0)"
 
 echo ""
 echo "Results:${PASS} passed, ${FAIL} failed"

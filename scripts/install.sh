@@ -99,6 +99,10 @@ fi
 #                                 the apiserver's well-known auto-applied
 #                                 folder -- docs/decisions/
 #                                 well-known-manifest-folder.md).
+#   --enable-controller / U7S_ENABLE_CONTROLLERS
+#                                 Comma-separated KCM controllers to run that
+#                                 u7s disables by default; see usage. Control
+#                                 plane only; pass it on every re-run.
 #   U7S_READY_TIMEOUT_SECONDS     How long the control-plane install waits for
 #                                 the node and the vendored kube-system
 #                                 workloads to be Ready before failing
@@ -115,7 +119,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  install.sh [--tarball <path> | --tarball-dir <dir> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]] [--service-cidr <cidr>] [--cluster-cidr <cidr>] [--cluster-dns <ip>] [--pod-mtu <mtu>] [--manifest-output-dir <path>] [--allow-service-external-ips]
+  install.sh [--tarball <path> | --tarball-dir <dir> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]] [--service-cidr <cidr>] [--cluster-cidr <cidr>] [--cluster-dns <ip>] [--pod-mtu <mtu>] [--manifest-output-dir <path>] [--allow-service-external-ips] [--enable-controller <name>[,<name>]]
   install.sh --mint-join-token
   install.sh --join <url> [--token <token> | --token -] --ca-cert-hash sha256:<hash> [--tarball <path> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]]
 
@@ -158,7 +162,14 @@ Usage:
   --allow-service-external-ips
                          Omit the apiserver's --deny-service-external-ips, which
                          by default rejects new/changed Service externalIPs.
-  --mint-join-token     Run on an existing control-plane node: create a 24h
+  --enable-controller <name>[,<name>]
+                         Run a kube-controller-manager controller u7s turns off
+                         by default (repeatable; also U7S_ENABLE_CONTROLLERS).
+                         Control plane only; pass it on every re-run. Names:
+EOF
+  echo "${KCM_DISABLED_CONTROLLERS// /, }" | fold -s -w 60 | sed 's/ *$//; s/^/                         /' >&2
+  cat >&2 <<'EOF'
+  --mint-join-token    Run on an existing control-plane node: create a 24h
                          single-use join token and print the join command.
   --join <url>          Join an existing cluster at <url> (e.g. https://1.2.3.4:6443).
                          Topology limit: an apiserver that reaches this node's
@@ -218,6 +229,33 @@ DOWNLOAD_DIR=""
 DOWNLOAD_DEADLINE=0
 MINT_JOIN_TOKEN=0
 ALLOW_SERVICE_EXTERNAL_IPS=0
+# KCM controllers u7s leaves off (names without the -controller suffix). A 2-node
+# Conformance run passes without them; --enable-controller turns one back on.
+# Order is irrelevant. An unknown name in the resulting --controllers is fatal
+# to KCM, so every name here must exist in the pinned KCM's registry.
+KCM_DISABLED_CONTROLLERS="certificatesigningrequest-cleaner persistentvolume-expander resourceclaim device-taint-eviction ttl legacy-serviceaccount-token-cleaner validatingadmissionpolicy-status storage-version-migrator storageversion-garbage-collector kube-apiserver-serving-clustertrustbundle-publisher podcertificaterequest-cleaner podgroup-protection"
+ENABLE_CONTROLLERS="${U7S_ENABLE_CONTROLLERS:-}"
+
+# BEGIN kcm_controller_excludes
+# $1: comma-separated names to re-enable. stdout: the ",-<name>-controller" suffix
+# for every KCM_DISABLED_CONTROLLERS entry not re-enabled. Returns 1 (message on
+# stderr) on a name that is not a disabled controller.
+kcm_controller_excludes() {
+  local want="${1//[[:space:]]/}" n d found out=""
+  for n in ${want//,/ }; do
+    found=0
+    for d in $KCM_DISABLED_CONTROLLERS; do [ "$d" = "$n" ] && found=1; done
+    if [ "$found" -eq 0 ]; then
+      echo "error: --enable-controller $n: not a controller u7s disables. Valid names: ${KCM_DISABLED_CONTROLLERS// /, }" >&2
+      return 1
+    fi
+  done
+  for d in $KCM_DISABLED_CONTROLLERS; do
+    case ",$want," in *",$d,"*) ;; *) out="$out,-$d-controller" ;; esac
+  done
+  printf '%s' "$out"
+}
+# END kcm_controller_excludes
 JOIN_SERVER=""
 JOIN_TOKEN=""
 CA_CERT_HASH=""
@@ -245,6 +283,7 @@ while [ $# -gt 0 ]; do
     --tarball-dir) TARBALL_DIR="$2"; shift 2 ;;
     --tarball-url) TARBALL_URL="$2"; TARBALL_URL_EXPLICIT=1; shift 2 ;;
     --allow-service-external-ips) ALLOW_SERVICE_EXTERNAL_IPS=1; shift ;;
+    --enable-controller) ENABLE_CONTROLLERS="${ENABLE_CONTROLLERS:+$ENABLE_CONTROLLERS,}$2"; shift 2 ;;
     --mint-join-token) MINT_JOIN_TOKEN=1; shift ;;
     --join) JOIN_SERVER="$2"; shift 2 ;;
     --token) JOIN_TOKEN="$2"; shift 2 ;;
@@ -257,6 +296,7 @@ done
 SERVICE_CIDR="${SERVICE_CIDR//[[:space:]]/}"
 POD_CLUSTER_CIDR="${POD_CLUSTER_CIDR//[[:space:]]/}"
 NODE_IP="${NODE_IP//[[:space:]]/}"
+KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")" || exit 1
 
 if [ -n "$TARBALL" ] && [ "$TARBALL_URL_EXPLICIT" -eq 1 ]; then
   echo "error: --tarball and --tarball-url are mutually exclusive -- pass a local path or a URL to fetch, not both" >&2
@@ -2825,8 +2865,11 @@ Environment=GOMAXPROCS=2
 # (no shipped ClusterRole uses it, no code reads it) so this controller has no
 # object to ever act on; the informer it shares (ClusterRoles) is already kept
 # warm by RBAC authorization itself.
-# device-taint-eviction-controller stays enabled: u7s serves
-# resource.k8s.io/v1 DeviceTaintRule (GA, default-on in 1.37).
+# The KCM_DISABLED_CONTROLLERS exclusions (-name-controller, spliced in from
+# $KCM_CONTROLLER_EXCLUDES) are controllers a 2-node Conformance run does not need.
+# device-taint-eviction and resourceclaim do nothing without DRA allocation: u7s's
+# scheduler has no DRA code and no driver ships; the DeviceTaintRule API itself is
+# served by the apiserver regardless. --enable-controller re-enables any of them.
 # cloud-node-lifecycle-controller / node-route-controller / service-lb-controller
 # are deliberately NOT excluded, on any pinned KCM version: without
 # --cloud-provider set, KCM 1.35/1.36 already no-op all three at construction
@@ -2836,7 +2879,7 @@ Environment=GOMAXPROCS=2
 # no longer knows about is a hard --controllers validation error ("is not
 # in the list of known controllers") that crash-loops kcm before it ever
 # reaches its control loops.
-ExecStart=$BIN_DIR/kube-controller-manager --kubeconfig=$STATE_DIR/kcm-kubeconfig --authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig --authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true --leader-elect=false --bind-address=127.0.0.1 --kube-api-content-type=application/json
+ExecStart=$BIN_DIR/kube-controller-manager --kubeconfig=$STATE_DIR/kcm-kubeconfig --authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig --authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller$KCM_CONTROLLER_EXCLUDES --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true --leader-elect=false --bind-address=127.0.0.1 --kube-api-content-type=application/json
 # system-node-critical equivalent: kubelet gives kubeadm's static control-plane pods -997
 OOMScoreAdjust=-997
 Restart=always
