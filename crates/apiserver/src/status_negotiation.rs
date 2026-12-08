@@ -181,7 +181,7 @@ pub(crate) async fn negotiate_errors(req: Request, next: Next) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::status::Status;
     use axum::http::{Request as HttpRequest, StatusCode};
@@ -244,6 +244,31 @@ mod tests {
         assert_eq!(tm.kind.as_deref(), Some("Status"));
         assert_eq!(tm.api_version.as_deref(), Some("v1"));
         meta_v1::Status::decode(u.raw.unwrap().as_slice()).expect("Status decodes")
+    }
+
+    pub(crate) async fn assert_oversize_status_is_protobuf(resp: Response) {
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            PROTOBUF,
+            "a protobuf client must get a protobuf Status, not an empty body"
+        );
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let s = decode_status(&body);
+        assert_eq!(s.reason.as_deref(), Some("RequestEntityTooLarge"));
+        assert_eq!(s.code, Some(413));
+        assert_eq!(
+            s.message.as_deref(),
+            Some(
+                format!(
+                    "Request entity too large: limit is {} bytes",
+                    crate::MAX_BODY_BYTES
+                )
+                .as_str()
+            )
+        );
     }
 
     // A protobuf-only client (client-go configured for protobuf, no JSON fallback) cannot

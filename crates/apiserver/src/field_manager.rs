@@ -1068,7 +1068,7 @@ async fn resolve_delete_options(
             let over_cap = std::error::Error::source(&e)
                 .is_some_and(|s| s.is::<http_body_util::LengthLimitError>());
             Box::new(if over_cap {
-                axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
+                crate::body_budget::too_large(crate::MAX_BODY_BYTES)
             } else {
                 crate::status::Status::bad_request(format!("unable to read the request body: {e}"))
                     .into_response()
@@ -1224,6 +1224,28 @@ pub(crate) async fn resolve_field_manager(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversize_delete_body_gets_a_protobuf_413_status_for_a_protobuf_client() {
+        use tower::ServiceExt as _;
+        let router = axum::Router::new()
+            .fallback(|| async { axum::http::StatusCode::OK })
+            .layer(axum::middleware::from_fn(resolve_field_manager))
+            .layer(axum::middleware::from_fn(
+                crate::status_negotiation::negotiate_errors,
+            ));
+        let req = axum::http::Request::builder()
+            .method("DELETE")
+            .uri("/api/v1/namespaces/a/configmaps/c")
+            .header("accept", "application/vnd.kubernetes.protobuf")
+            .body(axum::body::Body::from(vec![
+                b'x';
+                crate::MAX_BODY_BYTES + 1
+            ]))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        crate::status_negotiation::tests::assert_oversize_status_is_protobuf(resp).await;
+    }
 
     fn req<'a>(manager: &'a str) -> Request<'a> {
         Request {
