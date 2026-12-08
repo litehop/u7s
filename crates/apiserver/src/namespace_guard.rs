@@ -60,19 +60,18 @@ fn object_conflicts(obj: &serde_json::Value, ns: &str) -> bool {
 
 /// Whether a patch body would set `metadata.namespace` to something other than `ns`.
 /// A merge/strategic patch (or apply configuration) is an object that must not carry a
-/// different namespace, nor null it out; a JSON patch is judged per operation target.
+/// different namespace; a JSON patch is judged per operation target. Clearing the namespace
+/// is accepted like upstream, which defaults it from the request.
 fn patch_conflicts(patch: &serde_json::Value, ns: &str) -> bool {
     let Some(ops) = patch.as_array() else {
-        let meta = patch.get("metadata");
-        return object_conflicts(patch, ns)
-            || meta.is_some_and(|m| m.is_null())
-            || meta
-                .and_then(|m| m.get("namespace"))
-                .is_some_and(|n| n.is_null());
+        return object_conflicts(patch, ns) || patch.get("metadata").is_some_and(|m| m.is_null());
     };
     ops.iter().any(|op| {
         let kind = op["op"].as_str().unwrap_or_default();
-        if kind == "test" {
+        // Only operations carrying a literal value can be judged statically. An emptied
+        // namespace is defaulted from the URL and a copy/move source is only known once applied;
+        // the patch handler enforces the URL namespace on the patched result either way.
+        if !matches!(kind, "add" | "replace") {
             return false;
         }
         let Some(path) = op["path"].as_str() else {
@@ -80,18 +79,16 @@ fn patch_conflicts(patch: &serde_json::Value, ns: &str) -> bool {
         };
         let segs = json_pointer_segments(path);
         let value = &op["value"];
-        let removes = kind == "remove";
         match segs.as_slice() {
-            [] => removes || !value.is_object() || object_conflicts(value, ns),
+            [] => !value.is_object() || object_conflicts(value, ns),
             [m] if m == "metadata" => {
-                removes
-                    || !value.is_object()
+                !value.is_object()
                     || value
                         .as_object()
                         .is_some_and(|o| o.contains_key("namespace"))
                         && namespace_conflicts(&value["namespace"], ns)
             }
-            [m, n] if m == "metadata" && n == "namespace" => removes || value.as_str() != Some(ns),
+            [m, n] if m == "metadata" && n == "namespace" => namespace_conflicts(value, ns),
             _ => false,
         }
     })
@@ -194,7 +191,9 @@ mod tests {
         assert!(c(
             json!([{"op":"replace","path":"/metadata/namespace","value":"b"}])
         ));
-        assert!(c(json!([{"op":"remove","path":"/metadata/namespace"}])));
+        assert!(c(
+            json!([{"op":"add","path":"/metadata/namespace","value":7}])
+        ));
         assert!(c(
             json!([{"op":"replace","path":"/metadata","value":{"namespace":"b"}}])
         ));
@@ -207,16 +206,52 @@ mod tests {
         assert!(!c(
             json!([{"op":"add","path":"/metadata/labels/x","value":"b"}])
         ));
+        // Upstream defaults an emptied namespace from the request, so none of these may be
+        // refused; copy/move sources are only known after the patch is applied.
+        for accepted in [
+            json!([{"op":"remove","path":"/metadata/namespace"}]),
+            json!([{"op":"replace","path":"/metadata/namespace","value":""}]),
+            json!([{"op":"replace","path":"/metadata/namespace","value":null}]),
+            json!([{"op":"replace","path":"/metadata","value":{"name":"x","namespace":"a"}}]),
+            json!([{"op":"copy","from":"/data/x","path":"/metadata/namespace"}]),
+            json!([{"op":"move","from":"/data/x","path":"/metadata/namespace"}]),
+        ] {
+            assert!(!c(accepted.clone()), "{accepted}");
+        }
     }
 
     #[test]
-    fn merge_patch_cannot_null_or_change_namespace() {
+    fn merge_patch_cannot_change_namespace_but_may_clear_it() {
         let c = |p: serde_json::Value| patch_conflicts(&p, "a");
         assert!(c(json!({"metadata":{"namespace":"b"}})));
-        assert!(c(json!({"metadata":{"namespace":null}})));
+        assert!(!c(json!({"metadata":{"namespace":null}})));
         assert!(c(json!({"metadata":null})));
         assert!(!c(json!({"metadata":{"namespace":"a","labels":{"x":"y"}}})));
         assert!(!c(json!({"data":{"namespace":"b"}})));
+    }
+
+    /// The guard must read a block-style YAML apply body itself: a flow-only parse would let a
+    /// multi-line apply configuration carry a foreign namespace past it.
+    #[test]
+    fn multiline_yaml_apply_body_is_inspected_for_a_foreign_namespace() {
+        let yaml = |ns: &str| {
+            format!(
+                "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n  labels:\n    k: v\n  namespace: {ns}\ndata:\n  x: b\n"
+            )
+        };
+        let ct = "application/apply-patch+yaml";
+        assert!(body_conflicts(
+            &Method::PATCH,
+            ct,
+            yaml("b").as_bytes(),
+            "a"
+        ));
+        assert!(!body_conflicts(
+            &Method::PATCH,
+            ct,
+            yaml("a").as_bytes(),
+            "a"
+        ));
     }
 
     #[tokio::test]
@@ -571,6 +606,215 @@ mod tests {
                     "{meta_ns:?}: an omitted namespace must be filled from the URL"
                 );
             }
+        }
+
+        async fn stored_namespace(state: &crate::state::AppState, ns: &str, name: &str) -> String {
+            let (status, got) = send(
+                state,
+                "GET",
+                &format!("/api/v1/namespaces/{ns}/configmaps/{name}"),
+                "application/json",
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{got}");
+            got["metadata"]["namespace"].as_str().unwrap().to_owned()
+        }
+
+        async fn seed_configmap(state: &crate::state::AppState) {
+            seed_namespace(state, "a").await;
+            seed_namespace(state, "b").await;
+            let (status, body) = send(
+                state,
+                "POST",
+                "/api/v1/namespaces/a/configmaps",
+                "application/json",
+                json!({"apiVersion": "v1", "kind": "ConfigMap",
+                       "metadata": {"name": "cm"}, "data": {"x": "b"}}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+        }
+
+        async fn send_raw(
+            state: &crate::state::AppState,
+            method: &str,
+            uri: &str,
+            content_type: &str,
+            body: Vec<u8>,
+        ) -> (StatusCode, serde_json::Value) {
+            let app =
+                crate::build_router(state.clone()).layer(axum::Extension(crate::auth::UserInfo {
+                    username: "carol".into(),
+                    ..Default::default()
+                }));
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(CONTENT_TYPE, content_type)
+                .body(Body::from(body))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap_or_default())
+        }
+
+        /// Every PATCH form must leave the object in the URL namespace: rejected with the
+        /// mismatch 400, or accepted with the namespace restored from the URL (upstream fills an
+        /// emptied namespace from the request). None may move the object to another namespace.
+        #[tokio::test]
+        async fn no_patch_form_can_move_a_namespaced_object_into_another_namespace() {
+            let state = make_state();
+            seed_configmap(&state).await;
+            let url = "/api/v1/namespaces/a/configmaps/cm?fieldManager=m";
+            let jp = "application/json-patch+json";
+            let merge = "application/merge-patch+json";
+            let sm = "application/strategic-merge-patch+json";
+            let forms: Vec<(&str, &str, serde_json::Value, bool)> = vec![
+                (
+                    "json-patch replace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata/namespace","value":"b"}]),
+                    true,
+                ),
+                (
+                    "json-patch remove",
+                    jp,
+                    json!([{"op":"remove","path":"/metadata/namespace"}]),
+                    false,
+                ),
+                (
+                    "json-patch replace namespace with empty string",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata/namespace","value":""}]),
+                    false,
+                ),
+                (
+                    "json-patch replace namespace with the URL namespace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata/namespace","value":"a"}]),
+                    false,
+                ),
+                (
+                    "json-patch metadata replaced with the URL namespace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata","value":{"name":"cm","namespace":"a"}}]),
+                    false,
+                ),
+                (
+                    "merge patch null namespace",
+                    merge,
+                    json!({"metadata":{"namespace":null}}),
+                    false,
+                ),
+                (
+                    "json-patch copy of a foreign namespace string",
+                    jp,
+                    json!([{"op":"copy","from":"/data/x","path":"/metadata/namespace"}]),
+                    true,
+                ),
+                (
+                    "json-patch move of a foreign namespace string in",
+                    jp,
+                    json!([{"op":"move","from":"/data/x","path":"/metadata/namespace"}]),
+                    true,
+                ),
+                (
+                    "json-patch move of the namespace away",
+                    jp,
+                    json!([{"op":"move","from":"/metadata/namespace","path":"/data/ns"}]),
+                    false,
+                ),
+                (
+                    "json-patch metadata replaced without namespace",
+                    jp,
+                    json!([{"op":"replace","path":"/metadata","value":{"name":"cm"}}]),
+                    false,
+                ),
+                (
+                    "merge patch foreign namespace",
+                    merge,
+                    json!({"metadata":{"namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "merge patch metadata without namespace",
+                    merge,
+                    json!({"metadata":{"name":"cm","labels":{"k":"v"}}}),
+                    false,
+                ),
+                (
+                    "strategic patch foreign namespace",
+                    sm,
+                    json!({"metadata":{"namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "strategic $patch: replace with foreign namespace",
+                    sm,
+                    json!({"metadata":{"$patch":"replace","name":"cm","namespace":"b"}}),
+                    true,
+                ),
+                (
+                    "strategic $patch: replace dropping namespace",
+                    sm,
+                    json!({"metadata":{"$patch":"replace","name":"cm"}}),
+                    false,
+                ),
+                (
+                    "server-side apply foreign namespace",
+                    "application/apply-patch+yaml",
+                    json!({"apiVersion":"v1","kind":"ConfigMap",
+                           "metadata":{"name":"cm","namespace":"b"}}),
+                    true,
+                ),
+            ];
+            for (what, ct, patch, rejected) in forms {
+                let (status, body) = send(&state, "PATCH", url, ct, patch).await;
+                if rejected {
+                    assert_mismatch((status, body), what);
+                } else {
+                    assert_eq!(status, StatusCode::OK, "{what}: {body}");
+                }
+                assert_eq!(
+                    stored_namespace(&state, "a", "cm").await,
+                    "a",
+                    "{what}: the object must stay in the URL namespace"
+                );
+            }
+            let (status, _) = send(
+                &state,
+                "GET",
+                "/api/v1/namespaces/b/configmaps/cm",
+                "application/json",
+                json!({}),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "no patch form may have materialised the object in namespace b"
+            );
+        }
+
+        #[tokio::test]
+        async fn protobuf_body_cannot_smuggle_a_foreign_namespace() {
+            let state = make_state();
+            seed_namespace(&state, "a").await;
+            install_namespaced_crd(&state, "ex.io", "v1", "widgets", "Widget").await;
+            let raw = br#"{"apiVersion":"ex.io/v1","kind":"Widget","metadata":{"name":"w","namespace":"b"}}"#;
+            let r = send_raw(
+                &state,
+                "POST",
+                "/apis/ex.io/v1/namespaces/a/widgets",
+                "application/vnd.kubernetes.protobuf",
+                envelope("Widget", raw),
+            )
+            .await;
+            assert_mismatch(r, "protobuf create");
         }
 
         #[tokio::test]

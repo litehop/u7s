@@ -708,7 +708,9 @@ async fn repair_backfills_reservations_so_auto_allocation_never_collides() {
         }),
     )
     .await;
-    let report = super::repair(&*st.store).await.unwrap();
+    let report = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
     assert_eq!(report.seeded, 3, "{report:?}");
     for k in [ip_key("10.96.0.2"), port_key(30000), port_key(30001)] {
         assert!(held(&st, &k).await, "{k} must be reserved after repair");
@@ -748,7 +750,9 @@ async fn repair_releases_orphans_but_keeps_pre_reserved_owned_sentinels() {
         )
         .await
         .unwrap();
-    let report = super::repair(&*st.store).await.unwrap();
+    let report = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
     assert_eq!(report.released, 2, "{report:?}");
     assert!(!held(&st, &ip_key("10.96.0.77")).await);
     assert!(!held(&st, &port_key(30077)).await);
@@ -764,7 +768,9 @@ async fn repair_reports_duplicates_without_failing_or_changing_services() {
         "ports": [{"port": 80, "nodePort": 30005}]});
     store_without_sentinels(&st, "default", "a", spec.clone()).await;
     store_without_sentinels(&st, "default", "b", spec).await;
-    let report = super::repair(&*st.store).await.unwrap();
+    let report = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
     assert_eq!(report.conflicts.len(), 2, "{report:?}");
     assert!(report
         .conflicts
@@ -789,13 +795,17 @@ async fn repair_is_idempotent_and_agrees_with_owned_sentinels() {
         json!({"clusterIP": "10.96.0.10", "clusterIPs": ["10.96.0.10"]}),
     )
     .await;
-    let first = super::repair(&*st.store).await.unwrap();
+    let first = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
     assert_eq!(
         (first.seeded, first.released, first.conflicts.len()),
         (0, 0, 0),
         "{first:?}"
     );
-    let second = super::repair(&*st.store).await.unwrap();
+    let second = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
     assert_eq!((second.seeded, second.released), (0, 0), "{second:?}");
     assert!(held(&st, &ip_key("10.96.0.1")).await);
 }
@@ -1734,7 +1744,9 @@ async fn repair_reserves_ipv6_cluster_ips_under_their_canonical_key() {
         }),
     )
     .await;
-    super::repair(&*st.store).await.unwrap();
+    super::repair(&*st.store, &ranges_of(DUAL), None)
+        .await
+        .unwrap();
     assert!(held(&st, &ip_key("fd00:96::2")).await);
     let (_, v) = create(
         &st,
@@ -1749,4 +1761,307 @@ async fn repair_reserves_ipv6_cluster_ips_under_their_canonical_key() {
         "fd00:96::2",
         "after a restart, auto-allocation must skip the IPv6 address an existing Service holds"
     );
+}
+
+fn ranges_of(spec: &str) -> Vec<ServiceIpAllocator> {
+    let (primary, secondary) = crate::state::parse_service_cluster_ip_ranges(spec).unwrap();
+    [Some(primary), secondary].into_iter().flatten().collect()
+}
+
+async fn passes(st: &AppState<SqliteStore>, leaks: &mut super::RepairLeaks, n: usize) -> usize {
+    let mut released = 0;
+    for _ in 0..n {
+        released += super::repair(&*st.store, &ranges_of(RANGE), Some(leaks))
+            .await
+            .unwrap()
+            .released;
+    }
+    released
+}
+
+async fn repair_events(st: &AppState<SqliteStore>) -> Vec<Value> {
+    st.store
+        .list("/registry/events/", u7s_store::ListOptions::default())
+        .await
+        .unwrap()
+        .items
+        .iter()
+        .map(|o| serde_json::from_slice(&o.value).unwrap())
+        .collect()
+}
+
+fn has_event(events: &[Value], reason: &str, svc: &str, message: &str) -> bool {
+    events.iter().any(|e| {
+        e["reason"] == reason
+            && e["type"] == "Warning"
+            && e["involvedObject"]["kind"] == "Service"
+            && e["involvedObject"]["name"] == svc
+            && e["message"] == message
+    })
+}
+
+async fn reserve_plain(st: &AppState<SqliteStore>, key: &str) {
+    st.store
+        .put(key, bytes::Bytes::from_static(b"{}"), Some(0))
+        .await
+        .unwrap();
+}
+
+/// A write holds its sentinel before its object exists. A periodic sweep that released on
+/// first sight would free a live reservation and let a second Service take the same VIP.
+#[tokio::test]
+async fn periodic_repair_spares_a_reservation_whose_object_is_stored_late() {
+    let st = state();
+    let key = ip_key("10.96.0.50");
+    reserve_plain(&st, &key).await;
+    let mut leaks = super::RepairLeaks::default();
+    assert_eq!(passes(&st, &mut leaks, 2).await, 0);
+    assert!(
+        held(&st, &key).await,
+        "an in-flight reservation survives sweeps"
+    );
+
+    store_without_sentinels(
+        &st,
+        "default",
+        "late",
+        json!({"clusterIP": "10.96.0.50", "clusterIPs": ["10.96.0.50"]}),
+    )
+    .await;
+    assert_eq!(passes(&st, &mut leaks, 3).await, 0);
+    assert!(
+        held(&st, &key).await,
+        "once the Service is stored the earlier sightings must not count towards release"
+    );
+}
+
+/// Without a periodic sweep a crash between reserve and store shrinks the pool for good.
+#[tokio::test]
+async fn periodic_repair_releases_an_orphan_after_three_sightings() {
+    let st = state();
+    let key = port_key(30099);
+    reserve_plain(&st, &key).await;
+    let mut leaks = super::RepairLeaks::default();
+    assert_eq!(passes(&st, &mut leaks, 2).await, 0);
+    assert!(held(&st, &key).await);
+    assert_eq!(passes(&st, &mut leaks, 1).await, 1);
+    assert!(
+        !held(&st, &key).await,
+        "a persistent orphan must be released"
+    );
+}
+
+/// A key released and taken again by another write between sightings is a different
+/// reservation; counting it as the old orphan would free a live one.
+#[tokio::test]
+async fn periodic_repair_restarts_the_count_when_the_reservation_was_retaken() {
+    let st = state();
+    let key = port_key(30098);
+    reserve_plain(&st, &key).await;
+    let mut leaks = super::RepairLeaks::default();
+    assert_eq!(passes(&st, &mut leaks, 2).await, 0);
+    st.store.delete(&key, None).await.unwrap();
+    reserve_plain(&st, &key).await;
+    assert_eq!(passes(&st, &mut leaks, 1).await, 0);
+    assert!(held(&st, &key).await);
+}
+
+/// kube-dns/kubernetes sentinels outlive their Service when it is deleted while the
+/// apiserver is down; at boot they are indistinguishable from a not-yet-applied bootstrap
+/// Service, so only the periodic pass may free them, and only while no Service exists.
+#[tokio::test]
+async fn periodic_repair_releases_an_owned_sentinel_whose_service_is_gone() {
+    let st = state();
+    let key = ip_key("10.96.0.10");
+    let owned = || super::owned_ip_sentinel("kube-system", "kube-dns");
+    st.store.put(&key, owned(), Some(0)).await.unwrap();
+
+    super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
+    assert!(
+        held(&st, &key).await,
+        "boot keeps reservations made ahead of a Service"
+    );
+
+    let mut leaks = super::RepairLeaks::default();
+    assert_eq!(passes(&st, &mut leaks, 2).await, 0);
+    assert_eq!(passes(&st, &mut leaks, 1).await, 1);
+    assert!(
+        !held(&st, &key).await,
+        "owner Service is gone: the VIP leaks without this"
+    );
+
+    st.store.put(&key, owned(), Some(0)).await.unwrap();
+    store_without_sentinels(
+        &st,
+        "kube-system",
+        "kube-dns",
+        json!({"clusterIP": "10.96.0.10", "clusterIPs": ["10.96.0.10"]}),
+    )
+    .await;
+    assert_eq!(passes(&st, &mut leaks, 4).await, 0);
+    assert!(
+        held(&st, &key).await,
+        "an existing owner keeps its reservation"
+    );
+}
+
+/// Deleting a Service must free the sentinel reserved ahead of it, else the VIP is gone
+/// until the next repair.
+#[tokio::test]
+async fn deleting_a_service_releases_its_owned_sentinel() {
+    let st = state();
+    crate::seed_services(&st.store, "127.0.0.1", 6443, RANGE, None)
+        .await
+        .unwrap();
+    let key = ip_key("10.96.0.1");
+    assert!(held(&st, &key).await);
+    delete(&st, "kubernetes").await;
+    assert!(!held(&st, &key).await);
+}
+
+/// Values outside their range cannot be served by the allocator: reserving them would hide the
+/// problem, so they are reported on the Service with upstream's wording.
+#[tokio::test]
+async fn repair_reports_out_of_range_values_without_reserving_them() {
+    let st = state();
+    store_without_sentinels(
+        &st,
+        "default",
+        "bad",
+        json!({"type": "NodePort", "clusterIP": "10.97.0.5", "clusterIPs": ["10.97.0.5"],
+            "ports": [{"port": 80, "nodePort": 40000}]}),
+    )
+    .await;
+    let report = super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
+    assert_eq!(report.seeded, 0, "{report:?}");
+    assert_eq!(report.conflicts.len(), 2, "{report:?}");
+    assert!(!held(&st, &ip_key("10.97.0.5")).await && !held(&st, &port_key(40000)).await);
+    let events = repair_events(&st).await;
+    assert!(
+        has_event(
+            &events,
+            "ClusterIPOutOfRange",
+            "bad",
+            "Cluster IP [IPv4]:10.97.0.5 is not within the service CIDR 10.96.0.0/24; please recreate service"
+        ),
+        "{events:?}"
+    );
+    assert!(
+        has_event(
+            &events,
+            "PortOutOfRange",
+            "bad",
+            "Port 40000 is not within the port range 30000-32767; please recreate service"
+        ),
+        "{events:?}"
+    );
+}
+
+/// Repairing a missing reservation or a duplicate holder is invisible to `kubectl describe`
+/// unless an Event names it.
+#[tokio::test]
+async fn repair_emits_events_for_unallocated_and_duplicate_values() {
+    let st = state();
+    let spec = json!({"type": "NodePort", "clusterIP": "10.96.0.5", "clusterIPs": ["10.96.0.5"],
+        "ports": [{"port": 80, "nodePort": 30005}]});
+    store_without_sentinels(&st, "default", "a", spec.clone()).await;
+    store_without_sentinels(&st, "default", "b", spec).await;
+    super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
+    let events = repair_events(&st).await;
+    for (reason, svc, message) in [
+        (
+            "ClusterIPNotAllocated",
+            "a",
+            "Cluster IP [IPv4]:10.96.0.5 is not allocated; repairing",
+        ),
+        (
+            "PortNotAllocated",
+            "a",
+            "Port 30005 is not allocated; repairing",
+        ),
+        (
+            "ClusterIPAlreadyAllocated",
+            "b",
+            "Cluster IP [IPv4]:10.96.0.5 was assigned to multiple services; please recreate service",
+        ),
+        (
+            "PortAlreadyAllocated",
+            "b",
+            "Port 30005 was assigned to multiple services; please recreate service",
+        ),
+    ] {
+        assert!(
+            has_event(&events, reason, svc, message),
+            "{reason}: {events:?}"
+        );
+    }
+}
+
+/// Upstream's Events name the repair controller and action; `kubectl get events` filters and
+/// groups on them.
+#[tokio::test]
+async fn repair_events_carry_upstream_controller_and_action() {
+    let st = state();
+    let spec = json!({"type": "NodePort", "clusterIP": "10.96.0.5", "clusterIPs": ["10.96.0.5"],
+        "ports": [{"port": 80, "nodePort": 30005}]});
+    store_without_sentinels(&st, "default", "a", spec).await;
+    super::repair(&*st.store, &ranges_of(RANGE), None)
+        .await
+        .unwrap();
+    let events = repair_events(&st).await;
+    for (reason, controller, action) in [
+        (
+            "ClusterIPNotAllocated",
+            "ipallocator-repair-controller",
+            "ClusterIPAllocation",
+        ),
+        (
+            "PortNotAllocated",
+            "portallocator-repair-controller",
+            "PortAllocation",
+        ),
+    ] {
+        let e = events
+            .iter()
+            .find(|e| e["reason"] == reason)
+            .unwrap_or_else(|| panic!("{reason}: {events:?}"));
+        assert_eq!(e["action"], action);
+        assert_eq!(e["source"]["component"], controller);
+        assert_eq!(e["reportingComponent"], controller);
+        assert!(e["reportingInstance"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("{controller}-")));
+    }
+}
+
+/// A reservation re-taken after its third orphan sighting is live; deleting it at the stale
+/// revision must fail so a concurrent write does not lose its VIP.
+#[tokio::test]
+async fn orphan_release_spares_a_reservation_retaken_after_the_last_sighting() {
+    let st = state();
+    let key = port_key(30097);
+    reserve_plain(&st, &key).await;
+    let seen = st
+        .store
+        .list(&key, u7s_store::ListOptions::default())
+        .await
+        .unwrap()
+        .items[0]
+        .revision;
+    st.store.delete(&key, None).await.unwrap();
+    reserve_plain(&st, &key).await;
+
+    let released = super::release_orphans(&*st.store, vec![(key.clone(), seen)]).await;
+    assert_eq!(
+        released, 0,
+        "stale-revision delete must not count as a release"
+    );
+    assert!(held(&st, &key).await, "the re-taken reservation survives");
 }

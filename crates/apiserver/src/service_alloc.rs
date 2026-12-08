@@ -528,6 +528,33 @@ async fn reserve_all<S: Store>(
     Ok(stale)
 }
 
+/// How often the periodic pass runs (upstream's repair interval).
+pub(crate) const REPAIR_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3 * 60);
+
+/// A sentinel must be seen orphaned this many times in a row, unchanged, before it is
+/// released (upstream `numRepairsBeforeLeakCleanup`): a write holds its reservation before
+/// its object is stored, so one sighting may be a write in flight.
+const LEAK_SIGHTINGS: u32 = 3;
+
+/// Orphan sightings across periodic passes: sentinel key -> (revision, sightings). A changed
+/// revision means the reservation was released and taken again, so the count restarts.
+#[derive(Debug, Default)]
+pub(crate) struct RepairLeaks(std::collections::BTreeMap<String, (u64, u32)>);
+
+/// Delete each sentinel at the revision it was seen orphaned; one re-taken since is a live
+/// reservation and survives (RevisionMismatch).
+async fn release_orphans<S: Store>(store: &S, release: Vec<(String, u64)>) -> usize {
+    let mut released = 0;
+    for (key, revision) in release {
+        match store.delete(&key, Some(revision)).await {
+            Ok(_) => released += 1,
+            Err(StoreError::NotFound { .. } | StoreError::RevisionMismatch { .. }) => {}
+            Err(e) => tracing::warn!("failed to release orphaned service allocation {key}: {e}"),
+        }
+    }
+    released
+}
+
 /// Outcome of one `repair` pass.
 #[derive(Debug, Default)]
 pub(crate) struct RepairReport {
@@ -536,11 +563,16 @@ pub(crate) struct RepairReport {
     pub conflicts: Vec<String>,
 }
 
-/// Sentinel key -> owner, for a sentinel reserved ahead of its Service (None: plain).
+struct Sentinel {
+    owner: Option<String>,
+    revision: u64,
+}
+
+/// Sentinel key -> its owner (a sentinel reserved ahead of its Service; None: plain) and revision.
 async fn list_sentinels<S: Store>(
     store: &S,
     prefix: &str,
-) -> anyhow::Result<std::collections::BTreeMap<String, Option<String>>> {
+) -> anyhow::Result<std::collections::BTreeMap<String, Sentinel>> {
     let resp = store.list(prefix, ListOptions::default()).await?;
     Ok(resp
         .items
@@ -549,25 +581,148 @@ async fn list_sentinels<S: Store>(
             let owner = serde_json::from_slice::<Value>(&o.value)
                 .ok()
                 .and_then(|v| v["owner"].as_str().map(str::to_string));
-            (o.key, owner)
+            (
+                o.key,
+                Sentinel {
+                    owner,
+                    revision: o.revision,
+                },
+            )
         })
         .collect())
 }
 
+/// A Warning Event about a stored Service, with upstream's reasons and messages.
+struct RepairEvent {
+    namespace: String,
+    name: String,
+    uid: Value,
+    reason: &'static str,
+    subject: String,
+    message: String,
+}
+
+impl RepairEvent {
+    fn new(id: &str, uid: Value, reason: &'static str, subject: &str, message: String) -> Self {
+        let (namespace, name) = id.split_once('/').unwrap_or(("", id));
+        Self {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            uid,
+            reason,
+            subject: subject.to_string(),
+            message,
+        }
+    }
+}
+
+/// The upstream repair controller that emits `reason`, and the Event action it sets.
+fn controller_and_action(reason: &str) -> (&'static str, &'static str) {
+    match reason {
+        "ClusterIPNotValid" => ("ipallocator-repair-controller", "ClusterIPValidation"),
+        r if r.starts_with("ClusterIP") => ("ipallocator-repair-controller", "ClusterIPAllocation"),
+        _ => ("portallocator-repair-controller", "PortAllocation"),
+    }
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
+async fn upsert_event<S: Store>(store: &S, ev: &RepairEvent) -> anyhow::Result<()> {
+    let name = format!(
+        "{}.u7s-repair-{}-{}",
+        ev.name,
+        ev.reason.to_lowercase(),
+        ev.subject.replace([':', '.'], "-")
+    );
+    let key = crate::keys::group_object_key("", "events", Some(&ev.namespace), &name);
+    let ts = crate::util::secs_to_rfc3339(time::OffsetDateTime::now_utc().unix_timestamp());
+    let previous = match store.get(key.clone()).await? {
+        Some(obj) => serde_json::from_slice::<Value>(&obj.value).ok(),
+        None => None,
+    };
+    let (uid, created, first, count) = match &previous {
+        Some(p) => (
+            p["metadata"]["uid"].clone(),
+            p["metadata"]["creationTimestamp"].clone(),
+            p["firstTimestamp"].clone(),
+            p["count"].as_i64().unwrap_or(0) + 1,
+        ),
+        None => (
+            Value::from(uuid::Uuid::new_v4().to_string()),
+            Value::from(ts.clone()),
+            Value::from(ts.clone()),
+            1,
+        ),
+    };
+    let (controller, action) = controller_and_action(ev.reason);
+    let event = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Event",
+        "metadata": {
+            "name": name, "namespace": ev.namespace, "uid": uid, "creationTimestamp": created,
+        },
+        "involvedObject": {
+            "apiVersion": "v1", "kind": "Service", "name": ev.name,
+            "namespace": ev.namespace, "uid": ev.uid,
+        },
+        "reason": ev.reason,
+        "message": ev.message,
+        "type": "Warning",
+        "count": count,
+        "firstTimestamp": first,
+        "lastTimestamp": ts,
+        "action": action,
+        "source": { "component": controller },
+        "reportingComponent": controller,
+        "reportingInstance": format!("{controller}-{}", hostname()),
+    });
+    store
+        .put(key, bytes::Bytes::from(serde_json::to_vec(&event)?), None)
+        .await?;
+    Ok(())
+}
+
+/// What one reservation key means for reporting: the wording of upstream's Events for it.
+struct Wanted<'a> {
+    key: String,
+    what: String,
+    subject: String,
+    holders: &'a [String],
+    duplicate: (&'static str, String),
+    unallocated: (&'static str, String),
+}
+
 /// Reconcile reservations with stored Services, as upstream's repair controllers do
 /// (`ipallocator/controller/repair.go`, `portallocator/controller/repair.go`): reserve what
-/// a Service holds but no sentinel records, release plain sentinels no Service holds, and
-/// report a value held by several Services or reserved for another owner without changing
-/// either. Sentinels reserved ahead of their Service (an `owner`) are never released.
+/// a Service holds but no sentinel records, release sentinels no Service holds, and report
+/// (log, `conflicts`, and a Warning Event on the Service, with upstream's reasons) a value
+/// held by several Services, outside its range, or reserved for another owner, without
+/// changing any Service. Values outside their range are never reserved.
 ///
-/// Must run before the server accepts writes: a concurrent Service write holds a reservation
-/// before its object is stored, which this pass would see as an orphan.
-pub(crate) async fn repair<S: Store>(store: &S) -> anyhow::Result<RepairReport> {
+/// `leaks` is `None` at boot, before the server accepts writes: plain orphans go at once and
+/// owned sentinels (reserved ahead of a Service the bootstrap has yet to apply) stay. `Some`
+/// is a periodic pass while writes are in flight: a sentinel, owned ones whose Service is
+/// gone included, is released only after `LEAK_SIGHTINGS` consecutive passes saw it orphaned
+/// at the same revision, and the release fails if its revision moved since.
+pub(crate) async fn repair<S: Store>(
+    store: &S,
+    ranges: &[crate::state::ServiceIpAllocator],
+    leaks: Option<&mut RepairLeaks>,
+) -> anyhow::Result<RepairReport> {
     let services = store
         .list("/registry/services/", ListOptions::default())
         .await?;
     let mut ip_holders: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     let mut port_holders: std::collections::BTreeMap<i64, Vec<String>> = Default::default();
+    let mut uids: std::collections::BTreeMap<String, Value> = Default::default();
+    let mut events = Vec::new();
+    let mut report = RepairReport::default();
     for obj in &services.items {
         let Some(id) = obj.key.strip_prefix("/registry/services/") else {
             continue;
@@ -575,10 +730,48 @@ pub(crate) async fn repair<S: Store>(store: &S) -> anyhow::Result<RepairReport> 
         let Ok(svc) = serde_json::from_slice::<Value>(&obj.value) else {
             continue;
         };
+        let uid = svc["metadata"]["uid"].clone();
+        uids.insert(id.to_string(), uid.clone());
+        let mut warn = |reason: &'static str, subject: &str, message: String| {
+            report.conflicts.push(format!("{id}: {message}"));
+            events.push(RepairEvent::new(id, uid.clone(), reason, subject, message));
+        };
         for ip in spec_ips(&svc["spec"]) {
+            let Ok(addr) = ip.parse::<IpAddr>() else {
+                let m = format!("Cluster IP {ip} is not a valid IP; please recreate service");
+                warn("ClusterIPNotValid", &ip, m);
+                continue;
+            };
+            let family = IpFamily::of(&addr).as_str();
+            let Some(range) = ranges.iter().find(|r| r.family().as_str() == family) else {
+                let m = format!(
+                    "Cluster IP {ip}({family}) is of ip family that is no longer configured on \
+                     cluster; please recreate service"
+                );
+                warn("ClusterIPNotValid", &ip, m);
+                continue;
+            };
+            if !range.contains_host(&addr) {
+                let m = format!(
+                    "Cluster IP [{family}]:{ip} is not within the service CIDR {}/{}; \
+                     please recreate service",
+                    range.base,
+                    range.prefix_len()
+                );
+                warn("ClusterIPOutOfRange", &ip, m);
+                continue;
+            }
             ip_holders.entry(ip).or_default().push(id.to_string());
         }
         for port in spec_ports(&svc["spec"]) {
+            if !(NODE_PORT_MIN..=NODE_PORT_MAX).contains(&port) {
+                let m = format!(
+                    "Port {port} is not within the port range {NODE_PORT_MIN}-{NODE_PORT_MAX}; \
+                     please recreate service"
+                );
+                warn("PortOutOfRange", &port.to_string(), m);
+                continue;
+            }
             port_holders.entry(port).or_default().push(id.to_string());
         }
     }
@@ -587,47 +780,140 @@ pub(crate) async fn repair<S: Store>(store: &S) -> anyhow::Result<RepairReport> 
     let port_sentinels = list_sentinels(store, NODE_PORT_PREFIX).await?;
     let wanted = ip_holders
         .iter()
-        .map(|(ip, h)| (ip_key(ip), format!("clusterIP {ip}"), h))
-        .chain(
-            port_holders
-                .iter()
-                .map(|(p, h)| (port_key(*p), format!("nodePort {p}"), h)),
-        );
+        .map(|(ip, holders)| {
+            let family = ip
+                .parse::<IpAddr>()
+                .map_or("", |a| IpFamily::of(&a).as_str());
+            Wanted {
+                key: ip_key(ip),
+                what: format!("clusterIP {ip}"),
+                subject: ip.clone(),
+                holders,
+                duplicate: (
+                    "ClusterIPAlreadyAllocated",
+                    format!("Cluster IP [{family}]:{ip} was assigned to multiple services; please recreate service"),
+                ),
+                unallocated: (
+                    "ClusterIPNotAllocated",
+                    format!("Cluster IP [{family}]:{ip} is not allocated; repairing"),
+                ),
+            }
+        })
+        .chain(port_holders.iter().map(|(p, holders)| Wanted {
+            key: port_key(*p),
+            what: format!("nodePort {p}"),
+            subject: p.to_string(),
+            holders,
+            duplicate: (
+                "PortAlreadyAllocated",
+                format!("Port {p} was assigned to multiple services; please recreate service"),
+            ),
+            unallocated: (
+                "PortNotAllocated",
+                format!("Port {p} is not allocated; repairing"),
+            ),
+        }));
 
-    let mut report = RepairReport::default();
     let mut wanted_keys = BTreeSet::new();
-    for (key, what, holders) in wanted {
-        wanted_keys.insert(key.clone());
+    for w in wanted {
+        wanted_keys.insert(w.key.clone());
+        let Wanted {
+            key,
+            what,
+            subject,
+            holders,
+            duplicate,
+            unallocated,
+        } = w;
         if holders.len() > 1 {
             report
                 .conflicts
                 .push(format!("{what} is held by several Services: {holders:?}"));
+            for id in &holders[1..] {
+                let uid = uids[id].clone();
+                events.push(RepairEvent::new(
+                    id,
+                    uid,
+                    duplicate.0,
+                    &subject,
+                    duplicate.1.clone(),
+                ));
+            }
         }
         match ip_sentinels.get(&key).or_else(|| port_sentinels.get(&key)) {
             None => match store
                 .put(&key, bytes::Bytes::from_static(SENTINEL), Some(0))
                 .await
             {
-                Ok(_) => report.seeded += 1,
+                Ok(_) => {
+                    report.seeded += 1;
+                    let uid = uids[&holders[0]].clone();
+                    events.push(RepairEvent::new(
+                        &holders[0],
+                        uid,
+                        unallocated.0,
+                        &subject,
+                        unallocated.1,
+                    ));
+                }
                 Err(StoreError::AlreadyExists { .. }) => {}
                 Err(e) => return Err(anyhow::anyhow!("seed reservation {key}: {e}")),
             },
-            Some(Some(owner)) if !holders.contains(owner) => report.conflicts.push(format!(
+            Some(Sentinel {
+                owner: Some(owner), ..
+            }) if !holders.contains(owner) => report.conflicts.push(format!(
                 "{what} is held by {holders:?} but reserved for {owner}"
             )),
             Some(_) => {}
         }
     }
 
-    for (key, owner) in ip_sentinels.iter().chain(port_sentinels.iter()) {
-        if owner.is_none() && !wanted_keys.contains(key) {
-            delete_sentinel(store, key).await;
-            report.released += 1;
+    let periodic = leaks.is_some();
+    let orphans: Vec<(&String, u64)> = ip_sentinels
+        .iter()
+        .chain(port_sentinels.iter())
+        .filter(|(key, s)| {
+            !wanted_keys.contains(*key)
+                && match &s.owner {
+                    None => true,
+                    Some(owner) => periodic && !uids.contains_key(owner),
+                }
+        })
+        .map(|(key, s)| (key, s.revision))
+        .collect();
+    let mut release: Vec<(String, u64)> = Vec::new();
+    match leaks {
+        None => release.extend(orphans.iter().map(|(k, r)| ((*k).clone(), *r))),
+        Some(leaks) => {
+            let seen: BTreeSet<&String> = orphans.iter().map(|(k, _)| *k).collect();
+            leaks.0.retain(|k, _| seen.contains(k));
+            for (key, revision) in &orphans {
+                let entry = leaks.0.entry((*key).clone()).or_insert((*revision, 0));
+                if entry.0 != *revision {
+                    *entry = (*revision, 0);
+                }
+                entry.1 += 1;
+                if entry.1 >= LEAK_SIGHTINGS {
+                    leaks.0.remove(*key);
+                    release.push(((*key).clone(), *revision));
+                }
+            }
         }
     }
+    report.released += release_orphans(store, release).await;
 
     for c in &report.conflicts {
         tracing::warn!("service allocation repair: {c}");
+    }
+    for ev in &events {
+        if let Err(e) = upsert_event(store, ev).await {
+            tracing::warn!(
+                "service allocation repair: event {} for {}/{}: {e:#}",
+                ev.reason,
+                ev.namespace,
+                ev.name
+            );
+        }
     }
     tracing::info!(
         "service allocation repair: seeded {} reservations, released {} orphans, {} conflicts",
@@ -636,6 +922,23 @@ pub(crate) async fn repair<S: Store>(store: &S) -> anyhow::Result<RepairReport> 
         report.conflicts.len()
     );
     Ok(report)
+}
+
+/// Run `repair` every `REPAIR_INTERVAL` for the life of the server.
+pub(crate) async fn run_repair<S: Store>(
+    store: Arc<S>,
+    ranges: Vec<crate::state::ServiceIpAllocator>,
+) {
+    let mut leaks = RepairLeaks::default();
+    let mut tick = tokio::time::interval(REPAIR_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if let Err(e) = repair(&*store, &ranges, Some(&mut leaks)).await {
+            tracing::warn!("service allocation repair: {e:#}");
+        }
+    }
 }
 
 #[cfg(test)]

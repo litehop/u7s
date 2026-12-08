@@ -103,6 +103,8 @@ assert_install_flags_passed "kube-controller-manager" "$install_kcm" "$rig_kcm"
 
 controllers() { grep -oE -- '--controllers=[^ ]+' | head -1 | tr -d "'\\\\"; }
 install_controllers=$(grep -E '^ExecStart=\$BIN_DIR/kube-controller-manager ' "$INSTALL_SH" | controllers)
+# The rig applies install.sh's default exclusions separately (kcm-mode.sh T), so compare the base set.
+install_controllers=${install_controllers%\$KCM_CONTROLLER_EXCLUDES}
 assert_eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — expected '$3', got '$2'"; }
 assert_eq "rig KCM runs the controller set install.sh enables, so controller behaviour is what users get" \
   "$(printf '%s\n' "$kcm" | controllers)" "$install_controllers"
