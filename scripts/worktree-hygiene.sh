@@ -1462,12 +1462,15 @@ step_i_orphaned_wait_loops() {
 # agent-<id> whose id is not in --live-agents. Anything else (limactl usernet,
 # a sleep with a parent, a sleep elsewhere) is kept. Runs before the BUSY checks.
 # ---------------------------------------------------------------------------
-# Args: ppid command cwd live_agents repo_root. Exit 0 = reapable.
+# Args: pid ppid command live_agents repo_root. Exit 0 = reapable. The cwd
+# lookup (lsof) comes after the cheap ppid/command guards so it runs only for
+# candidate sleeps.
 orphan_sleep_reapable() {
-  local ppid="$1" cmd="$2" cwd="$3" live_agents="$4" root="$5" rest agent_id
+  local pid="$1" ppid="$2" cmd="$3" live_agents="$4" root="$5" cwd rest agent_id
   [ "$ppid" = "1" ] || return 1
   [[ "$cmd" =~ ^([^[:space:]]*/)?sleep\ [0-9]+$ ]] || return 1
   [ -n "$root" ] || return 1
+  cwd=$(process_cwd "$pid")
   case "$cwd" in
     "$root"/ai/worktrees/agent-*) ;;
     *) return 1 ;;
@@ -1480,17 +1483,23 @@ orphan_sleep_reapable() {
 }
 
 step_m_orphaned_worktree_sleeps() {
-  local root pid ppid cmd cwd
+  local root pid ppid cmd i rc=0
   root=$(cd "$REPO_ROOT" 2>/dev/null && pwd -P) || return 0
   while read -r pid ppid cmd; do
-    [ "$ppid" = "1" ] || continue
-    [[ "$cmd" =~ ^([^[:space:]]*/)?sleep\ [0-9]+$ ]] || continue
-    cwd=$(process_cwd "$pid")
-    [ -n "$cwd" ] || continue
-    orphan_sleep_reapable "$ppid" "$cmd" "$cwd" "$LIVE_AGENTS" "$root" || continue
-    echo "worktree-hygiene: STEP M: killing orphaned '$cmd' pid=$pid (ppid 1, cwd $cwd is a non-live worker worktree)"
+    orphan_sleep_reapable "$pid" "$ppid" "$cmd" "$LIVE_AGENTS" "$root" || continue
+    echo "worktree-hygiene: STEP M: killing orphaned '$cmd' pid=$pid (ppid 1, cwd $(process_cwd "$pid") is a non-live worker worktree)"
     run_cmd kill "$pid" || true
+    [ "${DRY_RUN:-0}" = "1" ] && continue
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "worktree-hygiene: STEP M: kill-FAILED: pid=$pid '$cmd' still alive" >&2
+      rc=1
+    fi
   done < <(ps -axww -o pid=,ppid=,command= 2>/dev/null || true)
+  return $rc
 }
 
 # ---------------------------------------------------------------------------
@@ -1712,7 +1721,7 @@ main() {
   local rc=0
   step_a_orphaned_processes || rc=1
   step_b_prune_worktrees
-  step_m_orphaned_worktree_sleeps
+  step_m_orphaned_worktree_sleeps || rc=1
   step_l_merged_fix_round_worktrees || rc=1
   step_g_fix_round_worktrees || rc=1
   step_c_stale_worker_branches

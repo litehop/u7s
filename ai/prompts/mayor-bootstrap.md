@@ -243,7 +243,9 @@ zero live workers. STEP D needs no such check — its scope (branches whose
 tracked upstream is literally `[gone]`) already excludes any branch an
 open PR keeps alive. STEP J runs `bd gc --skip-decay --full --force` only
 under `--no-live-workers` and only when pgrep confirms no `bd` process is
-running. See the script for the STEP A–D implementation and its design
+running. STEP M kills orphaned (ppid 1) `sleep N` processes whose cwd is a
+non-live worker worktree, which would otherwise keep it BUSY forever. See the
+script for the STEP A–D implementation and its design
 rationale.
 
 Auto-kill/auto-delete with no approval gate (operator decision) — the script
