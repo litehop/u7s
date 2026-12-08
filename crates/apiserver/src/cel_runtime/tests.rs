@@ -535,6 +535,24 @@ fn allocation_amplifying_calls_are_refused_before_building_the_result() {
     }
 }
 
+/// `join` must charge from the input sizes before building: a trailing non-string element
+/// would otherwise only be reported after ~50 MB had been allocated, so a small policy could
+/// push the apiserver far past its memory budget before the cost meter spoke.
+#[test]
+fn join_charges_cost_before_building_the_result() {
+    let object = json!({"s": "x".repeat(1_000_000)});
+    let env = Env::new(vec![("object", Value::from_json(&object))]);
+    assert_eq!(
+        eval_with("(lists.range(50).map(i, object.s) + [1]).join()", &env),
+        "error: operation cancelled: actual cost limit exceeded"
+    );
+    assert_eq!(
+        eval_with("[object.s, 1].join()", &env),
+        "error: join: invalid input: 1",
+        "an in-budget join still reports its invalid element"
+    );
+}
+
 /// A policy reading a large string field once per list element would copy it that many
 /// times if selection materialised strings; it must hand back the request's own bytes.
 #[test]

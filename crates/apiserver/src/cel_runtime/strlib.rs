@@ -350,6 +350,14 @@ fn join<'a>(ev: &Evaluator<'a, '_>, list: &V<'a>, args: &[V<'a>]) -> R<V<'a>> {
         [V::Str(sep)] => sep,
         _ => return Err(CelError::overload()),
     };
+    let (mut count, mut bytes) = (0usize, 0usize);
+    for el in list.list_iter().into_iter().flatten() {
+        count += 1;
+        if let V::Str(s) = el {
+            bytes = bytes.saturating_add(s.len());
+        }
+    }
+    ev.charge_size(bytes.saturating_add(sep.len().saturating_mul(count.saturating_sub(1))))?;
     let mut out = String::new();
     for (i, el) in list.list_iter().into_iter().flatten().enumerate() {
         if i != 0 {
@@ -365,7 +373,6 @@ fn join<'a>(ev: &Evaluator<'a, '_>, list: &V<'a>, args: &[V<'a>]) -> R<V<'a>> {
             }
         }
     }
-    ev.charge_size(out.len())?;
     Ok(V::str(out))
 }
 
