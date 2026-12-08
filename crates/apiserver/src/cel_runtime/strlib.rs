@@ -49,6 +49,7 @@ fn compile(pattern: &str) -> Result<Arc<Regex>, CelError> {
             Regex::builder()
                 .configure(Regex::config().nfa_size_limit(Some(1 << 20)))
                 .build(pattern)
+                .map_err(Box::new)
         })
         .map_err(|e| {
             let detail = e
