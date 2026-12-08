@@ -253,22 +253,32 @@ log_sonobuoy_namespace_gone() {
   fi
 }
 
+# Bounds the drain wait: it also runs on the EXIT path, where a hang would
+# swallow the script's exit status. Delete --wait already blocks on deletion, so
+# a few minutes is ample for the status poll to flip.
+SONOBUOY_DRAIN_TIMEOUT_SECONDS="${SONOBUOY_DRAIN_TIMEOUT_SECONDS:-300}"
 teardown_sonobuoy_namespace() {
   echo "$1"
   limactl shell "$VM_NAME" sudo sonobuoy delete --all --wait \
     --kubeconfig /tmp/sonobuoy-kubeconfig 2>/dev/null || true
 
   echo "Waiting for sonobuoy namespace to fully drain..."
+  local deadline=$(( SECONDS + SONOBUOY_DRAIN_TIMEOUT_SECONDS ))
   until ! limactl shell "$VM_NAME" sudo sonobuoy status \
     --kubeconfig /tmp/sonobuoy-kubeconfig &>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "error: sonobuoy namespace did not drain within ${SONOBUOY_DRAIN_TIMEOUT_SECONDS}s; continuing" >&2
+      break
+    fi
     sleep 2
   done
   log_sonobuoy_namespace_gone
 }
 
-# Armed once the pre-run cleanup is done; the EXIT trap then deletes the
-# namespace after results and pod logs are retrieved, on success and failure
-# alike. The trap does not call exit, so the script's exit status is unchanged.
+# Armed once pod logs are evacuated; the EXIT trap then deletes the namespace
+# on success and failure alike. An interrupt before evacuation leaves it in
+# place so the pod logs survive. The trap does not call exit, so the exit status
+# is unchanged.
 _TEARDOWN_SONOBUOY=0
 _exit_cleanup() {
   rm -f "$REWRITTEN"
@@ -294,7 +304,6 @@ limactl shell "$VM_NAME" sudo rm -f /tmp/sonobuoy-plugin-e2e.yaml
 limactl copy scripts/conformance/sonobuoy-plugin-e2e.yaml "${VM_NAME}:/tmp/sonobuoy-plugin-e2e.yaml"
 
 teardown_sonobuoy_namespace "Cleaning up any previous sonobuoy run..."
-_TEARDOWN_SONOBUOY=1
 
 # Pre-seed the sonobuoy namespace + a LimitRange (see
 # sonobuoy-namespace-limitrange.yaml for the full rationale) so u7s's own
@@ -543,6 +552,7 @@ for NODE in "${NODES[@]}"; do
   limactl copy "${NODE}:/tmp/pod-logs-evacuation.tar.gz" "$WORKDIR/pod-logs-evacuation-${NODE}.tar.gz" 2>/dev/null || true
   limactl shell "$NODE" sudo rm -f /tmp/pod-logs-evacuation.tar.gz 2>/dev/null || true
 done
+_TEARDOWN_SONOBUOY=1
 
 echo "Retrieving results..."
 # sonobuoy retrieve runs in-VM against the aggregator (SPDY exec, passed through

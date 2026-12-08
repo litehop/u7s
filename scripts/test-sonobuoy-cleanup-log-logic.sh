@@ -75,5 +75,37 @@ check "teardown preserves the script's exit status -- a failed spec run must sta
 OUT=$(run_exit_cleanup 0) && RC=0 || RC=$?
 check "unarmed EXIT trap (script died before the run) deletes nothing" "" "$(cat "$T/calls")"
 
+# An interrupt before pod-log evacuation must leave the namespace (and its
+# pod logs) in place, so the flag may only be armed after the evacuation loop.
+: > "$T/calls"
+OUT=$(PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  _TEARDOWN_SONOBUOY=0 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
+  bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; kill -TERM \$\$" 2>&1) || true
+check "SIGTERM before evacuation leaves the sonobuoy namespace undeleted -- deleting it would lose the pod logs" "" "$(cat "$T/calls")"
+ARM_LINES=$(grep -n '^_TEARDOWN_SONOBUOY=1$' "$SCRIPT" | cut -d: -f1)
+EVAC_END=$(grep -n 'pod-logs-evacuation.tar.gz 2>/dev/null || true$' "$SCRIPT" | tail -1 | cut -d: -f1)
+check "flag is armed exactly once" 1 "$(printf '%s\n' "$ARM_LINES" | wc -l | tr -d ' ')"
+[ "$ARM_LINES" -gt "$EVAC_END" ] && ARMED_AFTER=1 || ARMED_AFTER=0
+check "flag is armed only after pod-log evacuation, an interrupt must not delete unevacuated logs" 1 "$ARMED_AFTER"
+
+# A drain that never completes must not hang the EXIT path or change its status.
+cat > "$T/bin/limactl" <<'STUB'
+#!/usr/bin/env bash
+case "$*" in
+  *"sonobuoy delete"*) echo "limactl-delete" >> "$CALLS" ;;
+  *"sonobuoy status"*) exit 0 ;;
+esac
+STUB
+: > "$T/calls"
+START=$SECONDS
+OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 _TEARDOWN_SONOBUOY=1 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
+  timeout 30 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
+ELAPSED=$(( SECONDS - START ))
+check "never-draining namespace preserves the script's exit status (not a timeout kill) instead of hanging" 7 "$RC"
+[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
+check "drain wait returns within its deadline -- an unbounded wait hangs every run's exit" 1 "$BOUNDED"
+check "drain timeout is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'did not drain within 3s')"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
