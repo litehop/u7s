@@ -802,10 +802,11 @@ lose the bind race whenever `lima-node-smoke` was already running, producing TLS
 BadGateway failures that looked like a kubelet cert problem but were actually traffic
 reaching the WRONG VM's kubelet. Root-caused as a live port-forward collision, not a
 cert issue — see `mayor-1rlwt` and `mayor-pgm5q.6`'s notes for the full misdiagnosis
-trail. Fixed by reprovisioning `lima-node-smoke` onto `10255` (stop VM, edit
-`~/.lima/lima-node-smoke/lima.yaml`'s `portForwards[0].hostPort`, restart — `limactl`
-has no in-place port-edit command). The lesson stands regardless of which script
-provisions a VM: **a live VM's ports can drift from this table; verify with
+trail. Fixed by `run-all.sh --vm lima-node-smoke --reset --kubelet-port 10255 ...`
+(delete + re-clone from golden) — the only supported way to change a VM's kubelet
+port; `~/.lima/<vm>/lima.yaml` is generated from `lima/kubelet.yaml`, never hand-edit
+it. When a hook blocks an action, stop and report instead of routing around it. The
+lesson stands regardless of which script provisions a VM: **a live VM's ports can drift from this table; verify with
 `scripts/conformance/lima-kubelet-port.sh <vm-name>` before assuming.**
 
 **Companion kubelet port** (`10260`-`10265`) is reserved for each slot's 2nd
