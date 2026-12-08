@@ -17,7 +17,7 @@ check() {
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
-sed -n '/^log_sonobuoy_namespace_gone() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
+sed -n '/^run_bounded() {/,/^}/p;/^log_sonobuoy_namespace_gone() {/,/^}/p' "$SCRIPT" > "$T/fn.sh"
 [ -s "$T/fn.sh" ] || { echo "FAIL: log_sonobuoy_namespace_gone not found in $SCRIPT"; exit 1; }
 
 mkdir "$T/bin"
@@ -47,7 +47,7 @@ check "logs nothing while the sonobuoy namespace still exists -- false evidence 
 # Post-run teardown: without it a --focus gate leaves the sonobuoy namespace
 # behind (cleanup used to run only before a run). It must fire from the EXIT
 # trap so failures are covered too, and must not alter the script's exit status.
-sed -n '/^SONOBUOY_[A-Z_]*=/p;/^teardown_sonobuoy_namespace() {/,/^}/p;/^teardown_sonobuoy_namespace_bounded() {/,/^}/p;/^_exit_cleanup() {/,/^}/p' "$SCRIPT" > "$T/teardown.sh"
+sed -n '/^SONOBUOY_[A-Z_]*=/p;/^teardown_sonobuoy_namespace() {/,/^}/p;/^_exit_cleanup() {/,/^}/p' "$SCRIPT" > "$T/teardown.sh"
 grep -q '^trap _exit_cleanup EXIT$' "$SCRIPT" && TRAP_WIRED=1 || TRAP_WIRED=0
 check "06-run-sonobuoy.sh wires _exit_cleanup as its EXIT trap" 1 "$TRAP_WIRED"
 
@@ -138,43 +138,41 @@ PATH="$T/bin:$PATH" MODE=notfound CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=
 check "sonobuoy delete --wait runs under timeout with the drain budget -- an unbounded delete hangs the run before the drain deadline applies" 1 \
   "$(grep -c 'sudo timeout 42 sonobuoy delete --all --wait' "$T/calls")"
 
-# A hung `sonobuoy status` must be killed by its per-call in-VM timeout and count as
-# not drained (never as drained), else the EXIT path blocks past the deadline.
-cat > "$T/bin/limactl" <<'STUB'
-#!/usr/bin/env bash
-case "$*" in
-  *"sonobuoy delete"*) ;;
-  *"sonobuoy status"*)
-    a="$*"; n=${a#*timeout }; n=${n%% *}
-    case "$*" in *"sudo timeout "*) timeout "$n" sleep 120; exit $? ;; *) exec sleep 120 ;; esac ;;
-esac
-STUB
-START=$SECONDS
-OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
-  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 _TEARDOWN_SONOBUOY=1 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
-  timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
-ELAPSED=$(( SECONDS - START ))
-check "hung sonobuoy status preserves the script's exit status instead of blocking the EXIT path" 7 "$RC"
-[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
-check "hung sonobuoy status returns within the drain deadline -- an unbounded status call hangs every run's exit" 1 "$BOUNDED"
-check "hung sonobuoy status is reported as not drained, never as drained" 1 "$(printf '%s\n' "$OUT" | grep -c 'did not drain within 3s')"
-OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
-  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 \
-  timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
-check "pre-run hung sonobuoy status exits 1 -- a timed-out status must not read as drained" 1 "$RC"
-check "pre-run hung sonobuoy status does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
-
-# The whole post-run teardown is bounded by a host-side watchdog: in-VM timeouts
-# do not cover a hung host kubectl or a wedged limactl/ssh transport, and either
-# would swallow the script's exit status on the EXIT path.
+# Real `limactl shell` forks ssh, and real kubectl may fork helpers: a hung stub
+# must therefore leave a NON-exec grandchild, and teardown must kill the whole
+# process group. A surviving grandchild keeps the caller's stdout open and
+# hangs the run's exit.
+HANG_STUB='#!/usr/bin/env bash
+sleep 120 &
+echo $! >> "$GC"
+wait'
+grandchildren_dead() {
+  local p n=0 alive=0
+  [ -s "$GC" ] || { echo "no-grandchild-recorded"; return; }
+  while read -r p; do
+    n=$(( n + 1 ))
+    kill -0 "$p" 2>/dev/null && alive=$(( alive + 1 ))
+  done < "$GC"
+  [ "$alive" -eq 0 ] && echo "dead" || echo "$alive-of-$n-alive"
+}
 run_hang() {
+  : > "$GC"
   START=$SECONDS
-  OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm \
-    SONOBUOY_DRAIN_TIMEOUT_SECONDS=2 SONOBUOY_WATCHDOG_MARGIN_SECONDS=2 \
+  OUT=$(PATH="$T/bin:$PATH" MODE=present CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm GC="$GC" \
+    SONOBUOY_DRAIN_TIMEOUT_SECONDS=2 SONOBUOY_HOST_GRACE_SECONDS=1 SONOBUOY_KUBECTL_TIMEOUT_SECONDS=1 \
     _TEARDOWN_SONOBUOY=1 REWRITTEN="$T/rewritten" _WATCHDOG_PID="" \
-    timeout 40 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
+    timeout 60 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; trap _exit_cleanup EXIT; exit 7" 2>&1) && RC=0 || RC=$?
   ELAPSED=$(( SECONDS - START ))
 }
+GC="$T/grandchildren"
+
+printf '%s\n' "$HANG_STUB" > "$T/bin/limactl"
+run_hang
+check "hung limactl in post-run teardown preserves the script's exit status" 7 "$RC"
+[ "$ELAPSED" -lt 25 ] && BOUNDED=1 || BOUNDED=0
+check "hung limactl cannot hold the EXIT path past the drain deadline plus grace" 1 "$BOUNDED"
+check "hung limactl's grandchild (ssh) is killed with its process group, not reparented and left holding stdout" dead "$(grandchildren_dead)"
+check "hung limactl is reported as not drained, never as drained" 1 "$(printf '%s\n' "$OUT" | grep -c 'did not drain within 2s')"
 
 cat > "$T/bin/limactl" <<'STUB'
 #!/usr/bin/env bash
@@ -182,25 +180,31 @@ case "$*" in
   *"sonobuoy status"*) exit 1 ;;
 esac
 STUB
+printf '%s\n' "$HANG_STUB" > "$T/bin/kubectl"
+run_hang
+check "hung host kubectl in post-run teardown preserves the script's exit status" 7 "$RC"
+[ "$ELAPSED" -lt 25 ] && BOUNDED=1 || BOUNDED=0
+check "hung host kubectl cannot hold the EXIT path past its bound" 1 "$BOUNDED"
+check "hung host kubectl's grandchild is killed with its process group" dead "$(grandchildren_dead)"
+check "hung host kubectl is not reported as a verified deletion" 0 "$(printf '%s\n' "$OUT" | grep -c 'has been deleted')"
+
+# Pre-run: a wedged limactl on every call must still fail the script at the deadline.
+printf '%s\n' "$HANG_STUB" > "$T/bin/limactl"
 cat > "$T/bin/kubectl" <<'STUB'
 #!/usr/bin/env bash
-exec sleep 120
+echo "NAME      STATUS   AGE"
 STUB
-run_hang
-check "hung host kubectl on the EXIT path preserves the script's exit status" 7 "$RC"
-[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
-check "hung host kubectl cannot hold the EXIT path past the watchdog deadline" 1 "$BOUNDED"
-check "watchdog kill is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'teardown exceeded 4s and was killed')"
-
-cat > "$T/bin/limactl" <<'STUB'
-#!/usr/bin/env bash
-exec sleep 120
-STUB
-run_hang
-check "hung limactl transport on the EXIT path preserves the script's exit status" 7 "$RC"
-[ "$ELAPSED" -lt 15 ] && BOUNDED=1 || BOUNDED=0
-check "hung limactl transport cannot hold the EXIT path past the watchdog deadline" 1 "$BOUNDED"
-check "watchdog kill of hung limactl is logged loudly" 1 "$(printf '%s\n' "$OUT" | grep -c 'teardown exceeded 4s and was killed')"
+: > "$GC"
+START=$SECONDS
+OUT=$(PATH="$T/bin:$PATH" CALLS="$T/calls" KUBECONFIG=/dev/null VM_NAME=vm GC="$GC" \
+  SONOBUOY_DRAIN_TIMEOUT_SECONDS=3 SONOBUOY_HOST_GRACE_SECONDS=1 \
+  timeout 60 bash -c "source '$T/fn.sh'; source '$T/teardown.sh'; teardown_sonobuoy_namespace pre 'pre'; echo REACHED-RUN" 2>&1) && RC=0 || RC=$?
+ELAPSED=$(( SECONDS - START ))
+check "pre-run hung limactl exits 1 -- a wedged transport must not read as drained" 1 "$RC"
+check "pre-run hung limactl does not fall through to the run" 0 "$(printf '%s\n' "$OUT" | grep -c 'REACHED-RUN')"
+[ "$ELAPSED" -lt 25 ] && BOUNDED=1 || BOUNDED=0
+check "pre-run hung limactl exits at the deadline instead of blocking forever" 1 "$BOUNDED"
+check "pre-run hung limactl's grandchildren are all killed" dead "$(grandchildren_dead)"
 
 # Pre-run: a limactl transport failure (rc 255) is not evidence the namespace drained.
 cat > "$T/bin/limactl" <<'STUB'
