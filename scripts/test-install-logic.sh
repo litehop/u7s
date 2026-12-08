@@ -1192,6 +1192,7 @@ write_persist_config_write_runner() {
     echo 'IFACE="$3"'
     echo 'NODE_IP="${4:-}"; NODE_IPS_EXPLICIT=0; [ -z "$NODE_IP" ] || NODE_IPS_EXPLICIT=1'
     echo 'POD_MTU="${5:-}"; POD_MTU_EXPLICIT=0; [ -z "$POD_MTU" ] || POD_MTU_EXPLICIT=1'
+    echo 'ENABLE_CONTROLLERS="${6:-}"'
     echo 'WORKER_MODE=0; CLUSTER_DNS=10.96.0.10; SERVICE_CIDR=10.96.0.0/12; POD_CLUSTER_CIDR=10.244.0.0/16'
     awk 'prev == "{" && /NODE_NAME=/ {p=1; print prev} p {print} p && /^} > "\$CONFIG_FILE"$/ {exit} {prev=$0}' "$install_script"
   } > "$runner"
@@ -1209,8 +1210,15 @@ write_persist_config_check_runner() {
     echo 'IFACE="$4"'
     echo 'NODE_IP="${5:-}"'
     echo 'POD_MTU="${6:-}"'
+    echo 'ENABLE_CONTROLLERS="${7:-}"; ENABLE_CONTROLLERS_EXPLICIT=0; [ -z "${8:-}" ] || ENABLE_CONTROLLERS_EXPLICIT=1'
+    sed -n '/^# BEGIN kcm_controller_excludes$/,/^# END kcm_controller_excludes$/p' "$install_script"
+    sed -n '/^KCM_DISABLED_CONTROLLERS=/p' "$install_script"
+    echo 'KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")"'
     awk '/^PERSISTED_NODE_NAME=""$/,/^# --- Network ranges: defaults/ { if ($0 !~ /^# --- Network ranges: defaults/) print }' "$install_script"
     grep -F '|| POD_MTU="$PERSISTED_POD_MTU"' "$install_script" || true
+    awk '/^  if \[ "\$ENABLE_CONTROLLERS_EXPLICIT" -eq 0 \]; then$/,/^  fi$/' "$install_script"
+    echo 'echo "ENABLE=$ENABLE_CONTROLLERS"'
+    echo 'echo "EXCL=$KCM_CONTROLLER_EXCLUDES"'
     echo 'echo "POD_MTU=$POD_MTU"'
     echo 'echo "NODE_NAME=$NODE_NAME"'
     echo 'echo "IFACE=$IFACE"'
@@ -1255,6 +1263,28 @@ assert "a new --pod-mtu overrides the persisted one" \
   "$(printf "%s\n" "$(bash "$PERSIST_CHECK_RUNNER" "$mtu_persist_dir" 1 "" "" "" 1400 2>&1)" | drain_grep -qx 'POD_MTU=1400' && echo 1 || echo 0)"
 assert "with nothing persisted, a re-run without --pod-mtu stays unset (derived)" \
   "$(printf "%s\n" "$(bash "$PERSIST_CHECK_RUNNER" "$PERSIST_WORK/mtu-derived" 1 "" "" "" "" 2>&1)" | drain_grep -qx 'POD_MTU=' && echo 1 || echo 0)"
+
+# --enable-controller persists like --pod-mtu: without it a bare re-run or upgrade
+# silently turns a re-enabled controller (and its feature) off again. A flag on
+# a re-run replaces the saved value; an explicit empty one resets to the default.
+ctl_dir="$PERSIST_WORK/ctl-persist"
+mkdir -p "$ctl_dir"
+bash "$PERSIST_WRITE_RUNNER" "$ctl_dir" "node-a" "eth0" "" "" "ttl"
+assert_true "--enable-controller is persisted to \$STATE_DIR/config" \
+  grep -qF 'ENABLE_CONTROLLERS="ttl"' "$ctl_dir/config"
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "" "" 2>&1)"
+assert "a bare re-run still enables ttl, i.e. does not exclude -ttl-controller (else an upgrade silently turns the controller off)" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=ttl' && ! printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-resourceclaim-controller' && echo 1 || echo 0)"
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "resourceclaim" 1 2>&1)"
+assert "a new --enable-controller replaces the saved set" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=resourceclaim' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && echo 1 || echo 0)"
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "" 1 2>&1)"
+assert "an explicit empty value resets to all controllers disabled, so there is a way back to the default" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && echo 1 || echo 0)"
+mkdir -p "$PERSIST_WORK/ctl-default"
+bash "$PERSIST_WRITE_RUNNER" "$PERSIST_WORK/ctl-default" "node-a" "eth0"
+assert_false "nothing re-enabled writes no ENABLE_CONTROLLERS line" \
+  grep -q 'ENABLE_CONTROLLERS' "$PERSIST_WORK/ctl-default/config"
 
 # Case 2: an upgrade re-run with no --iface/--node-name flags (NODE_NAME/IFACE
 # arrive empty, exactly as install.sh's own flag-parsing leaves them unset)
@@ -2638,6 +2668,7 @@ golden_scenario='SERVICE_CIDR=10.96.0.0/12; POD_CLUSTER_CIDR=10.244.0.0/16; CLUS
 BIN_DIR=/usr/local/bin; STATE_DIR=/var/lib/u7s; IFACE=eth0; IFACE_IP=192.168.1.5; IFACE_IP_HOST=192.168.1.5; APISERVER_LISTEN=192.168.1.5:6443; NODE_IPS=192.168.1.5; APISERVER_EXTRA_SANS_FLAG=""; NODE_NAME=n1; KUBE_VERSION=1.37.3
 validate_network_config 0 || exit 1
 KCM_NODE_CIDR_MASK_FLAGS="$(kcm_node_cidr_mask_flags)"
+KCM_CONTROLLER_EXCLUDES=""
 '
 for allow in 0 1; do
   golden_scenario+="ALLOW_SERVICE_EXTERNAL_IPS=$allow
@@ -3665,6 +3696,39 @@ assert "write_private stages through a dotfile beside the destination, so no hal
 assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat >' (default umask 0644)" \
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"
+
+# --- --enable-controller / KCM_DISABLED_CONTROLLERS ---------------------------
+eval "$(sed -n '/^# BEGIN kcm_controller_excludes$/,/^# END kcm_controller_excludes$/p' "$INSTALL")"
+KCM_DISABLED_CONTROLLERS="$(sed -n 's/^KCM_DISABLED_CONTROLLERS="\(.*\)"$/\1/p' "$INSTALL")"
+assert_true "install.sh exposes KCM_DISABLED_CONTROLLERS and kcm_controller_excludes to the test" \
+  test -n "$KCM_DISABLED_CONTROLLERS"
+all_excl="$(kcm_controller_excludes "")"
+assert "with nothing re-enabled every disabled controller is excluded as -<name>-controller -- a wrong suffix is an unknown name and crash-loops KCM" \
+  "$([ "$all_excl" = "$(for d in $KCM_DISABLED_CONTROLLERS; do printf ',-%s-controller' "$d"; done)" ] && echo 1 || echo 0)"
+one_excl="$(kcm_controller_excludes "storage-version-migrator, resourceclaim")"
+assert "--enable-controller drops exactly the named controllers from the exclusions, so the feature's controller really runs" \
+  "$([[ "$one_excl" != *storage-version-migrator* && "$one_excl" != *resourceclaim* && "$one_excl" == *-ttl-controller* ]] && echo 1 || echo 0)"
+assert_false "an unknown --enable-controller name fails at install time, not as a KCM crash-loop" \
+  kcm_controller_excludes "not-a-controller" 2>/dev/null
+assert_false "a controller u7s does not disable (ttl-after-finished) is rejected rather than silently ignored" \
+  kcm_controller_excludes "ttl-after-finished" 2>/dev/null
+assert_true "the kcm unit splices KCM_CONTROLLER_EXCLUDES into --controllers" \
+  grep -qF -- '-service-cidr-controller$KCM_CONTROLLER_EXCLUDES ' "$INSTALL"
+# Golden: the full --controllers value with every default exclusion. The expected
+# string is written out by hand from upstream release-1.37 controller names, so a
+# typo in KCM_DISABLED_CONTROLLERS (an unknown name crash-loops KCM) fails here.
+kcm_line="$(awk '$0 == "write_private /etc/systemd/system/u7s-kcm.service <<EOF" {p=1; next} p && /^EOF$/ {exit} p && /^ExecStart=/ {print}' "$INSTALL")"
+KCM_CONTROLLER_EXCLUDES="$all_excl" STATE_DIR=/s BIN_DIR=/b POD_CLUSTER_CIDR=10.244.0.0/16 SERVICE_CIDR=10.96.0.0/12 KCM_NODE_CIDR_MASK_FLAGS=
+rendered_kcm="$(eval "cat <<EOF
+$kcm_line
+EOF")"
+rendered_controllers="$(grep -o -e '--controllers=[^ ]*' <<<"$rendered_kcm")"
+want_controllers='--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-certificatesigningrequest-cleaner-controller,-persistentvolume-expander-controller,-resourceclaim-controller,-device-taint-eviction-controller,-ttl-controller,-legacy-serviceaccount-token-cleaner-controller,-validatingadmissionpolicy-status-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-kube-apiserver-serving-clustertrustbundle-publisher-controller,-podcertificaterequest-cleaner-controller,-podgroup-protection-controller'
+assert "the rendered KCM --controllers carries exactly the 12 upstream controller names, so a typo in the disabled list cannot ship" \
+  "$([ "$rendered_controllers" = "$want_controllers" ] && echo 1 || echo 0)"
+rig_excl="$(sed -n 's/^KCM_TRIM_EXCLUDE="${KCM_TRIM_EXCLUDE:-\(.*\)}"$/\1/p' "$ROOT_DIR/scripts/conformance/kcm-mode.sh")"
+assert "the conformance rig's trim set equals what install.sh disables, so the gate validates what ships" \
+  "$([ "$(tr ',' '\n' <<<"$rig_excl" | sort)" = "$(tr ',' '\n' <<<"$all_excl" | sed '/^$/d' | sort)" ] && echo 1 || echo 0)"
 
 echo ""
 echo "Results:${PASS} passed, ${FAIL} failed"
