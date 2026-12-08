@@ -1285,6 +1285,14 @@ mkdir -p "$PERSIST_WORK/ctl-default"
 bash "$PERSIST_WRITE_RUNNER" "$PERSIST_WORK/ctl-default" "node-a" "eth0"
 assert_false "nothing re-enabled writes no ENABLE_CONTROLLERS line" \
   grep -q 'ENABLE_CONTROLLERS' "$PERSIST_WORK/ctl-default/config"
+# Upgrade from a config written before --enable-controller existed: no
+# ENABLE_CONTROLLERS line, so all disabled controllers stay disabled and the
+# persisted node settings are still honoured.
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$PERSIST_WORK/ctl-default" 1 "" "" "" "" "" "" 2>&1)"
+assert "upgrading a pre-existing config with no ENABLE_CONTROLLERS line keeps all 12 controllers disabled" \
+  "$([ "$(printf '%s\n' "$ctl_out" | sed -n 's/^EXCL=//p' | tr ',' '\n' | grep -c -e '^-.*-controller$')" -eq 12 ] && printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=' && echo 1 || echo 0)"
+assert "the pre-existing config upgrade still restores the persisted node-name and iface (the rest of the re-run is unchanged)" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'NODE_NAME=node-a' && printf '%s\n' "$ctl_out" | drain_grep -qx 'IFACE=eth0' && echo 1 || echo 0)"
 
 # Case 2: an upgrade re-run with no --iface/--node-name flags (NODE_NAME/IFACE
 # arrive empty, exactly as install.sh's own flag-parsing leaves them unset)
@@ -2747,15 +2755,20 @@ assert_true "flannel's CNI delegate carries the resolved pod MTU, so every pod i
   grep -qE '^ +"mtu": 1386,$' "$MTU_DEST/flannel.yaml"
 assert_true "the install flow resolves the pod MTU on a control plane only (a worker has no flannel manifest to render)" \
   grep -qF 'resolve_pod_mtu || exit 1' "$INSTALL"
-worker_guard="$(awk '/^  if \[ -n "\$SERVICE_CIDR" \] \|\| .*POD_MTU/ {p=1} p {print} p && /^  fi$/ {exit}' "$INSTALL")"
+worker_guard="$(awk '/^  if \[ -n "\$SERVICE_CIDR" \] \|\| .*POD_MTU/ {p=1} /^  if \[ "\$JOIN_MODE" -eq 1 \]; then$/ {exit} p {print}' "$INSTALL")"
 assert "the worker guard was extracted from install.sh (if this fails the next checks test nothing)" \
   "$([ -n "$worker_guard" ] && echo 1 || echo 0)"
-net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=1300
+net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=1300; ENABLE_CONTROLLERS=""
 '"$worker_guard"'
 echo not-refused'
 assert "a worker is refused --pod-mtu (the CNI config is cluster-wide, applied from the control plane)" \
   "$([ "$NET_STATUS" -ne 0 ] && printf '%s' "$NET_OUT" | drain_grep -qF -- '--pod-mtu' && echo 1 || echo 0)"
-net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""
+net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""; ENABLE_CONTROLLERS=ttl
+'"$worker_guard"'
+echo not-refused'
+assert "a worker is refused --enable-controller rather than silently ignoring it (a worker runs no kube-controller-manager)" \
+  "$([ "$NET_STATUS" -ne 0 ] && printf '%s' "$NET_OUT" | drain_grep -qF -- '--enable-controller' && echo 1 || echo 0)"
+net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""; ENABLE_CONTROLLERS=""
 '"$worker_guard"'
 echo not-refused'
 assert "a worker with no control-plane flags passes the guard" \
@@ -3726,6 +3739,13 @@ rendered_controllers="$(grep -o -e '--controllers=[^ ]*' <<<"$rendered_kcm")"
 want_controllers='--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-certificatesigningrequest-cleaner-controller,-persistentvolume-expander-controller,-resourceclaim-controller,-device-taint-eviction-controller,-ttl-controller,-legacy-serviceaccount-token-cleaner-controller,-validatingadmissionpolicy-status-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-kube-apiserver-serving-clustertrustbundle-publisher-controller,-podcertificaterequest-cleaner-controller,-podgroup-protection-controller'
 assert "the rendered KCM --controllers carries exactly the 12 upstream controller names, so a typo in the disabled list cannot ship" \
   "$([ "$rendered_controllers" = "$want_controllers" ] && echo 1 || echo 0)"
+upstream_names="$ROOT_DIR/scripts/testdata/kcm-controller-names.txt"
+assert "the upstream names fixture is non-empty (if this fails the next checks test nothing)" \
+  "$([ "$(grep -vc '^#' "$upstream_names")" -gt 40 ] && echo 1 || echo 0)"
+for d in $KCM_DISABLED_CONTROLLERS; do
+  assert "KCM_DISABLED_CONTROLLERS entry '$d' is an upstream release-1.37 controller (an unknown name crash-loops KCM), independent of the golden string above" \
+    "$(grep -qxF -- "$d-controller" "$upstream_names" && echo 1 || echo 0)"
+done
 rig_excl="$(sed -n 's/^KCM_TRIM_EXCLUDE="${KCM_TRIM_EXCLUDE:-\(.*\)}"$/\1/p' "$ROOT_DIR/scripts/conformance/kcm-mode.sh")"
 assert "the conformance rig's trim set equals what install.sh disables, so the gate validates what ships" \
   "$([ "$(tr ',' '\n' <<<"$rig_excl" | sort)" = "$(tr ',' '\n' <<<"$all_excl" | sed '/^$/d' | sort)" ] && echo 1 || echo 0)"

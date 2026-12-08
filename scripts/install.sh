@@ -2265,6 +2265,10 @@ if [ "$WORKER_MODE" -eq 1 ]; then
     echo "error: --service-cidr/--cluster-cidr/--cluster-dns/--pod-mtu are control-plane settings; a joining or already-joined worker reads them from the cluster (kube-system/u7s-cluster-config) or has none" >&2
     exit 1
   fi
+  if [ -n "$ENABLE_CONTROLLERS" ]; then
+    echo "error: --enable-controller is a control-plane setting (it selects kube-controller-manager controllers); a joining or already-joined worker runs none" >&2
+    exit 1
+  fi
   if [ "$JOIN_MODE" -eq 1 ]; then
     join_discover
   else
