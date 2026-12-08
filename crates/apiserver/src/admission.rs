@@ -1323,6 +1323,28 @@ enum RuleMatch {
     },
 }
 
+/// The CRD serving the requested resource. Only "no such CRD" means there are no equivalent
+/// versions; any other failure returns 500 InternalError regardless of failurePolicy
+/// (upstream `ShouldCallHook`).
+async fn find_served_crd<S: Store>(
+    state: &AppState<S>,
+    ctx: &AdmissionContext<'_>,
+) -> Result<Option<crate::handlers::cr::CrContext>, StatusError> {
+    let base_resource = split_subresource(ctx.resource).0;
+    match crate::handlers::cr::find_crd(state, ctx.group, ctx.version, base_resource).await {
+        Ok(crd) => Ok(Some(crd)),
+        Err(e)
+            if matches!(
+                e.0,
+                axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::GONE
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Upstream `ShouldCallHook` rule phase: an exact rule match first, then — only under
 /// `matchPolicy: Equivalent` — a match at another served version of the same resource.
 ///
@@ -1373,22 +1395,9 @@ async fn match_webhook_rules<S: Store>(
     if candidates.is_empty() {
         return Ok(None);
     }
-    let base_resource = split_subresource(ctx.resource).0;
-    // Only "no such CRD" means there are no equivalents; any other failure returns 500
-    // InternalError regardless of failurePolicy (upstream ShouldCallHook).
-    let crd =
-        match crate::handlers::cr::find_crd(state, ctx.group, ctx.version, base_resource).await {
-            Ok(crd) => crd,
-            Err(e)
-                if matches!(
-                    e.0,
-                    axum::http::StatusCode::NOT_FOUND | axum::http::StatusCode::GONE
-                ) =>
-            {
-                return Ok(None)
-            }
-            Err(e) => return Err(e),
-        };
+    let Some(crd) = find_served_crd(state, ctx).await? else {
+        return Ok(None);
+    };
     let Some(version) = candidates
         .into_iter()
         .find(|v| crd.served_versions.iter().any(|s| s == v))
@@ -1434,6 +1443,32 @@ async fn convert_to_version<S: Store>(
     Ok(converted)
 }
 
+/// The version and CRD the request's objects must be shown at, or `None` when they are shown
+/// as stored in the request. An Equivalent match shows them at the matched version; an exact
+/// one at the addressed version when the stored copy (a DELETE's, or an UPDATE's old object) is
+/// at another version of the group.
+async fn conversion_target<S: Store>(
+    state: &AppState<S>,
+    ctx: &AdmissionContext<'_>,
+    matched: &RuleMatch,
+    object: &serde_json::Value,
+    old_object: Option<&serde_json::Value>,
+) -> Result<Option<(String, crate::handlers::cr::CrContext)>, StatusError> {
+    match matched {
+        RuleMatch::Equivalent { version, crd } => Ok(Some((version.clone(), (**crd).clone()))),
+        RuleMatch::Exact
+            if is_other_version_of_group(object, ctx.group, ctx.version)
+                || old_object
+                    .is_some_and(|old| is_other_version_of_group(old, ctx.group, ctx.version)) =>
+        {
+            Ok(find_served_crd(state, ctx)
+                .await?
+                .map(|crd| (ctx.version.to_string(), crd)))
+        }
+        RuleMatch::Exact => Ok(None),
+    }
+}
+
 /// The AdmissionReview a matched webhook receives, plus the object it was shown (the
 /// version a mutating webhook's patch applies to). For an Equivalent match the object is
 /// converted to the matched version and `kind`/`resource` follow it, while
@@ -1447,38 +1482,26 @@ async fn build_webhook_review<S: Store>(
     old_object: Option<&Arc<serde_json::Value>>,
 ) -> Result<(AdmissionReview, Arc<serde_json::Value>), StatusError> {
     let mut review = build_review(uid, ctx, object, old_object);
-    let delete_crd;
-    let (version, crd) = match matched {
-        RuleMatch::Equivalent { version, crd } => (version.as_str(), &**crd),
-        // A DELETE's bodies are the stored copy, but `kind` names the addressed version.
-        RuleMatch::Exact
-            if ctx.operation == "DELETE"
-                && is_other_version_of_group(object, ctx.group, ctx.version) =>
-        {
-            delete_crd = crate::handlers::cr::find_crd(
-                state,
-                ctx.group,
-                ctx.version,
-                split_subresource(ctx.resource).0,
-            )
-            .await?;
-            (ctx.version, &delete_crd)
-        }
-        RuleMatch::Exact => return Ok((review, Arc::clone(object))),
+    let Some((version, crd)) =
+        conversion_target(state, ctx, matched, object, old_object.map(|o| &**o)).await?
+    else {
+        return Ok((review, Arc::clone(object)));
     };
-    let seen = Arc::new(convert_to_version(state, crd, ctx.group, version, object).await?);
+    let seen = Arc::new(convert_to_version(state, &crd, ctx.group, &version, object).await?);
     let seen_old = match old_object {
         Some(old) => Some(Arc::new(
-            convert_to_version(state, crd, ctx.group, version, old).await?,
+            convert_to_version(state, &crd, ctx.group, &version, old).await?,
         )),
         None => None,
     };
     if let Some(req) = review.request.as_mut() {
         if req.kind.group == ctx.group {
-            req.kind.version = version.to_string();
+            req.kind.version = version.clone();
         }
-        req.resource.version = version.to_string();
-        req.object = Arc::clone(&seen);
+        req.resource.version = version;
+        if ctx.operation != "DELETE" {
+            req.object = Arc::clone(&seen);
+        }
         if req.old_object.is_some() {
             req.old_object = seen_old;
         }
@@ -2203,50 +2226,146 @@ async fn fetch_mutating_policies<S: Store>(state: &AppState<S>) -> Arc<Vec<serde
     Arc::new(policies)
 }
 
-/// Returns true if the given resource matches the policy's matchConstraints.
-///
-/// An absent or empty matchConstraints matches all resources. Each resourceRule in
-/// matchConstraints must match (apiGroups, apiVersions, resources, operations are OR-within,
-/// AND-across rules in the context of the policy as a whole, matching any rule).
-pub(crate) fn matches_match_constraints(
-    policy: &serde_json::Value,
-    group: &str,
-    version: &str,
-    resource: &str,
-    namespace: Option<&str>,
-    operation: &str,
-) -> bool {
-    let mc = &policy["spec"]["matchConstraints"];
-    if mc.is_null() {
-        return true; // absent matchConstraints matches everything
-    }
-    resource_rules_select(mc, group, version, resource, namespace, operation)
-}
-
-/// Whether a `matchConstraints`/`matchResources` object selects the request: any
+/// Whether a `matchConstraints`/`matchResources` object selects the request at one of
+/// `versions` (in preference order), returning the first version that satisfies it: any
 /// `resourceRules` entry matches (none declared selects everything) and no
-/// `excludeResourceRules` entry matches.
-pub(crate) fn resource_rules_select(
+/// `excludeResourceRules` entry matches at any of `versions`. An absent `mc` selects
+/// everything.
+pub(crate) fn resource_rules_select<'v>(
     mc: &serde_json::Value,
     group: &str,
-    version: &str,
+    versions: &[&'v str],
     resource: &str,
     namespace: Option<&str>,
     operation: &str,
-) -> bool {
-    let matches = |rule: &serde_json::Value| {
-        matches_rule(rule, group, version, resource, namespace, operation)
+) -> Option<&'v str> {
+    let any_rule_at = |key: &str, version: &str| {
+        mc[key].as_array().is_some_and(|rules| {
+            rules
+                .iter()
+                .any(|rule| matches_rule(rule, group, version, resource, namespace, operation))
+        })
     };
-    if mc["excludeResourceRules"]
-        .as_array()
-        .is_some_and(|rules| rules.iter().any(matches))
+    if versions
+        .iter()
+        .any(|v| any_rule_at("excludeResourceRules", v))
     {
-        return false;
+        return None;
     }
     match mc["resourceRules"].as_array() {
-        Some(rules) if !rules.is_empty() => rules.iter().any(matches),
-        _ => true,
+        Some(rules) if !rules.is_empty() => versions
+            .iter()
+            .copied()
+            .find(|v| any_rule_at("resourceRules", v)),
+        _ => versions.first().copied(),
     }
+}
+
+/// How a policy's `matchConstraints` (or a binding's `matchResources`) selected a request:
+/// at the addressed version, or, under `matchPolicy: Equivalent` (the default), through
+/// another served version of the same resource. An `excludeResourceRules` entry naming any
+/// equivalent version excludes the request, so a policy cannot be sidestepped by writing at a
+/// version its rules do not name (upstream `matching.Matcher`).
+///
+/// u7s's only multi-version resources are CRDs, so equivalence is the CRD's served versions.
+/// A CRD lookup happens only when the rules name a version other than the addressed one.
+async fn match_resource_rules<S: Store>(
+    state: &AppState<S>,
+    mc: &serde_json::Value,
+    ctx: &AdmissionContext<'_>,
+) -> Result<Option<RuleMatch>, StatusError> {
+    let select = |versions: &[&str]| {
+        resource_rules_select(
+            mc,
+            ctx.group,
+            versions,
+            ctx.resource,
+            ctx.namespace,
+            ctx.operation,
+        )
+        .map(str::to_string)
+    };
+    let mut named: Vec<&str> = Vec::new();
+    if mc["matchPolicy"].as_str() != Some("Exact") {
+        for key in ["resourceRules", "excludeResourceRules"] {
+            for rule in mc[key].as_array().into_iter().flatten() {
+                for v in rule["apiVersions"].as_array().into_iter().flatten() {
+                    match v.as_str() {
+                        Some(v) if v != "*" && v != ctx.version && !named.contains(&v) => {
+                            named.push(v)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    let exact = || select(&[ctx.version]).map(|_| RuleMatch::Exact);
+    if named.is_empty() {
+        return Ok(exact());
+    }
+    let Some(crd) = find_served_crd(state, ctx).await? else {
+        return Ok(exact());
+    };
+    let mut versions = vec![ctx.version];
+    versions.extend(
+        named
+            .into_iter()
+            .filter(|v| crd.served_versions.iter().any(|s| s == v)),
+    );
+    Ok(select(&versions).map(|version| {
+        if version == ctx.version {
+            RuleMatch::Exact
+        } else {
+            RuleMatch::Equivalent {
+                version,
+                crd: Box::new(crd),
+            }
+        }
+    }))
+}
+
+/// What a matched policy evaluates: `object`, `oldObject` and `request` as upstream shows
+/// them for the version the policy matched. An Equivalent match converts both objects and
+/// points `request.kind`/`request.resource` at the matched version, while
+/// `requestKind`/`requestResource` keep the client's original.
+struct PolicyObjects<'a> {
+    object: std::borrow::Cow<'a, serde_json::Value>,
+    old_object: std::borrow::Cow<'a, serde_json::Value>,
+    request: serde_json::Value,
+    /// Set when the objects were converted; needed to convert a mutated object back.
+    target: Option<(String, crate::handlers::cr::CrContext)>,
+}
+
+async fn policy_objects<'a, S: Store>(
+    state: &AppState<S>,
+    ctx: &AdmissionContext<'_>,
+    matched: &RuleMatch,
+    object: &'a serde_json::Value,
+    old_object: &'a serde_json::Value,
+) -> Result<PolicyObjects<'a>, StatusError> {
+    use std::borrow::Cow;
+    let target = conversion_target(state, ctx, matched, object, Some(old_object)).await?;
+    let (object, old_object) = match &target {
+        Some((version, crd)) => (
+            Cow::Owned(convert_to_version(state, crd, ctx.group, version, object).await?),
+            Cow::Owned(convert_to_version(state, crd, ctx.group, version, old_object).await?),
+        ),
+        None => (Cow::Borrowed(object), Cow::Borrowed(old_object)),
+    };
+    let mut request = webhook_match_condition_request(ctx, &object);
+    if let Some((version, _)) = &target {
+        if request["kind"]["group"] == ctx.group {
+            request["kind"]["version"] = version.clone().into();
+        }
+        request["resource"]["version"] = version.clone().into();
+    }
+    Ok(PolicyObjects {
+        object,
+        old_object,
+        request,
+        target,
+    })
 }
 
 /// The roots a ValidatingAdmissionPolicy or `matchConditions` expression is evaluated
@@ -2723,16 +2842,11 @@ pub async fn run_cel_mutating_policies<S: Store>(
         };
 
         // Check policy matchConstraints (resourceRules).
-        if !matches_match_constraints(
-            policy,
-            ctx.group,
-            ctx.version,
-            ctx.resource,
-            ctx.namespace,
-            ctx.operation,
-        ) {
+        let Some(matched) =
+            match_resource_rules(state, &policy["spec"]["matchConstraints"], ctx).await?
+        else {
             continue;
-        }
+        };
 
         // Check binding matchResources namespaceSelector.
         let binding_ns_selector: Option<LabelSelector> = binding["spec"]["matchResources"]
@@ -2772,23 +2886,27 @@ pub async fn run_cel_mutating_policies<S: Store>(
         }
 
         // Check binding matchResources resourceRules (same as matchConstraints logic).
-        if !resource_rules_select(
-            &binding["spec"]["matchResources"],
-            ctx.group,
-            ctx.version,
-            ctx.resource,
-            ctx.namespace,
-            ctx.operation,
-        ) {
+        if match_resource_rules(state, &binding["spec"]["matchResources"], ctx)
+            .await?
+            .is_none()
+        {
             continue;
         }
 
-        let request_val = webhook_match_condition_request(ctx, &object);
+        // The policy mutates the object at the version it matched; the result is converted
+        // back to the version the client wrote.
+        let PolicyObjects {
+            object: seen,
+            old_object: seen_old,
+            request: request_val,
+            target,
+        } = policy_objects(state, ctx, &matched, &object, &old_object_val).await?;
+        let mut working = seen.into_owned();
         let inputs = PolicyInputs {
             request: &request_val,
             namespace_object: &namespace_object_val,
-            old_object: &old_object_val,
-            request_resource: request_resource(ctx, &object),
+            old_object: &seen_old,
+            request_resource: request_resource(ctx, &working),
             rbac: &state.rbac_index,
             graph: &state.node_graph,
             user: &request_user,
@@ -2815,7 +2933,7 @@ pub async fn run_cel_mutating_policies<S: Store>(
                 }
             };
         for param in &params {
-            let errors = apply_map_mutations(policy, &mut object, &inputs, param.as_ref());
+            let errors = apply_map_mutations(policy, &mut working, &inputs, param.as_ref());
             // Upstream drops every error of an `Ignore` policy and otherwise denies with the
             // first one, after the remaining mutations have run.
             if ignore {
@@ -2836,6 +2954,12 @@ pub async fn run_cel_mutating_policies<S: Store>(
                 )));
             }
         }
+        object = match &target {
+            Some((_, crd)) => {
+                convert_to_version(state, crd, ctx.group, ctx.version, &working).await?
+            }
+            None => working,
+        };
     }
 
     Ok(object)
@@ -3282,16 +3406,11 @@ async fn run_validating_admission_policies<S: Store>(
         };
 
         // Check policy matchConstraints (resourceRules).
-        if !matches_match_constraints(
-            policy,
-            ctx.group,
-            ctx.version,
-            ctx.resource,
-            ctx.namespace,
-            ctx.operation,
-        ) {
+        let Some(matched) =
+            match_resource_rules(state, &policy["spec"]["matchConstraints"], ctx).await?
+        else {
             continue;
-        }
+        };
 
         // Check binding matchResources namespaceSelector.
         let binding_ns_selector: Option<LabelSelector> = binding["spec"]["matchResources"]
@@ -3332,25 +3451,22 @@ async fn run_validating_admission_policies<S: Store>(
         }
 
         // Check binding matchResources resourceRules (same as matchConstraints logic).
-        if !resource_rules_select(
-            &binding["spec"]["matchResources"],
-            ctx.group,
-            ctx.version,
-            ctx.resource,
-            ctx.namespace,
-            ctx.operation,
-        ) {
+        if match_resource_rules(state, &binding["spec"]["matchResources"], ctx)
+            .await?
+            .is_none()
+        {
             continue;
         }
 
         // Build a `request` JSON object from the admission context for CEL evaluation.
         // This allows VAP expressions to reference request.userInfo.username,
         // request.operation, request.name, request.namespace, and request.dryRun.
-        let request_val = webhook_match_condition_request(ctx, object);
+        let view = policy_objects(state, ctx, &matched, object, &old_object_val).await?;
+        let object = &*view.object;
         let inputs = PolicyInputs {
-            request: &request_val,
+            request: &view.request,
             namespace_object: &namespace_object_val,
-            old_object: &old_object_val,
+            old_object: &view.old_object,
             request_resource: request_resource(ctx, object),
             rbac: &state.rbac_index,
             graph: &state.node_graph,
@@ -3936,6 +4052,25 @@ pub async fn admit_write<S: Store>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn matches_match_constraints(
+        policy: &serde_json::Value,
+        group: &str,
+        version: &str,
+        resource: &str,
+        namespace: Option<&str>,
+        operation: &str,
+    ) -> bool {
+        resource_rules_select(
+            &policy["spec"]["matchConstraints"],
+            group,
+            &[version],
+            resource,
+            namespace,
+            operation,
+        )
+        .is_some()
+    }
 
     /// Webhook/VAP authors rely on upstream's resource/subresource rule grammar: a `pods` rule
     /// must not start gating pods/exec, while `pods/*` and `*/*` must reach subresources.

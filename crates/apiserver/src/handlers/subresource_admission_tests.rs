@@ -1943,6 +1943,308 @@ pub(crate) mod cases {
         assert_eq!(resp["spec"]["seen"], true);
     }
 
+    fn widget_rules(versions: &[&str], operations: &[&str]) -> Value {
+        json!({"resourceRules": [{
+            "apiGroups": ["example.com"], "apiVersions": versions,
+            "resources": ["widgets"], "operations": operations
+        }]})
+    }
+
+    /// A ValidatingAdmissionPolicy on `constraints` denying unless `expression` holds, bound
+    /// with `binding_match` as the binding's `matchResources`.
+    async fn put_widget_vap(
+        c: &Cluster,
+        constraints: Value,
+        binding_match: Option<Value>,
+        expression: &str,
+    ) {
+        put_registry(
+            &c.store,
+            "validatingadmissionpolicies/p",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": {"name": "p"},
+                "spec": {
+                    "matchConstraints": constraints,
+                    "validations": [{"expression": expression, "message": "policy says no"}]
+                }
+            }),
+        )
+        .await;
+        let mut binding_spec = json!({"policyName": "p", "validationActions": ["Deny"]});
+        if let Some(m) = binding_match {
+            binding_spec["matchResources"] = m;
+        }
+        put_registry(
+            &c.store,
+            "validatingadmissionpolicybindings/p",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicyBinding",
+                "metadata": {"name": "p"},
+                "spec": binding_spec
+            }),
+        )
+        .await;
+    }
+
+    async fn widgets_cluster() -> Cluster {
+        let c = Cluster::new().await;
+        let url = spawn_size_count_converter().await;
+        c.create(
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+            widgets_v1_v2_crd(Some(&url)),
+        )
+        .await;
+        c
+    }
+
+    async fn post_widget(c: &Cluster, version: &str, name: &str, spec: Value) -> StatusCode {
+        let mut body = widget_at(version, spec);
+        body["metadata"]["name"] = json!(name);
+        c.call("POST", &widgets_at(version), "application/json", body)
+            .await
+            .0
+    }
+
+    /// A policy written against v1 of a multi-version CRD must not be bypassable by writing
+    /// the same data at v2, and must judge the v1-shaped object (a v2 body read as v1 would
+    /// make `size` absent and deny everything, or nothing).
+    #[tokio::test]
+    async fn vap_on_v1_cannot_be_bypassed_by_writing_v2_and_judges_the_v1_object() {
+        let c = widgets_cluster().await;
+        put_widget_vap(
+            &c,
+            widget_rules(&["v1"], &["CREATE"]),
+            None,
+            "object.spec.size < 5",
+        )
+        .await;
+        assert_eq!(
+            post_widget(&c, "v1", "a", json!({"size": 9})).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_widget(&c, "v2", "b", json!({"count": 9})).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the same data at v2 must be denied by the v1 policy"
+        );
+        assert_eq!(
+            post_widget(&c, "v2", "c", json!({"count": 3})).await,
+            StatusCode::CREATED,
+            "a compliant v2 write must pass, which needs the object converted to v1"
+        );
+    }
+
+    /// `matchPolicy: Exact` is the opt-out: the v1 policy then ignores v2 writes.
+    #[tokio::test]
+    async fn vap_with_exact_match_policy_does_not_see_v2_writes() {
+        let c = widgets_cluster().await;
+        let mut constraints = widget_rules(&["v1"], &["CREATE"]);
+        constraints["matchPolicy"] = json!("Exact");
+        put_widget_vap(&c, constraints, None, "object.spec.size < 5").await;
+        assert_eq!(
+            post_widget(&c, "v2", "a", json!({"count": 9})).await,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            post_widget(&c, "v1", "b", json!({"size": 9})).await,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Exact still guards its own version"
+        );
+    }
+
+    /// Policies see `request.kind`/`resource` at the version they matched and
+    /// `requestKind`/`requestResource` at the client's, so a policy keyed on either is right.
+    #[tokio::test]
+    async fn vap_request_reports_matched_and_original_versions_for_an_equivalent_match() {
+        let c = widgets_cluster().await;
+        put_widget_vap(&c, widget_rules(&["v1"], &["CREATE"]), None, "false").await;
+        put_registry(
+            &c.store,
+            "validatingadmissionpolicies/p",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": {"name": "p"},
+                "spec": {
+                    "matchConstraints": widget_rules(&["v1"], &["CREATE"]),
+                    "validations": [{"expression": "false", "messageExpression":
+                        "[request.kind.version, request.resource.version, \
+                          request.requestKind.version, request.requestResource.version, \
+                          request.kind.kind, object.apiVersion].join(' ')"}]
+                }
+            }),
+        )
+        .await;
+        let (status, resp) = c
+            .call(
+                "POST",
+                &widgets_at("v2"),
+                "application/json",
+                widget_at("v2", json!({"count": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{resp}");
+        assert!(
+            resp["message"]
+                .as_str()
+                .unwrap()
+                .contains("v1 v1 v2 v2 Widget example.com/v1"),
+            "{resp}"
+        );
+    }
+
+    /// An UPDATE through the other version must be judged on converted new and old objects.
+    #[tokio::test]
+    async fn vap_on_v2_judges_v1_updates_on_v2_shaped_old_and_new_objects() {
+        let c = widgets_cluster().await;
+        assert_eq!(
+            post_widget(&c, "v1", "w", json!({"size": 3})).await,
+            StatusCode::CREATED
+        );
+        put_widget_vap(
+            &c,
+            widget_rules(&["v2"], &["UPDATE"]),
+            None,
+            "oldObject.spec.count == 3 && object.spec.count < 5",
+        )
+        .await;
+        let uri = format!("{}/w", widgets_at("v1"));
+        for (size, expected) in [(9, StatusCode::UNPROCESSABLE_ENTITY), (2, StatusCode::OK)] {
+            let (_, current) = c.call("GET", &uri, "application/json", Value::Null).await;
+            let mut body = widget_at("v1", json!({"size": size}));
+            body["metadata"]["name"] = json!("w");
+            body["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"].clone();
+            let (status, resp) = c.call("PUT", &uri, "application/json", body).await;
+            assert_eq!(status, expected, "size {size}: {resp}");
+            if expected != StatusCode::OK {
+                assert!(
+                    resp["message"].to_string().contains("policy says no"),
+                    "{resp}"
+                );
+            }
+        }
+    }
+
+    /// A DELETE at the other version is still guarded, with the stored object shown as
+    /// `oldObject` at the version the policy names.
+    #[tokio::test]
+    async fn vap_on_v2_guards_a_v1_delete_and_shows_old_object_as_v2() {
+        for (expression, allowed) in [
+            ("object == null && oldObject.spec.count == 4", true),
+            ("oldObject.spec.count == 99", false),
+        ] {
+            let c = widgets_cluster().await;
+            assert_eq!(
+                post_widget(&c, "v1", "w", json!({"size": 4})).await,
+                StatusCode::CREATED
+            );
+            put_widget_vap(&c, widget_rules(&["v2"], &["DELETE"]), None, expression).await;
+            let (status, resp) = c
+                .call(
+                    "DELETE",
+                    &format!("{}/w", widgets_at("v1")),
+                    "application/json",
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(
+                status.is_success(),
+                allowed,
+                "{expression}: {status} {resp}"
+            );
+        }
+    }
+
+    /// The binding's `matchResources` follows the same equivalence: a binding scoped to v1
+    /// must still apply to v2 writes, or scoping a policy through its binding is a bypass.
+    #[tokio::test]
+    async fn vap_binding_scoped_to_v1_still_applies_to_v2_writes() {
+        let c = widgets_cluster().await;
+        put_widget_vap(
+            &c,
+            json!({}),
+            Some(widget_rules(&["v1"], &["CREATE"])),
+            "object.metadata.name != 'bad'",
+        )
+        .await;
+        assert_eq!(
+            post_widget(&c, "v2", "bad", json!({})).await,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            post_widget(&c, "v2", "good", json!({})).await,
+            StatusCode::CREATED
+        );
+    }
+
+    /// Excluding v1 excludes the same resource written at v2; otherwise an exclusion is
+    /// ignored for any request that arrives through another version.
+    #[tokio::test]
+    async fn vap_exclude_rule_for_v1_also_excludes_v2_writes() {
+        let c = widgets_cluster().await;
+        let mut constraints = widget_rules(&["*"], &["CREATE"]);
+        constraints["excludeResourceRules"] =
+            widget_rules(&["v1"], &["CREATE"])["resourceRules"].clone();
+        put_widget_vap(&c, constraints, None, "false").await;
+        assert_eq!(
+            post_widget(&c, "v2", "a", json!({})).await,
+            StatusCode::CREATED,
+            "excluded through v1"
+        );
+        assert_eq!(
+            post_widget(&c, "v1", "b", json!({})).await,
+            StatusCode::CREATED,
+            "excluded at v1"
+        );
+    }
+
+    /// A MutatingAdmissionPolicy on v1 patches the v1-shaped object for a v2 write, and the
+    /// result must come back and persist in the right shape.
+    #[tokio::test]
+    async fn map_on_v1_mutates_a_v2_write_through_the_v1_shape() {
+        let c = widgets_cluster().await;
+        put_registry(
+            &c.store,
+            "mutatingadmissionpolicies/m",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicy",
+                "metadata": {"name": "m"},
+                "spec": {
+                    "matchConstraints": widget_rules(&["v1"], &["CREATE"]),
+                    "mutations": [{"patchType": "JSONPatch", "jsonPatch": {"expression":
+                        "[JSONPatch{op: 'replace', path: '/spec/size', value: 9}]"}}]
+                }
+            }),
+        )
+        .await;
+        put_registry(
+            &c.store,
+            "mutatingadmissionpolicybindings/m",
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingAdmissionPolicyBinding",
+                "metadata": {"name": "m"},
+                "spec": {"policyName": "m"}
+            }),
+        )
+        .await;
+        let (status, resp) = c
+            .call(
+                "POST",
+                &widgets_at("v2"),
+                "application/json",
+                widget_at("v2", json!({"count": 1})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{resp}");
+        assert_eq!(resp["apiVersion"], "example.com/v2", "{resp}");
+        assert_eq!(resp["spec"], json!({"count": 9}), "{resp}");
+    }
+
     /// A DELETE is stored at the storage version, but `kind` names the version the client
     /// addressed; the webhook must see an object of that same version, or a v2 policy reads
     /// a v1-shaped body labelled v2.
