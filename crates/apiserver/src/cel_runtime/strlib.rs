@@ -12,18 +12,34 @@ use crate::field_manager::go_quote;
 type V<'a> = Value<'a>;
 
 const REGEX_CACHE_MAX: usize = 256;
+/// Bounds compiled size (`Regex::memory_usage` plus the pattern); the lazy-DFA caches that
+/// searches allocate per thread are not counted.
 const REGEX_CACHE_MAX_BYTES: usize = 32 << 20;
 
-#[derive(Default)]
+type SharedRegexCache = Mutex<Option<RegexCache>>;
+
 struct RegexCache {
     entries: HashMap<String, Arc<Regex>>,
     bytes: usize,
+    max_bytes: usize,
 }
 
 impl RegexCache {
-    /// Evicts everything first when `weight` more bytes or one more entry would pass a bound.
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    /// Evicts everything first when `weight` more bytes or one more entry would pass a bound;
+    /// an entry heavier than the byte bound alone is not cached.
     fn insert(&mut self, pattern: &str, re: Arc<Regex>, weight: usize) {
-        if self.entries.len() >= REGEX_CACHE_MAX || self.bytes + weight > REGEX_CACHE_MAX_BYTES {
+        if weight > self.max_bytes {
+            return;
+        }
+        if self.entries.len() >= REGEX_CACHE_MAX || self.bytes + weight > self.max_bytes {
             self.entries.clear();
             self.bytes = 0;
         }
@@ -35,8 +51,12 @@ impl RegexCache {
 /// Compiles `pattern` with a bounded program size, through a shared cache bounded by entry
 /// count and by the compiled regexes' real memory.
 fn compile(pattern: &str) -> Result<Arc<Regex>, CelError> {
-    static CACHE: Mutex<Option<RegexCache>> = Mutex::new(None);
-    if let Some(re) = CACHE
+    static CACHE: SharedRegexCache = Mutex::new(None);
+    compile_in(&CACHE, pattern)
+}
+
+fn compile_in(cache: &SharedRegexCache, pattern: &str) -> Result<Arc<Regex>, CelError> {
+    if let Some(re) = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -59,10 +79,10 @@ fn compile(pattern: &str) -> Result<Arc<Regex>, CelError> {
         })?,
     );
     let weight = pattern.len() + re.memory_usage();
-    CACHE
+    cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(RegexCache::default)
+        .get_or_insert_with(|| RegexCache::new(REGEX_CACHE_MAX_BYTES))
         .insert(pattern, re.clone(), weight);
     Ok(re)
 }
@@ -691,7 +711,7 @@ mod tests {
     #[test]
     fn regex_cache_is_bounded_by_bytes_not_only_entries() {
         let re = Arc::new(Regex::new("a").unwrap());
-        let mut cache = RegexCache::default();
+        let mut cache = RegexCache::new(REGEX_CACHE_MAX_BYTES);
         let weight = REGEX_CACHE_MAX_BYTES / 4;
         for i in 0..20 {
             cache.insert(&format!("p{i}"), re.clone(), weight);
@@ -700,13 +720,31 @@ mod tests {
         }
     }
 
+    /// The cap must bound memory by compiled size, not pattern length: a short pattern that
+    /// expands to a large program has to be charged for the program.
     #[test]
-    fn compiled_regex_weight_reflects_real_memory() {
-        let small = Regex::new("a").unwrap().memory_usage();
-        let big = Regex::new("(a{50}){50}").unwrap().memory_usage();
-        assert!(
-            big > 10 * small,
-            "weight must grow with compiled size, not pattern length"
-        );
+    fn compile_charges_cache_for_compiled_size_not_pattern_length() {
+        let cache: SharedRegexCache = Mutex::new(Some(RegexCache::new(REGEX_CACHE_MAX_BYTES)));
+        let pattern = "(a{50}){50}";
+        let re = compile_in(&cache, pattern).unwrap();
+        let guard = cache.lock().unwrap();
+        let c = guard.as_ref().unwrap();
+        assert_eq!(c.bytes, pattern.len() + re.memory_usage());
+        assert!(c.bytes > 10 * pattern.len());
+    }
+
+    /// An entry heavier than the whole cap must not be pinned: the cap would otherwise be
+    /// soft by one arbitrarily large regex. The caller still gets a working regex.
+    #[test]
+    fn regex_heavier_than_the_cap_is_returned_uncached() {
+        let pattern = "(a{50}){50}";
+        let weight = pattern.len() + Regex::new(pattern).unwrap().memory_usage();
+        let cache: SharedRegexCache = Mutex::new(Some(RegexCache::new(weight - 1)));
+        let re = compile_in(&cache, pattern).unwrap();
+        assert!(re.is_match(&"a".repeat(2500)));
+        let guard = cache.lock().unwrap();
+        let c = guard.as_ref().unwrap();
+        assert!(c.entries.is_empty(), "oversized regex must not be cached");
+        assert_eq!(c.bytes, 0);
     }
 }

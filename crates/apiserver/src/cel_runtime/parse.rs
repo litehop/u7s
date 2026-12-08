@@ -278,8 +278,19 @@ type Cache = HashMap<Box<str>, Arc<Parsed>>;
 /// (and, when long, on a big-stack thread) once per cache lifetime. A failure, including a
 /// failed thread spawn, is returned as `Err` so the caller denies under Fail.
 pub(crate) fn parse_cached(expr: &str, roots: &[&'static str]) -> Result<Arc<Parsed>, String> {
-    static CACHE: Mutex<Option<(Cache, usize)>> = Mutex::new(None);
-    let hit = CACHE
+    #[cfg(not(test))]
+    static GLOBAL: Mutex<Option<(Cache, usize)>> = Mutex::new(None);
+    // Per-thread under test so parallel tests cannot evict each other's entries.
+    #[cfg(test)]
+    thread_local! {
+        static GLOBAL: &'static Mutex<Option<(Cache, usize)>> =
+            Box::leak(Box::new(Mutex::new(None)));
+    }
+    #[cfg(not(test))]
+    let cache = &GLOBAL;
+    #[cfg(test)]
+    let cache = GLOBAL.with(|c| *c);
+    let hit = cache
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
@@ -292,7 +303,7 @@ pub(crate) fn parse_cached(expr: &str, roots: &[&'static str]) -> Result<Arc<Par
                 verdicts: Mutex::new(Vec::new()),
             });
             let weight = expr.len().saturating_mul(AST_BYTES_PER_SOURCE_BYTE);
-            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let (m, total) = guard.get_or_insert_with(|| (HashMap::new(), 0));
             if m.len() >= CACHE_MAX_ENTRIES || *total + weight > CACHE_MAX_TOTAL_BYTES {
                 m.clear();
