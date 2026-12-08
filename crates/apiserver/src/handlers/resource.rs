@@ -966,7 +966,12 @@ pub(crate) async fn replace_resource<S: Store>(
             stamp_metadata(&mut obj);
         }
         super::defaults::apply_defaults(&group, &plural, &mut obj.body);
-        super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
+        super::defaults::validate_resource_update_or_invalid(
+            &group,
+            &plural,
+            old_object.as_ref(),
+            &obj.body,
+        )?;
         if let (true, Some(old)) = (super::csr::is_csr(&group, &plural), old_object.as_ref()) {
             super::csr::preserve_csr_spec(old, &mut obj.body);
         }
@@ -1794,6 +1799,11 @@ pub(crate) async fn do_patch<S: Store>(
                 let pcr_before = (group == "certificates.k8s.io"
                     && plural == "podcertificaterequests")
                     .then(|| current.body.clone());
+                let validation_before = matches!(
+                    (group, plural),
+                    ("batch", "jobs") | ("" | "events.k8s.io", "events")
+                )
+                .then(|| current.body.clone());
                 let svm_before = (group == "storagemigration.k8s.io"
                     && plural == "storageversionmigrations")
                     .then(|| current.body.clone());
@@ -1828,7 +1838,12 @@ pub(crate) async fn do_patch<S: Store>(
                     &stored_status,
                 );
                 super::defaults::apply_defaults(group, plural, &mut current.body);
-                super::defaults::validate_resource_or_invalid(group, plural, &current.body)?;
+                super::defaults::validate_resource_update_or_invalid(
+                    group,
+                    plural,
+                    validation_before.as_ref(),
+                    &current.body,
+                )?;
                 if let Some(before) = &pcr_before {
                     super::certificates::validate_pod_certificate_request_spec_immutable(
                         before,
@@ -2349,6 +2364,7 @@ pub(crate) async fn do_patch<S: Store>(
                 | ("resource.k8s.io", "devicetaintrules")
                 | ("scheduling.k8s.io", "priorityclasses")
                 | ("batch", "jobs")
+                | ("" | "events.k8s.io", "events")
         ) || super::csr::is_csr(group, plural)
             || super::defaults::generation_tracked_field(group, plural).is_some();
         let old_object = if kind_reads_old_object {
@@ -33132,6 +33148,263 @@ mod tests {
                 .as_str()
                 .is_some_and(|t| !t.is_empty()),
             "seeded ConfigMap must carry a creationTimestamp: {cm}"
+        );
+    }
+
+    const EVENT_KEY: &str = "/registry/events/default/ev";
+
+    fn event_base() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "events.k8s.io/v1",
+            "kind": "Event",
+            "metadata": { "name": "ev", "namespace": "default" },
+            "eventTime": "2026-05-30T00:00:00.000000Z",
+            "action": "Started",
+            "reason": "TestReason",
+            "regarding": { "apiVersion": "v1", "kind": "Pod", "name": "p", "namespace": "default" },
+            "reportingController": "test-controller",
+            "reportingInstance": "test-instance",
+            "type": "Normal"
+        })
+    }
+
+    async fn stored_json(state: &crate::state::AppState, key: &str) -> serde_json::Value {
+        let raw = state.store.get(key).await.unwrap().expect("stored object");
+        serde_json::from_slice(&raw.value).unwrap()
+    }
+
+    fn event_path() -> axum::extract::Path<(String, String, String, String, String)> {
+        axum::extract::Path((
+            "events.k8s.io".into(),
+            "v1".into(),
+            "default".into(),
+            "events".into(),
+            "ev".into(),
+        ))
+    }
+
+    fn status_of<R: axum::response::IntoResponse>(
+        r: Result<R, crate::status::StatusError>,
+    ) -> axum::http::StatusCode {
+        match r {
+            Ok(resp) => resp.into_response().status(),
+            Err(e) => e.0,
+        }
+    }
+
+    /// Stores an events.k8s.io/v1 Event carrying `count`: legal once stored, but the create
+    /// rules reject it ("count needs to be unset"), so only update validation accepts a
+    /// relabel of it.
+    async fn seed_event_with_count() -> crate::state::AppState {
+        let state = make_state();
+        create_namespaced_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path((
+                "events.k8s.io".into(),
+                "v1".into(),
+                "default".into(),
+                "events".into(),
+            )),
+            axum::extract::Query(CreateQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&event_base()).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("seed Event POST failed: {:?}", e.0));
+        let mut stored = stored_json(&state, EVENT_KEY).await;
+        stored["count"] = serde_json::json!(3);
+        state
+            .store
+            .put(
+                EVENT_KEY,
+                bytes::Bytes::from(serde_json::to_vec(&stored).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        state
+    }
+
+    async fn patch_event_with_count(content_type: &'static str, body: serde_json::Value) {
+        let state = seed_event_with_count().await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(content_type),
+        );
+        let r = patch_namespaced_resource(
+            axum::extract::State(state.clone()),
+            event_path(),
+            axum::extract::Query(PatchQuery {
+                field_manager: Some("kubectl".into()),
+                force: Some(true),
+                ..Default::default()
+            }),
+            test_user(),
+            headers,
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status_of(r),
+            axum::http::StatusCode::OK,
+            "{content_type} onto a stored Event with count must validate as an update, or every \
+             controller/kubectl write to an existing Event is a 422"
+        );
+        assert_eq!(
+            stored_json(&state, EVENT_KEY).await["metadata"]["labels"]["k"],
+            "v"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_put_on_existing_validates_as_update() {
+        let state = seed_event_with_count().await;
+        let mut body = stored_json(&state, EVENT_KEY).await;
+        body["metadata"]["labels"] = serde_json::json!({"k": "v"});
+        let r = replace_namespaced_resource(
+            axum::extract::State(state),
+            event_path(),
+            axum::extract::Query(ReplaceQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status_of(r),
+            axum::http::StatusCode::OK,
+            "PUT onto a stored Event with count must validate as an update, or `kubectl replace` \
+             of any existing Event is a 422"
+        );
+    }
+
+    #[tokio::test]
+    async fn event_merge_patch_on_existing_validates_as_update() {
+        patch_event_with_count(
+            "application/merge-patch+json",
+            serde_json::json!({"metadata": {"labels": {"k": "v"}}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn event_strategic_patch_on_existing_validates_as_update() {
+        patch_event_with_count(
+            "application/strategic-merge-patch+json",
+            serde_json::json!({"metadata": {"labels": {"k": "v"}}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn event_json_patch_on_existing_validates_as_update() {
+        patch_event_with_count(
+            "application/json-patch+json",
+            serde_json::json!([{"op": "add", "path": "/metadata/labels", "value": {"k": "v"}}]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn event_ssa_apply_on_existing_validates_as_update() {
+        let mut apply = event_base();
+        apply["metadata"]["labels"] = serde_json::json!({"k": "v"});
+        patch_event_with_count("application/apply-patch+yaml", apply).await;
+    }
+
+    /// An SSA apply that loses the create race merges onto the winner's stored Event; that is
+    /// an update, so the winner's `count` must not trip the create rules.
+    #[tokio::test]
+    async fn event_ssa_create_race_fallback_validates_as_update() {
+        use std::sync::Arc;
+        use u7s_store::SqliteStore;
+
+        let inner = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        crate::handlers::test_support::seed_namespace_in(&*inner, "default").await;
+        let winner = stored_json(&seed_event_with_count().await, EVENT_KEY).await;
+        let store = Arc::new(RaceWinnerAlreadyExistsStore::new(
+            inner,
+            bytes::Bytes::from(serde_json::to_vec(&winner).unwrap()),
+        ));
+        let state = crate::state::AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        crate::handlers::test_support::grant_create_everywhere(&state.rbac_index);
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/apply-patch+yaml"),
+        );
+        let mut apply = event_base();
+        apply["metadata"]["labels"] = serde_json::json!({"k": "v"});
+        let r = patch_namespaced_resource(
+            axum::extract::State(state),
+            event_path(),
+            axum::extract::Query(PatchQuery {
+                field_manager: Some("kubectl".into()),
+                ..Default::default()
+            }),
+            test_user(),
+            headers,
+            bytes::Bytes::from(serde_json::to_vec(&apply).unwrap()),
+        )
+        .await;
+        assert_eq!(status_of(r), axum::http::StatusCode::OK);
+    }
+
+    /// `spec.completionMode` is immutable on a Job, but the create rules accept a changed
+    /// value, so a PUT that used them would silently let it through.
+    #[tokio::test]
+    async fn job_put_on_existing_rejects_immutable_completion_mode() {
+        let state = make_state();
+        let job = serde_json::json!({
+            "apiVersion": "batch/v1",
+            "kind": "Job",
+            "metadata": { "name": "j", "namespace": "default" },
+            "spec": {
+                "completions": 1,
+                "template": { "spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{ "name": "c", "image": "busybox" }]
+                } }
+            }
+        });
+        create_namespaced_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("batch".into(), "v1".into(), "default".into(), "jobs".into())),
+            axum::extract::Query(CreateQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&job).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("seed Job POST failed: {:?}", e.0));
+        let mut body = stored_json(&state, "/registry/batch/jobs/default/j").await;
+        body["spec"]["completionMode"] = serde_json::json!("Indexed");
+        let r = replace_namespaced_resource(
+            axum::extract::State(state),
+            axum::extract::Path((
+                "batch".to_string(),
+                "v1".to_string(),
+                "default".to_string(),
+                "jobs".to_string(),
+                "j".to_string(),
+            )),
+            axum::extract::Query(ReplaceQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            status_of(r),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            "changing spec.completionMode on an existing Job must be rejected"
         );
     }
 }
