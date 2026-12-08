@@ -32653,6 +32653,275 @@ mod tests {
         }
     }
 
+    const PATCH_TYPES: [&str; 3] = [
+        "application/merge-patch+json",
+        "application/json-patch+json",
+        "application/strategic-merge-patch+json",
+    ];
+
+    /// `fields` as a patch of `content_type`: a document for merge/strategic, `add` ops for JSON.
+    fn patch_body_for(content_type: &str, fields: &serde_json::Value) -> bytes::Bytes {
+        let patch = if content_type == "application/json-patch+json" {
+            let mut ops: Vec<_> = fields
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| serde_json::json!({"op": "add", "path": format!("/{k}"), "value": v}))
+                .collect();
+            ops.push(
+                serde_json::json!({"op": "add", "path": "/metadata/labels", "value": {"p": "1"}}),
+            );
+            serde_json::Value::Array(ops)
+        } else {
+            let mut doc = fields.clone();
+            doc["metadata"] = serde_json::json!({"name": "ghost", "labels": {"p": "1"}});
+            doc
+        };
+        bytes::Bytes::from(serde_json::to_vec(&patch).unwrap())
+    }
+
+    async fn patch_missing(
+        state: &AppState,
+        user: &Extension<crate::auth::UserInfo>,
+        (group, version, plural): (&str, &str, &str),
+        ns: Option<&str>,
+        content_type: &'static str,
+        fields: &serde_json::Value,
+    ) -> Result<(axum::http::StatusCode, serde_json::Value), axum::http::StatusCode> {
+        let name = "ghost".to_string();
+        let headers = crate::handlers::test_support::content_type_headers(content_type);
+        let bytes = patch_body_for(content_type, fields);
+        let resp = match ns {
+            None => patch_resource(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((group.into(), version.into(), plural.into(), name)),
+                axum::extract::Query(PatchQuery::default()),
+                user.clone(),
+                headers,
+                bytes,
+            )
+            .await
+            .map(IntoResponse::into_response),
+            Some(ns) => patch_namespaced_resource(
+                axum::extract::State(state.clone()),
+                axum::extract::Path((group.into(), version.into(), ns.into(), plural.into(), name)),
+                axum::extract::Query(PatchQuery::default()),
+                user.clone(),
+                headers,
+                bytes,
+            )
+            .await
+            .map(IntoResponse::into_response),
+        }
+        .map_err(|e| e.0)?;
+        let status = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        Ok((status, serde_json::from_slice(&body).unwrap()))
+    }
+
+    /// Upstream patch.go: `createNewObject` of the JSON/merge and strategic-merge mechanisms
+    /// returns NotFound; only apply-patch creates. AllowCreateOnUpdate gates PUT alone, so
+    /// `kubectl patch` of a missing Lease must 404 even though `kubectl replace` creates it.
+    /// Creating here would run no create-time admission and mint objects from a `patch` grant.
+    #[tokio::test]
+    async fn patch_on_a_missing_object_is_404_for_every_non_apply_patch_type_even_for_create_on_update_kinds(
+    ) {
+        use serde_json::json;
+        let state = make_state();
+        crate::handlers::test_support::seed_namespace(&state, "default").await;
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/namespaces/default/roles/r",
+            &json!({"rules": []}),
+        );
+        state.rbac_index.apply_object(
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles/r",
+            &json!({"rules": []}),
+        );
+        let ref_role = json!({"apiGroup": RBAC_GROUP, "kind": "Role", "name": "r"});
+        let ref_clusterrole = json!({"apiGroup": RBAC_GROUP, "kind": "ClusterRole", "name": "r"});
+        let subjects = json!([{"kind": "User", "name": "u", "apiGroup": RBAC_GROUP}]);
+        let rule = json!([{"apiGroups": [""], "resources": ["pods"], "verbs": ["get"]}]);
+        let involved = json!({"kind": "Pod", "name": "p", "namespace": "default"});
+        let now = "2026-01-01T00:00:00.000000Z";
+        // (group, version, plural, namespaced, creating fields, upstream creates)
+        let cells = [
+            (
+                ("", "v1", "services"),
+                true,
+                json!({"spec": {"ports": [{"port": 80}]}}),
+                true,
+            ),
+            (("", "v1", "endpoints"), true, json!({"subsets": []}), true),
+            (
+                ("", "v1", "events"),
+                true,
+                json!({"involvedObject": involved, "reason": "R", "type": "Normal", "message": "m",
+                       "source": {"component": "c"}, "lastTimestamp": now, "firstTimestamp": now, "count": 1}),
+                true,
+            ),
+            (
+                ("events.k8s.io", "v1", "events"),
+                true,
+                json!({"eventTime": now, "reportingController": "x.io/c", "reportingInstance": "i",
+                       "action": "A", "reason": "R", "type": "Normal", "note": "n",
+                       "regarding": involved}),
+                true,
+            ),
+            (
+                ("", "v1", "limitranges"),
+                true,
+                json!({"spec": {"limits": [{"type": "Container", "max": {"cpu": "1"}}]}}),
+                true,
+            ),
+            (
+                (RBAC_GROUP, "v1", "roles"),
+                true,
+                json!({"rules": rule}),
+                true,
+            ),
+            (
+                (RBAC_GROUP, "v1", "rolebindings"),
+                true,
+                json!({"roleRef": ref_role, "subjects": subjects}),
+                true,
+            ),
+            (
+                (RBAC_GROUP, "v1", "clusterroles"),
+                false,
+                json!({"rules": rule}),
+                true,
+            ),
+            (
+                (RBAC_GROUP, "v1", "clusterrolebindings"),
+                false,
+                json!({"roleRef": ref_clusterrole, "subjects": subjects}),
+                true,
+            ),
+            (
+                ("coordination.k8s.io", "v1", "leases"),
+                true,
+                json!({"spec": {"holderIdentity": "x"}}),
+                true,
+            ),
+            (
+                ("coordination.k8s.io", "v1alpha2", "leasecandidates"),
+                true,
+                json!({"spec": {"leaseName": "l", "binaryVersion": "1.37.0",
+                                "emulationVersion": "1.37.0",
+                                "preferredStrategies": ["OldestEmulationVersion"]}}),
+                true,
+            ),
+            (
+                ("node.k8s.io", "v1", "runtimeclasses"),
+                false,
+                json!({"handler": "h"}),
+                true,
+            ),
+            (
+                ("", "v1", "configmaps"),
+                true,
+                json!({"data": {"a": "b"}}),
+                false,
+            ),
+            (
+                ("", "v1", "secrets"),
+                true,
+                json!({"stringData": {"a": "b"}}),
+                false,
+            ),
+            (
+                ("apps", "v1", "deployments"),
+                true,
+                json!({"spec": {"replicas": 1}}),
+                false,
+            ),
+            (
+                ("storage.k8s.io", "v1", "storageclasses"),
+                false,
+                json!({"provisioner": "p"}),
+                false,
+            ),
+            (
+                ("", "v1", "persistentvolumes"),
+                false,
+                json!({"spec": {}}),
+                false,
+            ),
+        ];
+        let mut matched = 0;
+        for (gvp, namespaced, fields, create_on_update) in &cells {
+            let (group, _, plural) = *gvp;
+            assert_eq!(
+                allows_create_on_update(group, plural),
+                *create_on_update,
+                "{group}/{plural}: matrix row out of step with the upstream AllowCreateOnUpdate set"
+            );
+            let ns = namespaced.then_some("default");
+            let key = crate::keys::group_object_key(group, plural, ns, "ghost");
+            for ct in PATCH_TYPES {
+                let got = patch_missing(&state, &admin_ext(), *gvp, ns, ct, fields).await;
+                assert_eq!(
+                    got.as_ref().map(|(s, _)| *s),
+                    Err(&axum::http::StatusCode::NOT_FOUND),
+                    "{group}/{plural} {ct}"
+                );
+                assert!(
+                    state.store.get(&key).await.unwrap().is_none(),
+                    "{group}/{plural} {ct}"
+                );
+                matched += 1;
+            }
+            if *create_on_update {
+                let got = patch_missing(&state, &admin_ext(), *gvp, ns, APPLY, fields).await;
+                assert_eq!(
+                    got.map(|(s, _)| s),
+                    Ok(axum::http::StatusCode::CREATED),
+                    "{group}/{plural} apply-patch is the one patch type that creates"
+                );
+                assert!(
+                    state.store.get(&key).await.unwrap().is_some(),
+                    "{group}/{plural}"
+                );
+                state.store.delete(&key, None).await.unwrap();
+            }
+        }
+        assert_eq!(matched, cells.len() * PATCH_TYPES.len());
+    }
+
+    /// Apply-patch is the only creating patch type, and it needs the `create` verb on top of
+    /// `patch`; a merge patch is 404 even for a caller who holds `create`, because upstream
+    /// never reaches createValidation for it.
+    #[tokio::test]
+    async fn apply_patch_create_requires_the_create_verb_while_merge_patch_stays_404() {
+        let state = make_state();
+        crate::handlers::test_support::seed_namespace(&state, "default").await;
+        let patcher = Extension(crate::auth::UserInfo {
+            username: "patch-only".into(),
+            uid: String::new(),
+            groups: vec![],
+            extra: Default::default(),
+        });
+        let gvp = ("coordination.k8s.io", "v1", "leases");
+        let fields = serde_json::json!({"spec": {"holderIdentity": "x"}});
+        let key = crate::keys::group_object_key(gvp.0, gvp.2, Some("default"), "ghost");
+        let got = patch_missing(&state, &patcher, gvp, Some("default"), APPLY, &fields).await;
+        assert_eq!(got.map(|(s, _)| s), Err(axum::http::StatusCode::FORBIDDEN));
+        assert!(state.store.get(&key).await.unwrap().is_none());
+        crate::handlers::test_support::grant_create_to_user(&state.rbac_index, "patch-only");
+        for ct in PATCH_TYPES {
+            let got = patch_missing(&state, &patcher, gvp, Some("default"), ct, &fields).await;
+            assert_eq!(
+                got.map(|(s, _)| s),
+                Err(axum::http::StatusCode::NOT_FOUND),
+                "{ct}"
+            );
+        }
+        let got = patch_missing(&state, &patcher, gvp, Some("default"), APPLY, &fields).await;
+        assert_eq!(got.map(|(s, _)| s), Ok(axum::http::StatusCode::CREATED));
+    }
+
     /// A PUT-create is a create: the server, not the client, owns uid and creationTimestamp.
     /// Without stamping, a client-chosen uid forges identity against ownerReferences and GC.
     #[tokio::test]
