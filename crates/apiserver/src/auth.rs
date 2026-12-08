@@ -20,7 +20,7 @@ use tower_service::Service;
 use u7s_store::{SqliteStore, Store};
 
 use crate::apf;
-use crate::keys::object_key;
+use crate::keys::{cluster_object_key, object_key};
 use crate::metrics::{
     record_request_total, user_label, AUTHENTICATION_ATTEMPTS, AUTHENTICATION_FAILURES_TOTAL,
     AUTHORIZATION_ATTEMPTS_TOTAL, USER_LABEL_UNAUTHENTICATED,
@@ -117,6 +117,8 @@ struct KubernetesIoClaims {
     serviceaccount: ClaimRef,
     #[serde(default)]
     pod: Option<ClaimRef>,
+    #[serde(default)]
+    secret: Option<ClaimRef>,
     #[serde(default)]
     node: Option<ClaimRef>,
     /// Unix timestamp past which the token is running on the pod-bound expiration-extension
@@ -697,6 +699,38 @@ pub(crate) async fn try_verify_sa_jwt<S: Store>(
                 kio.namespace,
                 pod.name
             );
+            return None;
+        }
+    }
+    if let Some(secret) = &kio.secret {
+        if !object_is_live_cached(
+            store,
+            sig_cache,
+            &object_key("secrets", &kio.namespace, &secret.name),
+            &secret.uid,
+        )
+        .await
+        {
+            tracing::debug!(
+                "SA JWT rejected: bound Secret {}/{} is not live",
+                kio.namespace,
+                secret.name
+            );
+            return None;
+        }
+    }
+    // A node claim on a pod-bound token is informational (upstream only extracts it);
+    // on a token with no pod it is the binding itself and must be live.
+    if let (None, Some(node)) = (&kio.pod, &kio.node) {
+        if !object_is_live_cached(
+            store,
+            sig_cache,
+            &cluster_object_key("nodes", &node.name),
+            &node.uid,
+        )
+        .await
+        {
+            tracing::debug!("SA JWT rejected: bound Node {} is not live", node.name);
             return None;
         }
     }
@@ -3991,6 +4025,229 @@ mod tests {
             "a pod-bound token whose pod is alive with a matching UID must authenticate — \
              the liveness check must not break the ordinary case of a running pod's mounted \
              token"
+        );
+    }
+
+    /// Seed a Secret (namespaced) or Node (cluster-scoped) with an optional soft-delete age.
+    async fn seed_bound_object(
+        store: &SqliteStore,
+        resource: &str,
+        ns: &str,
+        name: &str,
+        uid: &str,
+        deletion_age_secs: Option<i64>,
+    ) {
+        let key = if resource == "nodes" {
+            cluster_object_key(resource, name)
+        } else {
+            object_key(resource, ns, name)
+        };
+        let mut meta = serde_json::json!({"name": name, "uid": uid});
+        if let Some(age) = deletion_age_secs {
+            meta["deletionTimestamp"] =
+                serde_json::Value::String(crate::util::secs_to_rfc3339(unix_now() as i64 - age));
+        }
+        let val = serde_json::json!({"metadata": meta});
+        store
+            .put(
+                &key,
+                bytes::Bytes::from(serde_json::to_vec(&val).unwrap()),
+                None,
+            )
+            .await
+            .expect("seed bound object");
+    }
+
+    /// Mint a token for default/my-sa (uid sa-uid-1) carrying only the given binding claim
+    /// (`"secret"` or `"node"`), as an unmodified TokenRequest would.
+    fn mint_secret_or_node_bound_jwt(
+        enc: &SaKeyring,
+        claim: &str,
+        name: &str,
+        uid: &str,
+    ) -> String {
+        let now = unix_now() as i64;
+        let mut kio = serde_json::json!({
+            "namespace": "default",
+            "serviceaccount": {"name": "my-sa", "uid": "sa-uid-1"},
+        });
+        kio[claim] = serde_json::json!({"name": name, "uid": uid});
+        let claims = serde_json::json!({
+            "iss": "https://kubernetes.default.svc",
+            "sub": "system:serviceaccount:default:my-sa",
+            "aud": ["https://kubernetes.default.svc"],
+            "iat": now,
+            "exp": now + 3600,
+            "kubernetes.io": kio,
+        });
+        enc.sign(&claims).expect("mint bound JWT")
+    }
+
+    /// Authenticate a Secret-/Node-bound token against a store where the bound object is
+    /// absent (`None`) or seeded with the given uid / deletion age.
+    async fn authenticate_bound(
+        claim: &str,
+        seeded: Option<(&str, Option<i64>)>,
+    ) -> Option<UserInfo> {
+        let (enc, dec) = test_rsa_keypair();
+        let store = make_test_store();
+        seed_service_account(&store, "default", "my-sa", "sa-uid-1").await;
+        let (resource, name) = match claim {
+            "secret" => ("secrets", "my-secret"),
+            _ => ("nodes", "node-a"),
+        };
+        if let Some((uid, deleted_ago)) = seeded {
+            seed_bound_object(&store, resource, "default", name, uid, deleted_ago).await;
+        }
+        let token = mint_secret_or_node_bound_jwt(&enc, claim, name, "bound-uid-1");
+        try_verify_sa_jwt(&token, &dec, &[], &store, &make_test_sig_cache()).await
+    }
+
+    #[tokio::test]
+    async fn secret_bound_token_authenticates_while_secret_is_live() {
+        assert!(
+            authenticate_bound("secret", Some(("bound-uid-1", None)))
+                .await
+                .is_some(),
+            "a token bound to an existing Secret with matching UID must authenticate"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_deleted_secret_stops_authenticating() {
+        assert!(
+            authenticate_bound("secret", None).await.is_none(),
+            "deleting the Secret a token is bound to must revoke it; otherwise a leaked \
+             Secret-bound token stays valid until exp"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_recreated_secret_stops_authenticating() {
+        assert!(
+            authenticate_bound("secret", Some(("other-uid", None)))
+                .await
+                .is_none(),
+            "a Secret recreated under the same name has a new UID and must not revive the \
+             old token"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_secret_deleted_past_grace_stops_authenticating() {
+        assert!(
+            authenticate_bound("secret", Some(("bound-uid-1", Some(120))))
+                .await
+                .is_none(),
+            "a Secret stuck terminating for over 60s must revoke its bound tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_secret_deleted_within_grace_still_authenticates() {
+        assert!(
+            authenticate_bound("secret", Some(("bound-uid-1", Some(10))))
+                .await
+                .is_some(),
+            "a Secret deleted under 60s ago stays within upstream's leeway window"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_bound_token_authenticates_while_node_is_live() {
+        assert!(
+            authenticate_bound("node", Some(("bound-uid-1", None)))
+                .await
+                .is_some(),
+            "a token bound to an existing Node with matching UID must authenticate"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_deleted_node_stops_authenticating() {
+        assert!(
+            authenticate_bound("node", None).await.is_none(),
+            "deleting the Node a token is bound to must revoke it; otherwise a token from a \
+             removed node keeps working"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_recreated_node_stops_authenticating() {
+        assert!(
+            authenticate_bound("node", Some(("other-uid", None)))
+                .await
+                .is_none(),
+            "a Node re-registered under the same name has a new UID and must not revive the \
+             old token"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_node_deleted_past_grace_stops_authenticating() {
+        assert!(
+            authenticate_bound("node", Some(("bound-uid-1", Some(120))))
+                .await
+                .is_none(),
+            "a Node stuck terminating for over 60s must revoke its bound tokens"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_bound_to_node_deleted_within_grace_still_authenticates() {
+        assert!(
+            authenticate_bound("node", Some(("bound-uid-1", Some(10))))
+                .await
+                .is_some(),
+            "a Node deleted under 60s ago stays within upstream's leeway window"
+        );
+    }
+
+    /// Upstream only extracts the node claim from a pod-bound token; a deleted Node must not
+    /// revoke a token whose binding is the (live) Pod, or pods on a removed node's
+    /// replacement would lose API access.
+    #[tokio::test]
+    async fn pod_bound_token_ignores_liveness_of_its_informational_node_claim() {
+        let (enc, dec) = test_rsa_keypair();
+        let store = make_test_store();
+        seed_service_account(&store, "default", "my-sa", "sa-uid-1").await;
+        seed_pod_with_deletion(&store, "default", "my-pod", "pod-uid-1", None).await;
+        let now = unix_now() as i64;
+        let claims = serde_json::json!({
+            "iss": "https://kubernetes.default.svc",
+            "sub": "system:serviceaccount:default:my-sa",
+            "aud": ["https://kubernetes.default.svc"],
+            "iat": now, "exp": now + 3600,
+            "kubernetes.io": {
+                "namespace": "default",
+                "serviceaccount": {"name": "my-sa", "uid": "sa-uid-1"},
+                "pod": {"name": "my-pod", "uid": "pod-uid-1"},
+                "node": {"name": "gone-node", "uid": "gone-uid"},
+            },
+        });
+        let token = enc.sign(&claims).expect("mint");
+        assert!(
+            try_verify_sa_jwt(&token, &dec, &[], &store, &make_test_sig_cache())
+                .await
+                .is_some(),
+            "the node claim on a pod-bound token is informational, as upstream"
+        );
+    }
+
+    /// A pod recreated under the same name (new UID) must not revive the old pod's token.
+    #[tokio::test]
+    async fn token_bound_to_recreated_pod_stops_authenticating() {
+        let (enc, dec) = test_rsa_keypair();
+        let store = make_test_store();
+        seed_service_account(&store, "default", "my-sa", "sa-uid-1").await;
+        seed_pod_with_deletion(&store, "default", "my-pod", "new-pod-uid", None).await;
+        let token =
+            mint_pod_bound_sa_jwt(&enc, "default", "my-sa", "sa-uid-1", "my-pod", "pod-uid-1");
+        assert!(
+            try_verify_sa_jwt(&token, &dec, &[], &store, &make_test_sig_cache())
+                .await
+                .is_none(),
+            "a recreated pod has a new UID; the old pod's token must stop authenticating"
         );
     }
 
