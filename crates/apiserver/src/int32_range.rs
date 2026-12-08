@@ -139,6 +139,18 @@ pub(crate) fn find_int32_violation(
     walk_message(&name, object, &mut Vec::new())
 }
 
+/// True when the body names its own kind and carries a number its typed decode would refuse.
+/// Defaulters round-trip `spec` through typed structs and replace it with an empty one on a
+/// decode failure, so they must leave such a body for `validate_write` to reject with 400.
+pub(crate) fn fails_typed_decode(group: &str, object: &Value) -> bool {
+    let (Some(api_version), Some(kind)) = (object["apiVersion"].as_str(), object["kind"].as_str())
+    else {
+        return false;
+    };
+    let version = api_version.rsplit('/').next().unwrap_or(api_version);
+    find_int32_violation(group, version, kind, object).is_some()
+}
+
 fn violation(n: &Value, owner: &str, keys: &[String], key: &str) -> Option<Int32Violation> {
     let Value::Number(num) = n else { return None };
     if !out_of_range(num) {
