@@ -86,9 +86,7 @@ fn store_err_to_status(err: StoreError, name: &str) -> crate::status::StatusErro
     match err {
         StoreError::NotFound { .. } => Status::not_found("", "pods", name),
         StoreError::AlreadyExists { .. } => Status::already_exists("", "pods", name),
-        StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
-            "Pod \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
-        )),
+        StoreError::RevisionMismatch { .. } => Status::modified_conflict("", "pods", name),
         other => Status::internal(other.to_string()),
     }
 }
@@ -2429,33 +2427,6 @@ mod watch_tests {
             false,
         );
         assert!(result.is_none(), "Compacted must signal close via None");
-    }
-
-    /// When Compacted fires, the 410 ERROR event must carry the horizon as
-    /// metadata.resourceVersion. Clients use this to relist from a valid point;
-    /// sending last_rv (which may predate the horizon) causes an infinite relist loop.
-    #[test]
-    fn watch_410_error_uses_compaction_horizon_not_last_rv() {
-        let horizon: u64 = 500;
-        let obj = serde_json::json!({
-            "type": "ERROR",
-            "object": {
-                "apiVersion": "v1",
-                "kind": "Status",
-                "code": 410,
-                "message": "too old resource version",
-                "reason": "Expired",
-                "metadata": {"resourceVersion": horizon.to_string()}
-            }
-        });
-        let rv = obj["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap();
-        assert_eq!(
-            rv, "500",
-            "410 ERROR must carry horizon as resourceVersion so clients relist from \
-             a valid point, not from last_rv which may predate the compaction horizon"
-        );
     }
 
     /// parse_key_name_ns (shared via generic) correctly extracts name and namespace.

@@ -12269,8 +12269,8 @@ mod tests {
     /// and writes back with the resourceVersion it read at the start — so any concurrent
     /// writer landing in between (e.g. a controller reacting to the object seconds after
     /// creation) turns an ordinary PATCH into a spurious 409, exactly as seen in
-    /// conformance: "Job ... cannot be updated: resource version mismatch (expected N,
-    /// current N+1)" immediately after "Creating a suspended job".
+    /// conformance: "Job ... cannot be updated: the object has been modified; please
+    /// apply your changes to the latest version and try again" immediately after "Creating a suspended job".
     ///
     /// This test drives many concurrent strategic-merge PATCHes at the same object with
     /// tokio::spawn: since the store's writes are serialized, only the very first writer
@@ -17195,7 +17195,7 @@ mod tests {
     /// Why this matters: KCM's root CA publisher controller reads kube-root-ca.crt
     /// via GET, then issues a PUT with the resourceVersion it got back as a
     /// precondition. If GET returns resourceVersion="" or "0", the PUT fails with
-    /// "resource version mismatch (expected N, current 0)" and the controller loops
+    /// a 409 "the object has been modified" conflict and the controller loops
     /// forever.  The store's put_sync stamps every write with a global counter (>=1)
     /// via stamp_resource_version; if that stamping were removed or zeroed, this
     /// test would fail.

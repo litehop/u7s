@@ -280,6 +280,35 @@ impl Status {
         )
     }
 
+    /// Optimistic-lock failure as upstream's `NewConflict(resource, name, OptimisticLockError)`;
+    /// client-go's `IsConflict` retry loops and e2e text matches key off this shape.
+    pub fn modified_conflict(group: &str, resource: &str, name: &str) -> StatusError {
+        let qualified = if group.is_empty() {
+            resource.to_string()
+        } else {
+            format!("{resource}.{group}")
+        };
+        let mut details = serde_json::json!({ "name": name, "kind": resource });
+        if !group.is_empty() {
+            details["group"] = group.into();
+        }
+        StatusError(
+            StatusCode::CONFLICT,
+            Status {
+                kind: "Status",
+                api_version: "v1",
+                status: "Failure",
+                message: format!(
+                    "Operation cannot be fulfilled on {qualified} \"{name}\": the object has been modified; please apply your changes to the latest version and try again"
+                ),
+                reason: "Conflict",
+                code: 409,
+                metadata: None,
+                details: Some(Box::new(details)),
+            },
+        )
+    }
+
     /// A 409 whose `details.causes` carry machine-readable reasons, as server-side apply's
     /// field-manager conflicts do (`FieldManagerConflict`).
     pub fn conflict_with_causes(message: String, causes: Vec<serde_json::Value>) -> StatusError {

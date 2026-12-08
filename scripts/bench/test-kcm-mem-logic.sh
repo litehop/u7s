@@ -110,8 +110,10 @@ check "T drop-in resets ExecStart before redefining it (systemd would otherwise 
   $'[Service]\nExecStart=' "$(sed -n '1,2p' <<<"$t_body")"
 want="${golden/,-service-cidr-controller /,-service-cidr-controller,$KCM_TRIM_EXCLUDE }"
 check "T keeps the shipped ExecStart and only appends exclusions to --controllers" "$want" "$(sed -n '3p' <<<"$t_body")"
-check "T excludes HPA and TTL, the controllers the trim exists to drop" "2" \
-  "$(grep -o -e '-horizontal-pod-autoscaler-controller' -e '-ttl-controller' <<<"$t_body" | wc -l | tr -d ' ')"
+check "T excludes all 12 install.sh default-disabled controllers" "12" \
+  "$(sed -n '3p' <<<"$t_body" | grep -o -e ',-[a-z-]*-controller' | sort -u | grep -c -v -e clusterrole-aggregation -e service-cidr)"
+check "T keeps HPA: README.md documents it as supported, so the trim must not drop it" "0" \
+  "$(grep -c -e '-horizontal-pod-autoscaler-controller' <<<"$t_body" || true)"
 printf '%s\n' "$golden" | kcm_mode_dropin X >/dev/null 2>&1
 check "an unknown mode is rejected" "2" "$?"
 

@@ -630,14 +630,12 @@ pub(crate) fn store_err(
     group: &str,
     resource: &str,
     name: &str,
-    kind: &str,
+    _kind: &str,
 ) -> crate::status::StatusError {
     match err {
         StoreError::NotFound { .. } => Status::not_found(group, resource, name),
         StoreError::AlreadyExists { .. } => Status::already_exists(group, resource, name),
-        StoreError::RevisionMismatch { expected, current } => Status::conflict(format!(
-            "{kind} \"{name}\" cannot be updated: resource version mismatch (expected {expected}, current {current})"
-        )),
+        StoreError::RevisionMismatch { .. } => Status::modified_conflict(group, resource, name),
         other => {
             let status = store_err_to_status(&other);
             crate::status::StatusError(
@@ -3132,6 +3130,45 @@ mod tests {
             "Pod",
         );
         assert_eq!(err.0, axum::http::StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::to_value(&err.1).unwrap(),
+            serde_json::json!({
+                "kind": "Status",
+                "apiVersion": "v1",
+                "status": "Failure",
+                "message": "Operation cannot be fulfilled on pods \"my-pod\": the object has been modified; please apply your changes to the latest version and try again",
+                "reason": "Conflict",
+                "code": 409,
+                "details": {"name": "my-pod", "kind": "pods"}
+            }),
+            "client-go retry loops and e2e text matches need upstream's Conflict Status"
+        );
+    }
+
+    /// Non-core groups are qualified as `<resource>.<group>` in the message and carried in
+    /// `details.group`, as `NewConflict(GroupResource{...})` does.
+    #[test]
+    fn store_err_revision_mismatch_qualifies_non_core_group() {
+        use u7s_store::StoreError;
+        let err = store_err(
+            StoreError::RevisionMismatch {
+                expected: 5,
+                current: 10,
+            },
+            "apps",
+            "deployments",
+            "web",
+            "Deployment",
+        );
+        let v = serde_json::to_value(&err.1).unwrap();
+        assert_eq!(
+            v["message"],
+            "Operation cannot be fulfilled on deployments.apps \"web\": the object has been modified; please apply your changes to the latest version and try again"
+        );
+        assert_eq!(
+            v["details"],
+            serde_json::json!({"name": "web", "kind": "deployments", "group": "apps"})
+        );
     }
 
     // -- rbac_cluster_key / rbac_namespaced_key format --

@@ -1,15 +1,16 @@
 Trimmed controller -> specs in the release-1.37 listings -> result on the trimmed stack.
 The ttl-controller (node TTL annotation) is not ttl-after-finished-controller, which stays.
-Projected PodCertificate and ClusterTrustBundle specs are Conformance-tagged but feature-gated, so
-the rig's FeatureGate label filter excludes them from every run here.
+The Projected PodCertificate and ClusterTrustBundle specs are feature-gated but run here (the
+baseline lists them as passed, kcm-baseline-specs.txt:164-169, :179-188).
 
 volumeattributesclass-protection-controller
   VAC lifecycle (test/e2e/storage/volumeattributesclass.go:51, Conformance)
   failed when trimmed (the apiserver adds kubernetes.io/vac-protection to every new VAC and only
   this controller removes it); kept in the trim
 validatingadmissionpolicy-status-controller
-  VAP "should validate against a Deployment" waits for status.typeChecking
-  (apimachinery/validatingadmissionpolicy.go:79)
+  Conformance VAP specs do not read status.typeChecking (the Deployment spec at
+  apimachinery/validatingadmissionpolicy.go:79 does not); only the non-Conformance "should type
+  check" specs (:142, :292) do
   passed
 storage-version-migrator-controller
   StorageVersionMigration CRUD (apimachinery/storage_version_migration.go:43, Conformance)
@@ -22,9 +23,16 @@ storageversion-garbage-collector-controller
   not run
 horizontal-pod-autoscaler-controller
   autoscaling/horizontal_pod_autoscaling*.go, all feature.HPA, none Conformance
-  not run
+  not run; kept enabled, README documents HPA
 ttl-controller, legacy-serviceaccount-token-cleaner-controller,
-kube-apiserver-serving-clustertrustbundle-publisher-controller, podgroup-protection-controller,
-resourcepoolstatusrequest-controller
+kube-apiserver-serving-clustertrustbundle-publisher-controller, podgroup-protection-controller
   none in conformance.yaml
   not run
+resourcepoolstatusrequest-controller
+  gate DRAResourcePoolStatus is Alpha default-off, so KCM never starts it
+certificatesigningrequest-cleaner-controller
+  CSR spec is CRUD only (kcm-baseline-specs.txt:162)
+persistentvolume-expander-controller
+  no Conformance spec; CSI expansion is done by the external resizer
+resourceclaim-controller, device-taint-eviction-controller
+  DRA Conformance specs are API CRUD only (e2e_dra.go:93-258, :127)
