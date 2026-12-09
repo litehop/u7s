@@ -76,7 +76,7 @@ pub(crate) mod cases {
         }
     }
 
-    async fn put_registry(store: &Arc<SqliteStore>, path: &str, v: Value) {
+    pub(crate) async fn put_registry(store: &Arc<SqliteStore>, path: &str, v: Value) {
         store
             .put(
                 &format!("/registry/admissionregistration.k8s.io/{path}"),
@@ -117,6 +117,35 @@ pub(crate) mod cases {
         resources: &[&str],
         operations: &[&str],
     ) {
+        register_webhook_if(
+            store,
+            mutating,
+            name,
+            url,
+            api_group,
+            api_version,
+            match_policy,
+            resources,
+            operations,
+            None,
+        )
+        .await;
+    }
+
+    /// Like `register_webhook_for`, gated by one `matchConditions` CEL expression.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn register_webhook_if(
+        store: &Arc<SqliteStore>,
+        mutating: bool,
+        name: &str,
+        url: &str,
+        api_group: &str,
+        api_version: &str,
+        match_policy: Option<&str>,
+        resources: &[&str],
+        operations: &[&str],
+        condition: Option<&str>,
+    ) {
         let (kind, plural) = if mutating {
             (
                 "MutatingWebhookConfiguration",
@@ -139,6 +168,9 @@ pub(crate) mod cases {
         });
         if let Some(policy) = match_policy {
             webhook["matchPolicy"] = json!(policy);
+        }
+        if let Some(expression) = condition {
+            webhook["matchConditions"] = json!([{"name": "c", "expression": expression}]);
         }
         put_registry(
             store,
@@ -2358,6 +2390,92 @@ pub(crate) mod cases {
             json!({"count": 4}),
             "oldObject must be converted to the version kind names: {r}"
         );
+    }
+
+    /// A webhook's `matchConditions` run on the object converted to the matched kind, so a
+    /// condition on the matched version's field must hold (not skip, not error into
+    /// failurePolicy) for a request at the other version, on `object` and `oldObject`.
+    #[tokio::test]
+    async fn webhook_match_conditions_evaluate_the_matched_version_for_a_cr() {
+        let shape = |root: &str, v: &str| match v {
+            "v1" => format!("has({root}.spec.size) && !has({root}.spec.count)"),
+            _ => format!("has({root}.spec.count) && !has({root}.spec.size)"),
+        };
+        let mut cells = 0;
+        for (request, rule, policy) in [
+            ("v1", "v1", "Exact"),
+            ("v2", "v2", "Exact"),
+            ("v1", "v2", "Equivalent"),
+            ("v2", "v1", "Equivalent"),
+        ] {
+            for mutating in [true, false] {
+                for op in ["CREATE", "UPDATE", "DELETE"] {
+                    for root in ["object", "oldObject"] {
+                        if (op == "CREATE" && root == "oldObject")
+                            || (op == "DELETE" && root == "object")
+                        {
+                            continue;
+                        }
+                        let label = format!(
+                            "request={request} rule={rule} {policy} mutating={mutating} {op} {root}"
+                        );
+                        let c = widgets_cluster().await;
+                        let spec = |v: &str| match v {
+                            "v1" => json!({"size": 4}),
+                            _ => json!({"count": 4}),
+                        };
+                        if op != "CREATE" {
+                            c.create(&widgets_at("v1"), widget_at("v1", json!({"size": 4})))
+                                .await;
+                        }
+                        let hook = spawn_hook(|_| json!({"allowed": true})).await;
+                        register_webhook_if(
+                            &c.store,
+                            mutating,
+                            "w",
+                            &hook.url,
+                            "example.com",
+                            rule,
+                            Some(policy),
+                            &["widgets"],
+                            &[op],
+                            Some(&shape(root, rule)),
+                        )
+                        .await;
+                        let uri = format!("{}/w", widgets_at(request));
+                        let (status, resp) = match op {
+                            "CREATE" => {
+                                c.call(
+                                    "POST",
+                                    &widgets_at(request),
+                                    "application/json",
+                                    widget_at(request, spec(request)),
+                                )
+                                .await
+                            }
+                            "UPDATE" => {
+                                let mut body = widget_at(
+                                    request,
+                                    match request {
+                                        "v1" => json!({"size": 5}),
+                                        _ => json!({"count": 5}),
+                                    },
+                                );
+                                body["metadata"]["resourceVersion"] = c
+                                    .stored_rv("/registry/cr/example.com/widgets/default/w")
+                                    .await;
+                                c.call("PUT", &uri, "application/json", body).await
+                            }
+                            _ => c.call("DELETE", &uri, "application/json", json!({})).await,
+                        };
+                        assert!(status.is_success(), "{label}: {status} {resp}");
+                        assert_eq!(hook.requests().len(), 1, "{label}: webhook must fire");
+                        cells += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 32, "every non-N/A cell must have been exercised");
     }
 
     /// Every cell of {mutating, validating} x {Exact, Equivalent} x {request at the rule's

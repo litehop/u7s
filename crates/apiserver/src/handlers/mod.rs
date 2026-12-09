@@ -27,6 +27,8 @@ pub mod field_selector;
 mod field_selector_tests;
 pub mod generic;
 #[cfg(test)]
+mod hub_admission_tests;
+#[cfg(test)]
 mod hub_read_tests;
 #[cfg(test)]
 mod hub_write_tests;
