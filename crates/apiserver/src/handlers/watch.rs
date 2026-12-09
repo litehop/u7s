@@ -140,10 +140,11 @@ fn watch_read_tail(
 
 /// Deserialize, filter, default, and re-serialize one Added/Modified watch event.
 ///
-/// Returns `None` when:
-/// - `raw` is not valid UTF-8, or is not valid JSON (corrupt store entry — caller logs and
-///   skips).
-/// - The parsed object does not match `label_selector` or `field_selector`.
+/// Returns `Err` when `raw` is not valid UTF-8/JSON or the read tail cannot convert it; the
+/// caller sends `conversion_error_line` and ends the watch.
+///
+/// Returns `Ok(None)` when the parsed object does not match `label_selector` or
+/// `field_selector`.
 ///
 /// Otherwise returns pre-built NDJSON bytes (`{"type":"...","object":...}\n`).
 ///
@@ -166,11 +167,13 @@ pub fn prepare_live_event(
     as_partial_object_metadata: bool,
     label_selector: &str,
     field_selector: &FieldSelector,
-) -> Option<Bytes> {
-    let s = std::str::from_utf8(raw).ok()?;
-    let mut parsed: serde_json::Value = serde_json::from_str(s).ok()?;
+) -> Result<Option<Bytes>, String> {
+    let s =
+        std::str::from_utf8(raw).map_err(|e| format!("stored object is not valid UTF-8: {e}"))?;
+    let mut parsed: serde_json::Value =
+        serde_json::from_str(s).map_err(|e| format!("stored object is not valid JSON: {e}"))?;
     if !object_matches_label_selector(&parsed, label_selector) {
-        return None;
+        return Ok(None);
     }
     if let Err(e) = watch_read_tail(
         group,
@@ -180,19 +183,35 @@ pub fn prepare_live_event(
         as_partial_object_metadata,
         &mut parsed,
     ) {
-        tracing::warn!(err = %e, "watch {event_type} event cannot be converted, skipping");
-        return None;
+        return Err(format!("{event_type} event cannot be converted: {e}"));
     }
     if !field_selector.matches(&parsed) {
-        return None;
+        return Ok(None);
     }
-    Some(finish_live_event(
+    Ok(Some(finish_live_event(
         parsed,
         event_type,
         api_version,
         kind,
         as_partial_object_metadata,
-    ))
+    )))
+}
+
+/// The in-stream ERROR line for a stored row the server cannot decode or convert, as
+/// `errors.NewInternalError(err)` renders it. The watch must end after it: skipping the event
+/// leaves an informer's cache silently stale, while ERROR + close makes it relist.
+fn conversion_error_line(message: &str) -> Bytes {
+    let status = serde_json::json!({
+        "kind": "Status",
+        "apiVersion": "v1",
+        "metadata": {},
+        "status": "Failure",
+        "message": format!("Internal error occurred: {message}"),
+        "reason": "InternalError",
+        "details": {"causes": [{"message": message}]},
+        "code": 500,
+    });
+    ndjson_event_value("ERROR", &status)
 }
 
 /// Cheap projection used only to decide whether the stored bytes already carry the exact
@@ -218,9 +237,8 @@ fn type_meta_already_canonical(object_json: &str, api_version: &str, kind: &str)
 /// raw path (`ndjson_event_raw`) whenever it's provably safe — no PartialObjectMetadata
 /// wrapping to build, this resource type has nothing `apply_defaults` could still add, and the
 /// stored bytes already carry the requested apiVersion/kind — and falling back to
-/// `prepare_live_event`'s full parse+apply_defaults+reserialize otherwise. Returns `None` only
-/// for invalid UTF-8/JSON (corrupt store entry — caller logs and skips), matching
-/// `prepare_live_event`.
+/// `prepare_live_event`'s full parse+apply_defaults+reserialize otherwise. Returns `Err` for
+/// invalid UTF-8/JSON or a failed conversion, matching `prepare_live_event`.
 fn prepare_fast_live_event(
     raw: &[u8],
     event_type: &str,
@@ -229,7 +247,7 @@ fn prepare_fast_live_event(
     api_version: &str,
     kind: &str,
     as_partial_object_metadata: bool,
-) -> Option<Bytes> {
+) -> Result<Option<Bytes>, String> {
     if as_partial_object_metadata || super::defaults::defaults_apply(group, plural) {
         return prepare_live_event(
             raw,
@@ -243,9 +261,10 @@ fn prepare_fast_live_event(
             &FieldSelector::default(),
         );
     }
-    let object_json = std::str::from_utf8(raw).ok()?;
+    let object_json =
+        std::str::from_utf8(raw).map_err(|e| format!("stored object is not valid UTF-8: {e}"))?;
     if type_meta_already_canonical(object_json, api_version, kind) {
-        Some(ndjson_event_raw(event_type, object_json))
+        Ok(Some(ndjson_event_raw(event_type, object_json)))
     } else {
         prepare_live_event(
             raw,
@@ -1387,6 +1406,7 @@ async fn watch_generic_impl<S: Store>(
                             // Bookmark and Compacted are handled above.
                             if let WatchEvent::Added(obj) | WatchEvent::Modified(obj) = &event {
                                 let is_modified = matches!(&event, WatchEvent::Modified(_));
+                                let event_label = if is_modified { "MODIFIED" } else { "ADDED" };
                                 if cr_fields.is_none()
                                     && label_selector.is_empty()
                                     && field_selector.is_empty()
@@ -1416,14 +1436,15 @@ async fn watch_generic_impl<S: Store>(
                                         &kind,
                                         as_partial_object_metadata,
                                     ) {
-                                        Some(bytes) => {
+                                        Ok(Some(bytes)) => {
                                             record_watch_event();
                                             yield Ok::<Bytes, axum::BoxError>(bytes);
                                         }
-                                        None => {
-                                            tracing::warn!(
-                                                "watch {event_type} event has invalid UTF-8 or JSON, skipping"
-                                            );
+                                        Ok(None) => {}
+                                        Err(msg) => {
+                                            tracing::warn!(prefix = %prefix, key = %obj.key, err = %msg, "watch: ending stream with ERROR event");
+                                            yield Ok::<Bytes, axum::BoxError>(conversion_error_line(&msg));
+                                            break;
                                         }
                                     }
                                 } else if let Ok(s) = std::str::from_utf8(&obj.value) {
@@ -1464,8 +1485,16 @@ async fn watch_generic_impl<S: Store>(
                                             continue;
                                         }
                                     }
-                                    let parsed: serde_json::Value =
-                                        serde_json::from_str(s).unwrap_or(serde_json::Value::Null);
+                                    let parsed: serde_json::Value = match serde_json::from_str(s) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            tracing::warn!(prefix = %prefix, key = %obj.key, err = %e, "watch: ending stream with ERROR event");
+                                            yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
+                                                &format!("stored object is not valid JSON: {e}"),
+                                            ));
+                                            break;
+                                        }
+                                    };
                                     // Convert to the actually-requested version BEFORE the
                                     // field-selector filter below — filtering the unconverted
                                     // body means a cross-version selector (e.g. v1's hostPort
@@ -1494,9 +1523,12 @@ async fn watch_generic_impl<S: Store>(
                                                 prefix = %prefix,
                                                 key = %obj.key,
                                                 err = %e.1.message,
-                                                "watch: CR conversion webhook failed, dropping live event"
+                                                "watch: CR conversion failed, ending stream with ERROR event"
                                             );
-                                            continue;
+                                            yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
+                                                &format!("{event_label} event cannot be converted: {}", e.1.message),
+                                            ));
+                                            break;
                                         }
                                     };
                                     if let Err(e) = watch_read_tail(
@@ -1511,9 +1543,12 @@ async fn watch_generic_impl<S: Store>(
                                             prefix = %prefix,
                                             key = %obj.key,
                                             err = %e,
-                                            "watch: event cannot be converted, dropping live event"
+                                            "watch: event cannot be converted, ending stream with ERROR event"
                                         );
-                                        continue;
+                                        yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
+                                            &format!("{event_label} event cannot be converted: {e}"),
+                                        ));
+                                        break;
                                     }
                                     let now_matches = object_matches_label_selector(&parsed, &label_selector)
                                         && field_selector.matches(&parsed);
@@ -1593,8 +1628,11 @@ async fn watch_generic_impl<S: Store>(
                                         }
                                     }
                                 } else {
-                                    let event_type = if is_modified { "MODIFIED" } else { "ADDED" };
-                                    tracing::warn!("watch {event_type} event has invalid UTF-8, skipping");
+                                    tracing::warn!(prefix = %prefix, key = %obj.key, "watch: stored object is not valid UTF-8, ending stream with ERROR event");
+                                    yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
+                                        &format!("{event_label} event cannot be converted: stored object is not valid UTF-8"),
+                                    ));
+                                    break;
                                 }
                             } else if let WatchEvent::Deleted { key, revision, body } = &event {
                                 // For DELETED events: apply the label/field selector against the
@@ -1613,6 +1651,7 @@ async fn watch_generic_impl<S: Store>(
                                 // to Bytes here just so encode_watch_event can reparse it.
                                 let mut prebuilt: Option<Bytes> = None;
                                 let mut unfilterable = false;
+                                let mut convert_err: Option<String> = None;
                                 let selector_scoped = watch_tracks_ever_matched(&label_selector, &field_selector);
                                 let should_send = if locally_deleted.contains(key.as_str()) {
                                     // Already sent a synthetic DELETED for this object; the real
@@ -1640,26 +1679,24 @@ async fn watch_generic_impl<S: Store>(
                                                         );
                                                     }
                                                     let mut converted = converted;
-                                                    if !field_selector.is_empty()
+                                                    let tail = if !field_selector.is_empty()
                                                         || crate::convert::is_hub_resource(&group, &plural)
                                                     {
-                                                        if let Err(e) = watch_read_tail(
+                                                        watch_read_tail(
                                                             &group,
                                                             &plural,
                                                             &api_version,
                                                             &kind,
                                                             as_partial_object_metadata,
                                                             &mut converted,
-                                                        ) {
-                                                            tracing::warn!(
-                                                                prefix = %prefix,
-                                                                key = %key,
-                                                                err = %e,
-                                                                "watch: DELETED body cannot be converted, dropping event"
-                                                            );
-                                                            continue;
-                                                        }
-                                                    }
+                                                        )
+                                                    } else {
+                                                        Ok(())
+                                                    };
+                                                    if let Err(e) = tail {
+                                                        convert_err = Some(format!("DELETED event cannot be converted: {e}"));
+                                                        false
+                                                    } else {
                                                     let matches = object_matches_label_selector(&converted, &label_selector)
                                                         && field_selector.matches(&converted);
                                                     // The object is gone either way; forget it so a
@@ -1680,14 +1717,13 @@ async fn watch_generic_impl<S: Store>(
                                                         ));
                                                     }
                                                     matches
+                                                    }
                                                 }
                                                 Err(e) => {
-                                                    tracing::warn!(
-                                                        prefix = %prefix,
-                                                        key = %key,
-                                                        err = %e.1.message,
-                                                        "watch: CR conversion webhook failed, dropping DELETED event"
-                                                    );
+                                                    convert_err = Some(format!(
+                                                        "DELETED event cannot be converted: {}",
+                                                        e.1.message
+                                                    ));
                                                     false
                                                 }
                                             }
@@ -1703,6 +1739,11 @@ async fn watch_generic_impl<S: Store>(
                                     unfilterable = selector_scoped;
                                     true
                                 };
+                                if let Some(msg) = convert_err {
+                                    tracing::warn!(prefix = %prefix, key = %key, err = %msg, "watch: ending stream with ERROR event");
+                                    yield Ok::<Bytes, axum::BoxError>(conversion_error_line(&msg));
+                                    break;
+                                }
                                 if unfilterable {
                                     // A tombstone whose body is gone (or unreadable) cannot be
                                     // checked against the selector, and sending it would leak
@@ -2137,6 +2178,7 @@ mod tests {
             "",
             &FieldSelector::default(),
         )
+        .unwrap()
         .expect("ADDED event must produce bytes");
         let decoded: serde_json::Value =
             serde_json::from_str(std::str::from_utf8(&bytes).unwrap().trim_end())
@@ -2179,6 +2221,7 @@ mod tests {
             "",
             &FieldSelector::default(),
         )
+        .unwrap()
         .expect("MODIFIED event must produce bytes");
         let decoded: serde_json::Value =
             serde_json::from_str(std::str::from_utf8(&bytes).unwrap().trim_end())
@@ -2360,6 +2403,7 @@ mod tests {
             "",
             &FieldSelector::default(),
         )
+        .unwrap()
         .expect(
             "a non-object but validly-parsed store entry still passes an empty selector and \
              must still produce an event, not None",
@@ -2474,6 +2518,7 @@ mod tests {
             "ConfigMap",
             false,
         )
+        .unwrap()
         .expect("valid UTF-8 JSON with already-canonical type meta must produce a chunk");
         assert_eq!(
             got.as_ref(),
@@ -2493,8 +2538,8 @@ mod tests {
             false,
         );
         assert!(
-            corrupt.is_none(),
-            "prepare_fast_live_event must skip (return None) for invalid UTF-8 rather than \
+            corrupt.is_err(),
+            "prepare_fast_live_event must skip (return Err) for invalid UTF-8 rather than \
              embedding raw garbage bytes into the NDJSON stream, which would break every client \
              parsing the watch response"
         );
@@ -2525,6 +2570,7 @@ mod tests {
             "ConfigMap",
             false,
         )
+        .unwrap()
         .expect("valid UTF-8 JSON with already-canonical type meta must produce a chunk");
 
         assert_eq!(
@@ -2581,6 +2627,7 @@ mod tests {
             stored["kind"] = "X".into();
             let bytes = serde_json::to_vec(&stored).unwrap();
             let out = prepare_fast_live_event(&bytes, "ADDED", group, plural, &av, "X", false)
+                .unwrap()
                 .expect("valid json");
             let ev: serde_json::Value = serde_json::from_slice(&out).unwrap();
             ev["object"].clone()
@@ -3744,6 +3791,136 @@ mod tests {
              type) is exactly the class of bug that desyncs an informer's cache from the \
              server without a visible decode error"
         );
+    }
+
+    const HPA_PREFIX: &str = "/registry/horizontalpodautoscalers/default/";
+
+    fn hpa_cfg(from_revision: u64, label_selector: Option<&str>) -> WatchConfig {
+        WatchConfig {
+            prefix: HPA_PREFIX.into(),
+            api_version: "autoscaling/v2".into(),
+            kind: "HorizontalPodAutoscaler".into(),
+            from_revision,
+            initial_items: None,
+            explicit_no_initial_events: from_revision == 0,
+            label_selector: label_selector.map(Into::into),
+            field_selector: None,
+            allow_watch_bookmarks: false,
+            username: "test-user".into(),
+            as_partial_object_metadata: false,
+            group: "autoscaling".into(),
+            plural: "horizontalpodautoscalers".into(),
+            timeout_seconds: Some(30),
+        }
+    }
+
+    /// A stored HPA stamped with an apiVersion no spoke can decode.
+    fn undecodable_hpa(name: &str) -> bytes::Bytes {
+        bytes::Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "apiVersion": "autoscaling/v9", "kind": "HorizontalPodAutoscaler",
+                "metadata": { "name": name, "namespace": "default", "labels": {"app": "x"} },
+                "spec": { "maxReplicas": 5 }
+            }))
+            .unwrap(),
+        )
+    }
+
+    /// The watch must finish on its own (well before its 30s timeout) with exactly the event
+    /// lines it sent.
+    async fn drain_watch_until_closed(resp: axum::response::Response) -> Vec<serde_json::Value> {
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            axum::body::to_bytes(resp.into_body(), usize::MAX),
+        )
+        .await
+        .expect("a conversion failure must end the watch instead of leaving it open")
+        .expect("body read must succeed");
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn assert_error_event_then_eof(lines: &[serde_json::Value]) {
+        assert_eq!(
+            lines.len(),
+            1,
+            "exactly one ERROR event, then end-of-stream; got {lines:?}"
+        );
+        assert_eq!(lines[0]["type"], "ERROR");
+        let status = &lines[0]["object"];
+        assert_eq!(status["kind"], "Status");
+        assert_eq!(status["status"], "Failure");
+        assert_eq!(status["reason"], "InternalError");
+        assert_eq!(status["code"], 500);
+        assert!(
+            status["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Internal error occurred: "),
+            "message must match errors.NewInternalError: {status}"
+        );
+    }
+
+    async fn hpa_state() -> (
+        crate::state::AppState<u7s_store::SqliteStore>,
+        std::sync::Arc<u7s_store::SqliteStore>,
+    ) {
+        let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
+        let state = crate::state::AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        (state, store)
+    }
+
+    /// A row the server cannot convert must end the watch with an ERROR event so the informer
+    /// relists; dropping it silently left informers serving a stale cache forever. Covers the
+    /// no-selector fast path and the label-selector path, which convert at different sites.
+    #[tokio::test]
+    async fn conversion_failure_sends_error_and_closes_so_informers_relist_not_go_stale() {
+        for label_selector in [None, Some("app=x")] {
+            let (state, store) = hpa_state().await;
+            let resp = watch_generic(state, hpa_cfg(0, label_selector))
+                .await
+                .unwrap_or_else(|_| panic!("watch must open"));
+            store
+                .put(&format!("{HPA_PREFIX}bad"), undecodable_hpa("bad"), Some(0))
+                .await
+                .unwrap();
+            store
+                .put(
+                    &format!("{HPA_PREFIX}after"),
+                    undecodable_hpa("after"),
+                    Some(0),
+                )
+                .await
+                .unwrap();
+            let lines = drain_watch_until_closed(resp).await;
+            assert_error_event_then_eof(&lines);
+        }
+    }
+
+    /// DELETED events convert the tombstone body too; dropping one leaves the deleted object in
+    /// every informer's cache indefinitely.
+    #[tokio::test]
+    async fn deleted_conversion_failure_sends_error_and_closes_so_informers_relist_not_go_stale() {
+        let (state, store) = hpa_state().await;
+        let key = format!("{HPA_PREFIX}bad");
+        let rv = store
+            .put(&key, undecodable_hpa("bad"), Some(0))
+            .await
+            .unwrap();
+        let resp = watch_generic(state, hpa_cfg(rv, None))
+            .await
+            .unwrap_or_else(|_| panic!("watch must open"));
+        store.delete(key, None).await.unwrap();
+        let lines = drain_watch_until_closed(resp).await;
+        assert_error_event_then_eof(&lines);
     }
 
     /// A watch opened without a resourceVersion must see each object once, in its current
@@ -6709,7 +6886,8 @@ mod tests {
             false,
             "",
             &FieldSelector::default(),
-        );
+        )
+        .unwrap();
         let bytes_watcher_b = prepare_live_event(
             &raw,
             "ADDED",
@@ -6720,7 +6898,8 @@ mod tests {
             false,
             "",
             &FieldSelector::default(),
-        );
+        )
+        .unwrap();
 
         assert!(
             bytes_watcher_a.is_some(),
@@ -6770,7 +6949,8 @@ mod tests {
             false,
             "app=frontend",
             &FieldSelector::default(),
-        );
+        )
+        .unwrap();
         assert!(
             matching.is_some(),
             "watcher with matching label selector must receive the ADDED event; \
@@ -6789,7 +6969,8 @@ mod tests {
             false,
             "app=backend",
             &FieldSelector::default(),
-        );
+        )
+        .unwrap();
         assert!(
             not_matching.is_none(),
             "watcher with non-matching label selector must NOT receive the ADDED event; \
