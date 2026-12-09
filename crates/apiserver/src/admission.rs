@@ -2132,7 +2132,7 @@ async fn invoke_mutating_webhook<S: Store>(
             &webhook.match_conditions,
             &view.object,
             Some(&view.old_object),
-            &view.request,
+            &view.webhook_request(),
             &webhook.name,
             &webhook.failure_policy,
         )? {
@@ -2434,6 +2434,16 @@ struct PolicyObjects<'a> {
     request: serde_json::Value,
     /// Set when the objects were converted; needed to convert a mutated object back.
     target: Option<Target>,
+}
+
+impl PolicyObjects<'_> {
+    /// Webhook matchConditions see `request.kind` at the matched version but
+    /// `request.resource` at the client's, unlike ValidatingAdmissionPolicy.
+    fn webhook_request(&self) -> serde_json::Value {
+        let mut request = self.request.clone();
+        request["resource"] = request["requestResource"].clone();
+        request
+    }
 }
 
 async fn policy_objects<'a, S: Store>(
@@ -3934,7 +3944,7 @@ async fn run_validating_webhooks_inner<S: Store>(
                     &webhook.match_conditions,
                     &view.object,
                     Some(&view.old_object),
-                    &view.request,
+                    &view.webhook_request(),
                     &webhook.name,
                     &webhook.failure_policy,
                 )? {

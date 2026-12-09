@@ -360,7 +360,11 @@ async fn condition_cell(
     }
     let hook = spawn_hook(|_| json!({"allowed": true})).await;
     let rule = rule_gv(variant, a, b);
-    let expr = format!("{} && {}", k.shape_expr(rule, slot), request_expr(rule, a));
+    let expr = format!(
+        "{} && {}",
+        k.shape_expr(rule, slot),
+        request_expr(rule, a, a)
+    );
     register_webhook_if(
         &c.store,
         mutating,
@@ -455,15 +459,16 @@ fn constraints(k: Fx, rule: Gv, policy: &str, op: Op) -> Value {
     }]})
 }
 
-/// CEL of the request-field part of a policy's check: kind/resource name the matched version,
-/// requestKind/requestResource the client's.
-fn request_expr(shown: Gv, a: Gv) -> String {
+/// CEL of the request-field part of a check: `request.kind` names the matched version,
+/// requestKind/requestResource the client's, and `request.resource` is `resource` — the matched
+/// version for a policy, the client's for a webhook matchCondition (as upstream).
+fn request_expr(shown: Gv, resource: Gv, a: Gv) -> String {
     format!(
         "request.kind.group == '{}' && request.kind.version == '{}' && \
          request.resource.group == '{}' && request.resource.version == '{}' && \
          request.requestKind.group == '{}' && request.requestKind.version == '{}' && \
          request.requestResource.group == '{}' && request.requestResource.version == '{}'",
-        shown.0, shown.1, shown.0, shown.1, a.0, a.1, a.0, a.1
+        shown.0, shown.1, resource.0, resource.1, a.0, a.1, a.0, a.1
     )
 }
 
@@ -506,7 +511,7 @@ async fn vap_cell(k: Fx, a: Gv, b: Gv, variant: Variant, op: Op) -> usize {
     };
     let message = format!(
         "(({}) ? 'req-ok' : 'req-bad') + ' obj=' + {} + ' old=' + {}",
-        request_expr(rule, a),
+        request_expr(rule, rule, a),
         slot(has_obj, "object"),
         slot(has_old, "oldObject")
     );
@@ -557,7 +562,7 @@ async fn map_cell(k: Fx, a: Gv, b: Gv, variant: Variant, op: Op) -> usize {
     };
     let mut expr = format!(
         "{} + {}",
-        label("req", request_expr(rule, a)),
+        label("req", request_expr(rule, rule, a)),
         label("obj", k.shape_expr(rule, "object"))
     );
     if has_old {
