@@ -22,6 +22,7 @@ mod certificates_gen_adapter;
 mod conn_identity;
 mod conn_stats;
 mod content_type;
+mod convert;
 mod coord_gen_adapter;
 mod core_gen_adapter;
 mod csr_approver;
