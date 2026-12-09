@@ -8,9 +8,6 @@
 //! Spokes are registered under `(group, kind, version)`, the same composite key
 //! `status_dispatch` uses. A kind with no entry is identity: callers keep the stored bytes.
 
-// Write paths are not wired to the codec yet.
-#![allow(dead_code)]
-
 mod hpa;
 
 use crate::handlers::storage_versions::storage_gv;
@@ -24,12 +21,9 @@ use std::sync::OnceLock;
 pub(crate) struct Hub(Value);
 
 impl Hub {
+    #[cfg(test)]
     pub(crate) fn as_value(&self) -> &Value {
         &self.0
-    }
-
-    pub(crate) fn into_value(self) -> Value {
-        self.0
     }
 }
 
@@ -146,6 +140,57 @@ pub(crate) fn default_for_request(group: &str, version: &str, plural: &str, obj:
     }
 }
 
+/// The write head: renders a request-version body as the row to persist, at the storage version.
+///
+/// `body` must already be defaulted at the request version. `None` for a kind with no spokes
+/// (identity: the caller stores `body` as is). With `spec_from` (a stored row), only the hub's
+/// `status` and metadata come from `body`; the spec stays the stored hub's, so a status write
+/// cannot rewrite spec through a lossy version view.
+pub(crate) fn to_storage(
+    group: &str,
+    plural: &str,
+    version: &str,
+    body: &Value,
+    spec_from: Option<&Value>,
+) -> Result<Option<Value>, ConvertError> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Ok(None);
+    };
+    let spoke = spoke(group, kind, version)
+        .ok_or_else(|| ConvertError(format!("no {kind} conversion from {group}/{version}")))?;
+    let mut hub = (spoke.to_hub)(body.clone())?;
+    if let Some(stored) = spec_from {
+        let stored_hub = decode_stored(stored.clone())?
+            .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
+        if let (Some(root), Some(spec)) = (hub.0.as_object_mut(), stored_hub.0.get("spec")) {
+            root.insert("spec".into(), spec.clone());
+        }
+    }
+    hub.0["kind"] = Value::String(kind.to_string());
+    encode_storage(group, kind, &hub)
+        .map(Some)
+        .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
+}
+
+/// The patch/PUT base: renders a stored row at the version the request addressed so patch paths,
+/// merge keys and replace semantics are request-version shaped. Identity for kinds with no
+/// spokes.
+pub(crate) fn to_request_version(
+    group: &str,
+    plural: &str,
+    version: &str,
+    obj: &mut Value,
+) -> Result<(), ConvertError> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Ok(());
+    };
+    let hub = decode_stored(obj.take())?
+        .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
+    *obj = encode(group, kind, version, &hub)
+        .ok_or_else(|| ConvertError(format!("no {kind} conversion to {group}/{version}")))?;
+    Ok(())
+}
+
 /// The single read tail: turns a stored row into the object served at `api_version`.
 ///
 /// A hub kind is defaulted at the row's own stored version, decoded to the hub and rendered at
@@ -250,6 +295,42 @@ mod tests {
             stored["apiVersion"], "autoscaling/v2",
             "rows are persisted at the v2 storage version regardless of the writer's version"
         );
+    }
+
+    #[test]
+    fn status_write_keeps_the_stored_hub_spec_not_the_lossy_version_view() {
+        // A v1 view of a v2 row drops v2-only spec detail; a status write built on it must not
+        // persist that loss.
+        let stored = json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"},
+            "spec": {"maxReplicas": 5, "metrics": [{"type": "ContainerResource",
+                "containerResource": {"name": "cpu", "container": "c",
+                    "target": {"type": "Utilization", "averageUtilization": 10}}}]}
+        });
+        let status_write = json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"}, "spec": {"maxReplicas": 1},
+            "status": {"currentReplicas": 2, "desiredReplicas": 2}
+        });
+        let row = to_storage(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "v1",
+            &status_write,
+            Some(&stored),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(row["spec"], stored["spec"]);
+        assert_eq!(row["status"]["currentReplicas"], 2);
+        assert_eq!(row["apiVersion"], "autoscaling/v2");
+    }
+
+    #[test]
+    fn identity_kinds_are_not_converted_on_write() {
+        let pod = json!({"kind": "Pod", "metadata": {"name": "p"}});
+        assert_eq!(to_storage("", "pods", "v1", &pod, None).unwrap(), None);
     }
 
     #[test]
