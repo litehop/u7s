@@ -205,6 +205,76 @@ pub(crate) fn to_request_version(
     Ok(())
 }
 
+/// Every served `(group, version)` of the resource `plural` in `group`, in a stable order: the
+/// set `matchPolicy: Equivalent` ranges over. Empty for a kind with no spokes.
+pub(crate) fn equivalent_gvs(group: &str, plural: &str) -> Vec<(&'static str, &'static str)> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Vec::new();
+    };
+    let mut gvs: Vec<_> = spokes()
+        .iter()
+        .filter(|((_, k, _), s)| *k == kind && s.resource == plural)
+        .map(|((g, _, v), _)| (*g, *v))
+        .collect();
+    gvs.sort_unstable();
+    gvs
+}
+
+/// Whether `obj` is the hub kind of `plural` in `group` stamped with an `apiVersion` other than
+/// `to`. An unstamped body counts as already at the version the request addressed.
+pub(crate) fn is_stamped_elsewhere(
+    group: &str,
+    plural: &str,
+    obj: &Value,
+    to: (&str, &str),
+) -> bool {
+    let Some(kind) = kind_of(group, plural) else {
+        return false;
+    };
+    obj.get("kind").and_then(Value::as_str) == Some(kind)
+        && obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .is_some_and(|av| split_api_version(av) != to)
+}
+
+/// Renders an admission-time object at `to`. The source version is the body's own `apiVersion`
+/// when a spoke serves it, otherwise the version the request addressed (`group`/`version`).
+/// Anything that is not the hub kind of `plural` (a `Null` object, a Scale) comes back as is.
+pub(crate) fn convert_object(
+    group: &str,
+    version: &str,
+    plural: &str,
+    to: (&str, &str),
+    obj: &Value,
+) -> Result<Value, ConvertError> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Ok(obj.clone());
+    };
+    if obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .is_some_and(|k| k != kind)
+        || !obj.is_object()
+    {
+        return Ok(obj.clone());
+    }
+    let from = obj
+        .get("apiVersion")
+        .and_then(Value::as_str)
+        .map(split_api_version)
+        .filter(|(g, v)| spoke(g, kind, v).is_some())
+        .unwrap_or((group, version));
+    if from == to {
+        return Ok(obj.clone());
+    }
+    let source = spoke(from.0, kind, from.1)
+        .ok_or_else(|| ConvertError(format!("no {kind} conversion from {}/{}", from.0, from.1)))?;
+    let hub = (source.to_hub)(obj.clone())?;
+    encode(to.0, kind, to.1, &hub)
+        .ok_or_else(|| ConvertError(format!("no {kind} conversion to {}/{}", to.0, to.1)))
+}
+
 /// The single read tail: turns a stored row into the object served at `api_version`.
 ///
 /// A hub kind is defaulted at the row's own stored version, decoded to the hub and rendered at

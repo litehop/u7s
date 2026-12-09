@@ -76,7 +76,7 @@ pub(crate) mod cases {
         }
     }
 
-    async fn put_registry(store: &Arc<SqliteStore>, path: &str, v: Value) {
+    pub(crate) async fn put_registry(store: &Arc<SqliteStore>, path: &str, v: Value) {
         store
             .put(
                 &format!("/registry/admissionregistration.k8s.io/{path}"),
