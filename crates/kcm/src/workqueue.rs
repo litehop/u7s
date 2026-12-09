@@ -6,7 +6,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Arc, Mutex,
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -140,14 +143,17 @@ impl Queue {
         }
     }
 
-    fn done(&self, key: &str) {
+    /// Marks `key` finished and reports whether that left the queue with nothing waiting or running.
+    fn done(&self, key: &str) -> bool {
         let mut s = self.0.state.lock().unwrap();
         s.processing.remove(key);
         if s.dirty.contains(key) {
             s.ready.push_back(key.to_owned());
             drop(s);
             self.0.wake.notify_one();
+            return false;
         }
+        s.dirty.is_empty() && s.processing.is_empty()
     }
 
     /// At most one timer per key: a later request is dropped, an earlier one replaces the pending
@@ -185,6 +191,43 @@ impl Queue {
     }
 }
 
+const TRIM_DELAY: Duration = Duration::from_secs(10);
+static TRIM_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local!(static DRAIN_TRIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// glibc keeps the arena a create burst grew (2000 pods: ~20 MiB) resident after every request has
+/// finished. Once a queue drains, hand the free pages back; at most one pending trim per process,
+/// delayed so a burst that is still arriving is over first.
+fn trim_when_quiet() {
+    #[cfg(test)]
+    DRAIN_TRIMS.with(|c| c.set(c.get() + 1));
+    trim_after(&TRIM_PENDING, TRIM_DELAY, malloc_trim);
+}
+
+fn trim_after(pending: &'static AtomicBool, delay: Duration, trim: fn()) {
+    if pending.swap(true, SeqCst) {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        pending.store(false, SeqCst);
+        trim();
+    });
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn malloc_trim() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe { malloc_trim(0) };
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn malloc_trim() {}
+
 /// Syncs keys with `workers` concurrent workers on the calling task, never the same key twice
 /// at once; a failed key is retried with a per-key exponential delay. Never returns.
 pub async fn run<F, Fut>(q: Queue, workers: usize, retry: Retry, sync: F) -> Infallible
@@ -204,7 +247,9 @@ where
                     q.add_after(key.clone(), delay);
                 }
             }
-            q.done(&key);
+            if q.done(&key) {
+                trim_when_quiet();
+            }
         }
     };
     let mut all: Vec<_> = (0..workers.max(1)).map(|_| Box::pin(worker())).collect();
@@ -340,6 +385,80 @@ mod tests {
             gap(4) < Duration::from_millis(300),
             "a key that succeeded must restart from the base delay, got {:?}",
             gap(4)
+        );
+    }
+
+    #[test]
+    fn done_reports_drained_only_when_nothing_is_waiting_or_running() {
+        let q = queue();
+        q.add("a");
+        q.add("b");
+        let mut s = q.0.state.lock().unwrap();
+        for k in ["a", "b"] {
+            let key = s.ready.pop_front().unwrap();
+            assert_eq!(key, k);
+            s.dirty.remove(&key);
+            s.processing.insert(key);
+        }
+        drop(s);
+        assert!(
+            !q.done("a"),
+            "trimming while b still syncs would give back pages the burst is about to reuse"
+        );
+        q.add("b");
+        assert!(!q.done("b"), "a re-added key is still pending work");
+    }
+
+    #[tokio::test]
+    async fn run_loop_schedules_trim_once_queue_drains() {
+        let q = queue();
+        q.add("a");
+        let task = tokio::spawn(run(
+            q.clone(),
+            1,
+            fixed(Duration::from_millis(10)),
+            |_| async { Ok(()) },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert_eq!(
+            DRAIN_TRIMS.with(|c| c.get()),
+            1,
+            "run() must trim when the queue drains, or memory grown by a create burst is never returned"
+        );
+    }
+
+    static TEST_PENDING: AtomicBool = AtomicBool::new(false);
+    static TRIMS: AtomicUsize = AtomicUsize::new(0);
+
+    #[tokio::test(start_paused = true)]
+    async fn many_drains_schedule_one_delayed_trim_that_rearms() {
+        let delay = Duration::from_secs(10);
+        for _ in 0..50 {
+            trim_after(&TEST_PENDING, delay, || {
+                TRIMS.fetch_add(1, SeqCst);
+            });
+        }
+        tokio::time::sleep(delay - Duration::from_secs(1)).await;
+        assert_eq!(
+            TRIMS.load(SeqCst),
+            0,
+            "trim must wait out the delay, a burst may still be arriving"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(
+            TRIMS.load(SeqCst),
+            1,
+            "50 drains must cost one malloc_trim, not 50"
+        );
+        trim_after(&TEST_PENDING, delay, || {
+            TRIMS.fetch_add(1, SeqCst);
+        });
+        tokio::time::sleep(delay + Duration::from_secs(1)).await;
+        assert_eq!(
+            TRIMS.load(SeqCst),
+            2,
+            "a later burst must be trimmed too, not only the first"
         );
     }
 
