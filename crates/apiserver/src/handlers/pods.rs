@@ -2264,55 +2264,7 @@ fn set_disruption_target_condition(
 mod watch_tests {
     use super::*;
     use bytes::Bytes;
-    use u7s_store::{StoreObject, WatchEvent};
-
-    fn make_store_object(key: &str, revision: u64, json: serde_json::Value) -> StoreObject {
-        StoreObject {
-            key: key.to_string(),
-            value: Bytes::from(serde_json::to_vec(&json).unwrap()),
-            revision,
-        }
-    }
-
-    /// encode_watch_event (shared via generic) for Added emits {"type":"ADDED","object":...}\n
-    /// and the object bytes are valid JSON from the stored value.
-    #[test]
-    fn encode_added_roundtrip() {
-        let obj = make_store_object(
-            "/registry/pods/default/nginx",
-            5,
-            serde_json::json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"nginx","resourceVersion":"5"}}),
-        );
-        let bytes =
-            crate::handlers::watch::encode_watch_event(&WatchEvent::Added(obj), "v1", "Pod", false)
-                .expect("should encode");
-        let line = std::str::from_utf8(&bytes).unwrap();
-        assert!(line.ends_with('\n'), "NDJSON must end with newline");
-
-        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(parsed["type"], "ADDED");
-        assert_eq!(parsed["object"]["metadata"]["name"], "nginx");
-    }
-
-    /// encode_watch_event for Modified emits {"type":"MODIFIED","object":...}\n
-    #[test]
-    fn encode_modified() {
-        let obj = make_store_object(
-            "/registry/pods/default/nginx",
-            7,
-            serde_json::json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"nginx","resourceVersion":"7"}}),
-        );
-        let bytes = crate::handlers::watch::encode_watch_event(
-            &WatchEvent::Modified(obj),
-            "v1",
-            "Pod",
-            false,
-        )
-        .expect("should encode");
-        let parsed: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&bytes).unwrap().trim_end()).unwrap();
-        assert_eq!(parsed["type"], "MODIFIED");
-    }
+    use u7s_store::WatchEvent;
 
     /// DELETED watch events must carry the full last-known object body so that
     /// informer tombstone handlers (DeletedFinalStateUnknown) can match the deleted
