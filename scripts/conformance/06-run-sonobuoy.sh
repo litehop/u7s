@@ -34,10 +34,29 @@ EXTRA_NODE=""
 # below. 16 was previously hardcoded there with no override — under
 # concurrent-load scouting (multiple workers each running their own sonobuoy
 # invocation), 16 ginkgo processes per worker OOMs a 4GiB lima VM. run-all.sh
-# forwards --procs verbatim; kept at 16 by default so an invocation that omits
-# it behaves exactly as before (see run-all.sh's --all-e2e doc comment on
-# PR #966's --procs=16 baseline).
-PROCS=16
+# forwards --procs verbatim; when omitted, default_procs picks 16 (see
+# run-all.sh's --all-e2e doc comment on PR #966's --procs=16 baseline) except
+# for the autoscaling focus below.
+PROCS=""
+
+# [Feature:HPA] specs each run a resource-consumer fleet whose CPU requests sum
+# to several cores; 16 of them at once exceed an 8-vCPU node's allocatable CPU,
+# so consumer pods sit Pending (NodeResourcesFit) and every spec fails with
+# "only 0 pods started". They are also [Slow]: scale-up/-down waits run up to
+# 15 min each, past the generic namespace watchdog and suite caps.
+is_hpa_focus() {
+  case "$1" in *'Feature:HPA'*) return 0 ;; esac
+  return 1
+}
+
+default_procs() {
+  if is_hpa_focus "$1"; then echo 4; else echo 16; fi
+}
+
+# watchdog_thresholds <focus> prints "<active-seconds> <any-phase-seconds>".
+watchdog_thresholds() {
+  if is_hpa_focus "$1"; then echo "2700 3600"; else echo "600 900"; fi
+}
 # --unsafe-focus only has an effect inside the --focus branch below (it wipes
 # that branch's FeatureGate/[Flaky] filters). Given with --all-e2e or bare
 # (certified-conformance), it's a structural no-op: neither of those branches
@@ -129,6 +148,8 @@ if [ "$PASS" = "all" ]; then
   exit "$OVERALL_EXIT"
 fi
 
+[ -n "$PROCS" ] || PROCS=$(default_procs "$FOCUS")
+read -r WATCHDOG_ACTIVE_S WATCHDOG_ANY_S <<< "$(watchdog_thresholds "$FOCUS")"
 if [ "$PASS" = "disruptive" ]; then PROCS=1; fi
 
 echo "=== [06] Run sonobuoy ($PASS pass) ==="
@@ -216,12 +237,12 @@ watchdog_loop() {
       age_s=$(( now - created_s ))
 
       local should_delete=0 reason=""
-      if [ "$phase" = "Active" ] && [ "$age_s" -ge 600 ]; then
+      if [ "$phase" = "Active" ] && [ "$age_s" -ge "$WATCHDOG_ACTIVE_S" ]; then
         should_delete=1
-        reason="Active for ${age_s}s (>= 10m threshold)"
-      elif [ "$age_s" -ge 900 ]; then
+        reason="Active for ${age_s}s (>= ${WATCHDOG_ACTIVE_S}s threshold)"
+      elif [ "$age_s" -ge "$WATCHDOG_ANY_S" ]; then
         should_delete=1
-        reason="age=${age_s}s (>= 15m threshold, phase=${phase})"
+        reason="age=${age_s}s (>= ${WATCHDOG_ANY_S}s threshold, phase=${phase})"
       fi
 
       if [ "$should_delete" -eq 1 ]; then
@@ -498,6 +519,7 @@ suite_timeout_seconds() {
     return
   fi
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+    *feature:hpa*) echo 10800 ;;
     ""|*storage*|*csi*|*volume*|*pvc*|*persistent*) echo 5400 ;;
     *) echo 3600 ;;
   esac
