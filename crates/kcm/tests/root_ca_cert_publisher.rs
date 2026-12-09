@@ -156,15 +156,13 @@ async fn edited_configmap_is_restored_so_pods_never_trust_a_wrong_ca() {
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
-
 /// The role grants create and update on configmaps, not get or patch; any other verb is a 403
 /// that leaves the ConfigMap unrestored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_identity_creates_and_restores_with_only_create_and_update() {
     let api = Apiserver::start("rootca-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "sa").await;
     let ca = root_ca(&api);
     eventually(&admin, "sa", "publish as own SA", |c| {
@@ -190,7 +188,7 @@ async fn own_identity_creates_and_restores_with_only_create_and_update() {
 async fn concurrent_writer_conflicts_are_retried_until_the_ca_is_restored() {
     let api = Apiserver::start("rootca-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     create_ns(&admin, "busy").await;
     let ca = root_ca(&api);
     eventually(&admin, "busy", "initial publish", holds_root_ca(&ca)).await;

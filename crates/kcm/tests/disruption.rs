@@ -282,7 +282,7 @@ async fn stale_disruption_target_condition_is_reset_to_false() {
     .await;
     // Started only now: a controller that already saw the pod without the condition would defer
     // the check by the full 2 minute stale timeout instead of examining the pod on first sight.
-    let kcm = Kcm::start_logged_with(&api, &[NAME], &["--use-service-account-credentials"]);
+    let kcm = Kcm::start_logged(&api, &[NAME]);
 
     let start = Instant::now();
     loop {

@@ -107,7 +107,6 @@ async fn class_referenced_by_a_claim_survives_deletion_until_the_claim_is_gone()
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
 const FINALIZER: &str = "kubernetes.io/vac-protection";
 
 fn has_finalizer(vac: &Value) -> bool {
@@ -122,7 +121,7 @@ fn has_finalizer(vac: &Value) -> bool {
 async fn own_identity_releases_a_deleted_class_with_update() {
     let api = Apiserver::start("vacprot-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_vac(&admin, "own").await;
     call(&admin, Method::DELETE, &format!("{VAC}/own"), None).await;
@@ -141,7 +140,7 @@ async fn own_identity_releases_a_deleted_class_with_update() {
 async fn label_churn_smoke_the_class_is_still_released() {
     let api = Apiserver::start("vacprot-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_vac(&admin, "busy").await;
     let path = format!("{VAC}/busy");
