@@ -13,6 +13,7 @@ pub mod plan;
 use super::Ctx;
 use crate::{
     api::{merge_patch, require_rv, update_live, MERGE_PATCH},
+    client::ApiClient,
     events::{Kind, Recorder, Subject},
     informer::{Config, Event, Informer, Object},
     narrow::{Pv, Pvc, StorageClass},
@@ -20,7 +21,6 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use plan::*;
-use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -126,7 +126,7 @@ pub fn claim_bind_patch(claim: &Claim, pv_name: &str) -> Option<Value> {
 }
 
 struct Binder<'a> {
-    client: &'a HyperApiClient,
+    client: &'a ApiClient,
     recorder: &'a Recorder,
     pvs: &'a Informer<Pv>,
     classes: &'a Informer<StorageClass>,
@@ -134,7 +134,7 @@ struct Binder<'a> {
 }
 
 async fn send(
-    client: &HyperApiClient,
+    client: &ApiClient,
     method: Method,
     path: &str,
     body: Option<&Value>,
@@ -151,7 +151,7 @@ async fn send(
 /// 409, which is returned for the work queue's rate-limited requeue, exactly as upstream returns
 /// the conflict from its sync. Returns the written object's resourceVersion, which the next write to
 /// the same object must pin: the cached copy is stale after it.
-async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<String, String> {
+async fn update(client: &ApiClient, path: &str, change: &Value) -> Result<String, String> {
     require_pinned(path, change)?;
     let object = path.strip_suffix("/status").unwrap_or(path);
     update_live(client, object, path, |live| merge_patch(live, change))
@@ -627,7 +627,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let client = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
+        let client = ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
         let mut v = pv(json!({}));
         v.metadata.resource_version = None;
         let err = update(&client, "/api/v1/persistentvolumes/v", &unbind_patch(&v))
