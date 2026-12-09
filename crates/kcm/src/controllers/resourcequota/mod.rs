@@ -22,7 +22,7 @@ use crate::{
     workqueue::{self, Queue},
 };
 use hyper::Method;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
@@ -78,7 +78,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     quotas: Arc<Informer<Quota>>,
     pods: Arc<Informer<Pod>>,
     queue: Queue,

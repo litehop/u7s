@@ -1,0 +1,394 @@
+//! Hub-and-spoke conversion between served versions of one stored kind.
+//!
+//! Every external version converts only to and from the hub, never directly to another
+//! version, so a kind with N served versions needs N spokes. The hub is a [`Hub`] newtype over
+//! `serde_json::Value` so an external-version body cannot be passed where a hub is required, while
+//! metadata and fields no spoke models still pass through untouched.
+//!
+//! Spokes are registered under `(group, kind, version)`, the same composite key
+//! `status_dispatch` uses. A kind with no entry is identity: callers keep the stored bytes.
+
+// Write paths are not wired to the codec yet.
+#![allow(dead_code)]
+
+mod hpa;
+
+use crate::handlers::storage_versions::storage_gv;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::OnceLock;
+
+/// Version-neutral object. Only a spoke's `to_hub` constructs one.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Hub(Value);
+
+impl Hub {
+    pub(crate) fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    pub(crate) fn into_value(self) -> Value {
+        self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct ConvertError(pub(crate) String);
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// One external version of a hub kind.
+pub(crate) struct Spoke {
+    pub(crate) resource: &'static str,
+    /// Per-version defaulting, run on the external-version body before `to_hub`.
+    pub(crate) default: fn(&mut Value),
+    pub(crate) to_hub: fn(Value) -> Result<Hub, ConvertError>,
+    /// Renders the hub at this version, stamping its `apiVersion`.
+    pub(crate) from_hub: fn(&Hub) -> Value,
+}
+
+type Key = (&'static str, &'static str, &'static str);
+
+fn spokes() -> &'static HashMap<Key, &'static Spoke> {
+    static SPOKES: OnceLock<HashMap<Key, &'static Spoke>> = OnceLock::new();
+    SPOKES.get_or_init(|| {
+        let mut m: HashMap<Key, &'static Spoke> = HashMap::new();
+        m.insert(("autoscaling", "HorizontalPodAutoscaler", "v1"), &hpa::V1);
+        m.insert(("autoscaling", "HorizontalPodAutoscaler", "v2"), &hpa::V2);
+        m
+    })
+}
+
+/// Splits `apiVersion` into `(group, version)`; core `v1` has group `""`.
+fn split_api_version(api_version: &str) -> (&str, &str) {
+    api_version.split_once('/').unwrap_or(("", api_version))
+}
+
+pub(crate) fn spoke(group: &str, kind: &str, version: &str) -> Option<&'static Spoke> {
+    spokes()
+        .iter()
+        .find(|((g, k, v), _)| *g == group && *k == kind && *v == version)
+        .map(|(_, s)| *s)
+}
+
+fn is_hub_kind(group: &str, kind: &str) -> bool {
+    spokes().keys().any(|(g, k, _)| *g == group && *k == kind)
+}
+
+fn resource_of(group: &str, kind: &str) -> Option<&'static str> {
+    spokes()
+        .iter()
+        .find(|((g, k, _), _)| *g == group && *k == kind)
+        .map(|(_, s)| s.resource)
+}
+
+fn stored_identity(obj: &Value) -> (&str, &str, &str) {
+    let api_version = obj.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+    let (group, version) = split_api_version(api_version);
+    let kind = obj.get("kind").and_then(Value::as_str).unwrap_or("");
+    (group, kind, version)
+}
+
+/// Decodes a stored row by its own `apiVersion`, with no shape heuristics.
+///
+/// `Ok(None)` for a kind with no spokes (identity). A hub kind stamped with a version that has no
+/// spoke is an error rather than a guess.
+pub(crate) fn decode_stored(stored: Value) -> Result<Option<Hub>, ConvertError> {
+    let (group, kind, version) = stored_identity(&stored);
+    if !is_hub_kind(group, kind) {
+        return Ok(None);
+    }
+    match spoke(group, kind, version) {
+        Some(s) => (s.to_hub)(stored).map(Some),
+        None => Err(ConvertError(format!(
+            "no conversion for stored {kind} at apiVersion {:?}",
+            stored.get("apiVersion")
+        ))),
+    }
+}
+
+/// Renders `hub` at `version`; `None` when that version has no spoke.
+pub(crate) fn encode(group: &str, kind: &str, version: &str, hub: &Hub) -> Option<Value> {
+    spoke(group, kind, version).map(|s| (s.from_hub)(hub))
+}
+
+/// Renders `hub` at the kind's storage version.
+pub(crate) fn encode_storage(group: &str, kind: &str, hub: &Hub) -> Option<Value> {
+    let (storage_group, storage_version) = storage_gv(group, resource_of(group, kind)?)?;
+    encode(storage_group, kind, storage_version, hub)
+}
+
+/// Whether `plural` in `group` is a kind served through spokes.
+pub(crate) fn is_hub_resource(group: &str, plural: &str) -> bool {
+    kind_of(group, plural).is_some()
+}
+
+fn kind_of(group: &str, plural: &str) -> Option<&'static str> {
+    spokes()
+        .iter()
+        .find(|((g, _, _), s)| *g == group && s.resource == plural)
+        .map(|((_, k, _), _)| *k)
+}
+
+/// Defaults a body at the version the request addressed; the body's own `apiVersion` is never
+/// consulted, so a missing or mismatched one cannot select another version's defaults.
+pub(crate) fn default_for_request(group: &str, version: &str, plural: &str, obj: &mut Value) {
+    let Some(kind) = kind_of(group, plural) else {
+        return;
+    };
+    if let Some(s) = spoke(group, kind, version) {
+        (s.default)(obj);
+    }
+}
+
+/// The single read tail: turns a stored row into the object served at `api_version`.
+///
+/// A hub kind is defaulted at the row's own stored version, decoded to the hub and rendered at
+/// the requested version. Every kind gets its version-blind defaults. `api_version` of `None`
+/// serves a hub kind at its storage version and leaves type meta alone.
+pub(crate) fn read_tail(
+    group: &str,
+    plural: &str,
+    kind: &str,
+    api_version: Option<&str>,
+    obj: &mut Value,
+) -> Result<(), ConvertError> {
+    crate::handlers::defaults::apply_defaults(group, plural, obj);
+    if let Some(hub_kind) = kind_of(group, plural) {
+        obj["kind"] = Value::String(hub_kind.to_string());
+        let stored_version = obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .map_or("", |av| split_api_version(av).1)
+            .to_string();
+        if let Some(s) = spoke(group, hub_kind, &stored_version) {
+            (s.default)(obj);
+        }
+        let hub = decode_stored(obj.take())?
+            .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
+        let (target_group, target_version) = match api_version {
+            Some(av) => split_api_version(av),
+            None => storage_gv(group, plural)
+                .ok_or_else(|| ConvertError(format!("{group}/{plural} has no storage version")))?,
+        };
+        *obj = encode(target_group, hub_kind, target_version, &hub).ok_or_else(|| {
+            ConvertError(format!(
+                "no {hub_kind} conversion to {target_group}/{target_version}"
+            ))
+        })?;
+    }
+    if let Some(av) = api_version {
+        obj["kind"] = Value::String(kind.to_string());
+        obj["apiVersion"] = Value::String(av.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn unregistered_kind_is_identity_so_single_version_resources_keep_their_bytes() {
+        let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"}});
+        assert_eq!(decode_stored(pod).unwrap(), None);
+    }
+
+    #[test]
+    fn stored_row_decodes_by_its_own_api_version_not_by_shape() {
+        // A v1-stamped row must go through the v1 spoke even though it is stored under the v2
+        // storage version; sniffing shape would misread a mixed row.
+        let v1_row = json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"},
+            "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "d"},
+                     "maxReplicas": 5, "targetCPUUtilizationPercentage": 55}
+        });
+        let hub = decode_stored(v1_row).unwrap().unwrap();
+        assert_eq!(
+            hub.as_value()["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            55,
+            "a v1 row's CPU target must surface as a v2 metric; reading it as v2 would lose it"
+        );
+
+        let v2_row = json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"},
+            "spec": {"maxReplicas": 5, "targetCPUUtilizationPercentage": 55}
+        });
+        let hub = decode_stored(v2_row).unwrap().unwrap();
+        assert_eq!(
+            hub.as_value()["spec"]["targetCPUUtilizationPercentage"],
+            55,
+            "a v2 row is not reinterpreted by the v1 spoke"
+        );
+        assert!(hub.as_value()["spec"].get("metrics").is_none());
+    }
+
+    #[test]
+    fn hub_kind_at_unknown_version_is_an_error_not_a_guess() {
+        let row = json!({"apiVersion": "autoscaling/v3", "kind": "HorizontalPodAutoscaler"});
+        assert!(decode_stored(row).is_err());
+    }
+
+    #[test]
+    fn storage_encode_uses_the_storage_version_table() {
+        let hub = decode_stored(json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"}, "spec": {"maxReplicas": 3}
+        }))
+        .unwrap()
+        .unwrap();
+        let stored = encode_storage("autoscaling", "HorizontalPodAutoscaler", &hub).unwrap();
+        assert_eq!(
+            stored["apiVersion"], "autoscaling/v2",
+            "rows are persisted at the v2 storage version regardless of the writer's version"
+        );
+    }
+
+    #[test]
+    fn request_version_picks_the_defaults_not_the_body_apiversion() {
+        // A body claiming v2 sent to the v1 endpoint must get v1 defaults: the v2 default CPU
+        // metric would otherwise leak into a v1 object and be converted to a v1 CPU target.
+        let mut claims_v2 = json!({"apiVersion": "autoscaling/v2", "spec": {"maxReplicas": 3}});
+        default_for_request(
+            "autoscaling",
+            "v1",
+            "horizontalpodautoscalers",
+            &mut claims_v2,
+        );
+        assert_eq!(claims_v2["spec"]["minReplicas"], 1);
+        assert!(claims_v2["spec"].get("metrics").is_none());
+
+        // Missing or foreign-group apiVersion must not fall back to the storage version.
+        for body in [
+            json!({"spec": {"maxReplicas": 3}}),
+            json!({"apiVersion": "other/v2", "spec": {"maxReplicas": 3}}),
+        ] {
+            let mut v1 = body.clone();
+            default_for_request("autoscaling", "v1", "horizontalpodautoscalers", &mut v1);
+            assert!(v1["spec"].get("metrics").is_none(), "{body}");
+            let mut v2 = body;
+            default_for_request("autoscaling", "v2", "horizontalpodautoscalers", &mut v2);
+            assert_eq!(v2["spec"]["metrics"][0]["resource"]["name"], "cpu");
+        }
+    }
+
+    fn v2_row() -> Value {
+        json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h", "namespace": "d"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "x"},
+                "minReplicas": 2, "maxReplicas": 9,
+                "metrics": [
+                    {"type": "Resource", "resource": {"name": "cpu",
+                        "target": {"type": "Utilization", "averageUtilization": 60}}},
+                    {"type": "Pods", "pods": {"metric": {"name": "qps"},
+                        "target": {"type": "AverageValue", "averageValue": "10"}}}
+                ],
+                "behavior": {"scaleUp": {"stabilizationWindowSeconds": 0}}
+            },
+            "status": {
+                "currentReplicas": 2, "desiredReplicas": 3,
+                "currentMetrics": [{"type": "Resource", "resource": {"name": "cpu",
+                    "current": {"averageUtilization": 40, "averageValue": "400m"}}}],
+                "conditions": [{"type": "AbleToScale", "status": "True"}]
+            }
+        })
+    }
+
+    #[test]
+    fn read_tail_serves_a_v2_row_at_v1_with_cpu_fields_and_annotations() {
+        let mut obj = v2_row();
+        read_tail(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            Some("autoscaling/v1"),
+            &mut obj,
+        )
+        .unwrap();
+        assert_eq!(obj["apiVersion"], "autoscaling/v1");
+        assert_eq!(
+            obj["spec"]["targetCPUUtilizationPercentage"], 60,
+            "kubectl at v1 reads the CPU target from this field"
+        );
+        assert_eq!(obj["status"]["currentCPUUtilizationPercentage"], 40);
+        assert!(obj["spec"].get("metrics").is_none());
+        for ann in ["metrics", "current-metrics", "behavior", "conditions"] {
+            assert!(
+                obj["metadata"]["annotations"][format!("autoscaling.alpha.kubernetes.io/{ann}")]
+                    .is_string(),
+                "v1 clients recover non-CPU state from the {ann} annotation"
+            );
+        }
+    }
+
+    #[test]
+    fn read_tail_reads_a_legacy_v1_row_at_both_versions() {
+        let legacy = json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h", "namespace": "d"},
+            "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "x"},
+                     "maxReplicas": 5, "targetCPUUtilizationPercentage": 55}
+        });
+        let mut at_v1 = legacy.clone();
+        read_tail(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            Some("autoscaling/v1"),
+            &mut at_v1,
+        )
+        .unwrap();
+        assert_eq!(at_v1["spec"]["targetCPUUtilizationPercentage"], 55);
+        assert_eq!(at_v1["spec"]["minReplicas"], 1);
+
+        let mut at_v2 = legacy;
+        read_tail(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            Some("autoscaling/v2"),
+            &mut at_v2,
+        )
+        .unwrap();
+        assert_eq!(at_v2["apiVersion"], "autoscaling/v2");
+        assert_eq!(
+            at_v2["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"], 55,
+            "a v1-stamped row must be decoded by the v1 spoke, not read as v2"
+        );
+    }
+
+    #[test]
+    fn read_tail_without_target_serves_the_storage_version() {
+        let mut obj = json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h"}, "spec": {"maxReplicas": 5, "targetCPUUtilizationPercentage": 55}
+        });
+        read_tail(
+            "autoscaling",
+            "horizontalpodautoscalers",
+            "HorizontalPodAutoscaler",
+            None,
+            &mut obj,
+        )
+        .unwrap();
+        assert_eq!(obj["apiVersion"], "autoscaling/v2");
+    }
+
+    #[test]
+    fn read_tail_stamps_identity_kinds_without_converting() {
+        let mut pod = json!({"metadata": {"name": "p"}});
+        read_tail("", "pods", "Pod", Some("v1"), &mut pod).unwrap();
+        assert_eq!(pod["apiVersion"], "v1");
+        assert_eq!(pod["kind"], "Pod");
+    }
+}

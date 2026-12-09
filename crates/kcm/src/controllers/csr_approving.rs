@@ -16,7 +16,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use std::future::Future;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 
 pub const NAME: &str = "certificatesigningrequest-approving-controller";
@@ -130,7 +130,7 @@ where
     Ok(())
 }
 
-async fn allowed(client: &HyperApiClient, csr: &NarrowCsr, r: Recognized) -> Result<bool, String> {
+async fn allowed(client: &ApiClient, csr: &NarrowCsr, r: Recognized) -> Result<bool, String> {
     let (st, body) = client
         .request(Method::POST, SAR_PATH, Some(review(csr, r).to_string()))
         .await
@@ -145,7 +145,7 @@ async fn allowed(client: &HyperApiClient, csr: &NarrowCsr, r: Recognized) -> Res
 /// Appends `Approved` to the live CSR through `/approval`, unless it was settled meanwhile or
 /// replaced by a same-named CSR with another UID.
 async fn approve(
-    client: &HyperApiClient,
+    client: &ApiClient,
     name: &str,
     uid: &str,
     message: &str,

@@ -170,10 +170,11 @@ async fn own_identity_protects_and_releases_with_update() {
     .await;
 }
 
-/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state
-/// and neither lose the finalizer nor overwrite the writer's change.
+/// Smoke test under label churn, not conflict coverage: the controller GETs fresh state before each
+/// PUT, so this passes even if the resourceVersion pin is removed.
+/// The pin is covered by the unit tests on the patch builders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_writer_conflicts_are_retried_without_losing_either_write() {
+async fn label_churn_smoke_the_finalizer_is_stamped_and_the_labels_survive() {
     let api = Apiserver::start("pvcprot-conflict").await;
     let admin = api.admin();
     let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
@@ -203,6 +204,6 @@ async fn concurrent_writer_conflicts_are_retried_without_losing_either_write() {
     let pvc = get(&admin, &pvc_path("busy")).await.unwrap();
     assert_eq!(
         pvc["metadata"]["labels"]["gen"], "39",
-        "the controller's update overwrote a newer concurrent write"
+        "label churn smoke: the controller rewrote the labels"
     );
 }

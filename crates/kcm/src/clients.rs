@@ -7,9 +7,10 @@
 //! Tokens last an hour and are re-minted once 20% of that lifetime is left. A failed re-mint is
 //! retried indefinitely, also past expiry, as upstream does.
 
-use crate::time;
+use crate::client::ApiClient;
+use crate::{informer::WatchClient, time};
 use hyper::{Method, StatusCode};
-use politeia::{BearerSource, HyperApiClient, SwapConnector, TokenFile};
+use politeia::{BearerSource, SwapConnector, TokenFile};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -155,22 +156,18 @@ where
 }
 
 pub struct ClientFactory {
-    root: Arc<HyperApiClient>,
+    root: Arc<ApiClient>,
     server: String,
     creds: politeia::ClientCreds,
     token_dir: PathBuf,
-    clients: tokio::sync::Mutex<HashMap<String, Arc<HyperApiClient>>>,
+    clients: tokio::sync::Mutex<HashMap<String, Arc<ApiClient>>>,
 }
 
 impl ClientFactory {
     /// `kubeconfig` supplies the server address and CA the controller clients verify against;
     /// they present no client certificate. Tokens are kept in a private directory under
     /// `token_dir` because the HTTP client re-reads its bearer token from a file.
-    pub fn new(
-        root: Arc<HyperApiClient>,
-        kubeconfig: &str,
-        token_dir: &Path,
-    ) -> Result<Self, String> {
+    pub fn new(root: Arc<ApiClient>, kubeconfig: &str, token_dir: &Path) -> Result<Self, String> {
         let creds = politeia::parse_kubeconfig(kubeconfig).map_err(|e| format!("{e:#}"))?;
         let token_dir = private_dir(token_dir)?;
         Ok(ClientFactory {
@@ -183,8 +180,8 @@ impl ClientFactory {
     }
 
     /// The root client, for what upstream builds on `rootClientBuilder` (shared informers).
-    pub fn root(&self) -> Arc<HyperApiClient> {
-        self.root.clone()
+    pub fn root(&self) -> WatchClient {
+        WatchClient::new(self.root.clone())
     }
 
     /// Removes the token directory; best effort, for use just before the process exits.
@@ -194,7 +191,7 @@ impl ClientFactory {
 
     /// The client authenticating as ServiceAccount `kube-system/<sa>`, created on first use and
     /// shared afterwards. Fails if the account or its token cannot be provisioned.
-    pub async fn client_for(&self, sa: &str) -> Result<Arc<HyperApiClient>, String> {
+    pub async fn client_for(&self, sa: &str) -> Result<Arc<ApiClient>, String> {
         let mut clients = self.clients.lock().await;
         if let Some(c) = clients.get(sa) {
             return Ok(c.clone());
@@ -215,7 +212,7 @@ impl ClientFactory {
             politeia::build_ca_only_tls_connector(std::slice::from_ref(&self.creds.ca_cert))
                 .map_err(|e| format!("{e:#}"))?;
         let token = TokenFile::new(&path).map_err(|e| format!("{e:#}"))?;
-        let client = Arc::new(HyperApiClient::new(
+        let client = Arc::new(ApiClient::new(
             self.server.clone(),
             SwapConnector::from(connector),
             Some(BearerSource::File(token)),
@@ -231,7 +228,7 @@ impl ClientFactory {
     }
 }
 
-async fn mint(root: &HyperApiClient, sa: &str) -> Result<Minted, String> {
+async fn mint(root: &ApiClient, sa: &str) -> Result<Minted, String> {
     ensure_service_account(root, sa).await?;
     let path = format!("/api/v1/namespaces/{NAMESPACE}/serviceaccounts/{sa}/token");
     let request = json!({
@@ -248,7 +245,7 @@ async fn mint(root: &HyperApiClient, sa: &str) -> Result<Minted, String> {
     parse_token(&body, time::now_secs())
 }
 
-async fn ensure_service_account(root: &HyperApiClient, sa: &str) -> Result<(), String> {
+async fn ensure_service_account(root: &ApiClient, sa: &str) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{NAMESPACE}/serviceaccounts");
     let (st, body) = root
         .request(Method::GET, &format!("{path}/{sa}"), None)

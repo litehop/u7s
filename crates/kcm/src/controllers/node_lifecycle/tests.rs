@@ -424,11 +424,11 @@ async fn unreachable_monitor(grace: Duration, period: Duration) -> Unreachable {
         ),
     )
     .unwrap();
-    let client = Arc::new(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+    let client = Arc::new(crate::client::ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap()));
     // Events go to a dead port so only the controller's own reads and writes are counted.
     let mut events = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
     events.server = "https://127.0.0.1:1".into();
-    let events = Arc::new(events);
+    let events = Arc::new(crate::client::ApiClient::from(events));
     let nodes = Arc::new(Informer::<Node>::detached());
     let shared = Arc::new(Shared {
         client,

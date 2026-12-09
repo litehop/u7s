@@ -6,11 +6,11 @@
 //! controllers needing different fields of the same resource must share a projection
 //! holding the union, and asking for a second shape is a bug that fails loudly.
 
+use crate::client::ApiClient;
 use crate::{
-    informer::{Config, Informer, Object},
+    informer::{Config, Informer, Object, WatchClient},
     narrow::NarrowNs,
 };
-use politeia::HyperApiClient;
 use std::{
     any::{type_name, Any},
     collections::HashMap,
@@ -24,17 +24,17 @@ struct Entry {
 }
 
 pub struct Registry {
-    client: Arc<HyperApiClient>,
+    client: WatchClient,
     informers: Mutex<HashMap<String, Entry>>,
     dead_tx: mpsc::UnboundedSender<String>,
     dead_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
 }
 
 impl Registry {
-    pub fn new(client: Arc<HyperApiClient>) -> Self {
+    pub fn new(client: Arc<ApiClient>) -> Self {
         let (dead_tx, dead_rx) = mpsc::unbounded_channel();
         Registry {
-            client,
+            client: WatchClient::new(client),
             informers: Mutex::default(),
             dead_tx,
             dead_rx: tokio::sync::Mutex::new(dead_rx),

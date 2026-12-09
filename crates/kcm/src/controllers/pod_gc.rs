@@ -12,7 +12,7 @@ use crate::{
     store::Store,
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -31,6 +31,7 @@ const OUT_OF_SERVICE_TAINT: &str = "node.kubernetes.io/out-of-service";
 pub struct Delete {
     pub namespace: String,
     pub name: String,
+    pub uid: String,
     /// Strategic-merge patch for `pods/status`; None when the pod is already terminal.
     pub status_patch: Option<Value>,
 }
@@ -144,11 +145,15 @@ pub fn plan(
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     let mut push = |p: &Pod, cond: Option<(&str, &str)>| {
+        let Some(uid) = p.metadata.uid.as_deref() else {
+            return;
+        };
         let namespace = p.metadata.namespace.as_deref().unwrap_or("").to_owned();
         if seen.insert((namespace.clone(), p.metadata.name.to_string())) {
             out.push(Delete {
                 namespace,
                 name: p.metadata.name.to_string(),
+                uid: uid.to_owned(),
                 status_patch: status_patch(p, cond, now),
             });
         }
@@ -283,7 +288,15 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     }
 }
 
-async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String> {
+/// The UID precondition keeps a stale cache entry from force-deleting a same-named pod recreated since.
+fn delete_options(uid: &str) -> Value {
+    json!({
+        "apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 0,
+        "preconditions": {"uid": uid},
+    })
+}
+
+async fn force_delete(client: &ApiClient, d: &Delete) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{}/pods/{}", d.namespace, d.name);
     tracing::info!("force deleting pod {}/{}", d.namespace, d.name);
     if let Some(patch) = &d.status_patch {
@@ -303,12 +316,18 @@ async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String>
             return Err(format!("patch status: HTTP {st}: {body}"));
         }
     }
-    let opts = json!({"apiVersion": "v1", "kind": "DeleteOptions", "gracePeriodSeconds": 0});
+    let opts = delete_options(&d.uid);
     let (st, body) = client
         .request(Method::DELETE, &path, Some(opts.to_string()))
         .await
         .map_err(|e| format!("delete: {e:#}"))?;
-    if st.is_success() || st == StatusCode::NOT_FOUND {
+    delete_outcome(st, &body)
+}
+
+/// 404: already gone. 409: the only precondition sent is the UID, so the name now belongs to a
+/// different pod that the next sync judges on its own.
+fn delete_outcome(st: StatusCode, body: &str) -> Result<(), String> {
+    if st.is_success() || st == StatusCode::NOT_FOUND || st == StatusCode::CONFLICT {
         Ok(())
     } else {
         Err(format!("delete: HTTP {st}: {body}"))
@@ -344,6 +363,46 @@ mod tests {
             "status": {"conditions": [{"type": "Ready", "status": if ready {"True"} else {"False"}}]},
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn force_delete_is_pinned_to_the_uid_the_plan_saw() {
+        let pods: Store<Pod> = [pod("stuck", "Pending", "", "2026-01-01T00:00:00Z", true)]
+            .into_iter()
+            .collect();
+        let d = plan(&pods, &Store::new(), 100, &HashSet::new(), "t");
+        assert_eq!(d[0].uid, "uid-stuck", "the delete must carry the cached pod's UID");
+        assert_eq!(
+            delete_options("uid-a")["preconditions"],
+            json!({"uid": "uid-a"}),
+            "without it a pod recreated under the same name is force-deleted with grace 0"
+        );
+        assert_eq!(delete_options("uid-a")["gracePeriodSeconds"], 0);
+    }
+
+    #[test]
+    fn a_uid_precondition_conflict_counts_as_done_but_real_failures_do_not() {
+        assert!(
+            delete_outcome(StatusCode::CONFLICT, "").is_ok(),
+            "the pod was recreated under the same name; failing here would retry-loop on a pod that is not ours"
+        );
+        assert!(delete_outcome(StatusCode::NOT_FOUND, "").is_ok());
+        assert!(delete_outcome(StatusCode::OK, "").is_ok());
+        assert!(
+            delete_outcome(StatusCode::INTERNAL_SERVER_ERROR, "boom").is_err(),
+            "a server error must surface so the pod is retried"
+        );
+    }
+
+    #[test]
+    fn a_cached_pod_without_a_uid_is_not_planned_for_deletion() {
+        let mut p = pod("stuck", "Pending", "", "2026-01-01T00:00:00Z", true);
+        p.metadata.uid = None;
+        let pods: Store<Pod> = [p].into_iter().collect();
+        assert!(
+            plan(&pods, &Store::new(), 100, &HashSet::new(), "t").is_empty(),
+            "an empty-UID precondition matches no pod, so the delete would be meaningless"
+        );
     }
 
     fn names(d: &[Delete]) -> Vec<&str> {

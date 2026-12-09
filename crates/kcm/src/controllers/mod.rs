@@ -1,14 +1,14 @@
 //! One module per ported controller. To add one: write `<name>.rs` exposing
 //! `NAME` and `run(Ctx)`, then list it in the `controllers!` invocation below.
 
+use crate::client::ApiClient;
 use crate::{clients::ClientFactory, registry::Registry};
-use politeia::HyperApiClient;
 use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct Ctx {
     /// The root client, or under `--use-service-account-credentials` the running controller's own.
-    pub client: Arc<HyperApiClient>,
+    pub client: Arc<ApiClient>,
     /// Set by `--use-service-account-credentials`; without it every controller shares the root
     /// client.
     pub clients: Option<Arc<ClientFactory>>,

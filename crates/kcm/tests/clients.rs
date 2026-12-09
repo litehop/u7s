@@ -43,7 +43,9 @@ fn factory(api: &Apiserver) -> ClientFactory {
         .unwrap()
         .replace(":6443", &format!(":{}", api.port));
     std::fs::write(&kubeconfig, text).unwrap();
-    let root = Arc::new(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+    let root = Arc::new(u7s_kcm::client::ApiClient::from(
+        politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap(),
+    ));
     ClientFactory::new(root, kubeconfig.to_str().unwrap(), &api.dir).unwrap()
 }
 

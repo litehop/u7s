@@ -3671,6 +3671,7 @@ dependencies = [
 name = "u7s-kcm"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "aws-lc-rs",
  "base64 0.23.1",
  "croner",

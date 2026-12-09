@@ -16,7 +16,7 @@ use crate::{
     workqueue,
 };
 use hyper::Method;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde::de::IgnoredAny;
 use serde::Deserialize;
 
@@ -102,7 +102,7 @@ pub fn in_use(pods_json: &str, pvc: &Pvc) -> Result<bool, String> {
     Ok(list.items.iter().any(|p| uses(p, pvc)))
 }
 
-async fn live_pods(client: &HyperApiClient, ns: &str) -> Result<String, String> {
+async fn live_pods(client: &ApiClient, ns: &str) -> Result<String, String> {
     let path = format!("/api/v1/namespaces/{ns}/pods");
     let (st, body) = client
         .request(Method::GET, &path, None)

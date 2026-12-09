@@ -15,7 +15,7 @@ use crate::{
     workqueue,
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 
@@ -125,7 +125,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 /// A 409 on create means the apiserver's own seeding won, which is a success: the seeded ConfigMap's watch
 /// event requeues the namespace and the next plan updates it.
 pub async fn apply(
-    client: &HyperApiClient,
+    client: &ApiClient,
     ns: &str,
     action: Action,
     root_ca: &str,

@@ -150,7 +150,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 /// Applies `outcome` (`{"fail": message}` or `{"certificate": base64}`) to the live CSR's status,
 /// but only while it is still approved, unfailed and unsigned: the cache may be behind.
 async fn write_status(
-    client: &politeia::HyperApiClient,
+    client: &crate::client::ApiClient,
     name: &str,
     uid: &str,
     outcome: &Value,

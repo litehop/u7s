@@ -1,10 +1,17 @@
 use crate::types::{
-    CsiDriverSpec, DaemonSetSpec, DefaultingPodTemplate, DeploymentSpec, HpaBehavior, JobSpec,
-    LeaseSpec, PersistentVolumeSpecFields, PersistentVolumeStatusFields, ReplicaSetSpec,
+    CsiDriverSpec, DaemonSetSpec, DefaultingPodTemplate, DeploymentSpec, JobSpec, LeaseSpec,
+    PersistentVolumeSpecFields, PersistentVolumeStatusFields, ReplicaSetSpec,
     ReplicationControllerSpec, RoleRefFields, ServiceSpec, StatefulSetSpec, StorageClassFields,
     TemplateLabelsPeek,
 };
 use serde::Deserialize;
+
+/// `apply_defaults` for a request body, plus the per-version defaults of hub kinds, which are
+/// chosen by the version the request addressed.
+pub fn apply_defaults_at(group: &str, version: &str, plural: &str, obj: &mut serde_json::Value) {
+    apply_defaults(group, plural, obj);
+    crate::convert::default_for_request(group, version, plural, obj);
+}
 
 /// Apply upstream-compatible field defaults to a stored object.
 ///
@@ -84,9 +91,6 @@ pub fn apply_defaults(group: &str, plural: &str, obj: &mut serde_json::Value) {
     if let ("", "replicationcontrollers") = (group, plural) {
         default_replicationcontroller(obj);
     }
-    if let ("autoscaling", "horizontalpodautoscalers") = (group, plural) {
-        default_hpa(obj);
-    }
     if group == "rbac.authorization.k8s.io"
         && (plural == "rolebindings" || plural == "clusterrolebindings")
     {
@@ -155,12 +159,12 @@ pub fn defaults_apply(group: &str, plural: &str) -> bool {
                 | ("storage.k8s.io", "storageclasses")
                 | ("scheduling.k8s.io", "priorityclasses")
                 | ("coordination.k8s.io", "leases")
-                | ("autoscaling", "horizontalpodautoscalers")
                 | ("networking.k8s.io", "networkpolicies")
                 | ("resource.k8s.io", "resourceclaims")
                 | ("resource.k8s.io", "resourceclaimtemplates")
                 | ("resource.k8s.io", "devicetaintrules")
         )
+        || crate::convert::is_hub_resource(group, plural)
         || (plural == "events" && (group.is_empty() || group == "events.k8s.io"))
         || (group == "rbac.authorization.k8s.io"
             && (plural == "rolebindings" || plural == "clusterrolebindings"))
@@ -2128,67 +2132,6 @@ fn default_deployment(obj: &mut serde_json::Value) {
     }
 
     obj["spec"] = serde_json::to_value(&spec).expect("DeploymentSpec is always serializable");
-}
-
-/// Default `spec.behavior.scaleUp`/`scaleDown` scaling rules on a HorizontalPodAutoscaler,
-/// matching upstream `SetDefaults_HorizontalPodAutoscalerBehavior`
-/// (pkg/apis/autoscaling/v2/defaults.go).
-///
-/// Vendored kube-controller-manager's `stabilizeRecommendationWithBehaviors`
-/// (pkg/controller/podautoscaler/horizontal.go) unconditionally dereferences
-/// `*Behavior.ScaleUp.StabilizationWindowSeconds` once `spec.behavior != nil`, relying entirely
-/// on the apiserver to have already defaulted it — there is no runtime nil-guard for ScaleUp
-/// (unlike ScaleDown, which kcm patches up itself). Without this defaulting, an HPA created
-/// with e.g. `behavior.scaleUp = {tolerance: "20m"}` and no explicit `stabilizationWindowSeconds`
-/// stores exactly that shape, and kcm nil-derefs and crashes the entire controller-manager
-/// process the first time it reconciles that HPA.
-///
-/// Per-field overlay (matches upstream `copyHPAScalingRules`): only fields the caller left
-/// unset get a default; fields the caller set are left untouched. `scaleDown`'s
-/// `stabilizationWindowSeconds` is intentionally never defaulted here — upstream's own default
-/// leaves it nil too ("we cannot rewrite the command line option from here"); kcm initializes it
-/// itself at reconcile time via `maybeInitScaleDownStabilizationWindow`.
-///
-/// Idempotent: only null/absent fields are defaulted, so re-running on update never clobbers a
-/// value the client (or a previous defaulting pass) already set.
-fn default_hpa(obj: &mut serde_json::Value) {
-    if !obj["spec"]["behavior"].is_object() {
-        return;
-    }
-
-    let mut behavior: HpaBehavior =
-        HpaBehavior::deserialize(std::mem::take(&mut obj["spec"]["behavior"])).unwrap_or_default();
-    default_hpa_behavior(&mut behavior);
-    obj["spec"]["behavior"] =
-        serde_json::to_value(&behavior).expect("HpaBehavior is always serializable");
-}
-
-fn default_hpa_behavior(behavior: &mut HpaBehavior) {
-    if let Some(scale_up) = behavior.scale_up.as_mut() {
-        if scale_up.stabilization_window_seconds.is_none() {
-            scale_up.stabilization_window_seconds = Some(0);
-        }
-        if scale_up.select_policy.is_none() {
-            scale_up.select_policy = Some("Max".to_string());
-        }
-        if scale_up.policies.is_none() {
-            scale_up.policies = Some(serde_json::json!([
-                { "type": "Pods", "value": 4, "periodSeconds": 15 },
-                { "type": "Percent", "value": 100, "periodSeconds": 15 }
-            ]));
-        }
-    }
-
-    if let Some(scale_down) = behavior.scale_down.as_mut() {
-        if scale_down.select_policy.is_none() {
-            scale_down.select_policy = Some("Max".to_string());
-        }
-        if scale_down.policies.is_none() {
-            scale_down.policies = Some(serde_json::json!([
-                { "type": "Percent", "value": 100, "periodSeconds": 15 }
-            ]));
-        }
-    }
 }
 
 /// Default `spec.devices.requests[].exactly.count` to 1 on a ResourceClaim, matching upstream
@@ -6576,193 +6519,6 @@ mod tests {
         );
     }
 
-    // ---------------------------------------------------------------------------
-    // HorizontalPodAutoscaler behavior defaulting
-    // ---------------------------------------------------------------------------
-
-    /// An HPA with no spec.behavior at all must be left untouched.
-    ///
-    /// Upstream only runs behavior defaulting when spec.behavior is non-nil; if u7s
-    /// invented a spec.behavior block for every HPA it would diverge from what most
-    /// HPAs (which never set behavior) actually look like on real Kubernetes.
-    #[test]
-    fn hpa_without_behavior_is_untouched() {
-        let mut obj = serde_json::json!({
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": { "name": "test", "namespace": "default" },
-            "spec": {
-                "scaleTargetRef": { "kind": "Deployment", "name": "consumer" },
-                "minReplicas": 10,
-                "maxReplicas": 12
-            }
-        });
-        let original = obj.clone();
-
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-
-        assert_eq!(
-            obj, original,
-            "spec.behavior must not be invented out of thin air when the caller never set it"
-        );
-    }
-
-    /// An HPA with an empty scaleUp object must be fully defaulted.
-    ///
-    /// empty scaleUp must be fully defaulted or vendored kcm nil-derefs at
-    /// horizontal.go:1213 (kubernetes/kubernetes#107038 reproduces).
-    #[test]
-    fn hpa_empty_scale_up_gets_fully_defaulted() {
-        let mut obj = serde_json::json!({
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": { "name": "test", "namespace": "default" },
-            "spec": {
-                "scaleTargetRef": { "kind": "Deployment", "name": "consumer" },
-                "minReplicas": 10,
-                "maxReplicas": 12,
-                "behavior": { "scaleUp": {} }
-            }
-        });
-
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["stabilizationWindowSeconds"], 0,
-            "empty scaleUp must be fully defaulted or vendored kcm nil-derefs at \
-             horizontal.go:1213 (kubernetes/kubernetes#107038 reproduces)"
-        );
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["selectPolicy"], "Max",
-            "empty scaleUp must be fully defaulted or vendored kcm nil-derefs at \
-             horizontal.go:1213 (kubernetes/kubernetes#107038 reproduces)"
-        );
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["policies"],
-            serde_json::json!([
-                { "type": "Pods", "value": 4, "periodSeconds": 15 },
-                { "type": "Percent", "value": 100, "periodSeconds": 15 }
-            ]),
-            "empty scaleUp must be fully defaulted or vendored kcm nil-derefs at \
-             horizontal.go:1213 (kubernetes/kubernetes#107038 reproduces)"
-        );
-    }
-
-    /// An HPA with scaleUp = {tolerance: "20m"} (the exact shape the failing
-    /// HPAConfigurableTolerance e2e test constructs) must get tolerance preserved and
-    /// every other scaleUp field defaulted.
-    ///
-    /// Defaulting must be per-field, not object-level: a caller who sets only one field
-    /// (tolerance) must not lose the field-level default for stabilizationWindowSeconds
-    /// that this whole fix exists to guarantee.
-    #[test]
-    fn hpa_scale_up_with_only_tolerance_set_keeps_tolerance_and_defaults_rest() {
-        let mut obj = serde_json::json!({
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": { "name": "test", "namespace": "default" },
-            "spec": {
-                "scaleTargetRef": { "kind": "Deployment", "name": "consumer" },
-                "minReplicas": 10,
-                "maxReplicas": 12,
-                "behavior": { "scaleUp": { "tolerance": "20m" } }
-            }
-        });
-
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["tolerance"], "20m",
-            "caller-set tolerance must survive defaulting — overwriting it would silently \
-             change the e2e test's requested scale-up tolerance"
-        );
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["stabilizationWindowSeconds"], 0,
-            "stabilizationWindowSeconds must still be defaulted per-field even though the \
-             caller only set tolerance — this exact shape is what crashed kcm at \
-             horizontal.go:1213"
-        );
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["selectPolicy"], "Max",
-            "selectPolicy must be defaulted per-field alongside tolerance"
-        );
-    }
-
-    /// An HPA with an empty scaleDown object must get selectPolicy/policies defaulted,
-    /// but stabilizationWindowSeconds must stay absent.
-    ///
-    /// Upstream intentionally never defaults scaleDown.stabilizationWindowSeconds at the
-    /// apiserver ("we cannot rewrite the command line option from here") — kcm defaults it
-    /// itself at reconcile time. If u7s defaulted it here too, that value would silently
-    /// override whatever --horizontal-pod-autoscaler-downscale-stabilization flag kcm was
-    /// started with.
-    #[test]
-    fn hpa_empty_scale_down_defaults_policy_but_not_stabilization_window() {
-        let mut obj = serde_json::json!({
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": { "name": "test", "namespace": "default" },
-            "spec": {
-                "scaleTargetRef": { "kind": "Deployment", "name": "consumer" },
-                "minReplicas": 10,
-                "maxReplicas": 12,
-                "behavior": { "scaleDown": {} }
-            }
-        });
-
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleDown"]["selectPolicy"], "Max",
-            "empty scaleDown must get selectPolicy defaulted, matching upstream \
-             defaultHPAScaleDownRules"
-        );
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleDown"]["policies"],
-            serde_json::json!([{ "type": "Percent", "value": 100, "periodSeconds": 15 }]),
-            "empty scaleDown must get the default Percent policy, matching upstream \
-             defaultHPAScaleDownRules"
-        );
-        assert!(
-            obj["spec"]["behavior"]["scaleDown"]["stabilizationWindowSeconds"].is_null(),
-            "scaleDown.stabilizationWindowSeconds must stay absent — upstream leaves it \
-             for kcm's own maybeInitScaleDownStabilizationWindow runtime default, and \
-             defaulting it here would silently override the --horizontal-pod-autoscaler- \
-             downscale-stabilization flag kcm was started with"
-        );
-    }
-
-    /// A caller-set scaleUp.stabilizationWindowSeconds must survive a second apply_defaults
-    /// call unchanged.
-    ///
-    /// apply_defaults runs on every write (create AND update). If re-running it clobbered
-    /// an already-defaulted or caller-set value back to the default, a user's explicit
-    /// stabilization window would silently reset to 0 on the very next PATCH/PUT.
-    #[test]
-    fn hpa_scale_up_stabilization_window_survives_second_apply_defaults_call() {
-        let mut obj = serde_json::json!({
-            "apiVersion": "autoscaling/v2",
-            "kind": "HorizontalPodAutoscaler",
-            "metadata": { "name": "test", "namespace": "default" },
-            "spec": {
-                "scaleTargetRef": { "kind": "Deployment", "name": "consumer" },
-                "minReplicas": 10,
-                "maxReplicas": 12,
-                "behavior": { "scaleUp": { "stabilizationWindowSeconds": 60 } }
-            }
-        });
-
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut obj);
-
-        assert_eq!(
-            obj["spec"]["behavior"]["scaleUp"]["stabilizationWindowSeconds"], 60,
-            "caller-set stabilizationWindowSeconds must not be overwritten on a repeat \
-             apply_defaults call (e.g. a subsequent update) — that would silently reset a \
-             user's explicit scale-up stabilization window back to 0"
-        );
-    }
-
     /// A LimitRange item that sets only `max.cpu` is a common minimal-governance pattern
     /// (cap CPU without also restating a default). Upstream chains `default <- max` and
     /// then `defaultRequest <- default`, so both a limit and a request get injected into
@@ -6789,6 +6545,27 @@ mod tests {
             serde_json::json!("1"),
             "defaultRequest.cpu must chain from the just-filled default.cpu"
         );
+    }
+
+    /// HPA defaulting is per served version: a v2 request gains the default CPU metric the
+    /// controller needs, a v1 request must not gain a v2-only `metrics` field.
+    #[test]
+    fn apply_defaults_at_defaults_hpa_at_the_request_version() {
+        let mut v2 = serde_json::json!({
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": { "name": "t" }, "spec": { "maxReplicas": 3 }
+        });
+        apply_defaults_at("autoscaling", "v2", "horizontalpodautoscalers", &mut v2);
+        assert_eq!(v2["spec"]["minReplicas"], 1);
+        assert_eq!(v2["spec"]["metrics"][0]["resource"]["name"], "cpu");
+
+        let mut v1 = serde_json::json!({
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": { "name": "t" }, "spec": { "maxReplicas": 3 }
+        });
+        apply_defaults_at("autoscaling", "v1", "horizontalpodautoscalers", &mut v1);
+        assert_eq!(v1["spec"]["minReplicas"], 1);
+        assert!(v1["spec"].get("metrics").is_none());
     }
 
     /// A LimitRange item that sets only `min.memory` must backfill `defaultRequest.memory`
@@ -6881,7 +6658,7 @@ mod tests {
 #[cfg(test)]
 mod typed_struct_migration_tests {
     use super::*;
-    use crate::types::{CsiDriverSpec, HpaBehavior, HpaScalingRules};
+    use crate::types::CsiDriverSpec;
 
     /// CSIDriver defaulting must preserve a spec field this codebase intentionally
     /// does not model (`seLinuxMount`, gated upstream behind an alpha feature flag —
@@ -7144,35 +6921,6 @@ mod typed_struct_migration_tests {
             uid,
             "label injection must still happen on the same template object whose \
              unreasoned fields were preserved"
-        );
-    }
-
-    /// HorizontalPodAutoscaler behavior defaulting must preserve a field on
-    /// `scaleUp` it never reasons about (`tolerance`) alongside
-    /// stabilizationWindowSeconds/selectPolicy/policies defaulting. Exercises the
-    /// typed core function directly, independent of JSON wiring.
-    #[test]
-    fn hpa_behavior_fields_preserve_unreasoned_tolerance_field() {
-        let mut behavior = HpaBehavior {
-            scale_up: Some(HpaScalingRules {
-                stabilization_window_seconds: None,
-                select_policy: None,
-                policies: None,
-                rest: serde_json::json!({ "tolerance": "20m" }),
-            }),
-            scale_down: None,
-            rest: serde_json::Value::Object(Default::default()),
-        };
-
-        default_hpa_behavior(&mut behavior);
-
-        let scale_up = behavior.scale_up.unwrap();
-        assert_eq!(scale_up.stabilization_window_seconds, Some(0));
-        assert_eq!(scale_up.select_policy.as_deref(), Some("Max"));
-        assert!(scale_up.policies.is_some());
-        assert_eq!(
-            scale_up.rest["tolerance"], "20m",
-            "tolerance must survive on the struct itself via HpaScalingRules::rest"
         );
     }
 

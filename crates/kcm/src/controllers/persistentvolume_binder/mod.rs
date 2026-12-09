@@ -159,8 +159,8 @@ async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<S
         .ok_or_else(|| format!("{path}: not found or written without a resourceVersion"))
 }
 
-fn claim_rv(c: &Claim) -> String {
-    c.metadata.resource_version.as_deref().unwrap_or_default().to_owned()
+fn claim_rv(c: &Claim) -> Result<String, String> {
+    require_rv(&c.metadata.name, c.metadata.resource_version.as_deref()).map(str::to_owned)
 }
 
 fn cached_rv(pv: &Pv) -> Result<String, String> {
@@ -278,7 +278,7 @@ impl Binder<'_> {
             pv_rv = update(self.client, &pv_path(&pv.metadata.name), &p).await?;
         }
         self.set_volume_phase(pv, "Bound", "", pv_rv).await?;
-        let mut claim_rv = claim_rv(claim);
+        let mut claim_rv = claim_rv(claim)?;
         if let Some(p) = claim_bind_patch(claim, &pv.metadata.name) {
             claim_rv = update(
                 self.client,
@@ -319,7 +319,7 @@ impl Binder<'_> {
                 if let Some((warning, reason, message)) = event {
                     self.claim_event(&claim, warning, reason, message);
                 }
-                self.set_claim_phase(&claim, "Pending", None, &claim_rv(&claim)).await
+                self.set_claim_phase(&claim, "Pending", None, &claim_rv(&claim)?).await
             }
             ClaimPlan::Provision { provisioner } => {
                 if !claim.metadata.annotations.contains_key(ANN_STORAGE_PROVISIONER) {
@@ -345,7 +345,7 @@ impl Binder<'_> {
             }
             ClaimPlan::Lost(reason, message) => {
                 if claim.phase() != "Lost" {
-                    self.set_claim_phase(&claim, "Lost", None, &claim_rv(&claim)).await?;
+                    self.set_claim_phase(&claim, "Lost", None, &claim_rv(&claim)?).await?;
                     self.claim_event(&claim, true, reason, message.into());
                 }
                 Ok(())
@@ -554,6 +554,17 @@ mod tests {
             base[k] = val.clone();
         }
         serde_json::from_value(base).unwrap()
+    }
+
+    #[test]
+    fn a_claim_without_a_resource_version_is_refused_not_written_unpinned() {
+        let mut c = claim(json!({}));
+        assert_eq!(claim_rv(&c).unwrap(), "5");
+        c.metadata.resource_version = None;
+        assert!(
+            claim_rv(&c).is_err(),
+            "an empty pin would turn the status PUT into an unconditional overwrite"
+        );
     }
 
     #[test]

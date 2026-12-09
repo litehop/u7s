@@ -23,7 +23,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::{Due, Evictions, Plan};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::json;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{sync::mpsc, task::JoinSet};
@@ -249,7 +249,7 @@ impl Core {
 
 struct Controller {
     core: Core,
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     recorder: Arc<Recorder>,
     running: JoinSet<String>,
 }
@@ -346,7 +346,7 @@ impl Controller {
 /// Records the disruption on the live pod, then deletes it, both pinned to `uid`. A pod that is
 /// gone or has been replaced needs nothing.
 pub async fn delete_pod(
-    client: &HyperApiClient,
+    client: &ApiClient,
     namespace: &str,
     name: &str,
     uid: &str,

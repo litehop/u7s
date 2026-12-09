@@ -14,7 +14,7 @@ use crate::{
     workqueue,
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -80,10 +80,11 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     .await
 }
 
-async fn apply(client: &HyperApiClient, ns: &str, action: Action) -> Result<(), String> {
+async fn apply(client: &ApiClient, ns: &str, action: Action) -> Result<(), String> {
     if action == Action::None {
         return Ok(());
     }
+    tracing::info!("creating default ServiceAccount in namespace {ns}");
     let path = format!("/api/v1/namespaces/{ns}/serviceaccounts");
     let sa =
         json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": DEFAULT_SA}});

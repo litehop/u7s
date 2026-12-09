@@ -34,7 +34,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::{Condemned, NewStatus, PodRef, PodView, RevisionAction};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -45,17 +45,12 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::Semaphore;
 use types::{Retention, StatefulSet, StrategyType, REVISION_LABEL};
 
 use crate::time::now_ns;
 pub const NAME: &str = "statefulset-controller";
 /// Upstream default of `--concurrent-statefulset-syncs`.
 const WORKERS: usize = 5;
-/// Concurrent writes of one Parallel step. Kept below the 10 mutating seats the apiserver gives
-/// a controller identity: beyond them requests get 429, and upstream's client-side rate limit
-/// is what keeps Go's controller from ever reaching that.
-const MAX_IN_FLIGHT: usize = 8;
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -112,7 +107,7 @@ fn template_value(set: &StatefulSet) -> Result<Value, String> {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     sets: Arc<Informer<StatefulSet>>,
     revisions: Arc<Informer<ControllerRevision>>,
     pods: Arc<Informer<Pod>>,
@@ -717,7 +712,8 @@ impl Controller {
                 continue;
             }
             let path = claim_path(&set.namespace, &name);
-            self.update_claim_refs(
+            update_claim_refs(
+                &self.client,
                 &path,
                 c.metadata.resource_version.as_deref(),
                 logic::updated_claim_refs(&refs, set, pod),
@@ -728,25 +724,6 @@ impl Controller {
                 })?;
         }
         Ok(())
-    }
-
-    /// Upstream `UpdateClaim`: an Update of the claim. The cache keeps only the fields the
-    /// controller reads, so the live claim is read for the full object and pinned to the cached
-    /// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
-    async fn update_claim_refs(
-        &self,
-        path: &str,
-        rv: Option<&str>,
-        refs: Vec<Value>,
-    ) -> Result<(), String> {
-        let rv = api::require_rv(path, rv)?;
-        api::update_live(&self.client, path, path, |live| {
-            live["metadata"]["ownerReferences"] = json!(refs);
-            live["metadata"]["resourceVersion"] = json!(rv);
-        })
-        .await?
-        .map(|_| ())
-        .ok_or_else(|| format!("{path}: not found"))
     }
 
     async fn patch(&self, path: &str, patch: &Value, content_type: &str) -> Result<(), String> {
@@ -1042,30 +1019,48 @@ impl Controller {
 
     // ---- status -------------------------------------------------------------------------------
 
-    /// Puts the counts to the status subresource in one request, where a read-modify-write of
-    /// the live object (the cache holds only the fields read) costs two. The status endpoint
-    /// keeps the stored spec and metadata, so the body names the set and carries the status
-    /// alone; its uid precondition (409) keeps a replaced set from taking its predecessor's
-    /// counts, and a set that is gone (404) needs none.
+    /// Upstream `UpdateStatefulSetStatus`: one PUT of the status, pinned to the resourceVersion
+    /// of the cached set the counts were computed from. A concurrent writer makes it answer 409,
+    /// which fails the sync so it requeues from the cache (upstream's `RetryOnConflict` re-reads
+    /// the live set; here the cache catches up through its watch). A set that is gone (404)
+    /// needs no status.
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
         let url = format!("{}/status", set_path(set));
-        let body = json!({
-            "apiVersion": "apps/v1",
-            "kind": "StatefulSet",
-            "metadata": {"name": set.name, "namespace": set.namespace, "uid": set.uid},
-            "status": status.json(),
-        });
+        let body = status_body(&url, set, status.json())?;
         let (st, resp) = self
             .client
             .request(Method::PUT, &url, Some(body.to_string()))
             .await
             .map_err(|e| format!("PUT {url}: {e:#}"))?;
-        match st {
-            s if s.is_success() => Ok(()),
-            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Ok(()),
-            _ => Err(api_error(&format!("PUT {url}"), st, &resp)),
-        }
+        status_outcome(&url, st, &resp)
     }
+}
+
+/// A conflict is an error: the counts were computed from a stale set, so the sync must requeue
+/// rather than report them as stored.
+fn status_outcome(url: &str, st: StatusCode, resp: &str) -> Result<(), String> {
+    match st {
+        s if s.is_success() => Ok(()),
+        StatusCode::NOT_FOUND => Ok(()),
+        _ => Err(api_error(&format!("PUT {url}"), st, resp)),
+    }
+}
+
+/// The status-subresource body: the set's identity and the cached resourceVersion it is pinned to,
+/// with the new status. Without a version the write could not be pinned, so none is made.
+fn status_body(url: &str, set: &StatefulSet, status: Value) -> Result<Value, String> {
+    let rv = api::require_rv(url, set.resource_version.as_deref())?;
+    Ok(json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": set.name,
+            "namespace": set.namespace,
+            "uid": set.uid,
+            "resourceVersion": rv,
+        },
+        "status": status,
+    }))
 }
 
 fn pod_ref(p: &Pod) -> PodRef<'_> {
@@ -1102,11 +1097,9 @@ where
         return Ok(false);
     }
     let next = Arc::new(AtomicUsize::new(0));
-    let gate = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let (_, err) = slow_start_batch(len, 1, || {
-        let (f, next, gate) = (f.clone(), next.clone(), gate.clone());
+        let (f, next) = (f.clone(), next.clone());
         async move {
-            let _seat = gate.acquire_owned().await.map_err(|e| e.to_string())?;
             f(next.fetch_add(1, SeqCst)).await.map(|_| ())
         }
     })
@@ -1117,32 +1110,109 @@ where
     }
 }
 
+/// Upstream `UpdateClaim`: an Update of the claim. The cache keeps only the fields the
+/// controller reads, so the live claim is read for the full object and pinned to the cached
+/// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
+async fn update_claim_refs(
+    client: &ApiClient,
+    path: &str,
+    rv: Option<&str>,
+    refs: Vec<Value>,
+) -> Result<(), String> {
+    let pin = claim_refs_pin(path, rv, refs)?;
+    api::update_live(client, path, path, pin)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("{path}: not found"))
+}
+
+/// The edit `update_claim_refs` applies to the live claim: the new ownerReferences, pinned to the
+/// cached resourceVersion. A claim without one cannot be pinned, so no edit is produced.
+fn claim_refs_pin(
+    path: &str,
+    rv: Option<&str>,
+    refs: Vec<Value>,
+) -> Result<impl FnOnce(&mut Value), String> {
+    let rv = api::require_rv(path, rv)?.to_owned();
+    Ok(move |live: &mut Value| {
+        live["metadata"]["ownerReferences"] = json!(refs);
+        live["metadata"]["resourceVersion"] = json!(rv);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+
+    fn set(rv: Option<&str>) -> StatefulSet {
+        serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "ns", "uid": "u", "resourceVersion": rv},
+            "spec": {"replicas": 1, "serviceName": "s",
+                "selector": {"matchLabels": {"a": "b"}},
+                "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": []}}},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_conflicting_status_put_fails_the_sync_and_a_vanished_set_does_not() {
+        assert!(
+            status_outcome("/s", StatusCode::CONFLICT, "{}").is_err(),
+            "swallowing 409 would report counts from a stale set as stored and never requeue"
+        );
+        assert!(status_outcome("/s", StatusCode::NOT_FOUND, "{}").is_ok());
+        assert!(status_outcome("/s", StatusCode::OK, "{}").is_ok());
+    }
+
+    #[test]
+    fn the_status_put_carries_the_cached_resource_version_and_is_refused_without_one() {
+        let body = status_body("/s", &set(Some("42")), json!({"replicas": 1})).unwrap();
+        assert_eq!(
+            body["metadata"]["resourceVersion"], "42",
+            "an unpinned status PUT would overwrite a concurrent writer's change to the set"
+        );
+        assert_eq!(body["status"]["replicas"], 1);
+        assert!(
+            status_body("/s", &set(None), json!({})).is_err(),
+            "a cached set without a version cannot be pinned, so no write may be sent"
+        );
+    }
+
+    #[test]
+    fn claim_owner_update_without_a_cached_version_is_refused_not_sent_unpinned() {
+        assert!(
+            claim_refs_pin("/c", None, vec![]).is_err(),
+            "an unpinned PUT would overwrite a concurrent writer's change to the claim"
+        );
+        let pin = claim_refs_pin("/c", Some("7"), vec![json!({"kind": "StatefulSet"})]).unwrap();
+        let mut live = json!({"metadata": {"resourceVersion": "12"}});
+        pin(&mut live);
+        assert_eq!(live["metadata"]["resourceVersion"], "7");
+        assert_eq!(live["metadata"]["ownerReferences"][0]["kind"], "StatefulSet");
+    }
 
     #[tokio::test]
-    async fn a_parallel_step_never_has_more_calls_in_flight_than_the_apiserver_seats_one_controller() {
-        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
-        let (n, p) = (now.clone(), peak.clone());
-        run_for_all(200, false, move |_| {
-            let (n, p) = (n.clone(), p.clone());
-            async move {
-                let cur = n.fetch_add(1, SeqCst) + 1;
-                p.fetch_max(cur, SeqCst);
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                n.fetch_sub(1, SeqCst);
-                Ok(false)
-            }
-        })
-        .await
+    async fn update_claim_refs_refuses_before_any_request_when_the_cached_claim_has_no_version() {
+        let dir = std::env::temp_dir().join(format!("u7s-sts-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let d = dir.display();
+        let kubeconfig = dir.join("kubeconfig");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "server: https://127.0.0.1:1\ncertificate-authority: {d}/cert.pem\n\
+                 client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
+            ),
+        )
         .unwrap();
-        let peak = peak.load(SeqCst);
+        let client = ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+        let err = update_claim_refs(&client, "/c", None, vec![]).await.unwrap_err();
         assert!(
-            peak <= MAX_IN_FLIGHT,
-            "{peak} concurrent writes exceed the {MAX_IN_FLIGHT} seats the apiserver gives a controller; the surplus is answered with 429 and each rejection aborts the slow start, replaying the burst from one request"
-        );
-        assert!(peak > 1, "the bound must not serialise a Parallel step");
-    }
+            err.contains("no resourceVersion"),
+            "the write path must apply the pin (the server is unreachable, so any request \
+             would fail differently); got: {err}"
+        );    }
 }

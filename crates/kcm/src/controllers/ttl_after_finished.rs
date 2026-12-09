@@ -13,7 +13,7 @@ use crate::{
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     future::Future,
@@ -131,7 +131,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     .await
 }
 
-async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Job>, String> {
+async fn fetch(client: &ApiClient, path: &str) -> Result<Option<Job>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await
@@ -157,7 +157,7 @@ fn delete_options(uid: &str) -> Value {
     })
 }
 
-async fn delete(client: &HyperApiClient, path: &str, uid: &str) -> Result<(), String> {
+async fn delete(client: &ApiClient, path: &str, uid: &str) -> Result<(), String> {
     let opts = delete_options(uid);
     let (st, body) = client
         .request(Method::DELETE, path, Some(opts.to_string()))

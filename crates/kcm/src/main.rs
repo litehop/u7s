@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 use u7s_kcm::{
+    client::ApiClient,
     clients::ClientFactory,
     controllers::{self, csr_signing, namespace, node_ipam, node_lifecycle, resourcequota, Ctx},
     registry::Registry,
@@ -146,14 +147,15 @@ fn flags() -> Result<Args, String> {
 // malloc arena (~2 MiB resident each, measured), which dominated the idle footprint. The blocking
 // pool (hostname lookups at informer start) is capped at one thread for the same reason: four
 // concurrent lookups left four arenas behind.
+fn runtime() -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    b.enable_all().max_blocking_threads(1);
+    b
+}
+
 fn main() {
     let thp = u7s_version::thp::disable();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .expect("tokio runtime")
-        .block_on(run(thp));
+    runtime().build().expect("tokio runtime").block_on(run(thp));
 }
 
 async fn run(thp: Result<(), std::io::Error>) {
@@ -181,12 +183,12 @@ async fn run(thp: Result<(), std::io::Error>) {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
     });
-    let client = Arc::new(
+    let client = Arc::new(ApiClient::from(
         politeia::kubeconfig_client(&kubeconfig).unwrap_or_else(|e| {
             eprintln!("u7s-kcm: kubeconfig {kubeconfig}: {e:#}");
             std::process::exit(1);
         }),
-    );
+    ));
     let clients = use_sa_credentials.then(|| {
         let token_dir = std::env::var_os("RUNTIME_DIRECTORY")
             .map(std::path::PathBuf::from)
@@ -228,4 +230,36 @@ async fn run(thp: Result<(), std::io::Error>) {
         c.cleanup();
     }
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blocking_pool_is_capped_at_one_thread_to_keep_idle_memory_flat() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let (running, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let rt = super::runtime().build().unwrap();
+        rt.block_on(async {
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    let (running, peak) = (running.clone(), peak.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let now = running.fetch_add(1, SeqCst) + 1;
+                        peak.fetch_max(now, SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        running.fetch_sub(1, SeqCst);
+                    })
+                })
+                .collect();
+            for j in jobs {
+                j.await.unwrap();
+            }
+        });
+        assert_eq!(
+            peak.load(SeqCst),
+            1,
+            "each extra blocking thread leaves a ~2 MiB malloc arena behind"
+        );
+    }
 }

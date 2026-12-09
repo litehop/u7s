@@ -21,14 +21,15 @@ use super::Ctx;
 use crate::{
     api::{api_error, MERGE_PATCH},
     events::{Kind as EventKind, Recorder, Subject},
-    informer::{Config, Event, Informer},
+    informer::{Config, Event, Informer, WatchClient},
     workqueue::{self, Queue, RETRY},
 };
 use discovery::{Discovered, Resource};
 use graph::{AbsentKey, Effects, Graph};
 use hyper::{Method, StatusCode};
 use logic::{Action, Classes, Live, LiveMeta};
-use politeia::{HyperApiClient, ACCEPT_METADATA};
+use crate::client::ApiClient;
+use politeia::{ACCEPT_METADATA};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -89,7 +90,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         watch_client: ctx
             .clients
             .as_ref()
-            .map_or_else(|| ctx.client.clone(), |f| f.root()),
+            .map_or_else(|| WatchClient::new(ctx.client.clone()), |f| f.root()),
         core: Arc::new(Core {
             graph: Mutex::default(),
             delete: workqueue::queue(),
@@ -215,11 +216,11 @@ struct Monitor {
 }
 
 struct Gc {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     /// Lists and watches of the monitors. Upstream builds them on the shared root client, so a
     /// per-controller identity's watch cap never sees them; reads of owners and writes stay on
     /// `client`.
-    watch_client: Arc<HyperApiClient>,
+    watch_client: WatchClient,
     core: Arc<Core>,
     /// `(apiVersion, kind)` to the resource that serves it.
     mapper: Mutex<HashMap<(String, String), Arc<Resource>>>,

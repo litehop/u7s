@@ -248,12 +248,16 @@ impl Apiserver {
 
     /// Admin client straight to the apiserver (writes and ground truth).
     pub fn admin(&self) -> Admin {
-        Admin(self.admin_at(self.port).unwrap())
+        Admin(u7s_kcm::client::ApiClient::with_limit(
+            self.admin_at(self.port).unwrap(),
+            -1.0,
+            0,
+        ))
     }
 
     /// Client that dials `port` (a proxy) instead of the apiserver.
-    pub fn client_via(&self, port: u16) -> Arc<HyperApiClient> {
-        Arc::new(self.admin_at(port).unwrap())
+    pub fn client_via(&self, port: u16) -> Arc<u7s_kcm::client::ApiClient> {
+        Arc::new(self.admin_at(port).unwrap().into())
     }
 }
 
@@ -403,7 +407,7 @@ pub async fn eventually_true(what: &str, within: Duration, mut ok: impl AsyncFnM
     }
 }
 
-pub struct Admin(pub HyperApiClient);
+pub struct Admin(pub u7s_kcm::client::ApiClient);
 
 impl Admin {
     async fn call(&self, m: Method, path: &str, body: Option<String>, ct: &str) {

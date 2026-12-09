@@ -33,6 +33,9 @@ pub(crate) struct ListFilter<'a> {
     terms: &'a [LabelSelectorTerm<'a>],
     field_selector: &'a FieldSelector,
     on_item: Option<fn(&Value)>,
+    /// The `(apiVersion, kind)` items are served at. Unset serves hub kinds at their storage
+    /// version.
+    serving: Option<(String, &'a str)>,
 }
 
 /// A surviving item: its stored bytes when no parse was needed, else the defaulted object.
@@ -120,7 +123,13 @@ impl<'a> ListFilter<'a> {
             terms,
             field_selector,
             on_item,
+            serving: None,
         }
+    }
+
+    pub(crate) fn serving(mut self, api_version: String, kind: &'a str) -> Self {
+        self.serving = Some((api_version, kind));
+        self
     }
 
     /// Decides from the stored bytes alone. Always `Unknown` for kinds whose read-time defaults
@@ -180,7 +189,9 @@ impl<'a> ListFilter<'a> {
 
     /// Whether a surviving item must be parsed: defaults could change it, or `on_item` reads it.
     fn needs_parsed_survivor(&self, raw: &[u8]) -> bool {
-        self.on_item.is_some() || super::defaults::defaults_may_change(self.group, self.plural, raw)
+        self.on_item.is_some()
+            || crate::convert::is_hub_resource(self.group, self.plural)
+            || super::defaults::defaults_may_change(self.group, self.plural, raw)
     }
 
     /// Filters one stored object; `None` when a selector excludes it.
@@ -194,7 +205,12 @@ impl<'a> ListFilter<'a> {
         }
         let mut item: Value =
             serde_json::from_slice(raw).map_err(|e| Status::internal(e.to_string()))?;
-        super::defaults::apply_defaults(self.group, self.plural, &mut item);
+        let (api_version, kind) = match &self.serving {
+            Some((av, kind)) => (Some(av.as_str()), *kind),
+            None => (None, ""),
+        };
+        crate::convert::read_tail(self.group, self.plural, kind, api_version, &mut item)
+            .map_err(|e| Status::internal(e.to_string()))?;
         if !item_matches_label_terms(&item, self.terms) || !self.field_selector.matches(&item) {
             return Ok(None);
         }

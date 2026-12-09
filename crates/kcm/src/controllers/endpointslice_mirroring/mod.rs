@@ -18,7 +18,7 @@ use crate::{
     workqueue::{self, Retry},
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use reconcile::{plan, CONTROLLER_NAME};
 use serde_json::Value;
 use std::{
@@ -201,7 +201,7 @@ struct Writes {
     deletes: Vec<Slice>,
 }
 
-async fn sync_endpoints(client: &HyperApiClient, st: &State, key: &str) -> Result<(), String> {
+async fn sync_endpoints(client: &ApiClient, st: &State, key: &str) -> Result<(), String> {
     let (ns, name) = key
         .split_once('/')
         .ok_or_else(|| format!("bad key {key:?}"))?;
@@ -251,7 +251,7 @@ async fn sync_endpoints(client: &HyperApiClient, st: &State, key: &str) -> Resul
 }
 
 /// Deletes every slice mirrored for `ns/name`.
-async fn cleanup(client: &HyperApiClient, st: &State, ns: &str, name: &str) -> Result<(), String> {
+async fn cleanup(client: &ApiClient, st: &State, ns: &str, name: &str) -> Result<(), String> {
     st.tracker.lock().unwrap().delete_service(ns, name);
     let names: Vec<String> = st.slices.with(|slices| {
         mirrored(slices, ns, name)
@@ -275,7 +275,7 @@ async fn cleanup(client: &HyperApiClient, st: &State, ns: &str, name: &str) -> R
     }
 }
 
-async fn delete(client: &HyperApiClient, path: &str) -> Result<(), String> {
+async fn delete(client: &ApiClient, path: &str) -> Result<(), String> {
     let (st, body) = client
         .request(Method::DELETE, path, None)
         .await
@@ -324,7 +324,7 @@ fn update_body(planned: &Slice, live: &str) -> Result<String, String> {
 /// leads to deleting the slices it was meant to replace. A namespace that is going away ends the
 /// sync quietly: every further create would be refused too.
 async fn apply(
-    client: &HyperApiClient,
+    client: &ApiClient,
     tracker: &Mutex<Tracker>,
     ns: &str,
     w: Writes,

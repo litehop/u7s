@@ -154,10 +154,10 @@ async fn label(admin: &Admin, path: &str, gen: usize) {
     assert!(st.is_success(), "{path}: {st} {b}");
 }
 
-/// Writers racing the binder make its pinned PUTs answer 409; the binder must requeue on fresh
-/// state and still bind, without overwriting the writers' labels.
+/// Smoke test under label churn, not conflict coverage: the binder GETs fresh state before each PUT,
+/// so this passes even if the resourceVersion pin is removed; the pin is covered by the unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_writers_conflict_with_binding_but_the_claim_still_binds() {
+async fn label_churn_smoke_the_claim_still_binds() {
     let api = Apiserver::start("binder-conflict").await;
     let admin = api.admin();
     let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
@@ -180,7 +180,7 @@ async fn concurrent_writers_conflict_with_binding_but_the_claim_still_binds() {
     assert_eq!(claim["metadata"]["labels"]["gen"], "39");
     assert_eq!(
         pv["metadata"]["labels"]["gen"], "39",
-        "a binder update overwrote a newer concurrent write"
+        "label churn smoke: the binder rewrote the labels"
     );
     assert_eq!(pv["spec"]["claimRef"]["uid"], claim["metadata"]["uid"]);
 }
