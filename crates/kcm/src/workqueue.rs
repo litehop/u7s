@@ -194,10 +194,15 @@ impl Queue {
 const TRIM_DELAY: Duration = Duration::from_secs(10);
 static TRIM_PENDING: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+thread_local!(static DRAIN_TRIMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// glibc keeps the arena a create burst grew (2000 pods: ~20 MiB) resident after every request has
 /// finished. Once a queue drains, hand the free pages back; at most one pending trim per process,
 /// delayed so a burst that is still arriving is over first.
 fn trim_when_quiet() {
+    #[cfg(test)]
+    DRAIN_TRIMS.with(|c| c.set(c.get() + 1));
     trim_after(&TRIM_PENDING, TRIM_DELAY, malloc_trim);
 }
 
@@ -402,6 +407,25 @@ mod tests {
         );
         q.add("b");
         assert!(!q.done("b"), "a re-added key is still pending work");
+    }
+
+    #[tokio::test]
+    async fn run_loop_schedules_trim_once_queue_drains() {
+        let q = queue();
+        q.add("a");
+        let task = tokio::spawn(run(
+            q.clone(),
+            1,
+            fixed(Duration::from_millis(10)),
+            |_| async { Ok(()) },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert_eq!(
+            DRAIN_TRIMS.with(|c| c.get()),
+            1,
+            "run() must trim when the queue drains, or memory grown by a create burst is never returned"
+        );
     }
 
     static TEST_PENDING: AtomicBool = AtomicBool::new(false);
