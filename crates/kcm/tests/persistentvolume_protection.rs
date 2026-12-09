@@ -143,15 +143,13 @@ async fn unbound_pv_deletes_promptly() {
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
-
 /// The role grants get, list, watch and update on persistentvolumes, not patch; any other write
 /// verb is a 403 and the PV is never protected or released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_identity_protects_and_releases_with_update() {
     let api = Apiserver::start("pvprot-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create(&admin, "pv3").await;
     wait_for(&admin, "pv3", "finalizer add under own SA", |p| {
@@ -172,7 +170,7 @@ async fn own_identity_protects_and_releases_with_update() {
 async fn label_churn_smoke_the_finalizer_is_stamped_and_the_labels_survive() {
     let api = Apiserver::start("pvprot-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create(&admin, "pv4").await;
     for i in 0..40 {

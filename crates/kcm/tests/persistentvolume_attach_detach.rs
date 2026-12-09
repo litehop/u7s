@@ -204,7 +204,6 @@ async fn driver_that_needs_no_attach_gets_no_attachment() {
 
 const ROLE: &str =
     "/apis/rbac.authorization.k8s.io/v1/clusterroles/system:controller:attachdetach-controller";
-const FLAG: &[&str] = &["--use-service-account-credentials"];
 
 /// With the pod created before the controller starts, the existing pods are recorded from the
 /// pod cache; the controller's own role grants pods only list and watch, so a live GET there is
@@ -215,7 +214,7 @@ async fn existing_pod_is_attached_under_the_upstream_role_without_a_live_pod_get
     let admin = api.admin();
     setup(&admin, None).await;
     pod(&admin).await;
-    let mut kcm = Kcm::start_logged_with(&api, &[NAME], FLAG);
+    let mut kcm = Kcm::start_logged(&api, &[NAME]);
 
     wait_for(
         &admin,
@@ -250,7 +249,7 @@ async fn refused_read_is_retried_and_does_not_end_the_controller() {
     patch(&admin, ROLE, json!({"rules": without_node_get})).await;
     setup(&admin, None).await;
     pod(&admin).await;
-    let mut kcm = Kcm::start_logged_with(&api, &[NAME], FLAG);
+    let mut kcm = Kcm::start_logged(&api, &[NAME]);
 
     eventually_true("a node read refused", WITHIN, async || {
         kcm.log()

@@ -137,7 +137,7 @@ async fn finished_pod_is_released_in_status_used_end_to_end() {
 async fn status_is_written_under_the_upstream_role_without_a_live_get() {
     let api = Apiserver::start("rq-own-role").await;
     let admin = api.admin();
-    let kcm = controller_running_with(&api, &["--use-service-account-credentials"]).await;
+    let kcm = controller_running_with(&api, &[]).await;
     create_pod(&admin, "a", "1").await;
     create_pod(&admin, "b", "500m").await;
     create_quota(&admin, "q", json!({"pods": "2", "requests.cpu": "2"})).await;

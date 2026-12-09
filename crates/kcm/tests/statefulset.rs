@@ -396,8 +396,6 @@ async fn a_claim_that_loses_its_owner_is_re_owned_without_any_pod_event() {
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
-
 async fn solo_set_with_owned_claim(admin: &Admin) {
     create_set(
         admin,
@@ -430,7 +428,7 @@ async fn solo_set_with_owned_claim(admin: &Admin) {
 async fn own_identity_sets_claim_owners_with_update() {
     let api = Apiserver::start("sts-claim-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     solo_set_with_owned_claim(&admin).await;
 }
 
@@ -440,7 +438,7 @@ async fn own_identity_sets_claim_owners_with_update() {
 async fn label_churn_smoke_the_claim_owner_is_still_restored() {
     let api = Apiserver::start("sts-claim-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, CONTROLLERS);
     solo_set_with_owned_claim(&admin).await;
     let path = format!("/api/v1/namespaces/{NS}/persistentvolumeclaims/data-solo-0");
     must(
