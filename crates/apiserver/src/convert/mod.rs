@@ -117,6 +117,15 @@ pub(crate) fn encode(group: &str, kind: &str, version: &str, hub: &Hub) -> Optio
     spoke(group, kind, version).map(|s| (s.from_hub)(hub))
 }
 
+/// Renders `obj`, a `kind` at `from` (`apiVersion`), as `to` through the hub. `None` when either
+/// version has no spoke or `obj` cannot convert.
+pub(crate) fn between(kind: &str, from: &str, to: &str, obj: &Value) -> Option<Value> {
+    let (from_group, from_version) = split_api_version(from);
+    let (to_group, to_version) = split_api_version(to);
+    let hub = (spoke(from_group, kind, from_version)?.to_hub)(obj.clone()).ok()?;
+    encode(to_group, kind, to_version, &hub)
+}
+
 /// Renders `hub` at the kind's storage version.
 pub(crate) fn encode_storage(group: &str, kind: &str, hub: &Hub) -> Option<Value> {
     let (storage_group, storage_version) = storage_gv(group, resource_of(group, kind)?)?;

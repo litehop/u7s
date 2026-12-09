@@ -608,6 +608,94 @@ pub(crate) fn request_manager(query: Option<&str>, user_agent: Option<&str>) -> 
         .to_string()
 }
 
+/// Nudges a scalar so a conversion that carries it shows a different value.
+fn perturb(v: &mut Value) {
+    match v {
+        Value::String(s) => s.push('~'),
+        Value::Bool(b) => *b = !*b,
+        Value::Number(n) => {
+            *v = match n.as_i64() {
+                Some(i) => json!(i.wrapping_add(1)),
+                None => json!(n.as_f64().unwrap_or(0.0) + 1.0),
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(perturb),
+        Value::Object(m) => m.values_mut().for_each(perturb),
+        Value::Null => {}
+    }
+}
+
+/// Whether `path` is a list item or one of its key fields: perturbing it would make the item
+/// unfindable by the paths that follow.
+fn identifies_item(path: &[String]) -> bool {
+    let Some((last, parent)) = path.split_last() else {
+        return false;
+    };
+    if is_item(last) {
+        return true;
+    }
+    let (Some(field), Some(item)) = (
+        last.strip_prefix("f:"),
+        parent.last().and_then(|p| p.strip_prefix("k:")),
+    ) else {
+        return false;
+    };
+    serde_json::from_str::<Value>(item).is_ok_and(|k| k.get(field).is_some())
+}
+
+/// `set`, recorded at `from_version`, as the paths of the same fields at the request's
+/// version, read through the hub as upstream converts a manager's fields. The fields a
+/// converter derives from the owned ones are found by perturbing the owned values in the
+/// object rendered at `from_version`, converting back, and keeping every field that moved.
+/// `None` when nothing converts (same version, a kind with no spokes): the caller keeps `set`.
+fn project(set: &PathSet, from_version: &str, obj: &Value, req: &Request<'_>) -> Option<PathSet> {
+    if from_version == req.api_version {
+        return None;
+    }
+    let kind = obj.get("kind")?.as_str()?;
+    let there = crate::convert::between(kind, req.api_version, from_version, obj)?;
+    let owned = extract(&there, req.schema);
+    let mut nudged = there.clone();
+    for p in set.iter().filter(|p| owned.values.contains_key(*p)) {
+        if identifies_item(p) {
+            continue;
+        }
+        if let Some(v) = get_at_mut(&mut nudged, p) {
+            perturb(v);
+        }
+    }
+    let back = |o: &Value| {
+        crate::convert::between(kind, from_version, req.api_version, o)
+            .map(|v| extract(&v, req.schema))
+    };
+    let (base, moved) = (back(&there)?, back(&nudged)?);
+    let mut out = PathSet::new();
+    for k in base.values.keys().chain(moved.values.keys()) {
+        if base.values.get(k) != moved.values.get(k) {
+            out.insert(k.clone());
+        }
+    }
+    for p in set {
+        let carried = if owned.values.contains_key(p) {
+            identifies_item(p)
+        } else {
+            owned.set.contains(p)
+        };
+        if carried && base.set.contains(p) {
+            out.insert(p.clone());
+        }
+    }
+    Some(out)
+}
+
+/// Each manager's fields as paths at the request's version, index-aligned with `managers`.
+fn views(managers: &[Manager], obj: &Value, req: &Request<'_>) -> Vec<PathSet> {
+    managers
+        .iter()
+        .map(|m| project(&m.set, &m.api_version, obj, req).unwrap_or_else(|| m.set.clone()))
+        .collect()
+}
+
 /// Decide what an apply of `applied` onto `live` owns, conflicts with, and removes. `live`
 /// is `Value::Null` for an apply that creates the object.
 pub(crate) fn plan_apply(
@@ -621,7 +709,8 @@ pub(crate) fn plan_apply(
     let me = managers
         .iter()
         .position(|m| m.is(req.manager, OPERATION_APPLY, req.subresource));
-    let previous = me.map(|i| managers[i].set.clone()).unwrap_or_default();
+    let mut views = views(&managers, live, req);
+    let previous = me.map(|i| views[i].clone()).unwrap_or_default();
 
     let mut conflicts = Vec::new();
     let mut taken = PathSet::new();
@@ -633,7 +722,7 @@ pub(crate) fn plan_apply(
             continue;
         }
         for (i, m) in managers.iter().enumerate() {
-            if Some(i) != me && m.set.contains(path) {
+            if Some(i) != me && views[i].contains(path) {
                 conflicts.push(Conflict {
                     manager: m.name.clone(),
                     api_version: m.api_version.clone(),
@@ -648,7 +737,12 @@ pub(crate) fn plan_apply(
     }
     for (i, m) in managers.iter_mut().enumerate() {
         if Some(i) != me {
-            m.set.retain(|p| !taken.contains(p));
+            let before = views[i].len();
+            views[i].retain(|p| !taken.contains(p));
+            if views[i].len() != before {
+                m.set = views[i].clone();
+                m.api_version = req.api_version.to_string();
+            }
         }
     }
 
@@ -666,10 +760,10 @@ pub(crate) fn plan_apply(
             !covered_by_atomic && !still_applied_below
         })
         .filter(|p| {
-            !managers
+            !views
                 .iter()
                 .enumerate()
-                .any(|(i, m)| Some(i) != me && owns(&m.set, p))
+                .any(|(i, set)| Some(i) != me && owns(set, p))
         })
         .cloned()
         .collect();
@@ -820,9 +914,15 @@ pub(crate) fn record_update(before: &Value, after: &mut Value, req: &Request<'_>
 
     let live = read_managers(before);
     let mut managers = base_managers(&live, after, req.subresource.is_some());
-    for m in &mut managers {
-        m.set
-            .retain(|p| !changed.contains(p) && !removed.contains(p));
+    let projected_base = if before.is_object() { before } else { &*after };
+    let mut views = views(&managers, projected_base, req);
+    for (m, view) in managers.iter_mut().zip(&mut views) {
+        let n = view.len();
+        view.retain(|p| !changed.contains(p) && !removed.contains(p));
+        if view.len() != n {
+            m.set = std::mem::take(view);
+            m.api_version = req.api_version.to_string();
+        }
     }
     if !changed.is_empty() {
         let idx = managers
@@ -1288,6 +1388,158 @@ mod tests {
         plan.record(&mut merged);
         *live = merged;
         Ok(())
+    }
+
+    fn hpa_v1(cpu: i64) -> Value {
+        json!({
+            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h", "namespace": "ns"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "d"},
+                "maxReplicas": 5,
+                "targetCPUUtilizationPercentage": cpu
+            }
+        })
+    }
+
+    fn hpa_v2(cpu: i64) -> Value {
+        json!({
+            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "h", "namespace": "ns"},
+            "spec": {
+                "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "d"},
+                "maxReplicas": 5,
+                "metrics": [{"type": "Resource", "resource": {"name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": cpu}}}]
+            }
+        })
+    }
+
+    fn hpa_at(live: &Value, version: &str) -> Value {
+        crate::convert::between(
+            "HorizontalPodAutoscaler",
+            live["apiVersion"].as_str().unwrap(),
+            version,
+            live,
+        )
+        .unwrap()
+    }
+
+    /// Applies `applied` onto `live` the way a request at `applied`'s version sees it, and
+    /// returns the object at that version.
+    fn apply_hpa(
+        live: &Value,
+        applied: &Value,
+        manager: &str,
+        force: bool,
+    ) -> Result<Value, Vec<Conflict>> {
+        let version = applied["apiVersion"].as_str().unwrap();
+        let mut view = if live.is_null() {
+            Value::Null
+        } else {
+            hpa_at(live, version)
+        };
+        let r = Request {
+            api_version: version,
+            ..req(manager)
+        };
+        let plan = plan_apply(&view, applied, force, &r)?;
+        if view.is_null() {
+            view = applied.clone();
+        } else {
+            crate::patch::strategic_merge_patch_ssa(&mut view, applied).unwrap();
+        }
+        plan.remove_dropped_fields(&mut view);
+        plan.record(&mut view);
+        Ok(view)
+    }
+
+    fn owner_paths(obj: &Value, manager: &str) -> PathSet {
+        read_managers(obj)
+            .into_iter()
+            .find(|m| m.name == manager)
+            .map(|m| m.set)
+            .unwrap_or_default()
+    }
+
+    fn path(parts: &[&str]) -> Path {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    /// A v1 and a v2 client both configure the CPU target; if their ownership were compared as
+    /// raw paths neither would see the other's field and they would silently overwrite each other.
+    #[test]
+    fn v2_apply_conflicts_with_the_v1_manager_that_owns_the_cpu_target() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let err = apply_hpa(&live, &hpa_v2(70), "team-b", false).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].manager, "team-a");
+        assert_eq!(err[0].api_version, "autoscaling/v1");
+        assert_eq!(err[0].field, ".spec.metrics");
+    }
+
+    #[test]
+    fn v1_apply_conflicts_with_the_v2_manager_that_owns_the_cpu_metric() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-b", false).unwrap();
+        let err = apply_hpa(&live, &hpa_v1(70), "team-a", false).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].manager, "team-b");
+        assert_eq!(err[0].field, ".spec.targetCPUUtilizationPercentage");
+    }
+
+    /// Restating the value another version's manager already set is not a conflict.
+    #[test]
+    fn equal_cpu_target_at_the_other_version_is_no_conflict() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        apply_hpa(&live, &hpa_v2(50), "team-b", false).unwrap();
+    }
+
+    /// Forcing takes the CPU target from the v1 manager but must leave its other fields owned,
+    /// or a force from one version would wipe a whole team's ownership.
+    #[test]
+    fn forced_v2_apply_takes_only_the_cpu_target_from_the_v1_manager() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(70), "team-b", true).unwrap();
+        let a = owner_paths(&live, "team-a");
+        assert!(!a.contains(&path(&["f:spec", "f:metrics"])), "{a:?}");
+        assert!(a.contains(&path(&["f:spec", "f:maxReplicas"])), "{a:?}");
+        assert!(
+            a.contains(&path(&["f:spec", "f:scaleTargetRef", "f:name"])),
+            "{a:?}"
+        );
+        let b = owner_paths(&live, "team-b");
+        assert!(b.contains(&path(&["f:spec", "f:metrics"])), "{b:?}");
+    }
+
+    /// Re-applying the same HPA at another version must not read as "dropped the CPU target"
+    /// and delete it.
+    #[test]
+    fn reapplying_at_the_other_version_does_not_remove_equivalent_fields() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(50), "team-a", false).unwrap();
+        assert_eq!(
+            live["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            50
+        );
+        assert!(owner_paths(&live, "team-a").contains(&path(&["f:spec", "f:metrics"])));
+    }
+
+    /// An update at v1 that changes the CPU target takes it from the v2 apply manager that owns
+    /// the CPU metric, so that manager's next apply reports the conflict.
+    #[test]
+    fn v1_update_takes_the_cpu_metric_from_the_v2_apply_manager() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-b", false).unwrap();
+        let before = hpa_at(&live, "autoscaling/v1");
+        let mut after = before.clone();
+        after["spec"]["targetCPUUtilizationPercentage"] = json!(90);
+        let r = Request {
+            api_version: "autoscaling/v1",
+            ..req("kubectl-edit")
+        };
+        record_update(&before, &mut after, &r);
+        assert!(!owner_paths(&after, "team-b").contains(&path(&["f:spec", "f:metrics"])));
+        assert!(owner_paths(&after, "kubectl-edit")
+            .contains(&path(&["f:spec", "f:targetCPUUtilizationPercentage"])));
     }
 
     /// kubectl and every GitOps tool read ownership back from managedFields; the encoding
