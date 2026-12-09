@@ -9,6 +9,9 @@ fn main() {
 
     let mut config = prost_build::Config::new();
     config.protoc_executable(protoc);
+    // Upstream .proto comments contain code fences and prose indents that rustdoc compiles as
+    // doctests; `cargo test --doc` runs them even with `doctest = false`.
+    config.disable_comments(["."]);
     // Emit the FileDescriptorSet alongside the generated structs so u7s-apiserver's sentinel
     // completeness tests (proto_descriptor.rs) and its build/codegen.rs can derive their
     // expected-JSON-key lists from the .proto schema itself instead of hand-maintaining them —

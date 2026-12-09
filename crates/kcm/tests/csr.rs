@@ -7,11 +7,12 @@ mod common;
 use base64::Engine as _;
 use common::*;
 use hyper::Method;
-use politeia::{BearerSource, HyperApiClient};
+use politeia::BearerSource;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::{pem::PemObject as _, CertificateDer};
 use serde_json::{json, Value};
 use std::time::Duration;
+use u7s_kcm::client::ApiClient;
 use u7s_kcm::controllers::{csr_approving, csr_signing};
 use x509_cert::{der::DecodePem as _, Certificate};
 
@@ -35,7 +36,7 @@ fn csr_pem(cn: &str, org: &str) -> String {
         .unwrap()
 }
 
-async fn call(c: &HyperApiClient, m: Method, path: &str, body: Option<Value>) -> (u16, Value) {
+async fn call(c: &ApiClient, m: Method, path: &str, body: Option<Value>) -> (u16, Value) {
     let (st, b) = c
         .request(m, path, body.map(|b| b.to_string()))
         .await
@@ -43,7 +44,7 @@ async fn call(c: &HyperApiClient, m: Method, path: &str, body: Option<Value>) ->
     (st.as_u16(), serde_json::from_str(&b).unwrap_or(Value::Null))
 }
 
-async fn create_csr(c: &HyperApiClient, name: &str, signer: &str, usages: &[&str], pem: &str) {
+async fn create_csr(c: &ApiClient, name: &str, signer: &str, usages: &[&str], pem: &str) {
     let (st, b) = call(
         c,
         Method::POST,
@@ -84,13 +85,13 @@ fn b64_decode(s: &str) -> Vec<u8> {
 }
 
 /// A client that authenticates as the bootstrap token's user, the way a joining node does.
-fn bootstrap_client(api: &Apiserver) -> HyperApiClient {
+fn bootstrap_client(api: &Apiserver) -> ApiClient {
     let ca = CertificateDer::pem_file_iter(api.dir.join("ca-bundle.pem"))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let connector = politeia::build_ca_only_tls_connector(&ca).unwrap();
-    HyperApiClient::new(
+    ApiClient::new(
         format!("https://127.0.0.1:{}", api.port),
         connector.into(),
         Some(BearerSource::Static("abcdef.0123456789abcdef".into())),

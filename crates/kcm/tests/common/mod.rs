@@ -239,7 +239,7 @@ impl Apiserver {
         self.boot(false).await;
     }
 
-    fn admin_at(&self, port: u16) -> anyhow_free::Result<HyperApiClient> {
+    pub fn admin_at(&self, port: u16) -> anyhow_free::Result<HyperApiClient> {
         let mut c = politeia::kubeconfig_client(self.dir.join("kubeconfig").to_str().unwrap())
             .map_err(|e| e.to_string())?;
         c.server = format!("https://127.0.0.1:{port}");
