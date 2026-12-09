@@ -47,8 +47,8 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
-    /// Upstream identifies a manager by name, operation, subresource and apiVersion: the same
-    /// manager at another version is another entry.
+    /// Upstream identifies a manager by name, operation, subresource and apiVersion, except
+    /// that an applier's apiVersion is blanked: it has one entry across versions.
     fn is(
         &self,
         name: &str,
@@ -56,7 +56,7 @@ impl Manager {
         subresource: Option<&str>,
         api_version: &str,
     ) -> bool {
-        self.api_version == api_version
+        (operation == OPERATION_APPLY || self.api_version == api_version)
             && self.name == name
             && self.operation == operation
             && self.subresource.as_deref() == subresource
@@ -678,7 +678,7 @@ impl<'a> Versions<'a> {
             Ok(None) => Ok(Moved::Same),
             Ok(Some(v)) => Ok(Moved::To(extract(&v, self.req.schema))),
             Err(crate::convert::BetweenError::MissingVersion) => Ok(Moved::Missing),
-            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::internal(
+            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::unknown(
                 format!("failed to convert {kind} to {version} to compare managed fields: {e}"),
             )),
         }
@@ -745,7 +745,10 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
-    let previous = me.map(|i| managers[i].set.clone()).unwrap_or_default();
+    let dropped = match me {
+        Some(i) => dropped_fields(live, applied, &ext, &managers[i], req)?,
+        None => PathSet::new(),
+    };
 
     let touched_here: PathSet = ext
         .values
@@ -793,8 +796,8 @@ pub(crate) fn plan_apply(
         managers[i].set.retain(|p| !lost.contains(p));
     }
 
-    let mut removals: Vec<Path> = previous
-        .difference(&ext.set)
+    let mut removals: Vec<Path> = dropped
+        .iter()
         .filter(|p| {
             // Still applied, just with a different shape (atomic list <-> keyed items): the
             // field is not dropped, so neither it nor its items may be deleted.
@@ -817,12 +820,7 @@ pub(crate) fn plan_apply(
     // Items first, so an item is matched by its key fields before its own children (which
     // include those key fields) are removed; then deepest-first so a map is only emptied
     // after its entries.
-    removals.sort_by_key(|p| {
-        (
-            !p.last().is_some_and(|e| is_item(e)),
-            std::cmp::Reverse(p.len()),
-        )
-    });
+    sort_for_removal(&mut removals);
 
     let unchanged = me
         .is_some_and(|i| managers[i].set == ext.set && managers[i].api_version == req.api_version);
@@ -864,6 +862,62 @@ pub(crate) fn plan_apply(
         managers,
         mine,
     })
+}
+
+fn sort_for_removal(paths: &mut [Path]) {
+    paths.sort_by_key(|p| {
+        (
+            !p.last().is_some_and(|e| is_item(e)),
+            std::cmp::Reverse(p.len()),
+        )
+    });
+}
+
+/// Fields (at the request's version) the applier owned in `previous` and no longer sends.
+/// When `previous` was recorded at another version, the dropped fields are removed from the
+/// live object at that version and the result converted back, as structured-merge-diff's
+/// prune does with the applier's last set.
+fn dropped_fields(
+    live: &Value,
+    applied: &Value,
+    ext: &Extracted,
+    previous: &Manager,
+    req: &Request<'_>,
+) -> Result<PathSet, crate::status::StatusError> {
+    if previous.api_version == req.api_version {
+        return Ok(previous.set.difference(&ext.set).cloned().collect());
+    }
+    let kind = applied["kind"].as_str().unwrap_or("");
+    let convert =
+        |obj: &Value, from: &str, dst: &str| match crate::convert::between(kind, from, dst, obj) {
+            Ok(v) => Ok(Some(v.unwrap_or_else(|| obj.clone()))),
+            Err(crate::convert::BetweenError::MissingVersion) => Ok(None),
+            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::unknown(
+                format!("failed to convert {kind} to {dst} to prune managed fields: {e}"),
+            )),
+        };
+    let (Some(applied_there), Some(mut pruned)) = (
+        convert(applied, req.api_version, &previous.api_version)?,
+        convert(live, req.api_version, &previous.api_version)?,
+    ) else {
+        return Ok(PathSet::new());
+    };
+    let kept = extract(&applied_there, req.schema).set;
+    let mut there: Vec<Path> = previous.set.difference(&kept).cloned().collect();
+    sort_for_removal(&mut there);
+    for p in &there {
+        remove_member(&mut pruned, p);
+    }
+    let Some(pruned) = convert(&pruned, &previous.api_version, req.api_version)? else {
+        return Ok(PathSet::new());
+    };
+    let remaining = extract(&pruned, req.schema).set;
+    Ok(extract(live, req.schema)
+        .set
+        .difference(&remaining)
+        .filter(|p| !ext.set.contains(*p))
+        .cloned()
+        .collect())
 }
 
 impl ApplyPlan {
@@ -1656,6 +1710,11 @@ mod tests {
         };
         let err = record_update(&json!("not an object"), &mut after, &r).unwrap_err();
         assert_eq!(err.0, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            err.1.reason, "Unknown",
+            "upstream renders a plain error as reason Unknown, which clients match on"
+        );
+        assert!(err.1.message.contains("to compare managed fields"));
     }
 
     /// A manager recorded at a version that is no longer served cannot be compared; upstream
@@ -1684,6 +1743,64 @@ mod tests {
         );
         let v2 = entry_at(&live, "team-a", "autoscaling/v2").unwrap();
         assert!(v2.set.contains(&path(&["f:spec", "f:metrics"])));
+    }
+
+    /// `kubectl apply --field-manager=x` at v1 then at v2 with a new target must succeed: the
+    /// applier is one manager across versions and never conflicts with itself, and its single
+    /// entry moves to the version of the latest apply.
+    #[test]
+    fn same_manager_applying_at_another_version_has_no_self_conflict_and_one_entry() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(70), "team-a", false)
+            .expect("an applier must not conflict with its own entry at another version");
+        assert_eq!(
+            live["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
+            70
+        );
+        let entries: Vec<_> = read_managers(&live)
+            .into_iter()
+            .filter(|m| m.name == "team-a" && m.operation == OPERATION_APPLY)
+            .collect();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].api_version, "autoscaling/v2");
+    }
+
+    /// Re-applying at another version without a field the applier sent before must delete it,
+    /// otherwise a field stays on the object forever with no manager asking for it.
+    #[test]
+    fn reapplying_at_another_version_without_a_field_prunes_it() {
+        let mut v1 = hpa_v1(50);
+        v1["metadata"]["annotations"] = json!({
+            "autoscaling.alpha.kubernetes.io/behavior":
+                r#"{"ScaleDown":{"StabilizationWindowSeconds":120}}"#
+        });
+        v1["spec"]["minReplicas"] = json!(2);
+        let live = apply_hpa(&Value::Null, &v1, "team-a", false).unwrap();
+        let at_v2 = hpa_at(&live, "autoscaling/v2");
+        assert_eq!(
+            at_v2["spec"]["behavior"]["scaleDown"]["stabilizationWindowSeconds"],
+            120
+        );
+        let live = apply_hpa(&live, &hpa_v2(50), "team-a", false).unwrap();
+        assert!(
+            live["spec"]["behavior"]["scaleDown"]
+                .get("stabilizationWindowSeconds")
+                .is_none(),
+            "the behavior sent at v1 (an annotation there, spec.behavior here) survived: {live}"
+        );
+        assert!(live["spec"].get("minReplicas").is_none(), "{live}");
+        assert_eq!(live["spec"]["maxReplicas"], 5);
+    }
+
+    /// A v1 and a v2 view of the same write conflict with the other manager only; the
+    /// applier's own earlier entry must not be in the conflict set.
+    #[test]
+    fn applier_at_another_version_still_conflicts_with_other_managers() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(50), "team-b", false).unwrap();
+        let err = apply_hpa(&live, &hpa_v2(70), "team-a", false).unwrap_err();
+        assert!(err.iter().all(|c| c.manager == "team-b"), "{err:?}");
+        assert!(!err.is_empty());
     }
 
     /// An update at v1 that changes the CPU target takes it from the v2 apply manager that owns

@@ -479,6 +479,24 @@ impl Status {
         )
     }
 
+    /// A plain error rendered by upstream `ErrorToAPIStatus`: 500, reason `Unknown`, the
+    /// error text as the message.
+    pub fn unknown(message: String) -> StatusError {
+        StatusError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Status {
+                kind: "Status",
+                api_version: "v1",
+                status: "Failure",
+                message,
+                reason: "Unknown",
+                code: 500,
+                metadata: None,
+                details: None,
+            },
+        )
+    }
+
     pub fn internal(message: String) -> StatusError {
         StatusError(
             StatusCode::INTERNAL_SERVER_ERROR,
