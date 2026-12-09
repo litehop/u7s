@@ -2,7 +2,7 @@
 
 **Answer: with the ported controllers in u7s-kcm and only the unported ones left in the Go KCM (RS), the KCM side uses 26-50% less Pss_Anon (idle 17.3 vs 34.8 MiB, 2000 pods 45.5 vs 61.8 MiB) and 35-69% less CPU than the shipped Go KCM alone (G), but it sends 1.7-4.1x more apiserver requests and keeps ~10 MiB more file-backed pages.**
 
-Measured at harness commit `4b3bd072` (crates identical to main `3a185827`). The Rust leg is pre-#2559 (no delayed `malloc_trim`) and pre-rq5k7.6 slow-start batching. Bead mayor-830eh.
+Measured at harness commit `4b3bd072` (crates identical to main `3a185827`). The Rust leg is measured before PR #2559 (delayed `malloc_trim`), at `4b3bd072`.
 
 ## Method
 
@@ -18,14 +18,25 @@ Measured at harness commit `4b3bd072` (crates identical to main `3a185827`). The
 
 ## Headline (KCM-side totals, median of 3)
 
-| cell | Pss_Anon G | Pss_Anon RS | CPU s G | CPU s RS | requests G | requests RS |
-|---|---|---|---|---|---|---|
-| idle (61 s) | 34.79 | 17.28 | 0.49 | 0.15 | 12 (0.20/s) | 6 (0.10/s) |
-| dep250 | 38.81 | 21.36 | 1.16 | 0.68 | 304 (3.2/s) | 735 (8.9/s) |
-| sts250 | 39.70 | 22.90 | 1.32 | 0.76 | 296 (3.2/s) | 516 (6.2/s) |
-| restart1 (100 pods) | 35.43 | 19.66 | 1.00 | 0.65 | 226 (2.8/s) | 658 (8.1/s) |
-| restart2 (100 pods) | 32.99 | 18.85 | 1.17 | 0.43 | 141 (1.8/s) | 260 (3.2/s) |
-| sts2000 | 61.79 | 45.46 | 6.47 | 2.39 | 2058 (11.4/s) | 8439 (91.7/s) |
+| cell | Pss_Anon G | Pss_Anon RS | CPU s G | CPU s RS | requests G | requests RS | RS/G requests |
+|---|---|---|---|---|---|---|---|
+| idle | 34.79 | 17.28 | 0.49 | 0.15 | 12 | 6 | 0.5x |
+| dep250 | 38.81 | 21.36 | 1.16 | 0.68 | 304 | 735 | 2.4x |
+| sts250 | 39.70 | 22.90 | 1.32 | 0.76 | 296 | 516 | 1.7x |
+| restart1 (100 pods) | 35.43 | 19.66 | 1.00 | 0.65 | 226 | 658 | 2.9x |
+| restart2 (100 pods) | 32.99 | 18.85 | 1.17 | 0.43 | 141 | 260 | 1.8x |
+| sts2000 | 61.79 | 45.46 | 6.47 | 2.39 | 2058 | 8439 | 4.1x |
+
+Request totals are the comparison. The windows differ between modes because G is paced by its client rate limit and takes longer to create the pods (sts2000: G 181 s vs RS 92 s), so rates over the window overstate the gap; they are secondary:
+
+| cell | window s G / RS | requests/s G | requests/s RS |
+|---|---|---|---|
+| idle | 61 / 61 | 0.20 | 0.10 |
+| dep250 | 94 / 83 | 3.2 | 8.9 |
+| sts250 | 93 / 83 | 3.2 | 6.2 |
+| restart1 | 81 / 81 | 2.8 | 8.1 |
+| restart2 | 80 / 81 | 1.8 | 3.2 |
+| sts2000 | 181 / 92 | 11.4 | 91.7 |
 
 Rust process alone (u7s-kcm Pss_Anon MiB / CPU s): idle 3.64 / 0.09; dep250 4.57 / 0.34; sts250 5.79 / 0.40; restart1 3.62 / 0.25; restart2 3.44 / 0.17; sts2000 17.50 / 1.05. Residual Go KCM in RS (Pss_Anon / CPU): idle 13.66 / 0.06; dep250 16.79 / 0.34; sts250 17.11 / 0.36; restart1 16.04 / 0.39; restart2 15.41 / 0.26; sts2000 27.96 / 1.34.
 
@@ -38,7 +49,7 @@ Other columns, medians (G -> RS):
 
 ## What still runs in Go under RS
 
-Go `--controllers` in RS is `*` minus the 15 install.sh exclusions minus the 31 ported names. By arithmetic against the upstream controller list in `kcm-mem-loo.sh` that leaves `horizontal-pod-autoscaler-controller`, `resourcepoolstatusrequest-controller` and `selinux-warning-controller`. Only HPA is confirmed from the Go journal ("Starting HPA controller"); the other two were not checked for feature-gate state. The Go process is therefore always present in RS, which is why the residual Go KCM still costs 13.7 MiB at idle.
+Go `--controllers` in RS is `*` minus the 14 install.sh exclusions (the `kcm_controllers` flag recorded in `hth.json`) minus the 31 ported names. By arithmetic against the upstream controller list in `kcm-mem-loo.sh` that leaves `horizontal-pod-autoscaler-controller`, `resourcepoolstatusrequest-controller` and `selinux-warning-controller`; `serviceaccount-token-controller` also runs in Go (it is outside the upstream list and the flag). These Go-only controllers run in both modes (G and RS), so their cost is in both columns and cancels out of the difference. The residual-Go list beyond HPA is derived from flag arithmetic only: just HPA is confirmed from the Go journal ("Starting HPA controller"), and the other controllers were not checked for feature-gate state. The Go process is therefore always present in RS, which is why the residual Go KCM still costs 13.7 MiB at idle.
 
 ## Noise
 

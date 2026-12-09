@@ -97,6 +97,22 @@ kcm_cell_json() {
          | {total: $t, per_s: (($t / $w) * 100 | round / 100), by_user: $d})}'
 }
 
+KCM_HTH_CELLS="idle dep250 sts250 restart1 restart2 sts2000"
+
+# $1 contents of the THP enabled file. Succeeds only when the active setting is never.
+kcm_thp_is_off() {
+  case "$1" in *"[never]"*) return 0 ;; *) return 1 ;; esac
+}
+
+# $1 cells JSON object. Prints the expected cells it lacks; fails if any are missing.
+kcm_missing_cells() {
+  local c m=""
+  for c in $KCM_HTH_CELLS; do
+    jq -e --arg c "$c" 'has($c)' <<<"$1" >/dev/null || m="$m $c"
+  done
+  [ -z "$m" ] || { echo "${m# }"; return 1; }
+}
+
 # $1 replicas. stdout: a Parallel StatefulSet of that many pause pods, app=kcm-hth-sts.
 kcm_sts_manifest() {
   jq -n -c --argjson n "$1" \

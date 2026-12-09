@@ -87,10 +87,13 @@ check "a mode without the Rust process reports it as 0 rather than failing" "0" 
 
 check "the sts manifest is Parallel, or 2000 pods are created one at a time and the cell measures something else" "Parallel 2000" \
   "$(kcm_sts_manifest 2000 | jq -r '"\(.spec.podManagementPolicy) \(.spec.replicas)"')"
-check "the harness runs the idle, 250-pod Deployment/StatefulSet, restart and 2000-pod cells" "5" \
-  "$(grep -c -E '(finish_cell idle|^burst_cell (dep250|sts250|sts2000)|finish_cell "restart\$r")' "$REPO/scripts/bench/kcm-hth-run.sh")"
-check "THP is turned off before any cell, or the numbers are 2 MiB-quantised" "1" \
-  "$(grep -c '^echo never .*transparent_hugepage/enabled' "$REPO/scripts/bench/kcm-hth-run.sh")"
+allcells='{"idle":{},"dep250":{},"sts250":{},"restart1":{},"restart2":{},"sts2000":{}}'
+check "a run with all six cells passes the completeness gate" "ok" "$(kcm_missing_cells "$allcells" >/dev/null && echo ok)"
+check "a run lacking sts2000 is rejected and names it, or a truncated run would be aggregated as if complete" "sts2000" \
+  "$(kcm_missing_cells "$(jq -c 'del(.sts2000)' <<<"$allcells")" 2>/dev/null)"
+check "a run lacking a restart cell is rejected" "restart2" "$(kcm_missing_cells "$(jq -c 'del(.restart2)' <<<"$allcells")" 2>/dev/null)"
+check "THP never is accepted" "ok" "$(kcm_thp_is_off 'always madvise [never]' && echo ok)"
+check "THP madvise is rejected, or the numbers are 2 MiB-quantised" "off-not" "$(kcm_thp_is_off 'always [madvise] never' || echo off-not)"
 
 echo "kcm-hth logic:$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

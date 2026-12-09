@@ -59,7 +59,7 @@ fi
 echo "kcm-hth: mode $MODE on $VM"
 echo never | limactl shell "$VM" sudo tee /sys/kernel/mm/transparent_hugepage/enabled >/dev/null
 thp="$(vsh cat /sys/kernel/mm/transparent_hugepage/enabled | tr -d '\r')"
-case "$thp" in *"[never]"*) ;; *) echo "kcm-hth: THP is not off: $thp" >&2; exit 1 ;; esac
+kcm_thp_is_off "$thp" || { echo "kcm-hth: THP is not off: $thp" >&2; exit 1; }
 
 flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode R)"
 [ -n "$flag" ] || { echo "kcm-hth: could not read the effective --controllers of u7s-kcm" >&2; exit 1; }
@@ -170,6 +170,7 @@ wait_no_pods kcm-hth-dep
 echo "kcm-hth: 2000-pod StatefulSet"
 burst_cell sts2000 statefulset kcm-hth-sts 2000 kcm_sts_manifest
 
+missing="$(kcm_missing_cells "$CELLS")" || { echo "kcm-hth: cells missing from the run: $missing" >&2; exit 1; }
 restarts="$(vsh systemctl show -p NRestarts --value u7s-kcm.service | tr -d '[:space:]')"
 vm_json="$(limactl shell "$VM" bash -c 'echo "$(uname -r) $(nproc) $(awk "/^MemTotal:/ {print \$2}" /proc/meminfo) $(uname -m)"' \
   | jq -R -c 'split(" ") | {name: "'"$VM"'", kernel: .[0], vcpus: (.[1] | tonumber), mem_total_kb: (.[2] | tonumber), arch: .[3]}')"
