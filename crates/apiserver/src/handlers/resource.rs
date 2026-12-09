@@ -4878,7 +4878,7 @@ pub(crate) async fn delete_collection_resource<S: Store>(
                 .as_str()
                 .unwrap_or("")
                 .to_string();
-            if !field_selector.matches_defaulted(&group, &plural, &parsed) {
+            if !field_selector.matches_defaulted(&group, &version, &plural, &parsed) {
                 continue;
             }
             // Honor labelSelector — only delete objects matching the requested labels.
@@ -5079,7 +5079,7 @@ pub(crate) async fn delete_collection_namespaced_resource<S: Store>(
             if group.is_empty() && plural == "services" {
                 spec_to_release = Some(parsed["spec"].clone());
             }
-            if !field_selector.matches_defaulted(&group, &plural, &parsed) {
+            if !field_selector.matches_defaulted(&group, &version, &plural, &parsed) {
                 continue;
             }
             // Clone (rather than move) `parsed` into the label-selector check — the
@@ -33383,6 +33383,7 @@ mod tests {
     async fn event_put_on_existing_validates_as_update() {
         let state = seed_event_with_count().await;
         let mut body = stored_json(&state, EVENT_KEY).await;
+        crate::convert::to_request_version("events.k8s.io", "events", "v1", &mut body).unwrap();
         body["metadata"]["labels"] = serde_json::json!({"k": "v"});
         let r = replace_namespaced_resource(
             axum::extract::State(state),

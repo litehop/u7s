@@ -8,6 +8,7 @@
 //! Spokes are registered under `(group, kind, version)`, the same composite key
 //! `status_dispatch` uses. A kind with no entry is identity: callers keep the stored bytes.
 
+mod event;
 mod hpa;
 
 use crate::handlers::storage_versions::storage_gv;
@@ -39,6 +40,9 @@ impl fmt::Display for ConvertError {
 /// One external version of a hub kind.
 pub(crate) struct Spoke {
     pub(crate) resource: &'static str,
+    /// The body at this version is already the hub shape, so serving a stored row at its own
+    /// version skips the decode.
+    pub(crate) identity: bool,
     /// Per-version defaulting, run on the external-version body before `to_hub`.
     pub(crate) default: fn(&mut Value),
     pub(crate) to_hub: fn(Value) -> Result<Hub, ConvertError>,
@@ -54,6 +58,8 @@ fn spokes() -> &'static HashMap<Key, &'static Spoke> {
         let mut m: HashMap<Key, &'static Spoke> = HashMap::new();
         m.insert(("autoscaling", "HorizontalPodAutoscaler", "v1"), &hpa::V1);
         m.insert(("autoscaling", "HorizontalPodAutoscaler", "v2"), &hpa::V2);
+        m.insert(("", "Event", "v1"), &event::CORE_V1);
+        m.insert(("events.k8s.io", "Event", "v1"), &event::EVENTS_V1);
         m
     })
 }
@@ -172,6 +178,14 @@ pub(crate) fn to_storage(
         .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
 }
 
+/// A request-version body as its hub value, for validation that upstream runs on the internal
+/// object. A body that cannot convert (not an object) comes back unchanged.
+pub(crate) fn hub_value(group: &str, kind: &str, version: &str, body: &Value) -> Value {
+    spoke(group, kind, version)
+        .and_then(|s| (s.to_hub)(body.clone()).ok())
+        .map_or_else(|| body.clone(), |hub| hub.0)
+}
+
 /// The patch/PUT base: renders a stored row at the version the request addressed so patch paths,
 /// merge keys and replace semantics are request-version shaped. Identity for kinds with no
 /// spokes.
@@ -214,13 +228,28 @@ pub(crate) fn read_tail(
         if let Some(s) = spoke(group, hub_kind, &stored_version) {
             (s.default)(obj);
         }
-        let hub = decode_stored(obj.take())?
-            .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
         let (target_group, target_version) = match api_version {
             Some(av) => split_api_version(av),
             None => storage_gv(group, plural)
                 .ok_or_else(|| ConvertError(format!("{group}/{plural} has no storage version")))?,
         };
+        let stored_group = obj
+            .get("apiVersion")
+            .and_then(Value::as_str)
+            .map_or("", |av| split_api_version(av).0)
+            .to_string();
+        let already_served = (stored_group.as_str(), stored_version.as_str())
+            == (target_group, target_version)
+            && spoke(target_group, hub_kind, target_version).is_some_and(|s| s.identity);
+        if already_served {
+            if let Some(av) = api_version {
+                obj["kind"] = Value::String(kind.to_string());
+                obj["apiVersion"] = Value::String(av.to_string());
+            }
+            return Ok(());
+        }
+        let hub = decode_stored(obj.take())?
+            .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
         *obj = encode(target_group, hub_kind, target_version, &hub).ok_or_else(|| {
             ConvertError(format!(
                 "no {hub_kind} conversion to {target_group}/{target_version}"
