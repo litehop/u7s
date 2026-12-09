@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use serde_json::{json, Value};
 
 use super::subresource_admission_tests::cases::{
-    json_patch, put_registry, register_webhook_for, spawn_hook, Cluster,
+    json_patch, put_registry, register_webhook_for, register_webhook_if, spawn_hook, Cluster,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -327,6 +327,125 @@ async fn webhook_cell(k: Fx, a: Gv, b: Gv, variant: Variant, mutating: bool, op:
         );
     }
     cells
+}
+
+/// A webhook gated by a `matchConditions` expression over one slot of the object shape at the
+/// rule's version must fire exactly when the matched-version view holds it: the condition is
+/// evaluated on the object converted to the matched kind, so a webhook scoped by version-specific
+/// fields neither skips nor errors into failurePolicy for a request at another version.
+async fn condition_cell(
+    k: Fx,
+    a: Gv,
+    b: Gv,
+    variant: Variant,
+    mutating: bool,
+    op: Op,
+    old_slot: bool,
+) {
+    let slot = if old_slot { "oldObject" } else { "object" };
+    let who = format!(
+        "{} matchCondition on {slot}",
+        describe(
+            k,
+            a,
+            b,
+            variant,
+            if mutating { "mutating" } else { "validating" },
+            op
+        )
+    );
+    let c = Cluster::new().await;
+    if op != Op::Create {
+        c.create(&k.uri(a, None), k.body(a, "o")).await;
+    }
+    let hook = spawn_hook(|_| json!({"allowed": true})).await;
+    let rule = rule_gv(variant, a, b);
+    let expr = format!("{} && {}", k.shape_expr(rule, slot), request_expr(rule, a));
+    register_webhook_if(
+        &c.store,
+        mutating,
+        "w",
+        &hook.url,
+        rule.0,
+        rule.1,
+        Some(variant.policy()),
+        &[k.plural],
+        &[op.name()],
+        Some(&expr),
+    )
+    .await;
+    let (status, resp) = run_op(&c, k, a, op).await;
+    assert!(
+        status.is_success(),
+        "{who}: the condition must evaluate, not error into failurePolicy: {status} {resp}"
+    );
+    assert_eq!(
+        hook.requests().len(),
+        1,
+        "{who}: the webhook must fire when the matched-version view satisfies the condition"
+    );
+}
+
+#[tokio::test]
+async fn webhook_match_conditions_evaluate_the_matched_version_view() {
+    let pairs = [
+        (HPA, HPA.gvs[0], HPA.gvs[1]),
+        (HPA, HPA.gvs[1], HPA.gvs[0]),
+        (EVENT, EVENT.gvs[0], EVENT.gvs[1]),
+        (EVENT, EVENT.gvs[1], EVENT.gvs[0]),
+    ];
+    let mut cells = 0;
+    for (k, a, b) in pairs {
+        for variant in [Variant::ExactAtRequest, Variant::EquivalentAtOther] {
+            for op in [Op::Create, Op::Update, Op::Delete] {
+                let (has_obj, has_old) = slots(op);
+                for mutating in [true, false] {
+                    for (present, old_slot) in [(has_obj, false), (has_old, true)] {
+                        if present {
+                            condition_cell(k, a, b, variant, mutating, op, old_slot).await;
+                            cells += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 64, "every non-N/A cell must have been exercised");
+}
+
+/// The v2-only `spec.metrics` field is absent from a v1 body; a condition that selects it must
+/// still evaluate (and hold) for a v1 request matched through an Equivalent v2 rule.
+#[tokio::test]
+async fn v2_only_field_access_in_a_match_condition_does_not_error_on_a_v1_request() {
+    let (k, a, b) = (HPA, HPA.gvs[0], HPA.gvs[1]);
+    for (mutating, op, root) in [
+        (true, Op::Create, "object"),
+        (false, Op::Update, "object"),
+        (false, Op::Update, "oldObject"),
+        (true, Op::Delete, "oldObject"),
+    ] {
+        let c = Cluster::new().await;
+        if op != Op::Create {
+            c.create(&k.uri(a, None), k.body(a, "o")).await;
+        }
+        let hook = spawn_hook(|_| json!({"allowed": true})).await;
+        register_webhook_if(
+            &c.store,
+            mutating,
+            "w",
+            &hook.url,
+            b.0,
+            b.1,
+            Some("Equivalent"),
+            &[k.plural],
+            &[op.name()],
+            Some(&format!("{root}.spec.metrics.size() > 0")),
+        )
+        .await;
+        let (status, resp) = run_op(&c, k, a, op).await;
+        assert!(status.is_success(), "{root} {}: {status} {resp}", op.name());
+        assert_eq!(hook.requests().len(), 1, "{root} {}", op.name());
+    }
 }
 
 fn constraints(k: Fx, rule: Gv, policy: &str, op: Op) -> Value {
@@ -652,54 +771,60 @@ async fn mutating_webhook_patch_at_the_matched_version_lands_in_storage() {
     assert_eq!(row["message"], "patched", "{row}");
 }
 
-/// A webhook's `matchConditions` read the old object before any per-webhook conversion, so a
-/// PATCH must load it at the client's version: a condition written against that version would
-/// otherwise silently stop matching and the webhook be skipped.
+/// A PATCH loads the old object at the client's version, but a webhook's `matchConditions` are
+/// evaluated on the object converted to the matched kind: a condition written against the
+/// matched version must hold whether the rule matches Exact at the client's version or
+/// Equivalent at the other.
 #[tokio::test]
-async fn patch_old_object_is_at_the_requested_version_for_match_conditions() {
-    for (k, a, patch) in [
-        (HPA, HPA.gvs[0], json!({"spec": {"maxReplicas": 9}})),
+async fn patch_match_conditions_see_the_old_object_at_the_matched_version() {
+    for (k, a, b, patch) in [
+        (
+            HPA,
+            HPA.gvs[0],
+            HPA.gvs[1],
+            json!({"spec": {"maxReplicas": 9}}),
+        ),
         (
             EVENT,
             EVENT.gvs[1],
+            EVENT.gvs[0],
             json!({"series": {"count": 2, "lastObservedTime": "2026-12-09T00:00:01.000000Z"}}),
         ),
     ] {
-        let c = Cluster::new().await;
-        c.create(&k.uri(a, None), k.body(a, "o")).await;
-        let hook = spawn_hook(|_| json!({"allowed": true})).await;
-        put_registry(
-            &c.store,
-            "validatingwebhookconfigurations/w",
-            json!({"apiVersion": "admissionregistration.k8s.io/v1",
-            "kind": "ValidatingWebhookConfiguration", "metadata": {"name": "w"},
-            "webhooks": [{
-                "name": "w.example.com", "clientConfig": {"url": hook.url},
-                "rules": [{"apiGroups": [a.0], "apiVersions": [a.1],
-                    "resources": [k.plural], "operations": ["UPDATE"]}],
-                "matchPolicy": "Exact", "failurePolicy": "Fail", "sideEffects": "None",
-                "admissionReviewVersions": ["v1"],
-                "matchConditions": [{"name": "old-shape",
-                    "expression": k.shape_expr(a, "oldObject")}]
-            }]}),
-        )
-        .await;
-        let (status, resp) = c
-            .call(
-                "PATCH",
-                &k.uri(a, Some("o")),
-                "application/merge-patch+json",
-                patch,
+        for (rule, policy) in [(a, "Exact"), (b, "Equivalent")] {
+            let c = Cluster::new().await;
+            c.create(&k.uri(a, None), k.body(a, "o")).await;
+            let hook = spawn_hook(|_| json!({"allowed": true})).await;
+            register_webhook_if(
+                &c.store,
+                false,
+                "w",
+                &hook.url,
+                rule.0,
+                rule.1,
+                Some(policy),
+                &[k.plural],
+                &["UPDATE"],
+                Some(&k.shape_expr(rule, "oldObject")),
             )
             .await;
-        assert!(status.is_success(), "{}: {status} {resp}", k.kind);
-        assert_eq!(
-            hook.requests().len(),
-            1,
-            "{}: the matchCondition on oldObject must hold at {}",
-            k.kind,
-            a.api_version()
-        );
+            let (status, resp) = c
+                .call(
+                    "PATCH",
+                    &k.uri(a, Some("o")),
+                    "application/merge-patch+json",
+                    patch.clone(),
+                )
+                .await;
+            assert!(status.is_success(), "{}: {status} {resp}", k.kind);
+            assert_eq!(
+                hook.requests().len(),
+                1,
+                "{} {policy}: the matchCondition on oldObject must hold at {}",
+                k.kind,
+                rule.api_version()
+            );
+        }
     }
 }
 

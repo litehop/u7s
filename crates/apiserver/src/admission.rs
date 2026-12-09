@@ -2120,12 +2120,19 @@ async fn invoke_mutating_webhook<S: Store>(
     // expression evaluates to false; deny/skip on eval error per failurePolicy — see
     // webhook_match_conditions_pass.
     if !webhook.match_conditions.is_empty() {
-        let request_val = webhook_match_condition_request(ctx, object);
+        let view = policy_objects(
+            state,
+            ctx,
+            &matched,
+            object,
+            old_object.map_or(&NULL_PARAMS, |o| &**o),
+        )
+        .await?;
         if !webhook_match_conditions_pass(
             &webhook.match_conditions,
-            object,
-            old_object.map(|o| &**o),
-            &request_val,
+            &view.object,
+            Some(&view.old_object),
+            &view.request,
             &webhook.name,
             &webhook.failure_policy,
         )? {
@@ -3915,12 +3922,19 @@ async fn run_validating_webhooks_inner<S: Store>(
             // expression evaluates to false; deny/skip on eval error per failurePolicy — see
             // webhook_match_conditions_pass.
             if !webhook.match_conditions.is_empty() {
-                let request_val = webhook_match_condition_request(ctx, object);
+                let view = policy_objects(
+                    state,
+                    ctx,
+                    &matched,
+                    object,
+                    old_object.unwrap_or(&NULL_PARAMS),
+                )
+                .await?;
                 if !webhook_match_conditions_pass(
                     &webhook.match_conditions,
-                    object,
-                    old_object,
-                    &request_val,
+                    &view.object,
+                    Some(&view.old_object),
+                    &view.request,
                     &webhook.name,
                     &webhook.failure_policy,
                 )? {

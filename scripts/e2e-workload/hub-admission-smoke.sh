@@ -4,7 +4,8 @@
 # Deploys the agnhost webhook behind a Service and registers a matchPolicy: Equivalent
 # validating webhook whose rule names autoscaling/v2 horizontalpodautoscalers, then creates,
 # updates and deletes an HPA through autoscaling/v1 and prints the AdmissionReviews the webhook
-# received (kind/requestKind and the shape of object/oldObject).
+# received (kind/requestKind and the shape of object/oldObject). The webhook carries a
+# matchCondition on v2-only fields, so a v1 request is only called if conditions see the v2 view.
 #
 # Requires: kubectl, openssl and jq on PATH; a cluster that can pull the agnhost image.
 set -euo pipefail
@@ -87,6 +88,9 @@ webhooks:
   sideEffects: None
   admissionReviewVersions: [v1]
   timeoutSeconds: 10
+  matchConditions:
+  - name: v2-shaped
+    expression: "(request.operation == 'DELETE' ? has(oldObject.spec.metrics) : has(object.spec.metrics)) && (request.operation != 'UPDATE' || has(oldObject.spec.metrics))"
 EOF
 
 hpa_v1() {
@@ -109,6 +113,11 @@ reviews="$(k -n "$NS" logs "deployment/$NAME" | sed -n 's/.*handling request: //
 echo "$reviews" | jq -c '.request | {operation, kind, requestKind, resource, requestResource,
   object: (.object | if . == null then null else {apiVersion, spec} end),
   oldObject: (.oldObject | if . == null then null else {apiVersion, spec} end)}'
-echo "$reviews" | jq -e -s 'length >= 3 and all(.[]; .request.kind.version == "v2" and .request.requestKind.version == "v1")' >/dev/null \
-  || fail "every review must show kind autoscaling/v2 with requestKind autoscaling/v1"
-echo "PASS: v1 requests reached the v2 Equivalent webhook as v2 objects"
+echo "$reviews" | jq -e -s '
+  def v2shaped: .apiVersion == "autoscaling/v2" and (.spec | has("metrics") and (has("targetCPUUtilizationPercentage") | not));
+  length >= 3
+  and all(.[]; .request.kind.version == "v2" and .request.requestKind.version == "v1")
+  and all(.[] | .request; (.operation == "DELETE" or (.object | v2shaped)) and (.operation == "CREATE" or (.oldObject | v2shaped)))
+  and ([.[].request.operation] | (index("CREATE") != null and index("UPDATE") != null and index("DELETE") != null))' >/dev/null \
+  || fail "every review must show kind autoscaling/v2 with requestKind autoscaling/v1 and v2-shaped object/oldObject, for CREATE, UPDATE and DELETE"
+echo "PASS: v1 requests reached the v2 Equivalent webhook (matchConditions on v2-only fields held) as v2 objects"
