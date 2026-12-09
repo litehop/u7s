@@ -821,6 +821,10 @@ pub(crate) fn plan_apply(
     // include those key fields) are removed; then deepest-first so a map is only emptied
     // after its entries.
     sort_for_removal(&mut removals);
+    if cross_version && !removals.is_empty() {
+        let restored = owned_at_other_versions(&merged, &removals, &managers, me, req)?;
+        removals.retain(|p| !restored.contains(p));
+    }
 
     let unchanged = me
         .is_some_and(|i| managers[i].set == ext.set && managers[i].api_version == req.api_version);
@@ -871,6 +875,72 @@ fn sort_for_removal(paths: &mut [Path]) {
             std::cmp::Reverse(p.len()),
         )
     });
+}
+
+/// Structured-merge-diff's `addBackOwnedItems`: prune `removals` from `merged`, then for each
+/// version another manager recorded fields in, convert the merged and pruned objects there and
+/// drop from the pruned one only what that version's managers do not own, so a field the
+/// applier gave up survives when it is the same field to a manager at another version.
+/// Returns the removals that survive that round trip.
+fn owned_at_other_versions(
+    merged: &Value,
+    removals: &[Path],
+    managers: &[Manager],
+    me: Option<usize>,
+    req: &Request<'_>,
+) -> Result<PathSet, crate::status::StatusError> {
+    let kind = merged["kind"].as_str().unwrap_or("");
+    let convert =
+        |obj: &Value, from: &str, dst: &str| match crate::convert::between(kind, from, dst, obj) {
+            Ok(v) => Ok(Some(v.unwrap_or_else(|| obj.clone()))),
+            Err(crate::convert::BetweenError::MissingVersion) => Ok(None),
+            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::unknown(
+                format!("failed to convert {kind} to {dst} to add back owned fields: {e}"),
+            )),
+        };
+    let mut at_version: BTreeMap<&str, PathSet> = BTreeMap::new();
+    for (i, m) in managers.iter().enumerate() {
+        if Some(i) != me && m.api_version != req.api_version {
+            at_version
+                .entry(&m.api_version)
+                .or_default()
+                .extend(m.set.iter().cloned());
+        }
+    }
+    let mut pruned = merged.clone();
+    for p in removals {
+        remove_member(&mut pruned, p);
+    }
+    let (mut merged, mut from) = (merged.clone(), req.api_version.to_string());
+    for (version, managed) in at_version {
+        let (Some(m), Some(p)) = (
+            convert(&merged, &from, version)?,
+            convert(&pruned, &from, version)?,
+        ) else {
+            continue;
+        };
+        let pruned_set = extract(&p, req.schema).set;
+        let mut lost: Vec<Path> = extract(&m, req.schema)
+            .set
+            .into_iter()
+            .filter(|q| !pruned_set.contains(q) && !owns(&managed, q))
+            .collect();
+        sort_for_removal(&mut lost);
+        let mut next = m.clone();
+        for q in &lost {
+            remove_member(&mut next, q);
+        }
+        (merged, pruned, from) = (m, next, version.to_string());
+    }
+    let Some(pruned) = convert(&pruned, &from, req.api_version)? else {
+        return Ok(PathSet::new());
+    };
+    let kept = extract(&pruned, req.schema).set;
+    Ok(removals
+        .iter()
+        .filter(|p| kept.contains(*p))
+        .cloned()
+        .collect())
 }
 
 /// Fields (at the request's version) the applier owned in `previous` and no longer sends.
@@ -1790,6 +1860,61 @@ mod tests {
         );
         assert!(live["spec"].get("minReplicas").is_none(), "{live}");
         assert_eq!(live["spec"]["maxReplicas"], 5);
+    }
+
+    fn cpu_of(live: &Value) -> Option<i64> {
+        let at_v2 = hpa_at(live, "autoscaling/v2");
+        at_v2["spec"]["metrics"]
+            .as_array()?
+            .iter()
+            .find(|m| m["resource"]["name"] == "cpu")?["resource"]["target"]["averageUtilization"]
+            .as_i64()
+    }
+
+    fn hpa_without_cpu(version: &str) -> Value {
+        let mut h = if version == "autoscaling/v1" {
+            hpa_v1(0)
+        } else {
+            hpa_v2(0)
+        };
+        let spec = h["spec"].as_object_mut().unwrap();
+        spec.remove("targetCPUUtilizationPercentage");
+        spec.remove("metrics");
+        h
+    }
+
+    fn hpa_with_cpu(version: &str) -> Value {
+        if version == "autoscaling/v1" {
+            hpa_v1(70)
+        } else {
+            hpa_v2(70)
+        }
+    }
+
+    /// The applier gives up a field another manager owns under a different version's name:
+    /// dropping it must not delete it, or converting the object back to the owner's version
+    /// loses the owner's field. Every combination of the applier's previous and request
+    /// version and the owner's version is covered.
+    #[test]
+    fn dropped_field_survives_when_another_manager_owns_it_at_any_version() {
+        const V: [&str; 2] = ["autoscaling/v1", "autoscaling/v2"];
+        for previous in V {
+            for request in V {
+                for owner in V {
+                    let live =
+                        apply_hpa(&Value::Null, &hpa_with_cpu(previous), "team-a", false).unwrap();
+                    let live = apply_hpa(&live, &hpa_with_cpu(owner), "team-b", false).unwrap();
+                    let live =
+                        apply_hpa(&live, &hpa_without_cpu(request), "team-a", false).unwrap();
+                    assert_eq!(
+                        cpu_of(&live),
+                        Some(70),
+                        "previous={previous} request={request} owner={owner}: team-b's CPU \
+                         metric was deleted by team-a dropping the equivalent field: {live}"
+                    );
+                }
+            }
+        }
     }
 
     /// A v1 and a v2 view of the same write conflict with the other manager only; the
