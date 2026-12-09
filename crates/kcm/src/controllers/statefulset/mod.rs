@@ -45,12 +45,17 @@ use std::{
     },
     time::Duration,
 };
+use tokio::sync::Semaphore;
 use types::{Retention, StatefulSet, StrategyType, REVISION_LABEL};
 
 use crate::time::now_ns;
 pub const NAME: &str = "statefulset-controller";
 /// Upstream default of `--concurrent-statefulset-syncs`.
 const WORKERS: usize = 5;
+/// Concurrent writes of one Parallel step. Kept below the 10 mutating seats the apiserver gives
+/// a controller identity: beyond them requests get 429, and upstream's client-side rate limit
+/// is what keeps Go's controller from ever reaching that.
+const MAX_IN_FLIGHT: usize = 8;
 const NAMESPACE_TERMINATING: &str = "namespace is terminating";
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
@@ -1037,27 +1042,29 @@ impl Controller {
 
     // ---- status -------------------------------------------------------------------------------
 
-    /// Writes the counts onto the live object (the cache holds only the fields read) and
-    /// repeats on a conflict. A live set that is gone or was replaced needs no status.
+    /// Puts the counts to the status subresource in one request, where a read-modify-write of
+    /// the live object (the cache holds only the fields read) costs two. The status endpoint
+    /// keeps the stored spec and metadata, so the body names the set and carries the status
+    /// alone; its uid precondition (409) keeps a replaced set from taking its predecessor's
+    /// counts, and a set that is gone (404) needs none.
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
-        let path = set_path(set);
-        let url = format!("{path}/status");
-        let (client, url_ref) = (&self.client, &url);
-        let computed = status.json();
-        api::put_status(
-            &url,
-            &set.uid,
-            api::STATUS_ATTEMPTS_RETRY_ON_CONFLICT,
-            || get_json(client, &path),
-            |live| async move {
-                client
-                    .request(Method::PUT, url_ref, Some(live.to_string()))
-                    .await
-                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
-            },
-            |live| api::merge_status(live, &computed),
-        )
-        .await
+        let url = format!("{}/status", set_path(set));
+        let body = json!({
+            "apiVersion": "apps/v1",
+            "kind": "StatefulSet",
+            "metadata": {"name": set.name, "namespace": set.namespace, "uid": set.uid},
+            "status": status.json(),
+        });
+        let (st, resp) = self
+            .client
+            .request(Method::PUT, &url, Some(body.to_string()))
+            .await
+            .map_err(|e| format!("PUT {url}: {e:#}"))?;
+        match st {
+            s if s.is_success() => Ok(()),
+            StatusCode::NOT_FOUND | StatusCode::CONFLICT => Ok(()),
+            _ => Err(api_error(&format!("PUT {url}"), st, &resp)),
+        }
     }
 }
 
@@ -1095,13 +1102,47 @@ where
         return Ok(false);
     }
     let next = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let (_, err) = slow_start_batch(len, 1, || {
-        let (f, next) = (f.clone(), next.clone());
-        async move { f(next.fetch_add(1, SeqCst)).await.map(|_| ()) }
+        let (f, next, gate) = (f.clone(), next.clone(), gate.clone());
+        async move {
+            let _seat = gate.acquire_owned().await.map_err(|e| e.to_string())?;
+            f(next.fetch_add(1, SeqCst)).await.map(|_| ())
+        }
     })
     .await;
     match err {
         Some(e) => Err(e),
         None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[tokio::test]
+    async fn a_parallel_step_never_has_more_calls_in_flight_than_the_apiserver_seats_one_controller() {
+        let (now, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (n, p) = (now.clone(), peak.clone());
+        run_for_all(200, false, move |_| {
+            let (n, p) = (n.clone(), p.clone());
+            async move {
+                let cur = n.fetch_add(1, SeqCst) + 1;
+                p.fetch_max(cur, SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                n.fetch_sub(1, SeqCst);
+                Ok(false)
+            }
+        })
+        .await
+        .unwrap();
+        let peak = peak.load(SeqCst);
+        assert!(
+            peak <= MAX_IN_FLIGHT,
+            "{peak} concurrent writes exceed the {MAX_IN_FLIGHT} seats the apiserver gives a controller; the surplus is answered with 429 and each rejection aborts the slow start, replaying the burst from one request"
+        );
+        assert!(peak > 1, "the bound must not serialise a Parallel step");
     }
 }
