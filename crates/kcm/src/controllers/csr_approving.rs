@@ -151,17 +151,41 @@ async fn approve(
     message: &str,
 ) -> Result<(), String> {
     let path = format!("{CSR_PATH}/{name}");
-    let Some(mut live) = get_json(client, &path).await? else {
+    let url = format!("{path}/approval");
+    approve_live(
+        uid,
+        message,
+        &url,
+        get_json(client, &path),
+        |body| async {
+            client
+                .request(Method::PUT, &url, Some(body))
+                .await
+                .map_err(|e| format!("PUT {url}: {e:#}"))
+        },
+    )
+    .await
+}
+
+async fn approve_live<PF>(
+    uid: &str,
+    message: &str,
+    url: &str,
+    get: impl Future<Output = Result<Option<Value>, String>>,
+    put: impl FnOnce(String) -> PF,
+) -> Result<(), String>
+where
+    PF: Future<Output = Result<(StatusCode, String), String>>,
+{
+    let Some(mut live) = get.await? else {
         return Ok(());
     };
     if !add_approval(&mut live, uid, message) {
         return Ok(());
     }
-    let url = format!("{path}/approval");
-    let (st, body) = client
-        .request(Method::PUT, &url, Some(live.to_string()))
-        .await
-        .map_err(|e| format!("PUT {url}: {e:#}"))?;
+    // The body keeps live's metadata.resourceVersion: that is what turns a delete+recreate or
+    // change after the UID check into a 409 instead of approving the new object.
+    let (st, body) = put(live.to_string()).await?;
     if st.is_success() || st == StatusCode::NOT_FOUND {
         Ok(())
     } else {
@@ -300,6 +324,67 @@ mod tests {
             "the review judged another request; approving this one would bypass authorization"
         );
         assert!(recreated["status"]["conditions"].is_null());
+    }
+
+    /// An apiserver stand-in for one CSR: a PUT is a 409 unless its resourceVersion is the stored one.
+    fn put_like_apiserver(store: &std::cell::RefCell<Value>, body: &str) -> (StatusCode, String) {
+        let sent: Value = serde_json::from_str(body).unwrap();
+        let mut stored = store.borrow_mut();
+        let rv = &sent["metadata"]["resourceVersion"];
+        if !rv.is_null() && rv != &stored["metadata"]["resourceVersion"] {
+            return (StatusCode::CONFLICT, "conflict".into());
+        }
+        *stored = sent;
+        (StatusCode::OK, String::new())
+    }
+
+    #[tokio::test]
+    async fn a_csr_recreated_between_get_and_put_conflicts_and_is_rejudged_not_approved() {
+        let old = json!({"metadata": {"uid": "old", "resourceVersion": "1"}, "status": {}});
+        let store = std::cell::RefCell::new(old.clone());
+        let recreated = json!({"metadata": {"uid": "new", "resourceVersion": "2"}, "status": {}});
+        let res = approve_live(
+            "old",
+            "m",
+            "/approval",
+            async { Ok(Some(old)) },
+            |body| {
+                *store.borrow_mut() = recreated.clone();
+                std::future::ready(Ok(put_like_apiserver(&store, &body)))
+            },
+        )
+        .await;
+        assert!(res.is_err(), "a 409 must requeue so the CSR is judged again: {res:?}");
+        assert_eq!(*store.borrow(), recreated, "the recreated CSR must not inherit the old approval");
+
+        let live = store.borrow().clone();
+        let retry = approve_live(
+            "old",
+            "m",
+            "/approval",
+            async { Ok(Some(live)) },
+            |_| async { panic!("the recreated CSR has another UID and must not be written") },
+        )
+        .await;
+        assert_eq!(retry, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_subject_access_review_is_requeued_not_swallowed() {
+        let pem = csr_pem("system:node:n1", &["system:nodes"], &[], &[]);
+        let c = csr(csr::KUBELET_CLIENT, "system:bootstrap:abcdef", &CLIENT, &pem);
+        for failure in ["HTTP 503 Service Unavailable", "timed out"] {
+            let res = sync_csr(
+                &c,
+                |_| async { Err(format!("POST {SAR_PATH}: {failure}")) },
+                |_| async { panic!("an unanswered review must not approve") },
+            )
+            .await;
+            assert!(
+                res.is_err(),
+                "Ok would drop a legitimate node's CSR on a transient apiserver error: {failure}"
+            );
+        }
     }
 
     #[tokio::test]

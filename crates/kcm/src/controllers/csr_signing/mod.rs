@@ -24,6 +24,7 @@ use authority::Authority;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use hyper::{Method, StatusCode};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::time::{Duration, SystemTime};
 
 pub const NAME: &str = "certificatesigningrequest-signing-controller";
@@ -156,17 +157,41 @@ async fn write_status(
     outcome: &Value,
 ) -> Result<(), String> {
     let path = format!("{CSR_PATH}/{name}");
-    let Some(mut live) = get_json(client, &path).await? else {
+    let url = format!("{path}/status");
+    write_status_live(
+        uid,
+        outcome,
+        &url,
+        get_json(client, &path),
+        |body| async {
+            client
+                .request(Method::PUT, &url, Some(body))
+                .await
+                .map_err(|e| format!("PUT {url}: {e:#}"))
+        },
+    )
+    .await
+}
+
+async fn write_status_live<PF>(
+    uid: &str,
+    outcome: &Value,
+    url: &str,
+    get: impl Future<Output = Result<Option<Value>, String>>,
+    put: impl FnOnce(String) -> PF,
+) -> Result<(), String>
+where
+    PF: Future<Output = Result<(StatusCode, String), String>>,
+{
+    let Some(mut live) = get.await? else {
         return Ok(());
     };
     if !apply_outcome(&mut live, uid, outcome) {
         return Ok(());
     }
-    let url = format!("{path}/status");
-    let (st, body) = client
-        .request(Method::PUT, &url, Some(live.to_string()))
-        .await
-        .map_err(|e| format!("PUT {url}: {e:#}"))?;
+    // The body keeps live's metadata.resourceVersion: that is what turns a delete+recreate or
+    // change after the UID check into a 409 instead of signing the new object.
+    let (st, body) = put(live.to_string()).await?;
     if st.is_success() || st == StatusCode::NOT_FOUND {
         Ok(())
     } else {
