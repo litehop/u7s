@@ -7,7 +7,7 @@
 //! Tokens last an hour and are re-minted once 20% of that lifetime is left. A failed re-mint is
 //! retried indefinitely, also past expiry, as upstream does.
 
-use crate::time;
+use crate::{informer::WatchClient, time};
 use hyper::{Method, StatusCode};
 use politeia::{BearerSource, HyperApiClient, SwapConnector, TokenFile};
 use serde_json::{json, Value};
@@ -183,8 +183,8 @@ impl ClientFactory {
     }
 
     /// The root client, for what upstream builds on `rootClientBuilder` (shared informers).
-    pub fn root(&self) -> Arc<HyperApiClient> {
-        self.root.clone()
+    pub fn root(&self) -> WatchClient {
+        WatchClient::new(self.root.clone())
     }
 
     /// Removes the token directory; best effort, for use just before the process exits.

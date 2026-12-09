@@ -84,6 +84,7 @@ async fn apply(client: &HyperApiClient, ns: &str, action: Action) -> Result<(), 
     if action == Action::None {
         return Ok(());
     }
+    tracing::info!("creating default ServiceAccount in namespace {ns}");
     let path = format!("/api/v1/namespaces/{ns}/serviceaccounts");
     let sa =
         json!({"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": DEFAULT_SA}});

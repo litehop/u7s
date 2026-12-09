@@ -434,10 +434,10 @@ async fn own_identity_sets_claim_owners_with_update() {
     solo_set_with_owned_claim(&admin).await;
 }
 
-/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state,
-/// restoring the owner without overwriting the writer's label.
+/// Smoke test under label churn, not conflict coverage: the controller GETs the live claim before the
+/// PUT, so this passes even if the resourceVersion pin is removed; the pin is covered by unit tests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn claim_owner_update_conflicts_are_retried_without_losing_the_concurrent_write() {
+async fn label_churn_smoke_the_claim_owner_is_still_restored() {
     let api = Apiserver::start("sts-claim-conflict").await;
     let admin = api.admin();
     let _kcm = Kcm::start_with(&api, CONTROLLERS, OWN_IDENTITY);
@@ -463,7 +463,7 @@ async fn claim_owner_update_conflicts_are_retried_without_losing_the_concurrent_
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let c = eventually_hang_guard(
-        "conflicting updates were not retried; the owner was never restored",
+        "label churn smoke: the owner was never restored",
         HANG_GUARD,
         || claim(&admin, "data-solo-0"),
         |c| owner_kinds(c) == ["StatefulSet"],
@@ -471,7 +471,7 @@ async fn claim_owner_update_conflicts_are_retried_without_losing_the_concurrent_
     .await;
     assert_eq!(
         c["metadata"]["labels"]["gen"], "39",
-        "the controller's update overwrote a newer concurrent write"
+        "label churn smoke: the controller rewrote the labels"
     );
 }
 

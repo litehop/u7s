@@ -339,6 +339,15 @@ async fn under_per_controller_credentials_monitors_watch_as_root_and_the_collect
     .await;
     delete(&admin, "default", "owner", "Background").await;
     gone(&admin, "default", "dep").await;
+    let log = kcm.log();
+    assert!(
+        log.contains("monitoring /api/v1/configmaps"),
+        "monitors were never started, so the 429 check below proves nothing"
+    );
+    assert!(
+        !log.contains("monitors did not sync"),
+        "monitors must sync under per-controller credentials; a throttled monitor never does"
+    );
     let throttled: Vec<_> = kcm
         .log()
         .lines()

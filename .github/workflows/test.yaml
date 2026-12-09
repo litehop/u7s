@@ -127,6 +127,11 @@ jobs:
       - name: Coverage
         run: cargo llvm-cov --locked --workspace --summary-only --fail-under-lines 90
 
+      # cargo-llvm-cov skips doctests unless given the unstable --doctests flag; the kcm
+      # compile_fail doctest guards the WatchClient no-Deref invariant.
+      - name: Doctests (u7s-kcm)
+        run: cargo test --locked --doc -p u7s-kcm
+
   # Runs the feature-gated tests that default-feature jobs never compile. Separate job so it
   # runs parallel to test-coverage; not a required check unless the ruleset adds it.
   # Debuginfo off: it is never read here and dominates compile time.
