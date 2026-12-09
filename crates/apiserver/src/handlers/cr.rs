@@ -3639,7 +3639,7 @@ pub async fn create_cr<S: Store>(
         &group,
         &version,
         ctx.schema.as_deref(),
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be created object without
     // persisting — mirrors create_resource's dry-run early-return in resource.rs.
@@ -3884,7 +3884,7 @@ pub async fn replace_cr<S: Store>(
         &group,
         &version,
         ctx.schema.as_deref(),
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be replaced object without
     // persisting — mirrors replace_namespaced_resource's dry-run early-return in resource.rs.
@@ -4702,7 +4702,7 @@ pub async fn create_cr_namespaced<S: Store>(
         &group,
         &version,
         ctx.schema.as_deref(),
-    );
+    )?;
 
     // ResourceQuota: ensure object count does not exceed hard limits (e.g. `count/<crd>.<group>`).
     // Custom resources went through admission webhooks above but were never checked against
@@ -4983,7 +4983,7 @@ pub async fn replace_cr_namespaced<S: Store>(
         &group,
         &version,
         ctx.schema.as_deref(),
-    );
+    )?;
     prepare_cr_generation_for_update(
         &state,
         &ctx,
@@ -5368,14 +5368,14 @@ fn record_cr_write(
     group: &str,
     version: &str,
     schema: Option<&serde_json::Value>,
-) {
+) -> Result<(), crate::status::StatusError> {
     crate::field_manager::WriteIdentity::new(None, headers).record(
         before,
         obj,
         &format!("{group}/{version}"),
         None,
         schema,
-    );
+    )
 }
 
 fn record_cr_scale_write(
@@ -5386,7 +5386,7 @@ fn record_cr_scale_write(
     group: &str,
     version: &str,
     ctx: &CrContext,
-) {
+) -> Result<(), crate::status::StatusError> {
     crate::field_manager::WriteIdentity::new(None, headers).record_subresource_write(
         plan,
         before,
@@ -5394,7 +5394,7 @@ fn record_cr_scale_write(
         &format!("{group}/{version}"),
         "scale",
         ctx.schema.as_deref(),
-    );
+    )
 }
 
 fn cr_field_request<'a>(
@@ -5419,9 +5419,12 @@ fn record_cr_ownership(
     old: &serde_json::Value,
     obj: &mut serde_json::Value,
     req: &crate::field_manager::Request<'_>,
-) {
+) -> Result<(), crate::status::StatusError> {
     match plan {
-        Some(plan) => plan.record(obj),
+        Some(plan) => {
+            plan.record(obj);
+            Ok(())
+        }
         None => crate::field_manager::record_update(old, obj, req),
     }
 }
@@ -5506,7 +5509,7 @@ pub async fn patch_cr<S: Store>(
             force,
             &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
         )
-        .map_err(crate::field_manager::Conflict::into_status)?;
+        .map_err(crate::field_manager::PlanError::into_status)?;
         let warn_header = apply_cr_field_validation(
             &mut obj,
             ctx.schema.as_deref(),
@@ -5630,7 +5633,7 @@ pub async fn patch_cr<S: Store>(
                 force,
                 &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
             )
-            .map_err(crate::field_manager::Conflict::into_status)?,
+            .map_err(crate::field_manager::PlanError::into_status)?,
         )
     } else {
         None
@@ -5724,7 +5727,7 @@ pub async fn patch_cr<S: Store>(
         &old,
         &mut obj,
         &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be patched object without
     // persisting — mirrors do_patch's dry-run early-return in resource.rs.
@@ -5818,7 +5821,7 @@ pub async fn patch_cr_namespaced<S: Store>(
             force,
             &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
         )
-        .map_err(crate::field_manager::Conflict::into_status)?;
+        .map_err(crate::field_manager::PlanError::into_status)?;
         let warn_header = apply_cr_field_validation(
             &mut obj,
             ctx.schema.as_deref(),
@@ -5982,7 +5985,7 @@ pub async fn patch_cr_namespaced<S: Store>(
                 force,
                 &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
             )
-            .map_err(crate::field_manager::Conflict::into_status)?,
+            .map_err(crate::field_manager::PlanError::into_status)?,
         )
     } else {
         None
@@ -6083,7 +6086,7 @@ pub async fn patch_cr_namespaced<S: Store>(
         &old,
         &mut obj,
         &cr_field_request(&manager, &api_version, ctx.schema.as_deref(), &now),
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be patched object without
     // persisting — mirrors do_patch's dry-run early-return in resource.rs.
@@ -6263,7 +6266,7 @@ pub async fn put_cr_status<S: Store>(
             &mut current,
             &group,
             &version,
-        );
+        )?;
         if cr_ctx.is_some() {
             super::resource::require_cr_resourceversion_on_update(
                 &group,
@@ -6559,7 +6562,7 @@ pub async fn patch_cr_status<S: Store>(
             &mut current,
             &group,
             &version,
-        );
+        )?;
         if is_dry_run_header(&headers) {
             return Ok(Json(current));
         }
@@ -6804,7 +6807,7 @@ async fn cr_scale_put_impl<S: Store>(
             target.group,
             target.version,
             ctx,
-        );
+        )?;
 
         let old_rv = obj["metadata"]["resourceVersion"]
             .as_str()
@@ -6965,7 +6968,7 @@ async fn cr_scale_patch_impl<S: Store>(
             target.group,
             target.version,
             ctx,
-        );
+        )?;
 
         let old_rv = obj["metadata"]["resourceVersion"]
             .as_str()

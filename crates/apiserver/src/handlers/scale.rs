@@ -528,7 +528,7 @@ fn record_scale_write(
     before: &serde_json::Value,
     after: &mut serde_json::Value,
     group: &str,
-) {
+) -> Result<(), crate::status::StatusError> {
     crate::field_manager::WriteIdentity::new(None, headers).record_subresource_write(
         plan,
         before,
@@ -536,7 +536,7 @@ fn record_scale_write(
         &scale_api_version(group),
         "scale",
         None,
-    );
+    )
 }
 
 async fn scale_put_impl<S: Store>(
@@ -613,7 +613,7 @@ async fn scale_put_impl<S: Store>(
         // Dry-run: spec.replicas was computed above; return the would-be Scale object
         // without persisting — this is the shared impl behind both apps/v1 and
         // ReplicationController scale PUT routes, so guarding here covers both.
-        record_scale_write(headers, None, &before_write, &mut obj.body, group);
+        record_scale_write(headers, None, &before_write, &mut obj.body, group)?;
         if is_dry_run_header(headers) {
             return Ok(Json(build_scale(
                 name,
@@ -783,7 +783,7 @@ async fn scale_patch_impl<S: Store>(
             &before_write,
             &mut obj.body,
             group,
-        );
+        )?;
         if is_dry_run_header(headers) {
             return Ok(Json(build_scale(
                 name,
