@@ -448,8 +448,8 @@ impl FieldSelector {
             return true;
         }
         let mut defaulted = raw.clone();
-        super::defaults::apply_defaults(group, plural, &mut defaulted);
-        self.matches(&defaulted)
+        crate::convert::read_tail(group, plural, "", None, &mut defaulted).is_ok()
+            && self.matches(&defaulted)
     }
 
     pub fn filter(&self, items: Vec<Value>) -> Vec<Value> {

@@ -6,6 +6,13 @@ use crate::types::{
 };
 use serde::Deserialize;
 
+/// `apply_defaults` for a request body, plus the per-version defaults of hub kinds, which are
+/// chosen by the version the request addressed.
+pub fn apply_defaults_at(group: &str, version: &str, plural: &str, obj: &mut serde_json::Value) {
+    apply_defaults(group, plural, obj);
+    crate::convert::default_for_request(group, version, plural, obj);
+}
+
 /// Apply upstream-compatible field defaults to a stored object.
 ///
 /// Equivalent to what kube-apiserver does via `scheme.Default()` after decode
@@ -84,9 +91,6 @@ pub fn apply_defaults(group: &str, plural: &str, obj: &mut serde_json::Value) {
     if let ("", "replicationcontrollers") = (group, plural) {
         default_replicationcontroller(obj);
     }
-    if let ("autoscaling", "horizontalpodautoscalers") = (group, plural) {
-        crate::convert::default_stored("autoscaling", "HorizontalPodAutoscaler", obj);
-    }
     if group == "rbac.authorization.k8s.io"
         && (plural == "rolebindings" || plural == "clusterrolebindings")
     {
@@ -155,12 +159,12 @@ pub fn defaults_apply(group: &str, plural: &str) -> bool {
                 | ("storage.k8s.io", "storageclasses")
                 | ("scheduling.k8s.io", "priorityclasses")
                 | ("coordination.k8s.io", "leases")
-                | ("autoscaling", "horizontalpodautoscalers")
                 | ("networking.k8s.io", "networkpolicies")
                 | ("resource.k8s.io", "resourceclaims")
                 | ("resource.k8s.io", "resourceclaimtemplates")
                 | ("resource.k8s.io", "devicetaintrules")
         )
+        || crate::convert::is_hub_resource(group, plural)
         || (plural == "events" && (group.is_empty() || group == "events.k8s.io"))
         || (group == "rbac.authorization.k8s.io"
             && (plural == "rolebindings" || plural == "clusterrolebindings"))
@@ -6543,23 +6547,23 @@ mod tests {
         );
     }
 
-    /// HPA defaulting is per served version: a v2 body gains the default CPU metric the
-    /// controller needs, a v1 body must not gain a v2-only `metrics` field.
+    /// HPA defaulting is per served version: a v2 request gains the default CPU metric the
+    /// controller needs, a v1 request must not gain a v2-only `metrics` field.
     #[test]
-    fn apply_defaults_defaults_hpa_at_the_bodys_own_version() {
+    fn apply_defaults_at_defaults_hpa_at_the_request_version() {
         let mut v2 = serde_json::json!({
-            "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler",
+            "kind": "HorizontalPodAutoscaler",
             "metadata": { "name": "t" }, "spec": { "maxReplicas": 3 }
         });
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut v2);
+        apply_defaults_at("autoscaling", "v2", "horizontalpodautoscalers", &mut v2);
         assert_eq!(v2["spec"]["minReplicas"], 1);
         assert_eq!(v2["spec"]["metrics"][0]["resource"]["name"], "cpu");
 
         let mut v1 = serde_json::json!({
-            "apiVersion": "autoscaling/v1", "kind": "HorizontalPodAutoscaler",
+            "kind": "HorizontalPodAutoscaler",
             "metadata": { "name": "t" }, "spec": { "maxReplicas": 3 }
         });
-        apply_defaults("autoscaling", "horizontalpodautoscalers", &mut v1);
+        apply_defaults_at("autoscaling", "v1", "horizontalpodautoscalers", &mut v1);
         assert_eq!(v1["spec"]["minReplicas"], 1);
         assert!(v1["spec"].get("metrics").is_none());
     }
