@@ -1,6 +1,6 @@
 //! Request and response helpers shared by every controller that writes through the apiserver.
 
-use crate::client::{ApiClient, Transport};
+use crate::client::ApiClient;
 use crate::expectations::Expectations;
 use hyper::{Method, StatusCode};
 use serde_json::Value;
@@ -235,7 +235,7 @@ pub(crate) async fn delete_pod(client: &ApiClient, ns: &str, name: &str) -> Resu
 /// retry here: a 409 is returned as an error for the caller's requeue. `None`: the object is gone;
 /// `Some` is the written object, whose resourceVersion a follow-up write must pin.
 pub(crate) async fn update_live(
-    client: &impl Transport,
+    client: &ApiClient,
     path: &str,
     put_path: &str,
     mutate: impl FnOnce(&mut Value),
@@ -301,7 +301,7 @@ pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-pub(crate) async fn get_json(client: &impl Transport, path: &str) -> Result<Option<Value>, String> {
+pub(crate) async fn get_json(client: &ApiClient, path: &str) -> Result<Option<Value>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await

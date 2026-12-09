@@ -148,52 +148,6 @@ fn retry_after(status: StatusCode, body: &str) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
-/// Exists only until persistentvolume_binder moves to [`ApiClient`].
-///
-/// What `api::update_live` needs of a client, so a caller still holding a bare
-/// [`HyperApiClient`] compiles beside throttled [`ApiClient`]s.
-pub(crate) trait Transport {
-    fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<String>,
-    ) -> impl Future<Output = anyhow::Result<(StatusCode, String)>> + Send;
-}
-
-impl Transport for HyperApiClient {
-    fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<String>,
-    ) -> impl Future<Output = anyhow::Result<(StatusCode, String)>> + Send {
-        HyperApiClient::request(self, method, path, body)
-    }
-}
-
-impl Transport for ApiClient {
-    fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<String>,
-    ) -> impl Future<Output = anyhow::Result<(StatusCode, String)>> + Send {
-        ApiClient::request(self, method, path, body)
-    }
-}
-
-impl<T: Transport> Transport for std::sync::Arc<T> {
-    fn request(
-        &self,
-        method: Method,
-        path: &str,
-        body: Option<String>,
-    ) -> impl Future<Output = anyhow::Result<(StatusCode, String)>> + Send {
-        T::request(self, method, path, body)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
