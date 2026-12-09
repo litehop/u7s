@@ -781,6 +781,8 @@ gate_and_merge_prs() {
           if grep -qi 'head branch was modified\|head commit.*match' <<<"$merge_out"; then
             echo "mayor-tick: PR #$n not enqueued: head moved since the review on $head_oid; awaiting review"
             GATE_EXCEPTIONS+=("$(jq -nc --argjson pr "$n" '{pr:$pr, reason:"review-not-on-head"}')")
+          elif grep -qi 'pull request is already merged' <<<"$merge_out"; then
+            echo "mayor-tick: PR #$n already merged (raced the gate); continuing to post-merge steps"
           else
             return "$mrc"
           fi

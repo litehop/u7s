@@ -2157,6 +2157,24 @@ popd >/dev/null
 assert "a tick aborted by a failing gh pr merge (set -e) still removes its gh-timeout temp log" \
   "$([ "$TICK_RC" -ne 0 ] && [ -z "$(ls -A "$LEAK_TMP")" ] && echo 1 || echo 0)"
 
+# A PR that merges between the gate's status check and `gh pr merge` makes gh
+# fail with "already merged". That is success: aborting here skips bead-close
+# and the state write, leaving the state file stale.
+mk_failing_gh "$WORKDIR/stub-merge-raced" " pr merge " \
+  'echo "GraphQL: Pull request Pull request is already merged (enablePullRequestAutoMerge)" >&2; exit 1'
+setup_bead_stubs raced '[]' "${B}tm81=in_progress" "${B}tm81.notes=PR #81 opened: https://x/81"
+cp "$BEAD_BIN/bd" "$WORKDIR/stub-merge-raced/bd"
+build_scratch_repo
+pushd "$SCRATCH_REPO" >/dev/null
+invoke_tick "$WORKDIR/stub-merge-raced" "$SCRATCH_REPO" 0
+popd >/dev/null
+assert "a PR that merged between the gate check and gh pr merge does not abort the tick (exit stays inside 0/10/20/30)" \
+  "$([ "$TICK_RC" -eq 0 ] || [ "$TICK_RC" -eq 10 ] || [ "$TICK_RC" -eq 20 ] || [ "$TICK_RC" -eq 30 ] && echo 1 || echo 0)"
+assert "...so the bead-close step still runs for the merged PR (the bead is closed, not stranded in_progress)" \
+  "$(grep -q "^close ${B}tm81 --reason merged in #81" "$BEAD_CLOSE_LOG" && echo 1 || echo 0)"
+assert "...and the state file is written for this tick" \
+  "$([ -s "$TICK_STATE" ] && echo 1 || echo 0)"
+
 # (4) Per-site timeout safety. 124 must mean "unknown, skip", never an empty
 # result that the site would act on.
 HANG='sleep 120'
