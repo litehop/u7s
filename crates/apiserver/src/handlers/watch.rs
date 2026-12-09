@@ -124,6 +124,20 @@ fn finish_live_event(
     }
 }
 
+/// The watch flavour of the read tail. A PartialObjectMetadata watch carries a presentation
+/// `api_version`, not a served one, so it reads hub kinds at their storage version.
+fn watch_read_tail(
+    group: &str,
+    plural: &str,
+    api_version: &str,
+    kind: &str,
+    as_partial_object_metadata: bool,
+    obj: &mut serde_json::Value,
+) -> Result<(), crate::convert::ConvertError> {
+    let served = (!as_partial_object_metadata).then_some(api_version);
+    crate::convert::read_tail(group, plural, kind, served, obj)
+}
+
 /// Deserialize, filter, default, and re-serialize one Added/Modified watch event.
 ///
 /// Returns `None` when:
@@ -158,7 +172,17 @@ pub fn prepare_live_event(
     if !object_matches_label_selector(&parsed, label_selector) {
         return None;
     }
-    super::defaults::apply_defaults(group, plural, &mut parsed);
+    if let Err(e) = watch_read_tail(
+        group,
+        plural,
+        api_version,
+        kind,
+        as_partial_object_metadata,
+        &mut parsed,
+    ) {
+        tracing::warn!(err = %e, "watch {event_type} event cannot be converted, skipping");
+        return None;
+    }
     if !field_selector.matches(&parsed) {
         return None;
     }
@@ -1151,6 +1175,25 @@ async fn watch_generic_impl<S: Store>(
         } else {
             initial_items
         };
+    // Snapshot items arrive as stored; hub kinds are rendered at the served version before any
+    // selector sees them, as live events are.
+    let initial_items = match initial_items {
+        Some((mut items, rv)) if crate::convert::is_hub_resource(&group, &plural) => {
+            for item in &mut items {
+                watch_read_tail(
+                    &group,
+                    &plural,
+                    &api_version,
+                    &kind,
+                    as_partial_object_metadata,
+                    item,
+                )
+                .map_err(|e| Status::internal(e.to_string()))?;
+            }
+            Some((items, rv))
+        }
+        other => other,
+    };
     let watch_from_rv = match &initial_items {
         Some((_, list_rv)) => *list_rv,
         None if from_revision == 0 && explicit_no_initial_events => state.store.current_revision(),
@@ -1456,7 +1499,22 @@ async fn watch_generic_impl<S: Store>(
                                             continue;
                                         }
                                     };
-                                    super::defaults::apply_defaults(&group, &plural, &mut parsed);
+                                    if let Err(e) = watch_read_tail(
+                                        &group,
+                                        &plural,
+                                        &api_version,
+                                        &kind,
+                                        as_partial_object_metadata,
+                                        &mut parsed,
+                                    ) {
+                                        tracing::warn!(
+                                            prefix = %prefix,
+                                            key = %obj.key,
+                                            err = %e,
+                                            "watch: event cannot be converted, dropping live event"
+                                        );
+                                        continue;
+                                    }
                                     let now_matches = object_matches_label_selector(&parsed, &label_selector)
                                         && field_selector.matches(&parsed);
                                     if now_matches {
@@ -1582,8 +1640,25 @@ async fn watch_generic_impl<S: Store>(
                                                         );
                                                     }
                                                     let mut converted = converted;
-                                                    if !field_selector.is_empty() {
-                                                        super::defaults::apply_defaults(&group, &plural, &mut converted);
+                                                    if !field_selector.is_empty()
+                                                        || crate::convert::is_hub_resource(&group, &plural)
+                                                    {
+                                                        if let Err(e) = watch_read_tail(
+                                                            &group,
+                                                            &plural,
+                                                            &api_version,
+                                                            &kind,
+                                                            as_partial_object_metadata,
+                                                            &mut converted,
+                                                        ) {
+                                                            tracing::warn!(
+                                                                prefix = %prefix,
+                                                                key = %key,
+                                                                err = %e,
+                                                                "watch: DELETED body cannot be converted, dropping event"
+                                                            );
+                                                            continue;
+                                                        }
                                                     }
                                                     let matches = object_matches_label_selector(&converted, &label_selector)
                                                         && field_selector.matches(&converted);
@@ -2497,19 +2572,28 @@ mod tests {
         ));
         let fast = |group: &str, plural: &str, raw: &serde_json::Value| {
             let mut stored = raw.clone();
-            stored["apiVersion"] = "v1".into();
+            let av = if group.is_empty() {
+                "v1".to_string()
+            } else {
+                format!("{group}/v1")
+            };
+            stored["apiVersion"] = av.clone().into();
             stored["kind"] = "X".into();
             let bytes = serde_json::to_vec(&stored).unwrap();
-            let out = prepare_fast_live_event(&bytes, "ADDED", group, plural, "v1", "X", false)
+            let out = prepare_fast_live_event(&bytes, "ADDED", group, plural, &av, "X", false)
                 .expect("valid json");
             let ev: serde_json::Value = serde_json::from_slice(&out).unwrap();
             ev["object"].clone()
         };
         let defaulted = |group: &str, plural: &str, raw: &serde_json::Value| {
             let mut v = raw.clone();
-            super::super::defaults::apply_defaults(group, plural, &mut v);
-            v["apiVersion"] = "v1".into();
-            v["kind"] = "X".into();
+            let av = if group.is_empty() {
+                "v1".to_string()
+            } else {
+                format!("{group}/v1")
+            };
+            v["apiVersion"] = av.clone().into();
+            crate::convert::read_tail(group, plural, "X", Some(&av), &mut v).unwrap();
             v
         };
         let pinned = [

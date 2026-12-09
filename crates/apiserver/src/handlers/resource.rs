@@ -170,7 +170,8 @@ pub(crate) async fn list_resource<S: Store>(
         .transpose()?
         .unwrap_or_default();
 
-    let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
+    let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None)
+        .serving(group_version(&group, &version), &meta.kind);
     let (resp, list_revision) = filter
         .list_page(
             &state,
@@ -272,8 +273,14 @@ async fn get_resource_as<S: Store>(
         )
         .map_err(Status::forbidden)?;
     }
-    super::defaults::apply_defaults(&group, &plural, &mut obj);
-    inject_type_meta(&mut obj, &group, &version, &meta.kind);
+    crate::convert::read_tail(
+        &group,
+        &plural,
+        &meta.kind,
+        Some(&group_version(&group, &version)),
+        &mut obj,
+    )
+    .map_err(|e| Status::internal(e.to_string()))?;
 
     let accept = headers
         .get(axum::http::header::ACCEPT)
@@ -414,7 +421,7 @@ pub(crate) async fn create_resource<S: Store>(
         &meta.kind,
         &mut obj.body,
     )?;
-    super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+    super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
     super::defaults::validate_resource_or_invalid(&group, &plural, &obj.body)?;
     let is_csr = super::csr::is_csr(&group, &plural);
     if is_csr {
@@ -471,7 +478,7 @@ pub(crate) async fn create_resource<S: Store>(
         &meta.kind,
         &mut obj.body,
     )?;
-    super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+    super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
     super::defaults::force_generation_on_create(&group, &plural, &mut obj.body);
     run_validating_webhooks(&state, &obj.body, None, &admission_ctx).await?;
     crate::field_manager::WriteIdentity::new(create_query.field_manager.as_deref(), &headers)
@@ -965,7 +972,7 @@ pub(crate) async fn replace_resource<S: Store>(
             resolve_valid_name(&mut obj, &group, &plural, &meta.kind)?;
             stamp_metadata(&mut obj);
         }
-        super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+        super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
         super::defaults::validate_resource_update_or_invalid(
             &group,
             &plural,
@@ -1613,7 +1620,7 @@ pub(crate) async fn do_patch<S: Store>(
             )
             .await?;
         }
-        super::defaults::apply_defaults(group, plural, &mut obj.body);
+        super::defaults::apply_defaults_at(group, version, plural, &mut obj.body);
         if group.is_empty() && plural == "namespaces" {
             super::defaults::prepare_namespace_for_create(&mut obj.body)
                 .map_err(Status::internal)?;
@@ -1722,7 +1729,7 @@ pub(crate) async fn do_patch<S: Store>(
             &meta.kind,
             &mut obj.body,
         )?;
-        super::defaults::apply_defaults(group, plural, &mut obj.body);
+        super::defaults::apply_defaults_at(group, version, plural, &mut obj.body);
         super::defaults::force_generation_on_create(group, plural, &mut obj.body);
         run_validating_webhooks(state, &obj.body, None, &admission_ctx).await?;
         ssa_plan.record(&mut obj.body);
@@ -1835,7 +1842,7 @@ pub(crate) async fn do_patch<S: Store>(
                     &mut current.body,
                     &stored_status,
                 );
-                super::defaults::apply_defaults(group, plural, &mut current.body);
+                super::defaults::apply_defaults_at(group, version, plural, &mut current.body);
                 super::defaults::validate_resource_update_or_invalid(
                     group,
                     plural,
@@ -2377,7 +2384,7 @@ pub(crate) async fn do_patch<S: Store>(
         };
         let old_or_null = old_object.as_ref().unwrap_or(&serde_json::Value::Null);
 
-        super::defaults::apply_defaults(group, plural, &mut current.body);
+        super::defaults::apply_defaults_at(group, version, plural, &mut current.body);
         super::defaults::validate_resource_update_or_invalid(
             group,
             plural,
@@ -3235,7 +3242,8 @@ pub(crate) async fn list_namespaced_resource<S: Store>(
         .transpose()?
         .unwrap_or_default();
 
-    let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None);
+    let filter = ListFilter::new(&group, &plural, &label_pairs, &field_selector, None)
+        .serving(group_version(&group, &version), &meta.kind);
     let (resp, list_revision) = filter
         .list_page(
             &state,
@@ -3288,8 +3296,14 @@ pub(crate) async fn get_namespaced_resource<S: Store>(
 
     let mut obj: serde_json::Value =
         serde_json::from_slice(&stored.value).map_err(|e| Status::internal(e.to_string()))?;
-    super::defaults::apply_defaults(&group, &plural, &mut obj);
-    inject_type_meta(&mut obj, &group, &version, &meta.kind);
+    crate::convert::read_tail(
+        &group,
+        &plural,
+        &meta.kind,
+        Some(&group_version(&group, &version)),
+        &mut obj,
+    )
+    .map_err(|e| Status::internal(e.to_string()))?;
 
     let accept = headers
         .get(axum::http::header::ACCEPT)
@@ -3451,7 +3465,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
         &meta.kind,
         &mut obj.body,
     )?;
-    super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+    super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
     // NodeRestriction runs before the strategy's validation (see the apply-create path).
     if group == "certificates.k8s.io" && plural == "podcertificaterequests" {
         super::certificates::restrict_node_pod_certificate_request_create(
@@ -3489,7 +3503,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
         &meta.kind,
         &mut obj.body,
     )?;
-    super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+    super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
     super::defaults::force_generation_on_create(&group, &plural, &mut obj.body);
     run_validating_webhooks(&state, &obj.body, None, &admission_ctx).await?;
 
@@ -4168,7 +4182,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             resolve_valid_name(&mut obj, &group, &plural, &meta.kind)?;
             stamp_metadata(&mut obj);
         }
-        super::defaults::apply_defaults(&group, &plural, &mut obj.body);
+        super::defaults::apply_defaults_at(&group, &version, &plural, &mut obj.body);
         super::defaults::validate_resource_update_or_invalid(
             &group,
             &plural,
