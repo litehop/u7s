@@ -105,11 +105,7 @@ async fn controllers_sharing_a_service_account_share_one_client_and_it_is_create
 async fn binary_with_the_flag_runs_a_controller_on_its_service_account_token_alone() {
     let api = Apiserver::start("clients-flag").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(
-        &api,
-        &["serviceaccount-controller"],
-        &["--use-service-account-credentials"],
-    );
+    let _kcm = Kcm::start(&api, &["serviceaccount-controller"]);
     let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "fresh"}});
     admin
         .0
@@ -145,6 +141,56 @@ async fn binary_with_the_flag_runs_a_controller_on_its_service_account_token_alo
     assert!(
         st.is_success(),
         "the flag must provision the controller's own service account"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn flag_off_runs_controllers_on_the_kcms_own_identity_without_provisioning_service_accounts()
+{
+    let api = Apiserver::start("clients-flag-off").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start_with(
+        &api,
+        &["serviceaccount-controller"],
+        &["--use-service-account-credentials=false"],
+    );
+    let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "fresh"}});
+    admin
+        .0
+        .request(Method::POST, "/api/v1/namespaces", Some(ns.to_string()))
+        .await
+        .unwrap();
+    eventually_true(
+        "default ServiceAccount created through the KCM's own credentials",
+        std::time::Duration::from_secs(30),
+        async || {
+            let (st, _) = admin
+                .0
+                .request(
+                    Method::GET,
+                    "/api/v1/namespaces/fresh/serviceaccounts/default",
+                    None,
+                )
+                .await
+                .unwrap();
+            st.is_success()
+        },
+    )
+    .await;
+    let (st, _) = admin
+        .0
+        .request(
+            Method::GET,
+            "/api/v1/namespaces/kube-system/serviceaccounts/service-account-controller",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        st.as_u16(),
+        404,
+        "flag-off must not mint per-controller service accounts; silently treating it as flag-on \
+         would give users per-controller RBAC identities they opted out of"
     );
 }
 
