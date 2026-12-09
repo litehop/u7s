@@ -110,15 +110,13 @@ async fn claim_binds_the_smallest_fitting_static_volume_and_release_follows_clai
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
-
 /// The role grants update on persistentvolumes, persistentvolumes/status, persistentvolumeclaims
 /// and persistentvolumeclaims/status, not patch; any other write verb is a 403 and no claim binds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_identity_binds_and_releases_with_update_verbs() {
     let api = Apiserver::start("binder-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_pv(&admin, "vol", "2Gi", json!({})).await;
     create_pvc(&admin, "data", "1Gi", "").await;
@@ -160,7 +158,7 @@ async fn label(admin: &Admin, path: &str, gen: usize) {
 async fn label_churn_smoke_the_claim_still_binds() {
     let api = Apiserver::start("binder-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_pv(&admin, "vol", "2Gi", json!({})).await;
     create_pvc(&admin, "data", "1Gi", "").await;

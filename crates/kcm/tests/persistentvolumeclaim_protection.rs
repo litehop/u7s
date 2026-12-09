@@ -142,15 +142,13 @@ async fn unused_claim_deletes_promptly() {
     .await;
 }
 
-const OWN_IDENTITY: &[&str] = &["--use-service-account-credentials"];
-
 /// The role grants get, list, watch and update on persistentvolumeclaims, not patch; any other
 /// write verb is a 403 and the claim is never protected or released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_identity_protects_and_releases_with_update() {
     let api = Apiserver::start("pvcprot-sa").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_pvc(&admin, "own").await;
     wait_for(
@@ -177,7 +175,7 @@ async fn own_identity_protects_and_releases_with_update() {
 async fn label_churn_smoke_the_finalizer_is_stamped_and_the_labels_survive() {
     let api = Apiserver::start("pvcprot-conflict").await;
     let admin = api.admin();
-    let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
+    let _kcm = Kcm::start(&api, &[NAME]);
 
     create_pvc(&admin, "busy").await;
     for i in 0..40 {
