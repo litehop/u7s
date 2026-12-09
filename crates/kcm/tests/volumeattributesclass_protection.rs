@@ -134,10 +134,11 @@ async fn own_identity_releases_a_deleted_class_with_update() {
     .await;
 }
 
-/// A writer racing the controller makes its PUT answer 409; the sync must retry on fresh state
-/// and neither drop the release nor overwrite the writer's change.
+/// Smoke test under label churn, not conflict coverage: the controller GETs fresh state before each
+/// PUT, so this passes even if the resourceVersion pin is removed.
+/// The pin is covered by the unit tests on the patch builders.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_writer_conflicts_are_retried_until_the_class_is_released() {
+async fn label_churn_smoke_the_class_is_still_released() {
     let api = Apiserver::start("vacprot-conflict").await;
     let admin = api.admin();
     let _kcm = Kcm::start_with(&api, &[NAME], OWN_IDENTITY);
@@ -164,5 +165,5 @@ async fn concurrent_writer_conflicts_are_retried_until_the_class_is_released() {
         assert!(st.is_success() || st.as_u16() == 404, "patch: {st}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    wait_gone(&admin, &path, "class stayed Terminating after conflicts").await;
+    wait_gone(&admin, &path, "label churn smoke: class stayed Terminating").await;
 }

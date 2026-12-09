@@ -251,7 +251,7 @@ pub(crate) async fn update_live(
     let Some(mut obj) = get_json(client, path).await? else {
         return Ok(None);
     };
-    mutate(&mut obj);
+    mutate_pinned(&mut obj, put_path, mutate)?;
     let (st, body) = client
         .request(Method::PUT, put_path, Some(obj.to_string()))
         .await
@@ -261,6 +261,27 @@ pub(crate) async fn update_live(
         StatusCode::NOT_FOUND => Ok(None),
         s => Err(format!("PUT {put_path}: HTTP {s}: {body}")),
     }
+}
+
+/// Applies `mutate`. A `/status` write must pin `metadata.resourceVersion` itself: the live copy's
+/// version is dropped first, so a call site that loses its pin errors here instead of silently
+/// overwriting newer state with the freshly read one.
+fn mutate_pinned(
+    obj: &mut Value,
+    put_path: &str,
+    mutate: impl FnOnce(&mut Value),
+) -> Result<(), String> {
+    let status = put_path.ends_with("/status");
+    if status {
+        if let Some(m) = obj["metadata"].as_object_mut() {
+            m.remove("resourceVersion");
+        }
+    }
+    mutate(obj);
+    if status {
+        require_rv(put_path, obj["metadata"]["resourceVersion"].as_str())?;
+    }
+    Ok(())
 }
 
 /// The resourceVersion a decision was made on. Without one the write could not be pinned and
@@ -328,6 +349,30 @@ mod tests {
         );
         merge_patch(&mut live, &json!({"spec": {"claimRef": null}}));
         assert!(live["spec"].get("claimRef").is_none());
+    }
+
+    #[test]
+    fn a_status_write_that_drops_its_pin_is_refused() {
+        let live = json!({"metadata": {"resourceVersion": "9"}, "status": {}});
+        let mut unpinned = live.clone();
+        assert!(
+            mutate_pinned(&mut unpinned, "/x/status", |o| o["status"]["phase"] =
+                json!("Bound"))
+            .is_err(),
+            "the live read's own version would make the PUT unconditional"
+        );
+        let mut pinned = live.clone();
+        mutate_pinned(&mut pinned, "/x/status", |o| {
+            o["metadata"]["resourceVersion"] = json!("7")
+        })
+        .unwrap();
+        assert_eq!(pinned["metadata"]["resourceVersion"], "7");
+        let mut spec = live;
+        mutate_pinned(&mut spec, "/x", |_| {}).unwrap();
+        assert_eq!(
+            spec["metadata"]["resourceVersion"], "9",
+            "only /status writes must pin"
+        );
     }
 
     #[test]

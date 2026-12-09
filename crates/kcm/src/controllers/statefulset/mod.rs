@@ -734,12 +734,9 @@ impl Controller {
         rv: Option<&str>,
         refs: Vec<Value>,
     ) -> Result<(), String> {
-        let rv = api::require_rv(path, rv)?;
-        api::update_live(&self.client, path, path, |live| {
-            live["metadata"]["ownerReferences"] = json!(refs);
-            live["metadata"]["resourceVersion"] = json!(rv);
-        })
-        .await?
+        let pin = claim_refs_pin(path, rv, refs)?;
+        api::update_live(&self.client, path, path, pin)
+            .await?
         .map(|_| ())
         .ok_or_else(|| format!("{path}: not found"))
     }
@@ -1103,5 +1100,37 @@ where
     match err {
         Some(e) => Err(e),
         None => Ok(false),
+    }
+}
+
+/// The edit `update_claim_refs` applies to the live claim: the new ownerReferences, pinned to the
+/// cached resourceVersion. A claim without one cannot be pinned, so no edit is produced.
+fn claim_refs_pin(
+    path: &str,
+    rv: Option<&str>,
+    refs: Vec<Value>,
+) -> Result<impl FnOnce(&mut Value), String> {
+    let rv = api::require_rv(path, rv)?.to_owned();
+    Ok(move |live: &mut Value| {
+        live["metadata"]["ownerReferences"] = json!(refs);
+        live["metadata"]["resourceVersion"] = json!(rv);
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_owner_update_without_a_cached_version_is_refused_not_sent_unpinned() {
+        assert!(
+            claim_refs_pin("/c", None, vec![]).is_err(),
+            "an unpinned PUT would overwrite a concurrent writer's change to the claim"
+        );
+        let pin = claim_refs_pin("/c", Some("7"), vec![json!({"kind": "StatefulSet"})]).unwrap();
+        let mut live = json!({"metadata": {"resourceVersion": "12"}});
+        pin(&mut live);
+        assert_eq!(live["metadata"]["resourceVersion"], "7");
+        assert_eq!(live["metadata"]["ownerReferences"][0]["kind"], "StatefulSet");
     }
 }
