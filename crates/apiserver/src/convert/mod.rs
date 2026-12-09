@@ -178,6 +178,23 @@ pub(crate) fn to_storage(
         .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
 }
 
+/// A stored row (at any version it was ever stored at) re-rendered at the storage version, for
+/// writes that edit the row in place without a request-version body. Identity for a kind with no
+/// spokes.
+pub(crate) fn restamp_stored(
+    group: &str,
+    plural: &str,
+    stored: Value,
+) -> Result<Value, ConvertError> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Ok(stored);
+    };
+    let hub = decode_stored(stored)?
+        .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
+    encode_storage(group, kind, &hub)
+        .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
+}
+
 /// A request-version body as its hub value, for validation that upstream runs on the internal
 /// object. A body that cannot convert (not an object) comes back unchanged.
 pub(crate) fn hub_value(group: &str, kind: &str, version: &str, body: &Value) -> Value {

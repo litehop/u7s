@@ -866,9 +866,12 @@ pub(crate) async fn replace_resource<S: Store>(
             old_object,
         ) = if needs_stored_read {
             let parsed = match gu.read().await? {
-                Some(stored) => {
-                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
-                }
+                Some(stored) => Some(stored_value_at_request_version(
+                    &stored.value,
+                    &group,
+                    &version,
+                    &plural,
+                )?),
                 None => None,
             };
 
@@ -3962,9 +3965,12 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             old_object,
         ) = if needs_stored_read {
             let parsed = match gu.read().await? {
-                Some(stored) => {
-                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
-                }
+                Some(stored) => Some(stored_value_at_request_version(
+                    &stored.value,
+                    &group,
+                    &version,
+                    &plural,
+                )?),
                 None => None,
             };
 
@@ -5763,19 +5769,15 @@ pub(crate) fn object_at_request_version(
     Ok(obj)
 }
 
-/// [`object_at_request_version`] for callers that tolerate an unparseable row as absent.
+/// [`object_at_request_version`] as a bare value. An unparseable row is a 500, as upstream
+/// surfaces a stored object that fails to decode, never an absent object a PUT could overwrite.
 pub(crate) fn stored_value_at_request_version(
     stored: &Bytes,
     group: &str,
     version: &str,
     plural: &str,
-) -> Result<Option<serde_json::Value>, crate::status::StatusError> {
-    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
-        return Ok(None);
-    };
-    crate::convert::to_request_version(group, plural, version, &mut v)
-        .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(Some(v))
+) -> Result<serde_json::Value, crate::status::StatusError> {
+    object_at_request_version(stored, group, version, plural).map(|o| o.body)
 }
 
 pub(crate) fn inject_type_meta(
