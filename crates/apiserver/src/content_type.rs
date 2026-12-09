@@ -206,8 +206,7 @@ impl ProtobufListBuilder {
 /// `encoding/json` emits. Those characters occur only inside JSON strings, so a byte-level pass
 /// is safe. ControllerRevision `data` is an opaque `RawExtension`: the StatefulSet/DaemonSet
 /// controllers byte-compare it with a fresh `json.Marshal`, and any difference reads as a hash
-/// collision that recreates the pods forever. A multi-byte separator split across two watch
-/// frames is left as is.
+/// collision that recreates the pods forever.
 pub(crate) fn escape_html_like_go(json: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(json.len());
     let mut i = 0;
@@ -380,6 +379,33 @@ mod tests {
     use std::task::{Context, Poll};
     use tower::Layer;
     use tower_service::Service;
+
+    /// Go `json.Marshal` emits lowercase-hex backslash-u escapes for `< > & U+2028 U+2029` (0x5c is the backslash). A
+    /// byte difference makes the StatefulSet/DaemonSet controllers see a ControllerRevision hash
+    /// collision and recreate pods forever.
+    #[test]
+    fn escape_html_like_go_matches_go_json_marshal_bytes() {
+        for (input, golden) in [
+            ("<", "\x5cu003c"),
+            (">", "\x5cu003e"),
+            ("&", "\x5cu0026"),
+            ("\u{2028}", "\x5cu2028"),
+            ("\u{2029}", "\x5cu2029"),
+        ] {
+            let json = format!("\"a{input}b\"");
+            assert_eq!(
+                escape_html_like_go(json.as_bytes()),
+                format!("\"a{golden}b\"").into_bytes(),
+                "{golden} must be escaped as Go does"
+            );
+        }
+        let plain = "\"caf\u{e9} \u{2027}\u{202a} \u{1F600}\"".as_bytes();
+        assert_eq!(
+            escape_html_like_go(plain),
+            plain,
+            "other bytes pass through"
+        );
+    }
 
     // Minimal inner service that returns a configurable response.
     #[derive(Clone)]
