@@ -11548,13 +11548,16 @@ mod tests {
     // Streamed request bodies: no size cap, memory independent of body size
     // -----------------------------------------------------------------------
 
-    const STREAMED_BODY_BYTES: u64 = 64 * MIB as u64;
+    /// ~7x the largest in-flight amount seen on a correct proxy (4.6 MiB of loopback
+    /// kernel buffers), so the `/ 4` buffering threshold below clears it, and well over
+    /// the 6 MiB body budget so a buffering proxy is shed with 429.
+    const STREAMED_BODY_BYTES: u64 = 32 * MIB as u64;
 
-    /// Push a 64 MiB body, generated on the fly, through `proxy` to a sink that counts what
+    /// Push a 32 MiB body, generated on the fly, through `proxy` to a sink that counts what
     /// it receives. Nothing holds the body: the sink's progress trails the generator's by
-    /// only the bytes in flight. A proxy that buffered would show the whole 64 MiB in
+    /// only the bytes in flight. A proxy that buffered would show the whole 32 MiB in
     /// flight (and be shed with 429 by the 6 MiB budget long before).
-    /// One 64 MiB transfer at a time: several concurrent ones over a LAN address stall in
+    /// One transfer at a time: several concurrent ones over a LAN address stall in
     /// the macOS kernel path (a plain reqwest streaming POST reproduces it), which would make
     /// these tests flaky on developer machines.
     async fn assert_streams_large_body(proxy: ProxyFn, consumed: &'static AtomicU64) {
@@ -11615,10 +11618,11 @@ mod tests {
             .header(axum::http::header::CONTENT_LENGTH, STREAMED_BODY_BYTES)
             .body(body)
             .unwrap();
-        let Ok(resp) = tokio::time::timeout(UPLOAD_TEST_TIMEOUT, router.oneshot(req)).await else {
+        let Ok(resp) = tokio::time::timeout(LARGE_BODY_TEST_TIMEOUT, router.oneshot(req)).await
+        else {
             panic!(
-                "streaming a 64 MiB body did not finish in 60 s: generator produced {}, backend \
-                 consumed {}",
+                "streaming {STREAMED_BODY_BYTES} B did not finish in {LARGE_BODY_TEST_TIMEOUT:?}: \
+                 generator produced {}, backend consumed {}",
                 produced.load(SeqCst),
                 consumed.load(SeqCst)
             );
@@ -11978,9 +11982,9 @@ mod tests {
             })
         };
         for t in tasks {
-            let status = tokio::time::timeout(std::time::Duration::from_secs(60), t)
+            let status = tokio::time::timeout(UPLOAD_TEST_TIMEOUT, t)
                 .await
-                .expect("upload did not finish in 60 s")
+                .unwrap_or_else(|_| panic!("upload did not finish within {UPLOAD_TEST_TIMEOUT:?}"))
                 .unwrap();
             assert_eq!(status, StatusCode::OK, "{wire:?} upload was refused");
         }
@@ -12068,6 +12072,10 @@ mod tests {
     }
 
     const UPLOAD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The slowest 32 MiB transfer measured locally is ~0.15 s uninstrumented, so this is
+    /// >50x headroom: a transfer that needs it is stalled, not slow.
+    const LARGE_BODY_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     async fn pod_upload_peak_vs_baseline(wire: Wire, uploads: usize) {
         static SINK: AtomicU64 = AtomicU64::new(0);
