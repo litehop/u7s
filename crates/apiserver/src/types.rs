@@ -1259,34 +1259,6 @@ pub struct ServicePort {
     pub rest: Value,
 }
 
-/// `spec.behavior` of a HorizontalPodAutoscaler.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HpaBehavior {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale_up: Option<HpaScalingRules>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scale_down: Option<HpaScalingRules>,
-    #[serde(flatten)]
-    pub rest: Value,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HpaScalingRules {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stabilization_window_seconds: Option<i32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub select_policy: Option<String>,
-    /// Kept opaque: `default_hpa` only ever checks presence and overwrites
-    /// the whole array with a literal default; it never reads individual
-    /// policy entries.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub policies: Option<Value>,
-    #[serde(flatten)]
-    pub rest: Value,
-}
-
 /// Upstream `metav1.Condition` — the {type, status, reason, message,
 /// lastTransitionTime, observedGeneration} shape upstream reuses byte-for-byte
 /// across many resources (APIService availability, and future condition-bearing
