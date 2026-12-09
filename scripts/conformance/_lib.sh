@@ -2,6 +2,19 @@
 # Shared helpers for scripts/conformance/*.sh and scripts/u7s-start.sh.
 # Internal (underscore-prefixed): source this, don't run it directly.
 
+# `limactl start` forks the hostagent, which forks the shared `limactl usernet` daemon on
+# the first VM start of a user-v2 network; both inherit the caller's cwd and outlive it.
+# Start from $HOME so that cwd is never a worker worktree (worktree-hygiene would report
+# it BUSY until the network stops). Other subcommands never spawn the daemon, so they keep
+# the caller's cwd (relative paths and guest workdir stay as before). Pass absolute paths.
+limactl() {
+  if [ "${1:-}" = start ]; then
+    (cd "$HOME" && command limactl "$@")
+  else
+    command limactl "$@"
+  fi
+}
+
 # Two u7s stacks binding the same default host port race for it: whichever
 # process boots first wins the bind silently, and the loser either misroutes
 # (e.g. a kubelet hostPort forward pointed at the WRONG kubelet) or dies
