@@ -152,11 +152,29 @@ async fn send(
 /// the conflict from its sync. Returns the written object's resourceVersion, which the next write to
 /// the same object must pin: the cached copy is stale after it.
 async fn update(client: &HyperApiClient, path: &str, change: &Value) -> Result<String, String> {
+    require_pinned(path, change)?;
     let object = path.strip_suffix("/status").unwrap_or(path);
     update_live(client, object, path, |live| merge_patch(live, change))
         .await?
         .and_then(|o| o["metadata"]["resourceVersion"].as_str().map(str::to_owned))
         .ok_or_else(|| format!("{path}: not found or written without a resourceVersion"))
+}
+
+/// A null or absent `metadata.resourceVersion` in `change` would delete the pin in the merge
+/// patch and turn the PUT into an unconditional overwrite.
+fn require_pinned(path: &str, change: &Value) -> Result<(), String> {
+    require_rv(path, change["metadata"]["resourceVersion"].as_str()).map(|_| ())
+}
+
+fn unbind_patch(pv: &Pv) -> Value {
+    let rv = &pv.metadata.resource_version;
+    if pv.metadata.annotations.contains_key(ANN_BOUND_BY_CONTROLLER) {
+        json!({"metadata": {"resourceVersion": rv,
+                            "annotations": {ANN_BOUND_BY_CONTROLLER: null}},
+               "spec": {"claimRef": null}})
+    } else {
+        json!({"metadata": {"resourceVersion": rv}, "spec": {"claimRef": {"uid": ""}}})
+    }
 }
 
 fn claim_rv(c: &Claim) -> Result<String, String> {
@@ -417,15 +435,7 @@ impl Binder<'_> {
                 Ok(())
             }
             VolumePlan::Unbind => {
-                let body = if pv.metadata.annotations.contains_key(ANN_BOUND_BY_CONTROLLER) {
-                    json!({"metadata": {"resourceVersion": pv.metadata.resource_version,
-                                        "annotations": {ANN_BOUND_BY_CONTROLLER: null}},
-                           "spec": {"claimRef": null}})
-                } else {
-                    json!({"metadata": {"resourceVersion": pv.metadata.resource_version},
-                           "spec": {"claimRef": {"uid": ""}}})
-                };
-                let rv = update(self.client, &pv_path(name), &body).await?;
+                let rv = update(self.client, &pv_path(name), &unbind_patch(&pv)).await?;
                 update(
                     self.client,
                     &format!("{}/status", pv_path(name)),
@@ -565,6 +575,29 @@ mod tests {
             claim_rv(&c).is_err(),
             "an empty pin would turn the status PUT into an unconditional overwrite"
         );
+    }
+
+    #[test]
+    fn a_spec_write_from_a_cached_object_without_a_resource_version_is_refused_not_sent_unconditionally()
+    {
+        let mut v = pv(json!({"spec": {"claimRef": {"uid": "u"}}}));
+        v.metadata.resource_version = None;
+        let mut c = claim(json!({}));
+        c.metadata.resource_version = None;
+        let mut bound_by_us = v.clone();
+        bound_by_us.metadata.annotations.insert(ANN_BOUND_BY_CONTROLLER.into(), "yes".into());
+        for (what, patch) in [
+            ("unbind", unbind_patch(&v)),
+            ("unbind of a controller-made reservation", unbind_patch(&bound_by_us)),
+            ("reserve", reserve_patch(&v, &claim(json!({}))).unwrap()),
+            ("claim bind", claim_bind_patch(&c, "other").unwrap()),
+        ] {
+            assert!(
+                require_pinned("p", &patch).is_err(),
+                "{what}: a null resourceVersion deletes the pin, so the PUT overwrites a concurrent bind and orphans a claim"
+            );
+        }
+        assert!(require_pinned("p", &unbind_patch(&pv(json!({})))).is_ok());
     }
 
     #[test]
