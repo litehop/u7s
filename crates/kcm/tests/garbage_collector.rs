@@ -323,7 +323,7 @@ async fn under_per_controller_credentials_monitors_watch_as_root_and_the_collect
 {
     let api = Apiserver::start("gc-sa-credentials").await;
     let admin = api.admin();
-    let kcm = Kcm::start_logged_with(&api, &[NAME], &["--use-service-account-credentials"]);
+    let kcm = Kcm::start_logged(&api, &[NAME]);
     eventually_true("collector started", Duration::from_secs(60), async || {
         kcm.log().contains("garbage-collector-controller started")
     })

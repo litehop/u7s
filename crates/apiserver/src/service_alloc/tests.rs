@@ -1081,6 +1081,7 @@ async fn disconnect_after_write_lands(
     drop(write);
     st.store.armed.store(false, SeqCst);
     st.store.release.notify_one();
+    // Only race-free on a current_thread runtime: yield_now lets every spawned task run to its next await.
     while st.store.in_flight.load(SeqCst) > 0 {
         tokio::task::yield_now().await;
     }
@@ -1110,7 +1111,7 @@ async fn assert_persisted_service_keeps_its_reservations(
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_create_keeps_the_new_services_reservations() {
     let st = gated_state();
     disconnect_after_write_lands(&st, create(&st, "svc", np_spec(80, 30100), false)).await;
@@ -1138,20 +1139,20 @@ async fn disconnect_during_port_change(
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_put_keeps_the_updated_services_reservations() {
     disconnect_during_port_change(|st| Box::pin(put(st, svc("svc", np_spec(80, 30101)), false)))
         .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_put_create_keeps_the_new_services_reservations() {
     let st = gated_state();
     disconnect_after_write_lands(&st, put(&st, svc("svc", np_spec(80, 30101)), false)).await;
     assert_persisted_service_keeps_its_reservations(&st, "svc", 30101).await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_merge_patch_keeps_the_updated_services_reservations() {
     disconnect_during_port_change(|st| {
         Box::pin(patch(
@@ -1164,7 +1165,7 @@ async fn disconnect_during_merge_patch_keeps_the_updated_services_reservations()
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_json_patch_keeps_the_updated_services_reservations() {
     disconnect_during_port_change(|st| {
         Box::pin(patch(
@@ -1177,7 +1178,7 @@ async fn disconnect_during_json_patch_keeps_the_updated_services_reservations() 
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_strategic_patch_keeps_the_updated_services_reservations() {
     disconnect_during_port_change(|st| {
         Box::pin(patch(
@@ -1190,7 +1191,7 @@ async fn disconnect_during_strategic_patch_keeps_the_updated_services_reservatio
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_apply_keeps_the_updated_services_reservations() {
     disconnect_during_port_change(|st| {
         Box::pin(patch(
@@ -1203,7 +1204,7 @@ async fn disconnect_during_apply_keeps_the_updated_services_reservations() {
     .await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_apply_create_keeps_the_new_services_reservations() {
     let st = gated_state();
     disconnect_after_write_lands(
@@ -1221,7 +1222,7 @@ async fn disconnect_during_apply_create_keeps_the_new_services_reservations() {
 
 /// The apply-create loses a create race and falls back to merging onto the winner's object;
 /// that fallback write has the same disconnect window as every other Service write.
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn disconnect_during_apply_that_lost_a_create_race_keeps_the_services_reservations() {
     let st = gated_state();
     *st.store.race_winner.lock().unwrap() = Some(bytes::Bytes::from(

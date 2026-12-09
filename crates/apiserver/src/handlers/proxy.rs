@@ -12010,13 +12010,17 @@ mod tests {
                 }
             })
         };
-        reqwest::Client::new()
-            .post(url)
-            .header(axum::http::header::CONTENT_LENGTH, total)
-            .body(body)
-            .send()
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            UPLOAD_TEST_TIMEOUT,
+            reqwest::Client::new()
+                .post(url)
+                .header(axum::http::header::CONTENT_LENGTH, total)
+                .body(body)
+                .send(),
+        )
+        .await
+        .expect("the plain reqwest yardstick upload did not finish")
+        .unwrap();
         sampler.abort();
         peak.load(SeqCst)
     }
@@ -12041,14 +12045,29 @@ mod tests {
         );
     }
 
+    const UPLOAD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
     async fn pod_upload_peak_vs_baseline(wire: Wire, uploads: usize) {
         static SINK: AtomicU64 = AtomicU64::new(0);
         let (ip, _guard) = test_backend_ip().await;
+        // The yardstick needs no proxy, so it runs over loopback: multi-MiB uploads to the
+        // host's own non-loopback address stall on macOS and would hang the test.
+        let loopback_port = spawn_plain_upstream(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            Upstream::Throttled(&SINK),
+        )
+        .await;
+        let baseline =
+            plain_reqwest_peak(format!("http://127.0.0.1:{loopback_port}/"), &SINK).await;
         let port = spawn_plain_upstream(ip, Upstream::Throttled(&SINK)).await;
-        let baseline = plain_reqwest_peak(format!("http://{ip}:{port}/"), &SINK).await;
         let state = pod_state_for(ip, port).await;
         let proxy = pod_proxy_fn(state, PROXY_RESPONSE_HEADER_TIMEOUT);
-        let (peak, _) = drive_real_uploads(proxy, &SINK, wire, uploads).await;
+        let (peak, _) = tokio::time::timeout(
+            UPLOAD_TEST_TIMEOUT,
+            drive_real_uploads(proxy, &SINK, wire, uploads),
+        )
+        .await
+        .expect("the proxied upload did not finish: the pipeline stalled instead of draining");
         assert_within_pipeline_bound(wire, uploads, peak, baseline);
     }
 

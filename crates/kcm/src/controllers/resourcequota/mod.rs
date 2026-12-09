@@ -7,8 +7,13 @@
 //! recalculate (a pod stops holding quota, or is deleted); the recalculation itself lists the
 //! quota's namespace live, a page at a time, so reads grow with the namespaces that have a quota,
 //! not with the cluster. Kinds with no cache (services, claims, any `count/<resource>`) are
-//! picked up by the periodic full recalculation. The arithmetic is `u7s_quota`, the same as the
+//! recounted by the apiserver itself on every create and delete of such an object, and by the
+//! periodic full recalculation as a backstop. The arithmetic is `u7s_quota`, the same as the
 //! apiserver's admission uses.
+//!
+//! Like upstream, only a change of `spec.hard` triggers a recalculation: `spec.scopes` is
+//! immutable upstream, and a failed status write is returned so the queue retries it with
+//! backoff rather than retrying in place.
 
 pub(crate) mod logic;
 pub mod types;
@@ -37,8 +42,8 @@ pub const NAME: &str = "resourcequota-controller";
 /// Upstream default of `--concurrent-resource-quota-syncs`.
 const WORKERS: usize = 5;
 /// Upstream's `--resource-quota-sync-period`: how often every quota is recalculated in full.
-/// Upstream has informers on every kind to catch changes in between; here this is the only
-/// thing that notices a kind without a cache, so a longer period delays those kinds.
+/// Upstream has informers on every kind to catch changes in between; here the apiserver's own
+/// recount covers kinds without a cache, and this period only bounds drift from anything else.
 pub struct Flags {
     pub sync_period: Duration,
 }
