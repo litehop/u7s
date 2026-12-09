@@ -160,15 +160,15 @@ impl Op {
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Variant {
-    ExactAtRequestVersion,
-    ExactAtOtherVersion,
-    EquivalentAtOtherVersion,
+    ExactAtRequest,
+    ExactAtOther,
+    EquivalentAtOther,
 }
 
 impl Variant {
     fn policy(self) -> &'static str {
         match self {
-            Variant::EquivalentAtOtherVersion => "Equivalent",
+            Variant::EquivalentAtOther => "Equivalent",
             _ => "Exact",
         }
     }
@@ -208,13 +208,13 @@ async fn run_op(c: &Cluster, k: Fx, a: Gv, op: Op) -> (StatusCode, Value) {
 /// The version a policy of `variant` is written against and so shows its objects at.
 fn rule_gv(variant: Variant, a: Gv, b: Gv) -> Gv {
     match variant {
-        Variant::ExactAtRequestVersion => a,
+        Variant::ExactAtRequest => a,
         _ => b,
     }
 }
 
 fn called(variant: Variant) -> bool {
-    variant != Variant::ExactAtOtherVersion
+    variant != Variant::ExactAtOther
 }
 
 fn describe(k: Fx, a: Gv, b: Gv, variant: Variant, consumer: &str, op: Op) -> String {
@@ -247,7 +247,7 @@ async fn webhook_cell(k: Fx, a: Gv, b: Gv, variant: Variant, mutating: bool, op:
     }
     let hook = spawn_hook(|_| json!({"allowed": true})).await;
     let rule = rule_gv(variant, a, b);
-    let rule = if variant == Variant::ExactAtOtherVersion {
+    let rule = if variant == Variant::ExactAtOther {
         b
     } else {
         rule
@@ -372,7 +372,7 @@ async fn vap_cell(k: Fx, a: Gv, b: Gv, variant: Variant, op: Op) -> usize {
     if op != Op::Create {
         c.create(&k.uri(a, None), k.body(a, "o")).await;
     }
-    let rule = if variant == Variant::ExactAtOtherVersion {
+    let rule = if variant == Variant::ExactAtOther {
         b
     } else {
         rule_gv(variant, a, b)
@@ -427,7 +427,7 @@ async fn map_cell(k: Fx, a: Gv, b: Gv, variant: Variant, op: Op) -> usize {
     if op != Op::Create {
         c.create(&k.uri(a, None), k.body(a, "o")).await;
     }
-    let rule = if variant == Variant::ExactAtOtherVersion {
+    let rule = if variant == Variant::ExactAtOther {
         b
     } else {
         rule_gv(variant, a, b)
@@ -486,9 +486,9 @@ async fn admission_matrix() {
         (EVENT, EVENT.gvs[1], EVENT.gvs[0]),
     ];
     let variants = [
-        Variant::ExactAtRequestVersion,
-        Variant::ExactAtOtherVersion,
-        Variant::EquivalentAtOtherVersion,
+        Variant::ExactAtRequest,
+        Variant::ExactAtOther,
+        Variant::EquivalentAtOther,
     ];
     let ops = [Op::Create, Op::Update, Op::Delete];
     let mut cells = 0;
