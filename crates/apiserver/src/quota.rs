@@ -30,8 +30,9 @@
 ///   https://kubernetes.io/docs/concepts/policy/resource-quotas/
 use serde_json::Value;
 use u7s_quota::{
-    format_quantity, is_service_type_quota, parse_count,
+    format_quantity, is_pvc_resource, is_service_type_quota, parse_count,
     pod::{pod_is_terminal, pod_resource_milli, pod_usage_milli, quota_to_pod_resource},
+    pvc_usage_milli,
     quantity::parse_quantity_milli,
     quota_resource_covers,
     scope::{
@@ -574,6 +575,25 @@ pub async fn check_pod_update_quota<S: Store>(
     check_resource_quota_inner(state, namespace, "", "pods", Some(previous), Some(updated)).await
 }
 
+/// Quota check for an update of an existing PersistentVolumeClaim: only the growth of what the
+/// claim is charged (e.g. a resize) counts against the hard limits.
+pub async fn check_pvc_update_quota<S: Store>(
+    state: &AppState<S>,
+    namespace: &str,
+    previous: &Value,
+    updated: &Value,
+) -> Result<(), StatusError> {
+    check_resource_quota_inner(
+        state,
+        namespace,
+        "",
+        "persistentvolumeclaims",
+        Some(previous),
+        Some(updated),
+    )
+    .await
+}
+
 async fn check_resource_quota_inner<S: Store>(
     state: &AppState<S>,
     namespace: &str,
@@ -663,6 +683,46 @@ async fn check_resource_quota_inner<S: Store>(
                     continue;
                 }
 
+                // PVC entries (claim counts and storage, overall and per StorageClass): charge
+                // the claim's usage on create, and only the growth on update — a shrink or an
+                // unchanged size charges nothing, so a namespace already over quota can still
+                // be edited.
+                if is_pvc && is_pvc_resource(quota_resource) {
+                    let Some(hard_milli) = parse_quantity_milli(limit_str) else {
+                        continue;
+                    };
+                    let Some(pvc) = object else { continue };
+                    let new_usage = pvc_usage_milli(quota_resource, pvc);
+                    let old_usage = previous
+                        .filter(|old| pvc_matches_quota_scope(quota, old))
+                        .map_or(0, |old| pvc_usage_milli(quota_resource, old));
+                    let delta = new_usage - old_usage;
+                    if delta <= 0 {
+                        continue;
+                    }
+                    let used =
+                        scan_usage(state, namespace, quota, &Source::Pvcs, quota_resource).await;
+                    if used + delta > hard_milli {
+                        let used_str = format_quantity(quota_resource, used);
+                        let req_str = format_quantity(quota_resource, delta);
+                        tracing::debug!(
+                            quota = %quota_name,
+                            resource = %quota_resource,
+                            requested = %req_str,
+                            used = %used_str,
+                            limit = %limit_str,
+                            "quota: request rejected — hard limit exceeded"
+                        );
+                        crate::metrics::record_admission_rejected("ResourceQuota");
+                        return Err(Status::forbidden(format!(
+                            "exceeded quota: {quota_name}, requested: \
+                             {quota_resource}={req_str}, used: {quota_resource}={used_str}, \
+                             limited: {quota_resource}={limit_str}"
+                        )));
+                    }
+                    continue;
+                }
+
                 // Path 1: count-based quota — covers the API resource type being created.
                 if previous.is_none() && quota_resource_covers(quota_resource, group, resource) {
                     let hard_limit = match parse_count(limit_str) {
@@ -680,9 +740,6 @@ async fn check_resource_quota_inner<S: Store>(
                     let current = if source == Some(Source::Pods) {
                         (pod_entry_baseline(state, namespace, quota, quota_resource).await / 1000)
                             as u64
-                    } else if source == Some(Source::Pvcs) {
-                        (scan_usage(state, namespace, quota, &Source::Pvcs, quota_resource).await
-                            / 1000) as u64
                     } else {
                         let (count_group, count_plural) = source
                             .as_ref()
@@ -2077,5 +2134,121 @@ mod tests {
 
         let used = stored_quota(&state, "q").await["status"]["used"].clone();
         assert_eq!(used, json!({ "pods": "1", "count/pods": "1" }));
+    }
+
+    fn claim(class: Option<&str>, storage: &str) -> Value {
+        let mut spec = json!({"resources": {"requests": {"storage": storage}}});
+        if let Some(c) = class {
+            spec["storageClassName"] = json!(c);
+        }
+        json!({"metadata": {"name": "n", "namespace": "default"}, "spec": spec})
+    }
+
+    /// Runs one cell: a quota holding only `hard_name` at its limit, one existing 1Gi `gold`
+    /// claim already using all of it, then `previous -> updated` (a create when no previous).
+    async fn pvc_denied(
+        hard_name: &str,
+        limit: &str,
+        previous: Option<Value>,
+        updated: Value,
+    ) -> bool {
+        let state = make_state();
+        seed(
+            &state,
+            "/registry/resourcequotas/default/q",
+            json!({
+                "apiVersion": "v1", "kind": "ResourceQuota",
+                "metadata": {"name": "q", "namespace": "default"},
+                "spec": {"hard": {hard_name: limit}}
+            }),
+        )
+        .await;
+        let mut existing = claim(Some("gold"), "1Gi");
+        existing["metadata"]["name"] = json!("existing");
+        seed(
+            &state,
+            "/registry/persistentvolumeclaims/default/existing",
+            existing,
+        )
+        .await;
+        let r = match &previous {
+            None => {
+                check_resource_quota(
+                    &state,
+                    "default",
+                    "",
+                    "persistentvolumeclaims",
+                    Some(&updated),
+                )
+                .await
+            }
+            Some(old) => check_pvc_update_quota(&state, "default", old, &updated).await,
+        };
+        r.is_err()
+    }
+
+    const GOLD_STORAGE: &str = "gold.storageclass.storage.k8s.io/requests.storage";
+    const GOLD_COUNT: &str = "gold.storageclass.storage.k8s.io/persistentvolumeclaims";
+
+    /// A namespace must not create a claim that pushes any PVC quota name over its hard limit;
+    /// class-qualified names charge only claims of that class, plain names charge every claim.
+    #[tokio::test]
+    async fn namespace_cannot_create_claims_past_pvc_quota_names() {
+        // (hard name, limit, denied for: matching class, other class, no class)
+        let cells = [
+            ("requests.storage", "1Gi", true, true, true),
+            (GOLD_STORAGE, "1Gi", true, false, false),
+            (GOLD_COUNT, "1", true, false, false),
+            ("persistentvolumeclaims", "1", true, true, true),
+        ];
+        let mut n = 0;
+        for (name, limit, matching, other, none) in cells {
+            for (class, want) in [
+                (Some("gold"), matching),
+                (Some("silver"), other),
+                (None, none),
+            ] {
+                let got = pvc_denied(name, limit, None, claim(class, "1Gi")).await;
+                assert_eq!(got, want, "create {name} class {class:?}");
+                n += 1;
+            }
+        }
+        assert_eq!(n, 12);
+    }
+
+    /// A resize charges only its growth: growing past the limit is denied for storage names,
+    /// while a shrink, an unchanged size and a claim-count name (growth 0) never are, even
+    /// when the namespace is already at the limit.
+    #[tokio::test]
+    async fn resize_is_charged_only_its_growth_against_pvc_quota_names() {
+        // (hard name, limit, class of the resized claim, growth denied)
+        let cells = [
+            ("requests.storage", "1Gi", Some("gold"), true),
+            ("requests.storage", "1Gi", Some("silver"), true),
+            ("requests.storage", "1Gi", None, true),
+            (GOLD_STORAGE, "1Gi", Some("gold"), true),
+            (GOLD_STORAGE, "1Gi", Some("silver"), false),
+            (GOLD_STORAGE, "1Gi", None, false),
+            (GOLD_COUNT, "1", Some("gold"), false),
+            ("persistentvolumeclaims", "1", Some("gold"), false),
+        ];
+        let mut n = 0;
+        for (name, limit, class, grow_denied) in cells {
+            let old = claim(class, "1Gi");
+            let got = pvc_denied(name, limit, Some(old.clone()), claim(class, "2Gi")).await;
+            assert_eq!(got, grow_denied, "resize-up {name} class {class:?}");
+            let got = pvc_denied(name, limit, Some(old.clone()), claim(class, "500Mi")).await;
+            assert!(
+                !got,
+                "resize-down {name} class {class:?} must not be quota-denied"
+            );
+            let got = pvc_denied(name, limit, Some(old.clone()), old.clone()).await;
+            assert!(
+                !got,
+                "unchanged {name} class {class:?} must not be quota-denied"
+            );
+            n += 3;
+        }
+        assert_eq!(n, 24);
     }
 }

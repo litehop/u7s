@@ -180,7 +180,8 @@ fn pvc_storage_milli(pvc: &Value) -> Option<i64> {
     )
 }
 
-fn pvc_usage_milli(resource: &str, pvc: &Value) -> i64 {
+/// What one claim is charged to the PVC quota entry `resource`, in milli-units.
+pub fn pvc_usage_milli(resource: &str, pvc: &Value) -> i64 {
     let class = pvc_class(pvc);
     match resource {
         "persistentvolumeclaims" | "count/persistentvolumeclaims" => 1000,

@@ -2108,6 +2108,11 @@ pub(crate) async fn do_patch<S: Store>(
         } else {
             None
         };
+        let pvc_before_patch_body = if group.is_empty() && plural == "persistentvolumeclaims" {
+            Some(current.body.clone())
+        } else {
+            None
+        };
 
         // Capture spec before patch for generation tracking on workload resources; also used
         // below by validate_workload_spec_immutable for Deployment/DaemonSet/StatefulSet.
@@ -2527,6 +2532,16 @@ pub(crate) async fn do_patch<S: Store>(
             ),
             (None, None) => {}
         }
+
+        // Held through the commit so concurrent resizes cannot both pass against the same usage.
+        let _pvc_quota_lock = match (&pvc_before_patch_body, ns) {
+            (Some(old), Some(namespace)) => {
+                let lock = state.quota_admission_locks.lock(namespace).await;
+                quota::check_pvc_update_quota(state, namespace, old, &current.body).await?;
+                Some(lock)
+            }
+            _ => None,
+        };
 
         let svc_alloc = if group.is_empty() && plural == "services" {
             Some(
@@ -4288,7 +4303,8 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         // `kubectl replace` or kubelet's Lease-heartbeat PUT would create a namespaced object
         // over a count/* quota with no admission check at all. Held across check-then-write for
         // the same lost-update-race reason as the sibling create paths. The UPDATE case
-        // (object_existed) adds no new quota consumption, so it intentionally skips this check.
+        // (object_existed) adds no new object, so only a PVC (whose resize grows its charge) is
+        // checked, against its growth.
         //
         // Runs BEFORE the dry-run early-return below (moved from after it): quota admission must
         // gate `kubectl replace --dry-run=server` the same way it gates a real create, or an
@@ -4297,6 +4313,10 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         let _quota_lock = if !object_existed {
             let lock = state.quota_admission_locks.lock(&ns).await;
             quota::check_resource_quota(&state, &ns, &group, &plural, Some(&obj.body)).await?;
+            Some(lock)
+        } else if let (true, Some(old)) = (is_pvc, old_object.as_ref()) {
+            let lock = state.quota_admission_locks.lock(&ns).await;
+            quota::check_pvc_update_quota(&state, &ns, old, &obj.body).await?;
             Some(lock)
         } else {
             None
