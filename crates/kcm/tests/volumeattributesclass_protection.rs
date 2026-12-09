@@ -68,8 +68,10 @@ async fn deleted_unused_class_is_released_instead_of_hanging_terminating() {
 async fn class_referenced_by_a_claim_survives_deletion_until_the_claim_is_gone() {
     let api = Apiserver::start("vacprot-used").await;
     let admin = api.admin();
-    let _kcm = Kcm::start(&api, &[NAME]);
 
+    // The claim exists before the controller starts, so it is in the informer's initial list.
+    // Creating it after start races the PVC and VAC watch streams: upstream decides on informer
+    // caches only, so a class delete that overtakes the claim's event legitimately releases it.
     create_vac(&admin, "gold").await;
     let pvc = json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim",
         "metadata": {"name": "c"},
@@ -77,12 +79,24 @@ async fn class_referenced_by_a_claim_survives_deletion_until_the_claim_is_gone()
                  "volumeAttributesClassName": "gold"}});
     call(&admin, Method::POST, PVCS, Some(pvc)).await;
 
+    let kcm = Kcm::start_logged(&api, &[NAME]);
+    eventually_true(
+        "controller never reached its sync loop",
+        WITHIN,
+        async || kcm.log().contains(&format!("{NAME} started")),
+    )
+    .await;
+
     call(&admin, Method::DELETE, &format!("{VAC}/gold"), None).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let vac = get(&admin, &format!("{VAC}/gold"))
-        .await
-        .expect("class removed while a claim still references it");
-    assert!(vac["metadata"]["deletionTimestamp"].is_string());
+    let path = format!("{VAC}/gold");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let vac = get(&admin, &path)
+            .await
+            .expect("class removed while a claim still references it");
+        assert!(vac["metadata"]["deletionTimestamp"].is_string());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     call(&admin, Method::DELETE, &format!("{PVCS}/c"), None).await;
     wait_gone(
