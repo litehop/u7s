@@ -263,7 +263,14 @@ equals the request's keeps the dominant core/v1 case cheap.
 
 ## 5. Follow-on beads
 
-Created one at a time; IDs are in the bead notes of mayor-cqoy1.
+- mayor-itigc: foundation (hub newtype, registry, HPA spokes + per-version defaults); gates the rest
+- mayor-hxizy: read paths (Matrix B rows 1-9)
+- mayor-4fxvs: write paths (rows 10-19)
+- mayor-zk5n1: admission equivalence/conversion (rows 21-23, closes mayor-ih860 item 2)
+- mayor-nm779: Event spokes replacing `translate_event_shape` (needs Q2)
+- mayor-w2igc: SSA managedFields across versions (needs Q5)
+
+Order: itigc, then hxizy and 4fxvs, then zk5n1 and nm779, then w2igc. Q1, Q3, Q7 gate itigc.
 
 ## 6. What was not verified
 
