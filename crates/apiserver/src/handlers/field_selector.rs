@@ -78,22 +78,12 @@ fn always_empty(_: &Value) -> Cow<'_, str> {
     Cow::Borrowed("")
 }
 
-/// The core `reportingComponent` / events.k8s.io `reportingController` are one internal field.
-fn event_reporting_controller(obj: &Value) -> Cow<'_, str> {
-    let controller = str_at(obj, &["reportingController"]);
-    Cow::Borrowed(if controller.is_empty() {
-        str_at(obj, &["reportingComponent"])
-    } else {
-        controller
-    })
-}
-
 /// `source.component`, falling back to the reporting controller (upstream's
-/// `event.ToSelectableFields`).
+/// `event.ToSelectableFields`). Evaluated on the core/v1 shape.
 fn event_source(obj: &Value) -> Cow<'_, str> {
     let component = str_at(obj, &["source", "component"]);
     if component.is_empty() {
-        event_reporting_controller(obj)
+        Cow::Borrowed(str_at(obj, &["reportingComponent"]))
     } else {
         Cow::Borrowed(component)
     }
@@ -116,6 +106,14 @@ const INVOLVED_UID: Source = Source::Path(&["involvedObject", "uid"]);
 const INVOLVED_API_VERSION: Source = Source::Path(&["involvedObject", "apiVersion"]);
 const INVOLVED_RESOURCE_VERSION: Source = Source::Path(&["involvedObject", "resourceVersion"]);
 const INVOLVED_FIELD_PATH: Source = Source::Path(&["involvedObject", "fieldPath"]);
+
+const REGARDING_KIND: Source = Source::Path(&["regarding", "kind"]);
+const REGARDING_NAMESPACE: Source = Source::Path(&["regarding", "namespace"]);
+const REGARDING_NAME: Source = Source::Path(&["regarding", "name"]);
+const REGARDING_UID: Source = Source::Path(&["regarding", "uid"]);
+const REGARDING_API_VERSION: Source = Source::Path(&["regarding", "apiVersion"]);
+const REGARDING_RESOURCE_VERSION: Source = Source::Path(&["regarding", "resourceVersion"]);
+const REGARDING_FIELD_PATH: Source = Source::Path(&["regarding", "fieldPath"]);
 
 static DEFAULT: &[Def] = &[NAME, NAMESPACE];
 
@@ -172,10 +170,7 @@ static EVENT: &[Def] = &[
     ("involvedObject.resourceVersion", INVOLVED_RESOURCE_VERSION),
     ("involvedObject.fieldPath", INVOLVED_FIELD_PATH),
     ("reason", Source::Path(&["reason"])),
-    (
-        "reportingComponent",
-        Source::Func(event_reporting_controller),
-    ),
+    ("reportingComponent", Source::Path(&["reportingComponent"])),
     ("source", Source::Func(event_source)),
     ("type", Source::Path(&["type"])),
 ];
@@ -183,17 +178,17 @@ static EVENT: &[Def] = &[
 static EVENTS_K8S_IO_EVENT: &[Def] = &[
     NAME,
     NAMESPACE,
-    ("regarding.kind", INVOLVED_KIND),
-    ("regarding.namespace", INVOLVED_NAMESPACE),
-    ("regarding.name", INVOLVED_NAME),
-    ("regarding.uid", INVOLVED_UID),
-    ("regarding.apiVersion", INVOLVED_API_VERSION),
-    ("regarding.resourceVersion", INVOLVED_RESOURCE_VERSION),
-    ("regarding.fieldPath", INVOLVED_FIELD_PATH),
+    ("regarding.kind", REGARDING_KIND),
+    ("regarding.namespace", REGARDING_NAMESPACE),
+    ("regarding.name", REGARDING_NAME),
+    ("regarding.uid", REGARDING_UID),
+    ("regarding.apiVersion", REGARDING_API_VERSION),
+    ("regarding.resourceVersion", REGARDING_RESOURCE_VERSION),
+    ("regarding.fieldPath", REGARDING_FIELD_PATH),
     ("reason", Source::Path(&["reason"])),
     (
         "reportingController",
-        Source::Func(event_reporting_controller),
+        Source::Path(&["reportingController"]),
     ),
     ("type", Source::Path(&["type"])),
 ];
@@ -441,14 +436,20 @@ impl FieldSelector {
         self.terms.iter().all(|t| t.matches(obj))
     }
 
-    /// `matches` as LIST sees the object: after read-time defaulting, which can fill in or
-    /// alias selectable fields. For callers holding raw stored bytes they must leave unmodified.
-    pub fn matches_defaulted(&self, group: &str, plural: &str, raw: &Value) -> bool {
+    /// `matches` as LIST sees the object: after read-time defaulting and conversion to the
+    /// served version, which can fill in or rename selectable fields. For callers holding raw
+    /// stored bytes they must leave unmodified.
+    pub fn matches_defaulted(&self, group: &str, version: &str, plural: &str, raw: &Value) -> bool {
         if self.is_empty() {
             return true;
         }
+        let api_version = if group.is_empty() {
+            version.to_string()
+        } else {
+            format!("{group}/{version}")
+        };
         let mut defaulted = raw.clone();
-        crate::convert::read_tail(group, plural, "", None, &mut defaulted).is_ok()
+        crate::convert::read_tail(group, plural, "", Some(&api_version), &mut defaulted).is_ok()
             && self.matches(&defaulted)
     }
 
@@ -744,7 +745,7 @@ mod tests {
                 "events",
                 json!({
                     "metadata": {"name": "e-name", "namespace": "e-ns"},
-                    "involvedObject": involved,
+                    "regarding": involved,
                     "reason": "Scheduled", "type": "Warning",
                     "reportingController": "e-controller"
                 }),
@@ -1023,24 +1024,90 @@ mod tests {
         assert!(sel("spec.host=n1", "", "pods").matches(&pod));
     }
 
-    /// kubectl describe and client-go send both core and events.k8s.io spellings; they must
-    /// read the same stored event.
+    /// kubectl describe and client-go select with each group's own spellings; each selector
+    /// evaluates the object as that group serves it.
     #[test]
-    fn event_aliases_read_the_same_object() {
-        let ev = json!({
+    fn event_selectors_read_each_groups_own_shape() {
+        let core = json!({
             "involvedObject": {"name": "web", "kind": "Pod"},
+            "reportingComponent": "kubelet",
+            "reason": "Pulled"
+        });
+        let events = json!({
+            "regarding": {"name": "web", "kind": "Pod"},
             "reportingController": "kubelet",
             "reason": "Pulled"
         });
-        assert!(sel("involvedObject.name=web", "", "events").matches(&ev));
-        assert!(sel("regarding.name=web", "events.k8s.io", "events").matches(&ev));
-        assert!(sel("source=kubelet", "", "events").matches(&ev));
-        assert!(sel("reportingComponent=kubelet", "", "events").matches(&ev));
-        assert!(sel("reportingController=kubelet", "events.k8s.io", "events").matches(&ev));
-        let with_source = json!({"source": {"component": "scheduler"}, "reportingController": "x"});
+        assert!(sel("involvedObject.name=web", "", "events").matches(&core));
+        assert!(sel("regarding.name=web", "events.k8s.io", "events").matches(&events));
+        assert!(
+            !sel("regarding.name=web", "events.k8s.io", "events").matches(&core),
+            "a core-shaped object has no regarding"
+        );
+        assert!(sel("source=kubelet", "", "events").matches(&core));
+        assert!(sel("reportingComponent=kubelet", "", "events").matches(&core));
+        assert!(sel("reportingController=kubelet", "events.k8s.io", "events").matches(&events));
+        let with_source = json!({"source": {"component": "scheduler"}, "reportingComponent": "x"});
         assert!(sel("source=scheduler", "", "events").matches(&with_source));
         rejected("source=kubelet", "events.k8s.io", "events");
         rejected("reportingController=kubelet", "", "events");
+    }
+
+    /// A core-stored Event must match events.k8s.io selectors on LIST/DELETE-collection and be
+    /// delivered converted by WATCH at both groups; matching the stored shape would hide it
+    /// from every events.k8s.io informer.
+    #[test]
+    fn stored_event_matches_and_converts_at_both_groups() {
+        let stored = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "d"},
+            "involvedObject": {"name": "web", "kind": "Pod"},
+            "reportingComponent": "kubelet", "message": "hi"
+        });
+        assert!(sel(
+            "regarding.name=web,reportingController=kubelet",
+            "events.k8s.io",
+            "events"
+        )
+        .matches_defaulted("events.k8s.io", "v1", "events", &stored));
+        assert!(
+            !sel("regarding.name=db", "events.k8s.io", "events").matches_defaulted(
+                "events.k8s.io",
+                "v1",
+                "events",
+                &stored
+            )
+        );
+        assert!(sel(
+            "involvedObject.name=web,reportingComponent=kubelet",
+            "",
+            "events"
+        )
+        .matches_defaulted("", "v1", "events", &stored));
+
+        let raw = serde_json::to_vec(&stored).unwrap();
+        let live = |group: &str, av: &str, selector: &str| {
+            let bytes = crate::handlers::watch::prepare_live_event(
+                &raw,
+                "ADDED",
+                group,
+                "events",
+                av,
+                "Event",
+                false,
+                "",
+                &sel(selector, group, "events"),
+            )
+            .unwrap_or_else(|| panic!("{group} watch must deliver the event for {selector}"));
+            serde_json::from_slice::<Value>(&bytes).unwrap()["object"].clone()
+        };
+        let ev = live("events.k8s.io", "events.k8s.io/v1", "regarding.name=web");
+        assert_eq!(ev["note"], "hi");
+        assert_eq!(ev["reportingController"], "kubelet");
+        assert!(ev.get("involvedObject").is_none() && ev.get("message").is_none());
+        let core = live("", "v1", "involvedObject.name=web");
+        assert_eq!(core["message"], "hi");
+        assert!(core.get("regarding").is_none() && core.get("note").is_none());
     }
 
     #[test]

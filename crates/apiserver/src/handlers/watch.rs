@@ -106,7 +106,7 @@ fn stamp_type_meta_if_changed(obj: &mut serde_json::Value, api_version: &str, ki
 ///
 /// Defaults are applied BEFORE the field selector is evaluated, never here: a selectable field
 /// can be one that defaulting fills in (a Secret's `type`, a Namespace's `status.phase`) or
-/// aliases (an Event's `regarding` -> `involvedObject`), and LIST evaluates the same selector
+/// renames (an Event's `involvedObject` -> `regarding` at events.k8s.io), and LIST evaluates the same selector
 /// against the defaulted object.
 fn finish_live_event(
     mut parsed: serde_json::Value,

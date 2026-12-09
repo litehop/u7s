@@ -197,8 +197,8 @@ mod tests {
                 "",
                 "events",
                 "involvedObject.name=web,reason!=Killing",
-                json!({"involvedObject": {"name": "web"}, "reason": "Started"}),
-                json!({"involvedObject": {"name": "web"}, "reason": "Killing"}),
+                json!({"apiVersion": "v1", "involvedObject": {"name": "web"}, "reason": "Started"}),
+                json!({"apiVersion": "v1", "involvedObject": {"name": "web"}, "reason": "Killing"}),
             ),
             case(
                 "events.k8s.io events stored in the events.k8s.io shape",
@@ -206,8 +206,8 @@ mod tests {
                 "events.k8s.io",
                 "events",
                 "regarding.name=web",
-                json!({"regarding": {"name": "web"}}),
-                json!({"regarding": {"name": "db"}}),
+                json!({"apiVersion": "events.k8s.io/v1", "regarding": {"name": "web"}}),
+                json!({"apiVersion": "events.k8s.io/v1", "regarding": {"name": "db"}}),
             ),
             case(
                 "namespaces (status.phase filled in by defaulting)",

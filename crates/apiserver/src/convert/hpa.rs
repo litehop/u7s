@@ -29,6 +29,7 @@ const DEFAULT_CPU_UTILIZATION: i64 = 80;
 
 pub(super) static V1: Spoke = Spoke {
     resource: "horizontalpodautoscalers",
+    identity: false,
     default: default_v1,
     to_hub: v1_to_hub,
     from_hub: v1_from_hub,
@@ -36,6 +37,7 @@ pub(super) static V1: Spoke = Spoke {
 
 pub(super) static V2: Spoke = Spoke {
     resource: "horizontalpodautoscalers",
+    identity: false,
     default: default_v2,
     to_hub: v2_to_hub,
     from_hub: v2_from_hub,
