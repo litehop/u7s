@@ -4296,6 +4296,17 @@ mod tests {
         )
     }
 
+    /// Every await made while a `test_backend_ip` guard is held must be bounded: a stalled
+    /// LAN transfer would otherwise keep the guard forever and park every other test
+    /// waiting for it, hanging the whole binary with no failing test named.
+    async fn bounded<T>(step: &str, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(UPLOAD_TEST_TIMEOUT, fut)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("step `{step}` did not finish within {UPLOAD_TEST_TIMEOUT:?}: stalled")
+            })
+    }
+
     // -----------------------------------------------------------------------
     // buffer_capped: response-body size cap for the html-rewrite proxy path
     // -----------------------------------------------------------------------
@@ -10710,6 +10721,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
+        bounded("pod_proxy_rewrites_relative_html_links", async {
         let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
         let pod_port = listener.local_addr().unwrap().port();
 
@@ -10782,6 +10794,8 @@ mod tests {
              client following the unrewritten link would hit the apiserver's own root \
              instead of the pod's /rewriteme"
         );
+        })
+        .await;
     }
 
     /// pod_proxy over a konnectivity tunnel must also rewrite relative HTML links.
@@ -10902,6 +10916,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
+        bounded("service_proxy_rewrites_relative_html_links", async {
         let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
         let ep_port = listener.local_addr().unwrap().port();
 
@@ -10980,6 +10995,8 @@ mod tests {
              path — rewriting to a pod-shaped path would send the client to a URL that \
              404s"
         );
+        })
+        .await;
     }
 
     // -----------------------------------------------------------------------
@@ -11309,7 +11326,7 @@ mod tests {
             .map(|_| tokio::spawn(router.clone().oneshot(post_3mib("/api/v1/configmaps"))))
             .collect();
         for call in calls {
-            let resp = call.await.unwrap().unwrap();
+            let resp = bounded("assert_budget_free", call).await.unwrap().unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{why}");
         }
     }
@@ -11598,11 +11615,9 @@ mod tests {
             .header(axum::http::header::CONTENT_LENGTH, STREAMED_BODY_BYTES)
             .body(body)
             .unwrap();
-        let Ok(resp) =
-            tokio::time::timeout(std::time::Duration::from_secs(600), router.oneshot(req)).await
-        else {
+        let Ok(resp) = tokio::time::timeout(UPLOAD_TEST_TIMEOUT, router.oneshot(req)).await else {
             panic!(
-                "streaming a 64 MiB body did not finish in 600 s: generator produced {}, backend \
+                "streaming a 64 MiB body did not finish in 60 s: generator produced {}, backend \
                  consumed {}",
                 produced.load(SeqCst),
                 consumed.load(SeqCst)
@@ -11761,7 +11776,12 @@ mod tests {
             .unwrap()
         };
 
-        let resp = router.clone().oneshot(post(Some(4096))).await.unwrap();
+        let resp = bounded(
+            "framing: Content-Length request",
+            router.clone().oneshot(post(Some(4096))),
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let sent = head.lock().unwrap().clone();
         assert!(
@@ -11769,7 +11789,9 @@ mod tests {
             "a client-declared Content-Length must reach the backend as Content-Length, got:\n{sent}"
         );
 
-        let resp = router.oneshot(post(None)).await.unwrap();
+        let resp = bounded("framing: chunked request", router.oneshot(post(None)))
+            .await
+            .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let sent = head.lock().unwrap().clone();
         assert!(
@@ -12247,7 +12269,10 @@ mod tests {
         )
         .await;
         for call in calls {
-            let resp = call.await.unwrap().unwrap();
+            let resp = bounded("html buffering proxy call", call)
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
                 resp.status(),
                 StatusCode::GATEWAY_TIMEOUT,
@@ -12265,36 +12290,42 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
-        let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 512];
-            let _ = stream.read(&mut buf).await;
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nkubelt")
+        bounded(
+            "node_proxy_handler_forwards_request_to_node_address",
+            async {
+                let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf).await;
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nkubelt")
+                        .await
+                        .unwrap();
+                });
+
+                let state = make_state();
+                seed_node_with_address(&state, &backend_ip.to_string()).await;
+                let resp = node_proxy(
+                    State(state),
+                    Path((format!("http:n:{port}"), "healthz".to_owned())),
+                    axum::http::Request::new(Body::empty()),
+                )
                 .await
                 .unwrap();
-        });
 
-        let state = make_state();
-        seed_node_with_address(&state, &backend_ip.to_string()).await;
-        let resp = node_proxy(
-            State(state),
-            Path((format!("http:n:{port}"), "healthz".to_owned())),
-            axum::http::Request::new(Body::empty()),
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-        assert_eq!(
-            &body[..],
-            b"kubelt",
-            "node_proxy must forward to the node and relay its response; \
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+                assert_eq!(
+                    &body[..],
+                    b"kubelt",
+                    "node_proxy must forward to the node and relay its response; \
              kubectl get --raw /api/v1/nodes/<n>/proxy/... would return nothing"
-        );
+                );
+            },
+        )
+        .await;
     }
 
     /// The `node_proxy` handler must run the address check before dialing: a node whose
@@ -12345,6 +12376,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
+        bounded("pod_proxy_forwards_upstream_content_type", async {
         let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
         let pod_port = listener.local_addr().unwrap().port();
 
@@ -12403,6 +12435,8 @@ mod tests {
              protobuf-preferring client falls back to its own default and \
              mis-decodes this body"
         );
+        })
+        .await;
     }
 
     // -----------------------------------------------------------------------
@@ -12457,6 +12491,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
+        bounded("pod_proxy_forwards_query_string", async {
         let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
         let pod_port = listener.local_addr().unwrap().port();
 
@@ -12515,6 +12550,8 @@ mod tests {
             "pod_proxy_dispatch's direct-HTTP branch dropped the query string — the \
              backend received a bare path instead of the full guestbook request"
         );
+        })
+        .await;
     }
 
     /// pod_proxy over a konnectivity tunnel must also forward the request's query string.
@@ -13719,6 +13756,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
+        bounded("service_proxy_forwards_query_string", async {
         let listener = TcpListener::bind((backend_ip, 0)).await.unwrap();
         let ep_port = listener.local_addr().unwrap().port();
 
@@ -13802,6 +13840,8 @@ mod tests {
             "service_proxy_dispatch's direct-HTTP branch dropped the query string — the \
              endpoint received a bare path instead of the full guestbook request"
         );
+        })
+        .await;
     }
 
     // -----------------------------------------------------------------------
