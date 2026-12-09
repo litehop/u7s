@@ -229,6 +229,24 @@ impl Config {
     }
 }
 
+/// A client that can only be handed to [`Informer::spawn`]. The root identity has broader rights
+/// than a per-controller one, so it is exposed in this form to keep it out of any write path.
+///
+/// ```compile_fail
+/// fn write(_: &std::sync::Arc<politeia::HyperApiClient>) {}
+/// fn misuse(w: u7s_kcm::informer::WatchClient) {
+///     write(&w);
+/// }
+/// ```
+#[derive(Clone)]
+pub struct WatchClient(Arc<HyperApiClient>);
+
+impl WatchClient {
+    pub fn new(client: Arc<HyperApiClient>) -> Self {
+        WatchClient(client)
+    }
+}
+
 pub struct Informer<T> {
     shared: Arc<Shared<T>>,
     stats: Arc<Stats>,
@@ -239,7 +257,8 @@ pub struct Informer<T> {
 }
 
 impl<T: Object> Informer<T> {
-    pub fn spawn(client: Arc<HyperApiClient>, cfg: Config) -> Self {
+    pub fn spawn(client: WatchClient, cfg: Config) -> Self {
+        let client = client.0;
         let shared = Arc::new(Shared::new());
         let stats = Arc::new(Stats::default());
         let (tx, synced) = watch::channel(false);

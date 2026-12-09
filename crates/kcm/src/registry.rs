@@ -7,7 +7,7 @@
 //! holding the union, and asking for a second shape is a bug that fails loudly.
 
 use crate::{
-    informer::{Config, Informer, Object},
+    informer::{Config, Informer, Object, WatchClient},
     narrow::NarrowNs,
 };
 use politeia::HyperApiClient;
@@ -24,7 +24,7 @@ struct Entry {
 }
 
 pub struct Registry {
-    client: Arc<HyperApiClient>,
+    client: WatchClient,
     informers: Mutex<HashMap<String, Entry>>,
     dead_tx: mpsc::UnboundedSender<String>,
     dead_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<String>>,
@@ -34,7 +34,7 @@ impl Registry {
     pub fn new(client: Arc<HyperApiClient>) -> Self {
         let (dead_tx, dead_rx) = mpsc::unbounded_channel();
         Registry {
-            client,
+            client: WatchClient::new(client),
             informers: Mutex::default(),
             dead_tx,
             dead_rx: tokio::sync::Mutex::new(dead_rx),
