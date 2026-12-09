@@ -47,8 +47,17 @@ pub(crate) struct Manager {
 }
 
 impl Manager {
-    fn is(&self, name: &str, operation: &str, subresource: Option<&str>) -> bool {
-        self.name == name
+    /// Upstream identifies a manager by name, operation, subresource and apiVersion: the same
+    /// manager at another version is another entry.
+    fn is(
+        &self,
+        name: &str,
+        operation: &str,
+        subresource: Option<&str>,
+        api_version: &str,
+    ) -> bool {
+        self.api_version == api_version
+            && self.name == name
             && self.operation == operation
             && self.subresource.as_deref() == subresource
     }
@@ -551,7 +560,7 @@ impl WriteIdentity {
                 now: &self.now,
             },
         )
-        .map_err(Conflict::into_status)
+        .map_err(PlanError::into_status)
     }
 
     /// Record a subresource write: an apply owns exactly what its plan names, anything
@@ -564,9 +573,12 @@ impl WriteIdentity {
         api_version: &str,
         subresource: &str,
         schema: Option<&Value>,
-    ) {
+    ) -> Result<(), crate::status::StatusError> {
         match plan {
-            Some(plan) => plan.record(after),
+            Some(plan) => {
+                plan.record(after);
+                Ok(())
+            }
             None => self.record(before, after, api_version, Some(subresource), schema),
         }
     }
@@ -579,7 +591,7 @@ impl WriteIdentity {
         api_version: &str,
         subresource: Option<&str>,
         schema: Option<&Value>,
-    ) {
+    ) -> Result<(), crate::status::StatusError> {
         record_update(
             before,
             after,
@@ -590,7 +602,7 @@ impl WriteIdentity {
                 schema,
                 now: &self.now,
             },
-        );
+        )
     }
 }
 
@@ -608,92 +620,111 @@ pub(crate) fn request_manager(query: Option<&str>, user_agent: Option<&str>) -> 
         .to_string()
 }
 
-/// Nudges a scalar so a conversion that carries it shows a different value.
-fn perturb(v: &mut Value) {
-    match v {
-        Value::String(s) => s.push('~'),
-        Value::Bool(b) => *b = !*b,
-        Value::Number(n) => {
-            *v = match n.as_i64() {
-                Some(i) => json!(i.wrapping_add(1)),
-                None => json!(n.as_f64().unwrap_or(0.0) + 1.0),
-            }
+/// What a write did to an object, as paths in one version of it.
+#[derive(Clone, Default)]
+struct Comparison {
+    /// Fields the write added or modified.
+    touched: PathSet,
+    removed: PathSet,
+}
+
+fn compare(old: &Extracted, new: &Extracted) -> Comparison {
+    let mut touched: PathSet = new.set.difference(&old.set).cloned().collect();
+    for (path, value) in &new.values {
+        if old.values.get(path).is_some_and(|v| v != value) {
+            touched.insert(path.clone());
         }
-        Value::Array(a) => a.iter_mut().for_each(perturb),
-        Value::Object(m) => m.values_mut().for_each(perturb),
-        Value::Null => {}
+    }
+    Comparison {
+        touched,
+        removed: old.set.difference(&new.set).cloned().collect(),
     }
 }
 
-/// Whether `path` is a list item or one of its key fields: perturbing it would make the item
-/// unfindable by the paths that follow.
-fn identifies_item(path: &[String]) -> bool {
-    let Some((last, parent)) = path.split_last() else {
-        return false;
-    };
-    if is_item(last) {
-        return true;
-    }
-    let (Some(field), Some(item)) = (
-        last.strip_prefix("f:"),
-        parent.last().and_then(|p| p.strip_prefix("k:")),
-    ) else {
-        return false;
-    };
-    serde_json::from_str::<Value>(item).is_ok_and(|k| k.get(field).is_some())
+/// The write's comparison at each version a manager recorded its fields in, as
+/// structured-merge-diff's updater computes it: the old and new objects are converted to the
+/// manager's version and compared there, so a manager's set is never rewritten.
+struct Versions<'a> {
+    old: &'a Value,
+    new: &'a Value,
+    req: &'a Request<'a>,
+    local: Comparison,
+    cache: BTreeMap<String, Option<Comparison>>,
 }
 
-/// `set`, recorded at `from_version`, as the paths of the same fields at the request's
-/// version, read through the hub as upstream converts a manager's fields. The fields a
-/// converter derives from the owned ones are found by perturbing the owned values in the
-/// object rendered at `from_version`, converting back, and keeping every field that moved.
-/// `None` when nothing converts (same version, a kind with no spokes): the caller keeps `set`.
-fn project(set: &PathSet, from_version: &str, obj: &Value, req: &Request<'_>) -> Option<PathSet> {
-    if from_version == req.api_version {
-        return None;
-    }
-    let kind = obj.get("kind")?.as_str()?;
-    let there = crate::convert::between(kind, req.api_version, from_version, obj)?;
-    let owned = extract(&there, req.schema);
-    let mut nudged = there.clone();
-    for p in set.iter().filter(|p| owned.values.contains_key(*p)) {
-        if identifies_item(p) {
-            continue;
-        }
-        if let Some(v) = get_at_mut(&mut nudged, p) {
-            perturb(v);
+enum Moved {
+    Same,
+    Missing,
+    To(Extracted),
+}
+
+impl<'a> Versions<'a> {
+    fn new(old: &'a Value, new: &'a Value, req: &'a Request<'a>, local: Comparison) -> Self {
+        Versions {
+            old,
+            new,
+            req,
+            local,
+            cache: BTreeMap::new(),
         }
     }
-    let back = |o: &Value| {
-        crate::convert::between(kind, from_version, req.api_version, o)
-            .map(|v| extract(&v, req.schema))
-    };
-    let (base, moved) = (back(&there)?, back(&nudged)?);
-    let mut out = PathSet::new();
-    for k in base.values.keys().chain(moved.values.keys()) {
-        if base.values.get(k) != moved.values.get(k) {
-            out.insert(k.clone());
+
+    fn moved(&self, obj: &Value, version: &str) -> Result<Moved, crate::status::StatusError> {
+        let kind = self.new["kind"].as_str().unwrap_or("");
+        if obj.is_null() {
+            return Ok(Moved::To(Extracted::default()));
+        }
+        match crate::convert::between(kind, self.req.api_version, version, obj) {
+            Ok(None) => Ok(Moved::Same),
+            Ok(Some(v)) => Ok(Moved::To(extract(&v, self.req.schema))),
+            Err(crate::convert::BetweenError::MissingVersion) => Ok(Moved::Missing),
+            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::internal(
+                format!("failed to convert {kind} to {version} to compare managed fields: {e}"),
+            )),
         }
     }
-    for p in set {
-        let carried = if owned.values.contains_key(p) {
-            identifies_item(p)
-        } else {
-            owned.set.contains(p)
+
+    /// `None` when the version is not served: upstream drops that manager.
+    fn at(&mut self, version: &str) -> Result<Option<Comparison>, crate::status::StatusError> {
+        if version == self.req.api_version {
+            return Ok(Some(self.local.clone()));
+        }
+        if let Some(c) = self.cache.get(version) {
+            return Ok(c.clone());
+        }
+        let c = match (
+            self.moved(self.new, version)?,
+            self.moved(self.old, version)?,
+        ) {
+            (Moved::Same, _) | (_, Moved::Same) => Some(self.local.clone()),
+            (Moved::Missing, _) | (_, Moved::Missing) => None,
+            (Moved::To(new), Moved::To(old)) => Some(compare(&old, &new)),
         };
-        if carried && base.set.contains(p) {
-            out.insert(p.clone());
-        }
+        self.cache.insert(version.to_string(), c.clone());
+        Ok(c)
     }
-    Some(out)
 }
 
-/// Each manager's fields as paths at the request's version, index-aligned with `managers`.
-fn views(managers: &[Manager], obj: &Value, req: &Request<'_>) -> Vec<PathSet> {
-    managers
-        .iter()
-        .map(|m| project(&m.set, &m.api_version, obj, req).unwrap_or_else(|| m.set.clone()))
-        .collect()
+/// Why an apply could not be planned.
+#[derive(Debug)]
+pub(crate) enum PlanError {
+    Conflicts(Vec<Conflict>),
+    Failed(crate::status::StatusError),
+}
+
+impl From<crate::status::StatusError> for PlanError {
+    fn from(e: crate::status::StatusError) -> Self {
+        PlanError::Failed(e)
+    }
+}
+
+impl PlanError {
+    pub(crate) fn into_status(self) -> crate::status::StatusError {
+        match self {
+            PlanError::Conflicts(c) => Conflict::into_status(c),
+            PlanError::Failed(e) => e,
+        }
+    }
 }
 
 /// Decide what an apply of `applied` onto `live` owns, conflicts with, and removes. `live`
@@ -703,47 +734,63 @@ pub(crate) fn plan_apply(
     applied: &Value,
     force: bool,
     req: &Request<'_>,
-) -> Result<ApplyPlan, Vec<Conflict>> {
+) -> Result<ApplyPlan, PlanError> {
     let ext = extract(applied, req.schema);
     let mut managers = read_managers(live);
-    let me = managers
+    let me = managers.iter().position(|m| {
+        m.is(
+            req.manager,
+            OPERATION_APPLY,
+            req.subresource,
+            req.api_version,
+        )
+    });
+    let previous = me.map(|i| managers[i].set.clone()).unwrap_or_default();
+
+    let touched_here: PathSet = ext
+        .values
         .iter()
-        .position(|m| m.is(req.manager, OPERATION_APPLY, req.subresource));
-    let mut views = views(&managers, live, req);
-    let previous = me.map(|i| views[i].clone()).unwrap_or_default();
+        .filter(|(path, value)| get_at(live, path).is_some_and(|current| current != *value))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let cross_version = managers.iter().any(|m| m.api_version != req.api_version);
+    let mut merged = Value::Null;
+    if cross_version {
+        merged = live.clone();
+        crate::patch::strategic_merge_patch_ssa(&mut merged, applied).map_err(|e| {
+            crate::status::Status::internal(format!("failed to merge the applied config: {e:?}"))
+        })?;
+    }
+    let local = Comparison {
+        touched: touched_here,
+        removed: PathSet::new(),
+    };
+    let mut versions = Versions::new(live, &merged, req, local);
 
     let mut conflicts = Vec::new();
-    let mut taken = PathSet::new();
-    for (path, value) in &ext.values {
-        let Some(current) = get_at(live, path) else {
+    let mut subtract: Vec<(usize, PathSet)> = Vec::new();
+    for (i, m) in managers.iter().enumerate() {
+        if Some(i) == me {
+            continue;
+        }
+        let Some(cmp) = versions.at(&m.api_version)? else {
+            subtract.push((i, m.set.clone()));
             continue;
         };
-        if current == value {
-            continue;
-        }
-        for (i, m) in managers.iter().enumerate() {
-            if Some(i) != me && views[i].contains(path) {
-                conflicts.push(Conflict {
-                    manager: m.name.clone(),
-                    api_version: m.api_version.clone(),
-                    field: display_path(path),
-                });
-                taken.insert(path.clone());
-            }
-        }
+        let hit: PathSet = m.set.intersection(&cmp.touched).cloned().collect();
+        conflicts.extend(hit.iter().map(|p| Conflict {
+            manager: m.name.clone(),
+            api_version: m.api_version.clone(),
+            field: display_path(p),
+        }));
+        let lost: PathSet = hit.union(&cmp.removed).cloned().collect();
+        subtract.push((i, lost));
     }
     if !conflicts.is_empty() && !force {
-        return Err(conflicts);
+        return Err(PlanError::Conflicts(conflicts));
     }
-    for (i, m) in managers.iter_mut().enumerate() {
-        if Some(i) != me {
-            let before = views[i].len();
-            views[i].retain(|p| !taken.contains(p));
-            if views[i].len() != before {
-                m.set = views[i].clone();
-                m.api_version = req.api_version.to_string();
-            }
-        }
+    for (i, lost) in subtract {
+        managers[i].set.retain(|p| !lost.contains(p));
     }
 
     let mut removals: Vec<Path> = previous
@@ -760,10 +807,10 @@ pub(crate) fn plan_apply(
             !covered_by_atomic && !still_applied_below
         })
         .filter(|p| {
-            !views
+            !managers
                 .iter()
                 .enumerate()
-                .any(|(i, set)| Some(i) != me && owns(set, p))
+                .any(|(i, m)| Some(i) != me && owns(&m.set, p))
         })
         .cloned()
         .collect();
@@ -795,10 +842,23 @@ pub(crate) fn plan_apply(
         Some(i) => managers[i] = mine,
         None => managers.push(mine),
     }
-    managers.retain(|m| !m.set.is_empty() || m.is(req.manager, OPERATION_APPLY, req.subresource));
-    let mine = managers
-        .iter()
-        .position(|m| m.is(req.manager, OPERATION_APPLY, req.subresource));
+    managers.retain(|m| {
+        !m.set.is_empty()
+            || m.is(
+                req.manager,
+                OPERATION_APPLY,
+                req.subresource,
+                req.api_version,
+            )
+    });
+    let mine = managers.iter().position(|m| {
+        m.is(
+            req.manager,
+            OPERATION_APPLY,
+            req.subresource,
+            req.api_version,
+        )
+    });
     Ok(ApplyPlan {
         removals,
         managers,
@@ -901,37 +961,44 @@ fn base_managers(live: &[Manager], after: &Value, subresource: bool) -> Vec<Mana
 /// those fields (and dropping fields that disappeared) from every other manager. Runs for
 /// every non-apply write, including ones whose body carries no managedFields (PUT, POST),
 /// so ownership is never lost by a write that did not mention it.
-pub(crate) fn record_update(before: &Value, after: &mut Value, req: &Request<'_>) {
-    let old = extract(before, req.schema);
-    let new = extract(after, req.schema);
-    let mut changed: PathSet = new.set.difference(&old.set).cloned().collect();
-    for (path, value) in &new.values {
-        if old.values.get(path).is_some_and(|v| v != value) {
-            changed.insert(path.clone());
-        }
-    }
-    let removed: PathSet = old.set.difference(&new.set).cloned().collect();
+pub(crate) fn record_update(
+    before: &Value,
+    after: &mut Value,
+    req: &Request<'_>,
+) -> Result<(), crate::status::StatusError> {
+    let here = compare(&extract(before, req.schema), &extract(after, req.schema));
+    let changed = here.touched.clone();
 
     let live = read_managers(before);
     let mut managers = base_managers(&live, after, req.subresource.is_some());
-    let projected_base = if before.is_object() { before } else { &*after };
-    let mut views = views(&managers, projected_base, req);
-    for (m, view) in managers.iter_mut().zip(&mut views) {
-        let n = view.len();
-        view.retain(|p| !changed.contains(p) && !removed.contains(p));
-        if view.len() != n {
-            m.set = std::mem::take(view);
-            m.api_version = req.api_version.to_string();
-        }
+    let mut versions = Versions::new(before, after, req, here);
+    let mut dropped = Vec::new();
+    for (i, m) in managers.iter_mut().enumerate() {
+        let Some(cmp) = versions.at(&m.api_version)? else {
+            dropped.push(i);
+            continue;
+        };
+        m.set
+            .retain(|p| !cmp.touched.contains(p) && !cmp.removed.contains(p));
     }
+    drop(versions);
+    let mut i = 0;
+    managers.retain(|_| {
+        i += 1;
+        !dropped.contains(&(i - 1))
+    });
     if !changed.is_empty() {
-        let idx = managers
-            .iter()
-            .position(|m| m.is(req.manager, OPERATION_UPDATE, req.subresource));
+        let idx = managers.iter().position(|m| {
+            m.is(
+                req.manager,
+                OPERATION_UPDATE,
+                req.subresource,
+                req.api_version,
+            )
+        });
         match idx {
             Some(i) => {
                 managers[i].set.extend(changed);
-                managers[i].api_version = req.api_version.to_string();
                 managers[i].time = Some(req.now.to_string());
             }
             None => managers.push(Manager {
@@ -946,6 +1013,7 @@ pub(crate) fn record_update(before: &Value, after: &mut Value, req: &Request<'_>
     }
     managers.retain(|m| !m.set.is_empty());
     write_managers(after, &managers);
+    Ok(())
 }
 
 impl Conflict {
@@ -1375,13 +1443,20 @@ mod tests {
         d
     }
 
+    fn conflicts_of(e: PlanError) -> Vec<Conflict> {
+        match e {
+            PlanError::Conflicts(c) => c,
+            PlanError::Failed(e) => panic!("plan failed: {e:?}"),
+        }
+    }
+
     fn apply(
         live: &mut Value,
         applied: &Value,
         manager: &str,
         force: bool,
     ) -> Result<(), Vec<Conflict>> {
-        let plan = plan_apply(live, applied, force, &req(manager))?;
+        let plan = plan_apply(live, applied, force, &req(manager)).map_err(conflicts_of)?;
         let mut merged = live.clone();
         crate::patch::strategic_merge_patch_ssa(&mut merged, applied).unwrap();
         plan.remove_dropped_fields(&mut merged);
@@ -1423,6 +1498,7 @@ mod tests {
             live,
         )
         .unwrap()
+        .unwrap()
     }
 
     /// Applies `applied` onto `live` the way a request at `applied`'s version sees it, and
@@ -1443,7 +1519,7 @@ mod tests {
             api_version: version,
             ..req(manager)
         };
-        let plan = plan_apply(&view, applied, force, &r)?;
+        let plan = plan_apply(&view, applied, force, &r).map_err(conflicts_of)?;
         if view.is_null() {
             view = applied.clone();
         } else {
@@ -1462,6 +1538,12 @@ mod tests {
             .unwrap_or_default()
     }
 
+    fn entry_at(obj: &Value, manager: &str, api_version: &str) -> Option<Manager> {
+        read_managers(obj)
+            .into_iter()
+            .find(|m| m.name == manager && m.api_version == api_version)
+    }
+
     fn path(parts: &[&str]) -> Path {
         parts.iter().map(|p| p.to_string()).collect()
     }
@@ -1475,7 +1557,7 @@ mod tests {
         assert_eq!(err.len(), 1, "{err:?}");
         assert_eq!(err[0].manager, "team-a");
         assert_eq!(err[0].api_version, "autoscaling/v1");
-        assert_eq!(err[0].field, ".spec.metrics");
+        assert_eq!(err[0].field, ".spec.targetCPUUtilizationPercentage");
     }
 
     #[test]
@@ -1484,7 +1566,8 @@ mod tests {
         let err = apply_hpa(&live, &hpa_v1(70), "team-a", false).unwrap_err();
         assert_eq!(err.len(), 1, "{err:?}");
         assert_eq!(err[0].manager, "team-b");
-        assert_eq!(err[0].field, ".spec.targetCPUUtilizationPercentage");
+        assert_eq!(err[0].api_version, "autoscaling/v2");
+        assert_eq!(err[0].field, ".spec.metrics");
     }
 
     /// Restating the value another version's manager already set is not a conflict.
@@ -1500,15 +1583,93 @@ mod tests {
     fn forced_v2_apply_takes_only_the_cpu_target_from_the_v1_manager() {
         let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
         let live = apply_hpa(&live, &hpa_v2(70), "team-b", true).unwrap();
-        let a = owner_paths(&live, "team-a");
-        assert!(!a.contains(&path(&["f:spec", "f:metrics"])), "{a:?}");
-        assert!(a.contains(&path(&["f:spec", "f:maxReplicas"])), "{a:?}");
+        let a = entry_at(&live, "team-a", "autoscaling/v1").expect("team-a keeps its v1 entry");
         assert!(
-            a.contains(&path(&["f:spec", "f:scaleTargetRef", "f:name"])),
-            "{a:?}"
+            !a.set
+                .contains(&path(&["f:spec", "f:targetCPUUtilizationPercentage"])),
+            "{:?}",
+            a.set
+        );
+        assert!(
+            a.set.contains(&path(&["f:spec", "f:maxReplicas"])),
+            "{:?}",
+            a.set
+        );
+        assert!(
+            a.set
+                .contains(&path(&["f:spec", "f:scaleTargetRef", "f:name"])),
+            "{:?}",
+            a.set
         );
         let b = owner_paths(&live, "team-b");
         assert!(b.contains(&path(&["f:spec", "f:metrics"])), "{b:?}");
+    }
+
+    fn hpa_v2_with_behavior(cpu: i64) -> Value {
+        let mut h = hpa_v2(cpu);
+        h["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
+        h
+    }
+
+    /// A v1 force-apply takes only the CPU target; the v2 manager must keep owning `behavior`
+    /// (which v1 can only carry in an annotation) and keep its v2 label, or its next apply
+    /// would no longer conflict on, or be able to prune, the field it set.
+    #[test]
+    fn v1_force_apply_leaves_the_v2_managers_v2_only_fields_and_version_alone() {
+        let live = apply_hpa(&Value::Null, &hpa_v2_with_behavior(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v1(70), "team-b", true).unwrap();
+        let a = entry_at(&live, "team-a", "autoscaling/v2")
+            .expect("team-a stays recorded at autoscaling/v2");
+        assert!(
+            a.set.contains(&path(&[
+                "f:spec",
+                "f:behavior",
+                "f:scaleDown",
+                "f:stabilizationWindowSeconds"
+            ])),
+            "behavior ownership lost: {:?}",
+            a.set
+        );
+        assert!(
+            !a.set.contains(&path(&["f:spec", "f:metrics"])),
+            "the forced CPU metric must be taken: {:?}",
+            a.set
+        );
+        assert!(
+            read_managers(&live)
+                .iter()
+                .all(|m| m.name != "team-a" || m.api_version == "autoscaling/v2"),
+            "team-a was re-stamped to another version"
+        );
+    }
+
+    /// A conversion failure at a manager's version must fail the write: skipping that manager
+    /// would let a write through that it should have conflicted with or taken fields from.
+    #[test]
+    fn conversion_error_at_a_managers_version_fails_the_write() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let mut after = hpa_at(&live, "autoscaling/v2");
+        after["spec"]["maxReplicas"] = json!(9);
+        let r = Request {
+            api_version: "autoscaling/v2",
+            ..req("team-b")
+        };
+        let err = record_update(&json!("not an object"), &mut after, &r).unwrap_err();
+        assert_eq!(err.0, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    /// A manager recorded at a version that is no longer served cannot be compared; upstream
+    /// drops it rather than blocking every later write.
+    #[test]
+    fn manager_at_an_unserved_version_is_dropped_not_fatal() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-b", false).unwrap();
+        let mut stale = live.clone();
+        stale["metadata"]["managedFields"][0]["apiVersion"] = json!("autoscaling/v2beta2");
+        let live = apply_hpa(&stale, &hpa_v2(70), "team-c", false).unwrap();
+        assert!(
+            read_managers(&live).iter().all(|m| m.name != "team-b"),
+            "the unserved-version manager must be dropped"
+        );
     }
 
     /// Re-applying the same HPA at another version must not read as "dropped the CPU target"
@@ -1521,7 +1682,8 @@ mod tests {
             live["spec"]["metrics"][0]["resource"]["target"]["averageUtilization"],
             50
         );
-        assert!(owner_paths(&live, "team-a").contains(&path(&["f:spec", "f:metrics"])));
+        let v2 = entry_at(&live, "team-a", "autoscaling/v2").unwrap();
+        assert!(v2.set.contains(&path(&["f:spec", "f:metrics"])));
     }
 
     /// An update at v1 that changes the CPU target takes it from the v2 apply manager that owns
@@ -1536,7 +1698,7 @@ mod tests {
             api_version: "autoscaling/v1",
             ..req("kubectl-edit")
         };
-        record_update(&before, &mut after, &r);
+        record_update(&before, &mut after, &r).unwrap();
         assert!(!owner_paths(&after, "team-b").contains(&path(&["f:spec", "f:metrics"])));
         assert!(owner_paths(&after, "kubectl-edit")
             .contains(&path(&["f:spec", "f:targetCPUUtilizationPercentage"])));
@@ -1638,7 +1800,7 @@ mod tests {
         apply(&mut live, &deployment(Some(3), false), "a", false).unwrap();
         let before = live.clone();
         live["spec"]["replicas"] = json!(5);
-        record_update(&before, &mut live, &req("kubectl-patch"));
+        record_update(&before, &mut live, &req("kubectl-patch")).unwrap();
 
         let conflicts = apply(&mut live, &deployment(Some(3), false), "a", false).unwrap_err();
         assert_eq!(conflicts.len(), 1);
@@ -1788,7 +1950,7 @@ mod tests {
             subresource: Some("scale"),
             ..req("hpa")
         };
-        record_update(&before, &mut live, &scale);
+        record_update(&before, &mut live, &scale).unwrap();
 
         apply(&mut live, &deployment(None, false), "applier", false).unwrap();
         assert_eq!(live["spec"]["replicas"], 5);
@@ -1807,7 +1969,7 @@ mod tests {
             .unwrap()
             .remove("managedFields");
         put["spec"]["replicas"] = json!(7);
-        record_update(&before, &mut put, &req("kubectl-edit"));
+        record_update(&before, &mut put, &req("kubectl-edit")).unwrap();
 
         let managers = read_managers(&put);
         assert!(
@@ -1829,7 +1991,7 @@ mod tests {
         let before = live.clone();
         live["metadata"]["managedFields"] = json!([{}]);
         live["spec"]["replicas"] = json!(9);
-        record_update(&before, &mut live, &req("resetter"));
+        record_update(&before, &mut live, &req("resetter")).unwrap();
 
         let managers = read_managers(&live);
         assert_eq!(
@@ -1855,7 +2017,8 @@ mod tests {
                 subresource: Some("status"),
                 ..req("kubelet")
             },
-        );
+        )
+        .unwrap();
         assert!(read_managers(&live).iter().any(|m| m.name == "applier"));
     }
 

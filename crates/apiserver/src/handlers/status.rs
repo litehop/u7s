@@ -396,7 +396,7 @@ pub(super) fn record_status_write(
     after: &mut serde_json::Value,
     group: &str,
     version: &str,
-) {
+) -> Result<(), crate::status::StatusError> {
     crate::field_manager::WriteIdentity::new(None, headers).record_subresource_write(
         plan,
         before,
@@ -404,7 +404,7 @@ pub(super) fn record_status_write(
         &status_api_version(group, version),
         "status",
         None,
-    );
+    )
 }
 
 // -- cluster-scoped --
@@ -544,7 +544,7 @@ pub async fn put_resource_status<S: Store>(
             &mut current.body,
             &group,
             &version,
-        );
+        )?;
         super::resource::require_builtin_resourceversion_on_update(
             &group,
             &plural,
@@ -738,7 +738,7 @@ pub async fn patch_resource_status<S: Store>(
             &mut current.body,
             &group,
             &version,
-        );
+        )?;
         if dry_run {
             inject_type_meta(&mut current.body, &group, &version, &meta.kind);
             return Ok(Json(current.body));
@@ -948,7 +948,7 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
             &mut current.body,
             &group,
             &version,
-        );
+        )?;
         if cr_ctx.is_some() {
             super::resource::require_cr_resourceversion_on_update(
                 &group,
@@ -1185,7 +1185,7 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
             &mut current.body,
             &group,
             &version,
-        );
+        )?;
         if dry_run {
             inject_type_meta(&mut current.body, &group, &version, &kind);
             return Ok(Json(current.body).into_response());

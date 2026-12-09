@@ -117,13 +117,35 @@ pub(crate) fn encode(group: &str, kind: &str, version: &str, hub: &Hub) -> Optio
     spoke(group, kind, version).map(|s| (s.from_hub)(hub))
 }
 
-/// Renders `obj`, a `kind` at `from` (`apiVersion`), as `to` through the hub. `None` when either
-/// version has no spoke or `obj` cannot convert.
-pub(crate) fn between(kind: &str, from: &str, to: &str, obj: &Value) -> Option<Value> {
+/// Why a hub conversion between two versions failed.
+#[derive(Debug)]
+pub(crate) enum BetweenError {
+    /// One of the versions has no spoke: it is not served.
+    MissingVersion,
+    Convert(ConvertError),
+}
+
+/// Renders `obj`, a `kind` at `from` (`apiVersion`), as `to` through the hub. `Ok(None)` for a
+/// kind with no spokes, which has nothing to convert.
+pub(crate) fn between(
+    kind: &str,
+    from: &str,
+    to: &str,
+    obj: &Value,
+) -> Result<Option<Value>, BetweenError> {
     let (from_group, from_version) = split_api_version(from);
     let (to_group, to_version) = split_api_version(to);
-    let hub = (spoke(from_group, kind, from_version)?.to_hub)(obj.clone()).ok()?;
-    encode(to_group, kind, to_version, &hub)
+    if !is_hub_kind(from_group, kind) {
+        return Ok(None);
+    }
+    let (Some(src), Some(dst)) = (
+        spoke(from_group, kind, from_version),
+        spoke(to_group, kind, to_version),
+    ) else {
+        return Err(BetweenError::MissingVersion);
+    };
+    let hub = (src.to_hub)(obj.clone()).map_err(BetweenError::Convert)?;
+    Ok(Some((dst.from_hub)(&hub)))
 }
 
 /// Renders `hub` at the kind's storage version.

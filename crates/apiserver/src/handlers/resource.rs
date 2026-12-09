@@ -488,7 +488,7 @@ pub(crate) async fn create_resource<S: Store>(
             &api_version,
             None,
             None,
-        );
+        )?;
 
     // Dry-run: validation and admission passed; return the would-be created object without persisting.
     if create_query.is_dry_run() {
@@ -1088,7 +1088,7 @@ pub(crate) async fn replace_resource<S: Store>(
                 &group_version(&group, &version),
                 None,
                 None,
-            );
+            )?;
 
         // Dry-run: validation and admission passed; return the would-be result without persisting.
         if replace_query.is_dry_run() {
@@ -1594,7 +1594,7 @@ pub(crate) async fn do_patch<S: Store>(
             force,
             &field_request(&manager, &api_version, &now),
         )
-        .map_err(crate::field_manager::Conflict::into_status)?;
+        .map_err(crate::field_manager::PlanError::into_status)?;
         resolve_valid_name(&mut obj, group, plural, &meta.kind)?;
         stamp_metadata(&mut obj);
         if meta.kind == "VolumeAttributesClass" {
@@ -1827,7 +1827,7 @@ pub(crate) async fn do_patch<S: Store>(
                     force,
                     &field_request(&manager, &api_version, &now),
                 )
-                .map_err(crate::field_manager::Conflict::into_status)?;
+                .map_err(crate::field_manager::PlanError::into_status)?;
                 // The winner of the create race already persisted this object, so from here
                 // this is an update, not a create — same has_status_subresource restore as
                 // the main patch loop below (see its stored_status), needed here too since
@@ -2202,7 +2202,7 @@ pub(crate) async fn do_patch<S: Store>(
                     force,
                     &field_request(&manager, &api_version, &now),
                 )
-                .map_err(crate::field_manager::Conflict::into_status)?,
+                .map_err(crate::field_manager::PlanError::into_status)?,
             )
         } else {
             None
@@ -2524,7 +2524,7 @@ pub(crate) async fn do_patch<S: Store>(
                 before,
                 &mut current.body,
                 &field_request(&manager, &api_version, &now),
-            ),
+            )?,
             (None, None) => {}
         }
 
@@ -3515,7 +3515,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
             &api_version,
             None,
             None,
-        );
+        )?;
 
     // LimitRange: inject defaults then validate min/max bounds (pods only).
     obj.body = limit_range::apply_limit_ranges(&state, obj.body, &ns, &plural).await?;
@@ -4267,7 +4267,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
                 &group_version(&group, &version),
                 None,
                 None,
-            );
+            )?;
 
         // A user PUT on an Endpoints object signals that the endpoints are now user-managed,
         // not service-controller-managed.  Clear the annotation the KCM endpoints-controller
