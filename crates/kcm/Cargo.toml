@@ -7,7 +7,6 @@ license = "Apache-2.0"
 [lib]
 name    = "u7s_kcm"
 path    = "src/lib.rs"
-doctest = false
 
 [dependencies]
 u7s-version = { path = "../version" }

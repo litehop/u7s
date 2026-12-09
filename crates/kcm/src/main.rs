@@ -235,10 +235,30 @@ async fn run(thp: Result<(), std::io::Error>) {
 mod tests {
     #[test]
     fn blocking_pool_is_capped_at_one_thread_to_keep_idle_memory_flat() {
-        let debug = format!("{:?}", super::runtime());
-        assert!(
-            debug.contains("max_blocking_threads: 1,"),
-            "each extra blocking thread leaves a ~2 MiB malloc arena behind; got: {debug}"
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::Arc;
+        let (running, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let rt = super::runtime().build().unwrap();
+        rt.block_on(async {
+            let jobs: Vec<_> = (0..4)
+                .map(|_| {
+                    let (running, peak) = (running.clone(), peak.clone());
+                    tokio::task::spawn_blocking(move || {
+                        let now = running.fetch_add(1, SeqCst) + 1;
+                        peak.fetch_max(now, SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        running.fetch_sub(1, SeqCst);
+                    })
+                })
+                .collect();
+            for j in jobs {
+                j.await.unwrap();
+            }
+        });
+        assert_eq!(
+            peak.load(SeqCst),
+            1,
+            "each extra blocking thread leaves a ~2 MiB malloc arena behind"
         );
     }
 }

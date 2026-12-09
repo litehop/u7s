@@ -712,7 +712,8 @@ impl Controller {
                 continue;
             }
             let path = claim_path(&set.namespace, &name);
-            self.update_claim_refs(
+            update_claim_refs(
+                &self.client,
                 &path,
                 c.metadata.resource_version.as_deref(),
                 logic::updated_claim_refs(&refs, set, pod),
@@ -723,22 +724,6 @@ impl Controller {
                 })?;
         }
         Ok(())
-    }
-
-    /// Upstream `UpdateClaim`: an Update of the claim. The cache keeps only the fields the
-    /// controller reads, so the live claim is read for the full object and pinned to the cached
-    /// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
-    async fn update_claim_refs(
-        &self,
-        path: &str,
-        rv: Option<&str>,
-        refs: Vec<Value>,
-    ) -> Result<(), String> {
-        let pin = claim_refs_pin(path, rv, refs)?;
-        api::update_live(&self.client, path, path, pin)
-            .await?
-        .map(|_| ())
-        .ok_or_else(|| format!("{path}: not found"))
     }
 
     async fn patch(&self, path: &str, patch: &Value, content_type: &str) -> Result<(), String> {
@@ -1103,6 +1088,22 @@ where
     }
 }
 
+/// Upstream `UpdateClaim`: an Update of the claim. The cache keeps only the fields the
+/// controller reads, so the live claim is read for the full object and pinned to the cached
+/// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
+async fn update_claim_refs(
+    client: &HyperApiClient,
+    path: &str,
+    rv: Option<&str>,
+    refs: Vec<Value>,
+) -> Result<(), String> {
+    let pin = claim_refs_pin(path, rv, refs)?;
+    api::update_live(client, path, path, pin)
+        .await?
+        .map(|_| ())
+        .ok_or_else(|| format!("{path}: not found"))
+}
+
 /// The edit `update_claim_refs` applies to the live claim: the new ownerReferences, pinned to the
 /// cached resourceVersion. A claim without one cannot be pinned, so no edit is produced.
 fn claim_refs_pin(
@@ -1132,5 +1133,31 @@ mod tests {
         pin(&mut live);
         assert_eq!(live["metadata"]["resourceVersion"], "7");
         assert_eq!(live["metadata"]["ownerReferences"][0]["kind"], "StatefulSet");
+    }
+
+    #[tokio::test]
+    async fn update_claim_refs_refuses_before_any_request_when_the_cached_claim_has_no_version() {
+        let dir = std::env::temp_dir().join(format!("u7s-sts-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let d = dir.display();
+        let kubeconfig = dir.join("kubeconfig");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "server: https://127.0.0.1:1\ncertificate-authority: {d}/cert.pem\n\
+                 client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
+            ),
+        )
+        .unwrap();
+        let client = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
+        let err = update_claim_refs(&client, "/c", None, vec![]).await.unwrap_err();
+        assert!(
+            err.contains("no resourceVersion"),
+            "the write path must apply the pin (the server is unreachable, so any request \
+             would fail differently); got: {err}"
+        );
     }
 }

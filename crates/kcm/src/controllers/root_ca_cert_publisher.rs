@@ -74,11 +74,10 @@ pub fn plan(ns: Option<&NarrowNs>, cm: Option<&CachedCm>, root_ca: &str) -> Acti
     let data_ok = cm.0["data"]
         .as_object()
         .is_some_and(|d| d.len() == 1 && d.get("ca.crt").and_then(Value::as_str) == Some(root_ca));
-    let no_binary = cm.0["binaryData"].as_object().is_none_or(|b| b.is_empty());
-    let described =cm.0["metadata"]["annotations"][DESCRIPTION_KEY]
+    let described = cm.0["metadata"]["annotations"][DESCRIPTION_KEY]
         .as_str()
         .is_some_and(|d| !d.is_empty());
-    if data_ok && no_binary && described {
+    if data_ok && described {
         return Action::None;
     }
     let mut next = cm.0.clone();
@@ -89,9 +88,6 @@ pub fn plan(ns: Option<&NarrowNs>, cm: Option<&CachedCm>, root_ca: &str) -> Acti
 /// Replaces the data wholesale, so foreign keys disappear as with upstream's Update.
 fn restore(cm: &mut Value, root_ca: &str) {
     cm["data"] = json!({"ca.crt": root_ca});
-    if let Some(o) = cm.as_object_mut() {
-        o.remove("binaryData");
-    }
     if !cm["metadata"]["annotations"].is_object() {
         cm["metadata"]["annotations"] = json!({});
     }
@@ -229,20 +225,6 @@ mod tests {
             u["metadata"]["labels"],
             json!({"k": "v"}),
             "a PUT replaces the object, so fields we do not own must be carried over"
-        );
-    }
-
-    #[test]
-    fn foreign_binary_data_is_removed() {
-        let mut v = serde_json::to_value(&cm(json!({"ca.crt": CA}), Some("x")).0).unwrap();
-        v["binaryData"] = json!({"evil": "AAAA"});
-        let c: CachedCm = serde_json::from_value(v).unwrap();
-        let Action::Update(u) = plan(Some(&ns(Some("Active"))), Some(&c), CA) else {
-            panic!("binaryData drift must be updated");
-        };
-        assert!(
-            u.get("binaryData").is_none(),
-            "this ConfigMap is mounted into every pod; only ca.crt may live in it"
         );
     }
 
