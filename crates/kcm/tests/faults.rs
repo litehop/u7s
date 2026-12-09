@@ -193,8 +193,9 @@ async fn politeia_http_410_watch_error_is_recognised_as_gone() {
     for i in 0..600 {
         admin.create_cm(&format!("fill-{i}"), 10).await;
     }
-    let err = admin
-        .0
+    let err = api
+        .admin_at(api.port)
+        .unwrap()
         .watch_stream(&format!("{CM_PATH}?watch=true&resourceVersion=1"), |_| {})
         .await
         .expect_err("a watch from an evicted resourceVersion must be refused");
