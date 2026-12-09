@@ -33,7 +33,7 @@ use crate::{
 use eligibility::{scheduling_inputs_changed, Constraints};
 use hyper::{Method, StatusCode};
 use logic::{Clock, FailedBackoff, NodePods, BURST_REPLICAS};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -124,7 +124,7 @@ fn template_value(ds: &DaemonSet) -> Result<Value, String> {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     sets: Arc<Informer<DaemonSet>>,
     revisions: Arc<Informer<ControllerRevision>>,
     pods: Arc<Informer<Pod>>,

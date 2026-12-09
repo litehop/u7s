@@ -16,9 +16,9 @@
 //! watch, and a consumer stalled past the server's retained history recovers via
 //! the 410 relist. There is no unbounded queue between informer and handler.
 
+use crate::client::ApiClient;
 use crate::store::Store;
 use hyper::Method;
-use politeia::HyperApiClient;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use std::{
@@ -233,16 +233,16 @@ impl Config {
 /// than a per-controller one, so it is exposed in this form to keep it out of any write path.
 ///
 /// ```compile_fail
-/// fn write(_: &std::sync::Arc<politeia::HyperApiClient>) {}
+/// fn write(_: &std::sync::Arc<u7s_kcm::client::ApiClient>) {}
 /// fn misuse(w: u7s_kcm::informer::WatchClient) {
 ///     write(&w);
 /// }
 /// ```
 #[derive(Clone)]
-pub struct WatchClient(Arc<HyperApiClient>);
+pub struct WatchClient(Arc<ApiClient>);
 
 impl WatchClient {
-    pub fn new(client: Arc<HyperApiClient>) -> Self {
+    pub fn new(client: Arc<ApiClient>) -> Self {
         WatchClient(client)
     }
 }
@@ -455,10 +455,7 @@ pub(crate) fn enc(s: &str) -> String {
     o
 }
 
-async fn list<T: Object>(
-    client: &HyperApiClient,
-    cfg: &Config,
-) -> Result<(Store<T>, String), String> {
+async fn list<T: Object>(client: &ApiClient, cfg: &Config) -> Result<(Store<T>, String), String> {
     let mut m = Store::new();
     let mut cont = String::new();
     loop {
@@ -517,7 +514,7 @@ pub fn decode_page<T: Object>(body: &str, m: &mut Store<T>) -> Result<(String, S
 }
 
 async fn run<T: Object>(
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     cfg: Config,
     shared: Arc<Shared<T>>,
     stats: Arc<Stats>,

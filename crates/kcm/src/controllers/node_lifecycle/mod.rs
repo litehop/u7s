@@ -30,7 +30,7 @@ use logic::{
     Rates, ReadyView, SeenLease, Zones, NO_EXECUTE, NO_SCHEDULE, TAINT_NOT_READY,
     TAINT_UNREACHABLE,
 };
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -148,7 +148,7 @@ fn has_taint(node: &Node, key: &str) -> bool {
 /// GETs `get_path`, applies `edit`, and PUTs the result to `put_path`, again from a fresh read
 /// while the PUT conflicts. `Ok(false)` if the object is gone or `edit` found nothing to do.
 async fn update_live(
-    client: &HyperApiClient,
+    client: &ApiClient,
     get_path: &str,
     put_path: &str,
     edit: impl Fn(&mut Value) -> bool,
@@ -239,7 +239,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 }
 
 struct Shared {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     recorder: Recorder,
     nodes: Arc<Informer<Node>>,
     pods: Arc<Informer<Pod>>,

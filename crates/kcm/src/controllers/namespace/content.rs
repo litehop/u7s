@@ -9,7 +9,8 @@ use crate::{
     informer::enc,
 };
 use hyper::{Method, StatusCode};
-use politeia::{HyperApiClient, ACCEPT_JSON, ACCEPT_METADATA_LIST};
+use crate::client::ApiClient;
+use politeia::{ACCEPT_JSON, ACCEPT_METADATA_LIST};
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::json;
 use std::{collections::BTreeMap, sync::Arc};
@@ -27,7 +28,7 @@ pub trait Backend {
     ) -> Result<(StatusCode, String), String>;
 }
 
-impl Backend for Arc<HyperApiClient> {
+impl Backend for Arc<ApiClient> {
     async fn call(
         &self,
         method: Method,

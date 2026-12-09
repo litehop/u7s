@@ -28,7 +28,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::{Rs, Step};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -79,7 +79,7 @@ fn deployment_path(d: &Deployment) -> String {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     deployments: Arc<Informer<Deployment>>,
     replica_sets: Arc<Informer<ReplicaSet>>,
     pods: Arc<Informer<Pod>>,

@@ -19,7 +19,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::NANOS;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::Value;
 use std::{
     collections::HashSet,
@@ -126,7 +126,7 @@ fn pod_key(p: &Pod) -> String {
     )
 }
 
-struct Controller<T: Workload, C = Arc<HyperApiClient>> {
+struct Controller<T: Workload, C = Arc<ApiClient>> {
     client: C,
     owners: Arc<Informer<T>>,
     pods: Arc<Informer<Pod>>,

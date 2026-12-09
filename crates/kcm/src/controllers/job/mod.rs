@@ -28,7 +28,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::{pod_key, uid_of, Backoff, Eval, Manage};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -127,7 +127,7 @@ impl FinalizerExpectations {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     jobs: Arc<Informer<Job>>,
     pods: Arc<Informer<Pod>>,
     queue: Queue,
@@ -858,7 +858,7 @@ fn job_path(ns: &str, name: &str) -> String {
 }
 
 /// Removes the tracking finalizer. `false` if the pod was already gone.
-async fn patch_finalizer(client: &HyperApiClient, ns: &str, name: &str) -> Result<bool, String> {
+async fn patch_finalizer(client: &ApiClient, ns: &str, name: &str) -> Result<bool, String> {
     let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
     let (st, body) = client
         .request_with_content_type(

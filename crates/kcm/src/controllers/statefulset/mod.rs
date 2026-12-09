@@ -34,7 +34,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use logic::{Condemned, NewStatus, PodRef, PodView, RevisionAction};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -107,7 +107,7 @@ fn template_value(set: &StatefulSet) -> Result<Value, String> {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     sets: Arc<Informer<StatefulSet>>,
     revisions: Arc<Informer<ControllerRevision>>,
     pods: Arc<Informer<Pod>>,
@@ -1019,28 +1019,55 @@ impl Controller {
 
     // ---- status -------------------------------------------------------------------------------
 
-    /// Writes the counts onto the live object (the cache holds only the fields read) and
-    /// repeats on a conflict. A live set that is gone or was replaced needs no status.
+    /// Upstream `UpdateStatefulSetStatus`: one PUT of the status, pinned to the resourceVersion
+    /// of the cached set the counts were computed from. A concurrent writer makes it answer 409,
+    /// which fails the sync so it requeues from the cache (upstream's `RetryOnConflict` re-reads
+    /// the live set; here the cache catches up through its watch). A set that is gone (404)
+    /// needs no status.
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
-        let path = set_path(set);
-        let url = format!("{path}/status");
-        let (client, url_ref) = (&self.client, &url);
-        let computed = status.json();
-        api::put_status(
-            &url,
-            &set.uid,
-            api::STATUS_ATTEMPTS_RETRY_ON_CONFLICT,
-            || get_json(client, &path),
-            |live| async move {
-                client
-                    .request(Method::PUT, url_ref, Some(live.to_string()))
-                    .await
-                    .map_err(|e| format!("PUT {url_ref}: {e:#}"))
-            },
-            |live| api::merge_status(live, &computed),
-        )
-        .await
+        put_set_status(&self.client, set, status.json()).await
     }
+}
+
+async fn put_set_status(
+    client: &ApiClient,
+    set: &StatefulSet,
+    status: Value,
+) -> Result<(), String> {
+    let url = format!("{}/status", set_path(set));
+    let body = status_body(&url, set, status)?;
+    let (st, resp) = client
+        .request(Method::PUT, &url, Some(body.to_string()))
+        .await
+        .map_err(|e| format!("PUT {url}: {e:#}"))?;
+    status_outcome(&url, st, &resp)
+}
+
+/// A conflict is an error: the counts were computed from a stale set, so the sync must requeue
+/// rather than report them as stored.
+fn status_outcome(url: &str, st: StatusCode, resp: &str) -> Result<(), String> {
+    match st {
+        s if s.is_success() => Ok(()),
+        StatusCode::NOT_FOUND => Ok(()),
+        _ => Err(api_error(&format!("PUT {url}"), st, resp)),
+    }
+}
+
+/// The status-subresource body: the set's identity and the cached resourceVersion it is pinned to,
+/// with the new status. Without a version the write could not be pinned, so none is made.
+fn status_body(url: &str, set: &StatefulSet, status: Value) -> Result<Value, String> {
+    let rv = api::require_rv(url, set.resource_version.as_deref())?;
+    Ok(json!({
+        "apiVersion": "apps/v1",
+        "kind": "StatefulSet",
+        "metadata": {
+            "name": set.name,
+            "namespace": set.namespace,
+            "uid": set.uid,
+            "resourceVersion": rv,
+        },
+        "status": status,
+    }))
 }
 
 fn pod_ref(p: &Pod) -> PodRef<'_> {
@@ -1079,7 +1106,9 @@ where
     let next = Arc::new(AtomicUsize::new(0));
     let (_, err) = slow_start_batch(len, 1, || {
         let (f, next) = (f.clone(), next.clone());
-        async move { f(next.fetch_add(1, SeqCst)).await.map(|_| ()) }
+        async move {
+            f(next.fetch_add(1, SeqCst)).await.map(|_| ())
+        }
     })
     .await;
     match err {
@@ -1092,7 +1121,7 @@ where
 /// controller reads, so the live claim is read for the full object and pinned to the cached
 /// resourceVersion; a concurrent writer makes the PUT answer 409 and the sync retries.
 async fn update_claim_refs(
-    client: &HyperApiClient,
+    client: &ApiClient,
     path: &str,
     rv: Option<&str>,
     refs: Vec<Value>,
@@ -1122,6 +1151,40 @@ fn claim_refs_pin(
 mod tests {
     use super::*;
 
+    fn set(rv: Option<&str>) -> StatefulSet {
+        serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "ns", "uid": "u", "resourceVersion": rv},
+            "spec": {"replicas": 1, "serviceName": "s",
+                "selector": {"matchLabels": {"a": "b"}},
+                "template": {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": []}}},
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_conflicting_status_put_fails_the_sync_and_a_vanished_set_does_not() {
+        assert!(
+            status_outcome("/s", StatusCode::CONFLICT, "{}").is_err(),
+            "swallowing 409 would report counts from a stale set as stored and never requeue"
+        );
+        assert!(status_outcome("/s", StatusCode::NOT_FOUND, "{}").is_ok());
+        assert!(status_outcome("/s", StatusCode::OK, "{}").is_ok());
+    }
+
+    #[test]
+    fn the_status_put_carries_the_cached_resource_version_and_is_refused_without_one() {
+        let body = status_body("/s", &set(Some("42")), json!({"replicas": 1})).unwrap();
+        assert_eq!(
+            body["metadata"]["resourceVersion"], "42",
+            "an unpinned status PUT would overwrite a concurrent writer's change to the set"
+        );
+        assert_eq!(body["status"]["replicas"], 1);
+        assert!(
+            status_body("/s", &set(None), json!({})).is_err(),
+            "a cached set without a version cannot be pinned, so no write may be sent"
+        );
+    }
+
     #[test]
     fn claim_owner_update_without_a_cached_version_is_refused_not_sent_unpinned() {
         assert!(
@@ -1133,6 +1196,79 @@ mod tests {
         pin(&mut live);
         assert_eq!(live["metadata"]["resourceVersion"], "7");
         assert_eq!(live["metadata"]["ownerReferences"][0]["kind"], "StatefulSet");
+    }
+
+    #[tokio::test]
+    async fn the_status_put_on_the_wire_is_pinned_to_the_cached_resource_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("u7s-sts-wire-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pair.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(pair.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = Vec::new();
+            let body = loop {
+                let mut chunk = [0u8; 4096];
+                let n = tls.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break (head.lines().next().unwrap().to_string(), body.to_string());
+                    }
+                }
+            };
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let _ = tx.send(body);
+        });
+        let d = dir.display();
+        let kubeconfig = dir.join("kubeconfig");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "server: https://127.0.0.1:{port}\ncertificate-authority: {d}/cert.pem\n\
+                 client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
+            ),
+        )
+        .unwrap();
+        let client =
+            ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+        put_set_status(&client, &set(Some("42")), json!({"replicas": 1}))
+            .await
+            .unwrap();
+        let (line, body) = rx.await.unwrap();
+        assert!(line.starts_with("PUT /apis/apps/v1/namespaces/ns/statefulsets/web/status"));
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["metadata"]["resourceVersion"], "42",
+            "the request that reaches the apiserver must carry the pin; without it a concurrent \
+             writer's change to the set is overwritten"
+        );
+        assert_eq!(body["status"]["replicas"], 1);
     }
 
     #[tokio::test]
@@ -1152,12 +1288,11 @@ mod tests {
             ),
         )
         .unwrap();
-        let client = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
+        let client = ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
         let err = update_claim_refs(&client, "/c", None, vec![]).await.unwrap_err();
         assert!(
             err.contains("no resourceVersion"),
             "the write path must apply the pin (the server is unreachable, so any request \
              would fail differently); got: {err}"
-        );
-    }
+        );    }
 }

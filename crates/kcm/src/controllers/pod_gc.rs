@@ -12,7 +12,7 @@ use crate::{
     store::Store,
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -296,7 +296,7 @@ fn delete_options(uid: &str) -> Value {
     })
 }
 
-async fn force_delete(client: &HyperApiClient, d: &Delete) -> Result<(), String> {
+async fn force_delete(client: &ApiClient, d: &Delete) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{}/pods/{}", d.namespace, d.name);
     tracing::info!("force deleting pod {}/{}", d.namespace, d.name);
     if let Some(patch) = &d.status_patch {

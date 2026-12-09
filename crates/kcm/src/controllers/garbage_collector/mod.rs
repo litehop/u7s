@@ -28,7 +28,8 @@ use discovery::{Discovered, Resource};
 use graph::{AbsentKey, Effects, Graph};
 use hyper::{Method, StatusCode};
 use logic::{Action, Classes, Live, LiveMeta};
-use politeia::{HyperApiClient, ACCEPT_METADATA};
+use crate::client::ApiClient;
+use politeia::{ACCEPT_METADATA};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
@@ -215,7 +216,7 @@ struct Monitor {
 }
 
 struct Gc {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     /// Lists and watches of the monitors. Upstream builds them on the shared root client, so a
     /// per-controller identity's watch cap never sees them; reads of owners and writes stay on
     /// `client`.

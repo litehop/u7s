@@ -25,7 +25,7 @@ use crate::{
     workqueue::{self, RETRY},
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -122,7 +122,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     }
 }
 
-async fn sync_service(client: &HyperApiClient, st: &State, key: &str) -> Result<(), String> {
+async fn sync_service(client: &ApiClient, st: &State, key: &str) -> Result<(), String> {
     let (ns, name) = key
         .split_once('/')
         .ok_or_else(|| format!("bad key {key:?}"))?;

@@ -24,7 +24,7 @@ use content::Content;
 use logic::Next;
 use hyper::Method;
 use jiff::Timestamp;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{sync::Arc, time::Duration};
 
@@ -98,8 +98,8 @@ async fn resync_terminating(
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
-    content: Content<Arc<HyperApiClient>>,
+    client: Arc<ApiClient>,
+    content: Content<Arc<ApiClient>>,
     namespaces: Arc<Informer<NarrowNs>>,
     queue: Queue,
 }

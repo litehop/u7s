@@ -17,6 +17,7 @@
 
 use std::sync::Arc;
 use u7s_kcm::{
+    client::ApiClient,
     clients::ClientFactory,
     controllers::{self, csr_signing, namespace, node_ipam, node_lifecycle, resourcequota, Ctx},
     registry::Registry,
@@ -182,12 +183,12 @@ async fn run(thp: Result<(), std::io::Error>) {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
     });
-    let client = Arc::new(
+    let client = Arc::new(ApiClient::from(
         politeia::kubeconfig_client(&kubeconfig).unwrap_or_else(|e| {
             eprintln!("u7s-kcm: kubeconfig {kubeconfig}: {e:#}");
             std::process::exit(1);
         }),
-    );
+    ));
     let clients = use_sa_credentials.then(|| {
         let token_dir = std::env::var_os("RUNTIME_DIRECTORY")
             .map(std::path::PathBuf::from)
