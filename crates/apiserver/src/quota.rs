@@ -34,7 +34,10 @@ use u7s_quota::{
     pod::{pod_is_terminal, pod_resource_milli, pod_usage_milli, quota_to_pod_resource},
     quantity::parse_quantity_milli,
     quota_resource_covers,
-    scope::{object_matches_scope, object_matches_scope_selector, pod_matches_quota_scope},
+    scope::{
+        object_matches_scope, object_matches_scope_selector, pod_matches_quota_scope,
+        pvc_matches_quota_scope,
+    },
     service_quota_units, source_of, Source, Usage,
 };
 use u7s_store::{ListOptions, Store};
@@ -587,21 +590,30 @@ async fn check_resource_quota_inner<S: Store>(
     for quota in &quotas {
         let quota_name = quota["metadata"]["name"].as_str().unwrap_or("<unknown>");
 
-        // Scope matching: if the quota has scopes, the object must match ALL of them.
-        if let Some(scopes) = quota["spec"]["scopes"].as_array() {
-            let matches = scopes
-                .iter()
-                .filter_map(|s| s.as_str())
-                .all(|scope| object_matches_scope(scope, object));
-            if !matches {
-                // This quota does not apply to the incoming object — skip it entirely.
+        let is_pvc = group.is_empty() && resource == "persistentvolumeclaims";
+        if is_pvc {
+            // A claim has its own scope (VolumeAttributesClass), unrelated to the pod scopes.
+            if object.is_some_and(|pvc| !pvc_matches_quota_scope(quota, pvc)) {
                 continue;
             }
-        }
-        // scopeSelector matching: if the quota has a scopeSelector, the object must match it.
-        let scope_selector = &quota["spec"]["scopeSelector"];
-        if scope_selector.is_object() && !object_matches_scope_selector(scope_selector, object) {
-            continue;
+        } else {
+            // Scope matching: if the quota has scopes, the object must match ALL of them.
+            if let Some(scopes) = quota["spec"]["scopes"].as_array() {
+                let matches = scopes
+                    .iter()
+                    .filter_map(|s| s.as_str())
+                    .all(|scope| object_matches_scope(scope, object));
+                if !matches {
+                    // This quota does not apply to the incoming object — skip it entirely.
+                    continue;
+                }
+            }
+            // scopeSelector matching: if the quota has a scopeSelector, the object must match it.
+            let scope_selector = &quota["spec"]["scopeSelector"];
+            if scope_selector.is_object() && !object_matches_scope_selector(scope_selector, object)
+            {
+                continue;
+            }
         }
 
         let hard = &quota["spec"]["hard"];
@@ -668,6 +680,9 @@ async fn check_resource_quota_inner<S: Store>(
                     let current = if source == Some(Source::Pods) {
                         (pod_entry_baseline(state, namespace, quota, quota_resource).await / 1000)
                             as u64
+                    } else if source == Some(Source::Pvcs) {
+                        (scan_usage(state, namespace, quota, &Source::Pvcs, quota_resource).await
+                            / 1000) as u64
                     } else {
                         let (count_group, count_plural) = source
                             .as_ref()
@@ -1971,6 +1986,72 @@ mod tests {
         assert_eq!(
             used["silver.storageclass.storage.k8s.io/persistentvolumeclaims"],
             "0"
+        );
+    }
+
+    /// A claim quota scoped by VolumeAttributesClass must admit-check claims by the class they
+    /// reference: a second claim of the same class goes over the limit and is denied, while a
+    /// claim of another class is outside the quota and unaffected. The pod-scope matcher
+    /// matches no claim at all, which left the quota silently unenforced.
+    #[tokio::test]
+    async fn check_quota_vac_scoped_pvc_count_denies_second_claim_of_same_class() {
+        let state = make_state();
+        let quota = json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "default" },
+            "spec": {
+                "hard": { "persistentvolumeclaims": "1" },
+                "scopeSelector": { "matchExpressions": [{
+                    "scopeName": "VolumeAttributesClass",
+                    "operator": "In",
+                    "values": ["gold"]
+                }] }
+            }
+        });
+        seed(&state, "/registry/resourcequotas/default/q", quota).await;
+        let pvc = |name: &str, class: &str| {
+            json!({
+                "metadata": { "name": name, "namespace": "default" },
+                "spec": { "volumeAttributesClassName": class,
+                    "resources": { "requests": { "storage": "1Gi" } } }
+            })
+        };
+        seed(
+            &state,
+            "/registry/persistentvolumeclaims/default/c1",
+            pvc("c1", "gold"),
+        )
+        .await;
+        seed(
+            &state,
+            "/registry/persistentvolumeclaims/default/other",
+            pvc("other", "silver"),
+        )
+        .await;
+
+        let same = check_resource_quota(
+            &state,
+            "default",
+            "",
+            "persistentvolumeclaims",
+            Some(&pvc("c2", "gold")),
+        )
+        .await;
+        let err = same.expect_err("second gold claim must exceed the quota of 1");
+        assert_eq!(err.0, axum::http::StatusCode::FORBIDDEN);
+
+        let other = check_resource_quota(
+            &state,
+            "default",
+            "",
+            "persistentvolumeclaims",
+            Some(&pvc("c3", "bronze")),
+        )
+        .await;
+        assert!(
+            other.is_ok(),
+            "a claim of another class is outside the quota"
         );
     }
 
