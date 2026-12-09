@@ -172,6 +172,9 @@ pub fn prepare_live_event(
         std::str::from_utf8(raw).map_err(|e| format!("stored object is not valid UTF-8: {e}"))?;
     let mut parsed: serde_json::Value =
         serde_json::from_str(s).map_err(|e| format!("stored object is not valid JSON: {e}"))?;
+    if !parsed.is_object() {
+        return Err("stored object is not a JSON object".to_string());
+    }
     if !object_matches_label_selector(&parsed, label_selector) {
         return Ok(None);
     }
@@ -342,7 +345,7 @@ fn take_partial_object_metadata(mut obj: serde_json::Value) -> PartialObjectMeta
         .get_mut("metadata")
         .filter(|m| m.is_object())
         .map(serde_json::Value::take)
-        .unwrap_or(serde_json::Value::Null);
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
     drop(obj);
     PartialObjectMetadataEnvelopeOwned {
         api_version: "meta.k8s.io/v1",
@@ -390,16 +393,13 @@ fn finish_deleted_event(
     ndjson_event_value("DELETED", &obj)
 }
 
-/// Serialise a single watch event to NDJSON bytes (including trailing newline).
-/// Returns None on Compacted — the caller should close the stream.
-/// Returns None on corrupt object bytes (invalid UTF-8) — the event is skipped,
-/// a warning is logged, and the stream continues. Emitting null would send invalid
-/// data to Kubernetes clients that may panic or behave incorrectly.
+/// Serialise a DELETED or BOOKMARK watch event to NDJSON bytes (including trailing newline).
+/// Returns None on Compacted — the caller should close the stream. ADDED/MODIFIED must go
+/// through `prepare_live_event`, which reports undecodable stored bytes as an error instead of
+/// skipping the event.
 ///
-/// When `as_partial_object_metadata` is true, ADDED and MODIFIED event objects are
-/// wrapped as PartialObjectMetadata (apiVersion: meta.k8s.io/v1, kind: PartialObjectMetadata,
-/// only metadata preserved). BOOKMARK and DELETED use the caller-supplied api_version/kind
-/// which should also be set to "meta.k8s.io/v1"/"PartialObjectMetadata" by the caller.
+/// BOOKMARK and DELETED use the caller-supplied api_version/kind, which for a
+/// PartialObjectMetadata watch the caller sets to "meta.k8s.io/v1"/"PartialObjectMetadata".
 pub(crate) fn encode_watch_event(
     event: &WatchEvent,
     api_version: &str,
@@ -407,39 +407,10 @@ pub(crate) fn encode_watch_event(
     as_partial_object_metadata: bool,
 ) -> Option<Bytes> {
     match event {
-        WatchEvent::Added(obj) => {
-            let object_json = match std::str::from_utf8(&obj.value) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("watch ADDED event has invalid UTF-8, skipping: {e}");
-                    return None;
-                }
-            };
-            if as_partial_object_metadata {
-                let full: serde_json::Value =
-                    serde_json::from_str(object_json).unwrap_or(serde_json::Value::Null);
-                let envelope = take_partial_object_metadata(full);
-                Some(ndjson_event_value("ADDED", &envelope))
-            } else {
-                Some(ndjson_event_raw("ADDED", object_json))
-            }
-        }
-        WatchEvent::Modified(obj) => {
-            let object_json = match std::str::from_utf8(&obj.value) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!("watch MODIFIED event has invalid UTF-8, skipping: {e}");
-                    return None;
-                }
-            };
-            if as_partial_object_metadata {
-                let full: serde_json::Value =
-                    serde_json::from_str(object_json).unwrap_or(serde_json::Value::Null);
-                let envelope = take_partial_object_metadata(full);
-                Some(ndjson_event_value("MODIFIED", &envelope))
-            } else {
-                Some(ndjson_event_raw("MODIFIED", object_json))
-            }
+        WatchEvent::Added(_) | WatchEvent::Modified(_) => {
+            unreachable!(
+                "Added/Modified are served by prepare_live_event, never encode_watch_event"
+            )
         }
         WatchEvent::Deleted {
             key,
@@ -1486,7 +1457,14 @@ async fn watch_generic_impl<S: Store>(
                                         }
                                     }
                                     let parsed: serde_json::Value = match serde_json::from_str(s) {
-                                        Ok(v) => v,
+                                        Ok(v) if serde_json::Value::is_object(&v) => v,
+                                        Ok(_) => {
+                                            tracing::warn!(prefix = %prefix, key = %obj.key, "watch: stored object is not a JSON object, ending stream with ERROR event");
+                                            yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
+                                                "stored object is not a JSON object",
+                                            ));
+                                            break;
+                                        }
                                         Err(e) => {
                                             tracing::warn!(prefix = %prefix, key = %obj.key, err = %e, "watch: ending stream with ERROR event");
                                             yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
@@ -1523,11 +1501,8 @@ async fn watch_generic_impl<S: Store>(
                                                 prefix = %prefix,
                                                 key = %obj.key,
                                                 err = %e.1.message,
-                                                "watch: CR conversion failed, ending stream with ERROR event"
+                                                "watch: CR conversion webhook failed, closing stream without an event"
                                             );
-                                            yield Ok::<Bytes, axum::BoxError>(conversion_error_line(
-                                                &format!("{event_label} event cannot be converted: {}", e.1.message),
-                                            ));
                                             break;
                                         }
                                     };
@@ -1720,11 +1695,13 @@ async fn watch_generic_impl<S: Store>(
                                                     }
                                                 }
                                                 Err(e) => {
-                                                    convert_err = Some(format!(
-                                                        "DELETED event cannot be converted: {}",
-                                                        e.1.message
-                                                    ));
-                                                    false
+                                                    tracing::warn!(
+                                                        prefix = %prefix,
+                                                        key = %key,
+                                                        err = %e.1.message,
+                                                        "watch: CR conversion webhook failed, closing stream without an event"
+                                                    );
+                                                    break;
                                                 }
                                             }
                                         } else {
@@ -1845,91 +1822,6 @@ mod tests {
     use super::super::generic::apply_label_selector;
     use super::*;
     use u7s_store::WatchEvent;
-
-    // -- encode_watch_event: resourceVersion in ADDED events --
-
-    /// Conformance: watch ADDED event payloads must include a non-empty
-    /// metadata.resourceVersion. Kubernetes clients use this to track progress
-    /// through the watch stream and to issue subsequent watches from a known point.
-    /// A missing or empty resourceVersion causes clients to re-list indefinitely.
-    #[test]
-    fn encode_watch_event_added_includes_resource_version() {
-        // Simulate the object as stored by store.put(): bytes already have
-        // metadata.resourceVersion stamped by stamp_resource_version().
-        let obj_json = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {
-                "name": "my-cm",
-                "namespace": "default",
-                "resourceVersion": "42"
-            }
-        });
-        let value = bytes::Bytes::from(serde_json::to_vec(&obj_json).unwrap());
-        let event = WatchEvent::Added(u7s_store::StoreObject {
-            key: "/registry/configmaps/default/my-cm".into(),
-            value,
-            revision: 42,
-        });
-
-        let chunk = encode_watch_event(&event, "v1", "ConfigMap", false)
-            .expect("ADDED event must produce a chunk");
-
-        let line = std::str::from_utf8(&chunk).unwrap().trim_end();
-        let decoded: serde_json::Value =
-            serde_json::from_str(line).expect("chunk must be valid JSON");
-
-        assert_eq!(decoded["type"], "ADDED", "event type must be ADDED");
-
-        let rv = decoded["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            !rv.is_empty(),
-            "object.metadata.resourceVersion must be non-empty in ADDED event; \
-             Kubernetes watch clients cannot track progress without it"
-        );
-        assert_eq!(
-            rv, "42",
-            "resourceVersion must match the value stamped by store.put()"
-        );
-    }
-
-    /// Mirror of the ADDED test for MODIFIED events: same conformance requirement.
-    #[test]
-    fn encode_watch_event_modified_includes_resource_version() {
-        let obj_json = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": {
-                "name": "my-cm",
-                "namespace": "default",
-                "resourceVersion": "99"
-            }
-        });
-        let value = bytes::Bytes::from(serde_json::to_vec(&obj_json).unwrap());
-        let event = WatchEvent::Modified(u7s_store::StoreObject {
-            key: "/registry/configmaps/default/my-cm".into(),
-            value,
-            revision: 99,
-        });
-
-        let chunk = encode_watch_event(&event, "v1", "ConfigMap", false)
-            .expect("MODIFIED event must produce a chunk");
-
-        let decoded: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&chunk).unwrap().trim_end()).unwrap();
-
-        assert_eq!(decoded["type"], "MODIFIED");
-        let rv = decoded["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            !rv.is_empty(),
-            "object.metadata.resourceVersion must be non-empty in MODIFIED event"
-        );
-        assert_eq!(rv, "99");
-    }
 
     /// Regression: DELETED watch event must carry the full last-known object body (including
     /// .spec) when the store provides it, not a metadata-only tombstone.
@@ -2384,118 +2276,37 @@ mod tests {
         );
     }
 
-    /// `take_partial_object_metadata` used to use `obj["metadata"].take()` (serde_json
-    /// `IndexMut`), which panics whenever `obj` itself is not a JSON object — e.g. a corrupt
-    /// store entry whose raw bytes are a bare scalar, reachable through `prepare_live_event`
-    /// with both selectors empty (an empty selector always "matches", so a non-object parse
-    /// isn't filtered out upstream the way a real object failing the selector would be). A
-    /// panic here would take down the whole watch stream, not just skip the one corrupt object.
+    /// A stored row that parses as JSON but is not an object (bare scalar) is a decode failure
+    /// upstream, so the watch ends with an ERROR instead of emitting `metadata: null` — a null
+    /// metadata object would make client-go's informer cache panic on key extraction.
     #[test]
-    fn prepare_live_event_does_not_panic_on_non_object_store_entry_as_partial_object_metadata() {
-        let got = prepare_live_event(
-            b"5",
-            "MODIFIED",
-            "",
-            "configmaps",
-            "v1",
-            "ConfigMap",
-            true,
-            "",
-            &FieldSelector::default(),
-        )
-        .unwrap()
-        .expect(
-            "a non-object but validly-parsed store entry still passes an empty selector and \
-             must still produce an event, not None",
-        );
-
-        let expected = "{\"type\":\"MODIFIED\",\"object\":{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"PartialObjectMetadata\",\"metadata\":null}}\n";
-        assert_eq!(
-            got.as_ref(),
-            expected.as_bytes(),
-            "a non-object stored entry must fall back to metadata: null, matching \
-             to_partial_object_metadata's graceful handling of the same input, instead of \
-             panicking and killing the whole watch stream"
-        );
+    fn prepare_live_event_rejects_non_object_store_entry() {
+        for partial in [false, true] {
+            let got = prepare_live_event(
+                b"5",
+                "MODIFIED",
+                "",
+                "configmaps",
+                "v1",
+                "ConfigMap",
+                partial,
+                "",
+                &FieldSelector::default(),
+            );
+            assert_eq!(
+                got,
+                Err("stored object is not a JSON object".to_string()),
+                "partial={partial}: a scalar stored row must surface as an error"
+            );
+        }
     }
 
-    /// Regression guard: if encode_watch_event ever strips metadata.resourceVersion
-    /// (e.g. by rebuilding the object from scratch), this test must fail.
+    /// An object row lacking `metadata` projects to an empty metadata object, as upstream's
+    /// zero-valued ObjectMeta does, never `null`.
     #[test]
-    fn encode_watch_event_added_without_resource_version_in_blob_yields_empty() {
-        // Object stored WITHOUT resourceVersion (should not happen in practice,
-        // but verifies the test is sensitive to presence/absence of the field).
-        let obj_json = serde_json::json!({
-            "apiVersion": "v1",
-            "kind": "ConfigMap",
-            "metadata": { "name": "bare" }
-        });
-        let value = bytes::Bytes::from(serde_json::to_vec(&obj_json).unwrap());
-        let event = WatchEvent::Added(u7s_store::StoreObject {
-            key: "/registry/configmaps/default/bare".into(),
-            value,
-            revision: 7,
-        });
-
-        let chunk = encode_watch_event(&event, "v1", "ConfigMap", false).unwrap();
-        let decoded: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&chunk).unwrap().trim_end()).unwrap();
-
-        // This asserts the negative: if stamp_resource_version is NOT called, the field is absent.
-        // The fact that the two tests above pass (with rv="42"/"99") proves encode_watch_event
-        // does NOT inject the field itself — it relies entirely on store.put() to stamp it.
-        let rv = decoded["object"]["metadata"]["resourceVersion"]
-            .as_str()
-            .unwrap_or("");
-        assert!(
-            rv.is_empty(),
-            "without stamping, resourceVersion must be absent — \
-             encode_watch_event must not synthesize it from StoreObject.revision"
-        );
-    }
-
-    /// Regression: encode_watch_event must skip (return None) for ADDED events whose
-    /// stored bytes are not valid UTF-8, rather than emitting {"type":"ADDED","object":null}.
-    ///
-    /// Kubernetes clients (controller-runtime, client-go) do not expect null objects in
-    /// watch streams and may panic or enter a bad state when they receive one. A corrupt
-    /// store entry must not propagate to clients; the stream must continue for subsequent
-    /// valid events.
-    #[test]
-    fn encode_watch_event_added_with_invalid_utf8_is_skipped() {
-        let corrupt_bytes = bytes::Bytes::from(vec![0xFF, 0xFE, 0x00]);
-        let event = WatchEvent::Added(u7s_store::StoreObject {
-            key: "/registry/configmaps/default/corrupt".into(),
-            value: corrupt_bytes,
-            revision: 1,
-        });
-
-        let result = encode_watch_event(&event, "v1", "ConfigMap", false);
-
-        assert!(
-            result.is_none(),
-            "encode_watch_event must skip (return None) for ADDED events with invalid UTF-8, \
-             not emit {{\"type\":\"ADDED\",\"object\":null}} which breaks Kubernetes watch clients"
-        );
-    }
-
-    /// Regression: same as above but for MODIFIED events.
-    #[test]
-    fn encode_watch_event_modified_with_invalid_utf8_is_skipped() {
-        let corrupt_bytes = bytes::Bytes::from(vec![0xFF, 0xFE]);
-        let event = WatchEvent::Modified(u7s_store::StoreObject {
-            key: "/registry/configmaps/default/corrupt".into(),
-            value: corrupt_bytes,
-            revision: 2,
-        });
-
-        let result = encode_watch_event(&event, "v1", "ConfigMap", false);
-
-        assert!(
-            result.is_none(),
-            "encode_watch_event must skip (return None) for MODIFIED events with invalid UTF-8, \
-             not emit {{\"type\":\"MODIFIED\",\"object\":null}} which breaks Kubernetes watch clients"
-        );
+    fn partial_object_metadata_without_metadata_is_empty_object() {
+        let got = take_partial_object_metadata(serde_json::json!({"spec": {}}));
+        assert_eq!(got.metadata, serde_json::json!({}));
     }
 
     /// prepare_fast_live_event's zero-parse branch must produce bytes byte-identical to the
@@ -3921,6 +3732,104 @@ mod tests {
         store.delete(key, None).await.unwrap();
         let lines = drain_watch_until_closed(resp).await;
         assert_error_event_then_eof(&lines);
+    }
+
+    /// Serves a conversion webhook that always answers Failure and counts its calls.
+    async fn failing_conversion_webhook() -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let router = axum::Router::new().route(
+            "/convert",
+            axum::routing::post(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::Json(serde_json::json!({
+                        "apiVersion": "apiextensions.k8s.io/v1",
+                        "kind": "ConversionReview",
+                        "response": {
+                            "uid": "u",
+                            "result": {"status": "Failure", "message": "boom"}
+                        }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (format!("http://{addr}/convert"), hits, handle)
+    }
+
+    /// Upstream's watch handler logs "Failed to encode watch event" and closes the stream with
+    /// no ERROR event when the CR conversion webhook fails at encode time. Sending an ERROR
+    /// here (as for undecodable stored rows) would diverge from what client-go sees from a
+    /// real apiserver. The hit counter proves the close came from the webhook failing, not
+    /// from the event never being processed.
+    #[tokio::test]
+    async fn cr_webhook_failure_closes_stream_without_error_event() {
+        for deleted in [false, true] {
+            let (url, hits, _server) = failing_conversion_webhook().await;
+            let (state, store) = hpa_state().await;
+            let prefix = "/registry/example.io/widgets/default/";
+            let key = format!("{prefix}w");
+            let body = bytes::Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "apiVersion": "example.io/v1", "kind": "Widget",
+                    "metadata": {"name": "w", "namespace": "default"}
+                }))
+                .unwrap(),
+            );
+            let mut rv = 0;
+            if deleted {
+                rv = store.put(&key, body.clone(), Some(0)).await.unwrap();
+            }
+            let cfg = WatchConfig {
+                prefix: prefix.into(),
+                api_version: "example.io/v2".into(),
+                kind: "Widget".into(),
+                from_revision: rv,
+                initial_items: None,
+                explicit_no_initial_events: rv == 0,
+                label_selector: None,
+                field_selector: None,
+                allow_watch_bookmarks: false,
+                username: "test-user".into(),
+                as_partial_object_metadata: false,
+                group: "example.io".into(),
+                plural: "widgets".into(),
+                timeout_seconds: Some(30),
+            };
+            let ctx = CrFieldSelectorContext {
+                namespaced: true,
+                selectable_fields: vec![],
+                conversion_webhook_client_config: Some(serde_json::json!({"url": url})),
+                desired_api_version: "example.io/v2".into(),
+            };
+            let resp = watch_generic_for_cr(state, cfg, ctx)
+                .await
+                .unwrap_or_else(|_| panic!("watch must open"));
+            if deleted {
+                store.delete(key, None).await.unwrap();
+            } else {
+                store.put(&key, body, Some(0)).await.unwrap();
+            }
+            let lines = drain_watch_until_closed(resp).await;
+            assert!(
+                lines.is_empty(),
+                "deleted={deleted}: webhook failure must close the stream with no event, got {lines:?}"
+            );
+            assert!(
+                hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+                "deleted={deleted}: the conversion webhook must have been called"
+            );
+        }
     }
 
     /// A watch opened without a resourceVersion must see each object once, in its current

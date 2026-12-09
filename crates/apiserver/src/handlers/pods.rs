@@ -415,7 +415,7 @@ async fn create_pod_from_object<S: Store>(
         serde_json::Value::String(compute_qos_class(&obj.body).to_owned());
 
     if let Some(writer) = writer {
-        writer.record(&serde_json::Value::Null, &mut obj.body, "v1", None, None);
+        writer.record(&serde_json::Value::Null, &mut obj.body, "v1", None, None)?;
     }
     // Dry-run: validation passed; return the would-be created object without persisting.
     if dry_run {
@@ -752,7 +752,7 @@ pub(crate) async fn replace_pod<S: Store>(
         // discarded in favor of the server's own record.
         obj.body["status"] = stored_status;
         crate::field_manager::WriteIdentity::new(replace_query.field_manager.as_deref(), &headers)
-            .record(&stored_obj.body, &mut obj.body, "v1", None, None);
+            .record(&stored_obj.body, &mut obj.body, "v1", None, None)?;
 
         // Dry-run: validation and admission passed; return the would-be replaced object without
         // persisting — mirrors replace_namespaced_resource's dry-run early-return in resource.rs.
@@ -1522,7 +1522,7 @@ pub(crate) async fn patch_pod<S: Store>(
                 force,
                 &field_request,
             )
-            .map_err(crate::field_manager::Conflict::into_status)?
+            .map_err(crate::field_manager::PlanError::into_status)?
             .record(&mut obj.body);
             let resp =
                 create_pod_from_object(&state, &ns, &user, patch_query.is_dry_run(), None, obj)
@@ -1541,7 +1541,7 @@ pub(crate) async fn patch_pod<S: Store>(
                     force,
                     &field_request,
                 )
-                .map_err(crate::field_manager::Conflict::into_status)?,
+                .map_err(crate::field_manager::PlanError::into_status)?,
             )
         } else {
             None
@@ -1653,7 +1653,7 @@ pub(crate) async fn patch_pod<S: Store>(
         match (&ssa_plan, &before_patch) {
             (Some(plan), _) => plan.record(&mut current_obj.body),
             (None, Some(before)) => {
-                crate::field_manager::record_update(before, &mut current_obj.body, &field_request)
+                crate::field_manager::record_update(before, &mut current_obj.body, &field_request)?
             }
             (None, None) => {}
         }
@@ -2264,55 +2264,7 @@ fn set_disruption_target_condition(
 mod watch_tests {
     use super::*;
     use bytes::Bytes;
-    use u7s_store::{StoreObject, WatchEvent};
-
-    fn make_store_object(key: &str, revision: u64, json: serde_json::Value) -> StoreObject {
-        StoreObject {
-            key: key.to_string(),
-            value: Bytes::from(serde_json::to_vec(&json).unwrap()),
-            revision,
-        }
-    }
-
-    /// encode_watch_event (shared via generic) for Added emits {"type":"ADDED","object":...}\n
-    /// and the object bytes are valid JSON from the stored value.
-    #[test]
-    fn encode_added_roundtrip() {
-        let obj = make_store_object(
-            "/registry/pods/default/nginx",
-            5,
-            serde_json::json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"nginx","resourceVersion":"5"}}),
-        );
-        let bytes =
-            crate::handlers::watch::encode_watch_event(&WatchEvent::Added(obj), "v1", "Pod", false)
-                .expect("should encode");
-        let line = std::str::from_utf8(&bytes).unwrap();
-        assert!(line.ends_with('\n'), "NDJSON must end with newline");
-
-        let parsed: serde_json::Value = serde_json::from_str(line.trim_end()).unwrap();
-        assert_eq!(parsed["type"], "ADDED");
-        assert_eq!(parsed["object"]["metadata"]["name"], "nginx");
-    }
-
-    /// encode_watch_event for Modified emits {"type":"MODIFIED","object":...}\n
-    #[test]
-    fn encode_modified() {
-        let obj = make_store_object(
-            "/registry/pods/default/nginx",
-            7,
-            serde_json::json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"nginx","resourceVersion":"7"}}),
-        );
-        let bytes = crate::handlers::watch::encode_watch_event(
-            &WatchEvent::Modified(obj),
-            "v1",
-            "Pod",
-            false,
-        )
-        .expect("should encode");
-        let parsed: serde_json::Value =
-            serde_json::from_str(std::str::from_utf8(&bytes).unwrap().trim_end()).unwrap();
-        assert_eq!(parsed["type"], "MODIFIED");
-    }
+    use u7s_store::WatchEvent;
 
     /// DELETED watch events must carry the full last-known object body so that
     /// informer tombstone handlers (DeletedFinalStateUnknown) can match the deleted
@@ -2812,7 +2764,7 @@ pub(crate) async fn replace_pod_status<S: Store>(
             "v1",
             Some("status"),
             None,
-        );
+        )?;
 
         // Dry-run: return the would-be status object without persisting — mirrors
         // put_resource_status's dry-run early-return.
@@ -3150,7 +3102,7 @@ pub(crate) async fn patch_pod_status<S: Store>(
             &mut current_obj.body,
             "",
             "v1",
-        );
+        )?;
 
         // Dry-run: validation passed; return the would-be patched status without
         // persisting — mirrors replace_pod_status's dry-run early-return.
@@ -3772,7 +3724,7 @@ pub(crate) async fn patch_pod_resize<S: Store>(
             "v1",
             "resize",
             None,
-        );
+        )?;
 
         // Dry-run: validation passed; return the would-be resized pod without persisting —
         // mirrors replace_pod's dry-run early-return.
@@ -4171,7 +4123,7 @@ pub(crate) async fn patch_ephemeral_containers<S: Store>(
             "v1",
             "ephemeralcontainers",
             None,
-        );
+        )?;
 
         // Dry-run: validation passed; return the would-be patched pod without persisting —
         // mirrors replace_pod's dry-run early-return.
@@ -4241,7 +4193,7 @@ pub(crate) async fn put_ephemeral_containers<S: Store>(
             "v1",
             Some("ephemeralcontainers"),
             None,
-        );
+        )?;
 
         // Dry-run: validation passed; return the would-be replaced pod without persisting —
         // mirrors replace_pod's dry-run early-return.

@@ -58,6 +58,8 @@ mod put_server_owned_metadata_tests;
 #[cfg(test)]
 mod request_meta_cas_tests;
 pub mod resource;
+#[cfg(test)]
+mod resource_quota_scopes_tests;
 pub mod scale;
 #[cfg(test)]
 mod server_owned_metadata_admission_tests;

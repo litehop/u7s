@@ -900,7 +900,7 @@ fn record_crd_write(
         API_VERSION,
         None,
         None,
-    );
+    )?;
     crd.metadata.managed_fields = after["metadata"].get("managedFields").cloned();
     Ok(())
 }
@@ -2262,7 +2262,7 @@ pub async fn put_crd_status<S: Store>(
         &mut current.body,
         GROUP,
         "v1",
-    );
+    )?;
 
     // Dry-run: return the would-be status object without persisting — mirrors
     // put_resource_status's dry-run early-return.
@@ -2395,7 +2395,7 @@ pub async fn patch_crd_status<S: Store>(
         &mut current.body,
         GROUP,
         "v1",
-    );
+    )?;
 
     // Dry-run: same convergence point as reject_non_object_status above — return the
     // would-be patched status object without persisting.

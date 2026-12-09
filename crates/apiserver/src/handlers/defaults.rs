@@ -1437,8 +1437,49 @@ fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
                 .map_err(crate::status::Status::unprocessable_entity)?;
             event_invalid(group, plural, Some(old), new)
         }),
+        ("", "resourcequotas") => Some(|_, _, old, new| {
+            let errs = validate_resource_quota_update(old, new);
+            if errs.is_empty() {
+                return Ok(());
+            }
+            let name = new["metadata"]["name"].as_str().unwrap_or_default();
+            Err(crate::status::Status::invalid_fields(
+                "",
+                "ResourceQuota",
+                name,
+                &errs,
+            ))
+        }),
         _ => None,
     }
+}
+
+/// Upstream `ValidateResourceQuotaUpdate`: `spec.scopes` is compared as a set and is
+/// immutable, since usage already tracked under the old scopes would silently change meaning.
+fn validate_resource_quota_update(
+    old: &serde_json::Value,
+    new: &serde_json::Value,
+) -> Vec<crate::status::FieldError> {
+    let set = |v: &serde_json::Value| -> std::collections::BTreeSet<String> {
+        v["spec"]["scopes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str().map(str::to_owned))
+            .collect()
+    };
+    if set(old) == set(new) {
+        return Vec::new();
+    }
+    let shown = match &new["spec"]["scopes"] {
+        serde_json::Value::Null => "null".to_owned(),
+        v => v.to_string(),
+    };
+    vec![crate::status::FieldError::invalid(
+        "spec.scopes",
+        shown,
+        "field is immutable",
+    )]
 }
 
 pub(crate) fn update_validation_needs_old_object(group: &str, plural: &str) -> bool {

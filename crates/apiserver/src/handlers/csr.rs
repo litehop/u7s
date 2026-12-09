@@ -568,7 +568,7 @@ pub async fn create_csr<S: Store>(
         "certificates.k8s.io/v1",
         None,
         None,
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be created object without
     // persisting — mirrors create_resource's dry-run early-return in resource.rs.

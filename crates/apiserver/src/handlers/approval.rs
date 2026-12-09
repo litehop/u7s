@@ -49,7 +49,7 @@ fn record_approval_write(
     before: &serde_json::Value,
     after: &mut serde_json::Value,
     plan: Option<&crate::field_manager::ApplyPlan>,
-) {
+) -> Result<(), crate::status::StatusError> {
     crate::field_manager::WriteIdentity::new(None, headers).record_subresource_write(
         plan,
         before,
@@ -57,7 +57,7 @@ fn record_approval_write(
         "certificates.k8s.io/v1",
         "approval",
         None,
-    );
+    )
 }
 
 /// An apply to `/approval` owns the conditions and the metadata it writes; the rest of
@@ -183,7 +183,7 @@ pub async fn put_approval<S: Store>(
         )?;
         current.body =
             admit_approval(&state, &name, &user, &headers, &old_body, current.body).await?;
-        record_approval_write(&headers, &old_body, &mut current.body, None);
+        record_approval_write(&headers, &old_body, &mut current.body, None)?;
 
         // Dry-run: return the would-be approval object without persisting — mirrors
         // put_resource_status's dry-run early-return.
@@ -333,7 +333,7 @@ pub async fn patch_approval<S: Store>(
 
         current.body =
             admit_approval(&state, &name, &user, &headers, &old_body, current.body).await?;
-        record_approval_write(&headers, &old_body, &mut current.body, ssa_plan.as_ref());
+        record_approval_write(&headers, &old_body, &mut current.body, ssa_plan.as_ref())?;
 
         // Dry-run: return the would-be patched approval object without persisting —
         // mirrors put_approval's dry-run early-return above.

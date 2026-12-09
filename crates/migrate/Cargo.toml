@@ -7,7 +7,6 @@ license = "Apache-2.0"
 [lib]
 name    = "u7s_migrate"
 path    = "src/lib.rs"
-doctest = false
 
 [[bin]]
 name = "u7s"

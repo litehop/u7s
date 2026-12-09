@@ -488,7 +488,7 @@ pub(crate) async fn create_resource<S: Store>(
             &api_version,
             None,
             None,
-        );
+        )?;
 
     // Dry-run: validation and admission passed; return the would-be created object without persisting.
     if create_query.is_dry_run() {
@@ -866,9 +866,12 @@ pub(crate) async fn replace_resource<S: Store>(
             old_object,
         ) = if needs_stored_read {
             let parsed = match gu.read().await? {
-                Some(stored) => {
-                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
-                }
+                Some(stored) => Some(stored_value_at_request_version(
+                    &stored.value,
+                    &group,
+                    &version,
+                    &plural,
+                )?),
                 None => None,
             };
 
@@ -1088,7 +1091,7 @@ pub(crate) async fn replace_resource<S: Store>(
                 &group_version(&group, &version),
                 None,
                 None,
-            );
+            )?;
 
         // Dry-run: validation and admission passed; return the would-be result without persisting.
         if replace_query.is_dry_run() {
@@ -1594,7 +1597,7 @@ pub(crate) async fn do_patch<S: Store>(
             force,
             &field_request(&manager, &api_version, &now),
         )
-        .map_err(crate::field_manager::Conflict::into_status)?;
+        .map_err(crate::field_manager::PlanError::into_status)?;
         resolve_valid_name(&mut obj, group, plural, &meta.kind)?;
         stamp_metadata(&mut obj);
         if meta.kind == "VolumeAttributesClass" {
@@ -1827,7 +1830,7 @@ pub(crate) async fn do_patch<S: Store>(
                     force,
                     &field_request(&manager, &api_version, &now),
                 )
-                .map_err(crate::field_manager::Conflict::into_status)?;
+                .map_err(crate::field_manager::PlanError::into_status)?;
                 // The winner of the create race already persisted this object, so from here
                 // this is an update, not a create — same has_status_subresource restore as
                 // the main patch loop below (see its stored_status), needed here too since
@@ -2202,7 +2205,7 @@ pub(crate) async fn do_patch<S: Store>(
                     force,
                     &field_request(&manager, &api_version, &now),
                 )
-                .map_err(crate::field_manager::Conflict::into_status)?,
+                .map_err(crate::field_manager::PlanError::into_status)?,
             )
         } else {
             None
@@ -2524,7 +2527,7 @@ pub(crate) async fn do_patch<S: Store>(
                 before,
                 &mut current.body,
                 &field_request(&manager, &api_version, &now),
-            ),
+            )?,
             (None, None) => {}
         }
 
@@ -3515,7 +3518,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
             &api_version,
             None,
             None,
-        );
+        )?;
 
     // LimitRange: inject defaults then validate min/max bounds (pods only).
     obj.body = limit_range::apply_limit_ranges(&state, obj.body, &ns, &plural).await?;
@@ -3962,9 +3965,12 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             old_object,
         ) = if needs_stored_read {
             let parsed = match gu.read().await? {
-                Some(stored) => {
-                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
-                }
+                Some(stored) => Some(stored_value_at_request_version(
+                    &stored.value,
+                    &group,
+                    &version,
+                    &plural,
+                )?),
                 None => None,
             };
 
@@ -4267,7 +4273,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
                 &group_version(&group, &version),
                 None,
                 None,
-            );
+            )?;
 
         // A user PUT on an Endpoints object signals that the endpoints are now user-managed,
         // not service-controller-managed.  Clear the annotation the KCM endpoints-controller
@@ -5763,19 +5769,15 @@ pub(crate) fn object_at_request_version(
     Ok(obj)
 }
 
-/// [`object_at_request_version`] for callers that tolerate an unparseable row as absent.
+/// [`object_at_request_version`] as a bare value. An unparseable row is a 500, as upstream
+/// surfaces a stored object that fails to decode, never an absent object a PUT could overwrite.
 pub(crate) fn stored_value_at_request_version(
     stored: &Bytes,
     group: &str,
     version: &str,
     plural: &str,
-) -> Result<Option<serde_json::Value>, crate::status::StatusError> {
-    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
-        return Ok(None);
-    };
-    crate::convert::to_request_version(group, plural, version, &mut v)
-        .map_err(|e| Status::internal(e.to_string()))?;
-    Ok(Some(v))
+) -> Result<serde_json::Value, crate::status::StatusError> {
+    object_at_request_version(stored, group, version, plural).map(|o| o.body)
 }
 
 pub(crate) fn inject_type_meta(

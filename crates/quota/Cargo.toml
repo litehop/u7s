@@ -7,7 +7,6 @@ license = "Apache-2.0"
 [lib]
 name    = "u7s_quota"
 path    = "src/lib.rs"
-doctest = false
 
 [dependencies]
 serde_json = "1"

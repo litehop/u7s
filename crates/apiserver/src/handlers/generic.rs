@@ -1261,6 +1261,8 @@ pub(crate) async fn delete_collection_item<S: Store>(
                 Drain::Lost => continue,
             }
         };
+        let soft = crate::convert::restamp_stored(ctx.0, ctx.1, soft)
+            .map_err(|e| crate::status::Status::internal(e.to_string()))?;
         match gu.commit(Object { body: soft }.to_bytes()).await {
             Ok(Some(_)) => return Ok(CollectedItem::Kept),
             Ok(None) => {}

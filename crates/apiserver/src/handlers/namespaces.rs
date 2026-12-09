@@ -236,7 +236,7 @@ pub(crate) async fn create_namespace<S: Store>(
         "v1",
         None,
         None,
-    );
+    )?;
 
     // Dry-run: validation and admission passed; return the would-be created namespace
     // without persisting — mirrors create_resource's dry-run early-return in resource.rs.
@@ -469,7 +469,7 @@ pub(crate) async fn replace_namespace<S: Store>(
             "v1",
             None,
             None,
-        );
+        )?;
 
         // Dry-run: return the would-be replaced object without persisting — mirrors
         // create_namespace's dry-run early-return (is_dry_run_header is the router-wide
@@ -635,7 +635,7 @@ pub(crate) async fn patch_namespace<S: Store>(
         "v1",
         None,
         None,
-    );
+    )?;
 
     // Dry-run: return the would-be patched object without persisting — mirrors do_patch's
     // dry-run early-return, which the SSA branch above already gets for free but this
@@ -752,7 +752,7 @@ pub(crate) async fn finalize_namespace<S: Store>(
             "v1",
             Some("finalize"),
             None,
-        );
+        )?;
 
         // Check: if deletionTimestamp is set and spec.finalizers are now empty → hard-delete.
         let current_meta: ObjectMeta =
@@ -897,7 +897,7 @@ pub(crate) async fn put_namespace_status<S: Store>(
             &mut current.body,
             "",
             "v1",
-        );
+        )?;
 
         // Dry-run: return the would-be status object without persisting — mirrors
         // put_resource_status's dry-run early-return.
@@ -1043,7 +1043,7 @@ pub(crate) async fn patch_namespace_status<S: Store>(
         &mut current.body,
         "",
         "v1",
-    );
+    )?;
 
     // Dry-run: same convergence point as reject_non_object_status above — return the
     // would-be patched status object without persisting.

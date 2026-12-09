@@ -117,6 +117,37 @@ pub(crate) fn encode(group: &str, kind: &str, version: &str, hub: &Hub) -> Optio
     spoke(group, kind, version).map(|s| (s.from_hub)(hub))
 }
 
+/// Why a hub conversion between two versions failed.
+#[derive(Debug)]
+pub(crate) enum BetweenError {
+    /// One of the versions has no spoke: it is not served.
+    MissingVersion,
+    Convert(ConvertError),
+}
+
+/// Renders `obj`, a `kind` at `from` (`apiVersion`), as `to` through the hub. `Ok(None)` for a
+/// kind with no spokes, which has nothing to convert.
+pub(crate) fn between(
+    kind: &str,
+    from: &str,
+    to: &str,
+    obj: &Value,
+) -> Result<Option<Value>, BetweenError> {
+    let (from_group, from_version) = split_api_version(from);
+    let (to_group, to_version) = split_api_version(to);
+    if !is_hub_kind(from_group, kind) {
+        return Ok(None);
+    }
+    let (Some(src), Some(dst)) = (
+        spoke(from_group, kind, from_version),
+        spoke(to_group, kind, to_version),
+    ) else {
+        return Err(BetweenError::MissingVersion);
+    };
+    let hub = (src.to_hub)(obj.clone()).map_err(BetweenError::Convert)?;
+    Ok(Some((dst.from_hub)(&hub)))
+}
+
 /// Renders `hub` at the kind's storage version.
 pub(crate) fn encode_storage(group: &str, kind: &str, hub: &Hub) -> Option<Value> {
     let (storage_group, storage_version) = storage_gv(group, resource_of(group, kind)?)?;
@@ -175,6 +206,23 @@ pub(crate) fn to_storage(
     hub.0["kind"] = Value::String(kind.to_string());
     encode_storage(group, kind, &hub)
         .map(Some)
+        .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
+}
+
+/// A stored row (at any version it was ever stored at) re-rendered at the storage version, for
+/// writes that edit the row in place without a request-version body. Identity for a kind with no
+/// spokes.
+pub(crate) fn restamp_stored(
+    group: &str,
+    plural: &str,
+    stored: Value,
+) -> Result<Value, ConvertError> {
+    let Some(kind) = kind_of(group, plural) else {
+        return Ok(stored);
+    };
+    let hub = decode_stored(stored)?
+        .ok_or_else(|| ConvertError(format!("{group}/{plural} has no hub conversion")))?;
+    encode_storage(group, kind, &hub)
         .ok_or_else(|| ConvertError(format!("no storage version for {kind}")))
 }
 
