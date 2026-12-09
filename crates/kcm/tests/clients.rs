@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
 use u7s_kcm::{clients, clients::ClientFactory, controllers::NAMES};
 
-async fn whoami(c: &politeia::HyperApiClient) -> String {
+async fn whoami(c: &u7s_kcm::client::ApiClient) -> String {
     let review = json!({"apiVersion": "authentication.k8s.io/v1", "kind": "SelfSubjectReview"});
     let (st, body) = c
         .request(
