@@ -268,3 +268,33 @@ fn private_dir_refuses_a_missing_parent_instead_of_creating_one() {
     );
     assert!(!parent.exists());
 }
+
+#[test]
+fn token_dir_with_wrong_mode_is_rejected_and_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = private_dir(&std::env::temp_dir()).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        verify_private(&dir).is_err(),
+        "a group/world-accessible token directory exposes bearer tokens"
+    );
+    assert!(
+        !dir.exists(),
+        "a rejected directory must not be left behind"
+    );
+}
+
+#[test]
+fn token_write_refuses_to_follow_a_planted_symlink() {
+    let dir = private_dir(&std::env::temp_dir()).unwrap();
+    let victim = dir.join("victim");
+    std::fs::write(&victim, "keep").unwrap();
+    let path = dir.join("sa");
+    std::os::unix::fs::symlink(&victim, path.with_extension("new")).unwrap();
+    assert!(
+        write_token(&path, "secret").is_err(),
+        "following a symlink would write the token to an attacker-chosen file"
+    );
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -303,11 +303,16 @@ fn private_dir(parent: &Path) -> Result<PathBuf, String> {
 }
 
 fn create_private(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
     std::fs::DirBuilder::new()
         .mode(0o700)
         .create(dir)
         .map_err(|e| format!("create {}: {e}", dir.display()))?;
+    verify_private(dir)
+}
+
+fn verify_private(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
     let meta =
         std::fs::symlink_metadata(dir).map_err(|e| format!("stat {}: {e}", dir.display()))?;
     let uid = unsafe { libc::geteuid() };
@@ -333,6 +338,7 @@ fn write_token(path: &Path, token: &str) -> Result<(), String> {
         .create(true)
         .truncate(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&tmp)
         .map_err(|e| format!("write {}: {e}", tmp.display()))?;
     f.write_all(token.as_bytes())
