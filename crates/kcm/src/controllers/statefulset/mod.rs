@@ -1025,15 +1025,22 @@ impl Controller {
     /// the live set; here the cache catches up through its watch). A set that is gone (404)
     /// needs no status.
     async fn put_status(&self, set: &StatefulSet, status: &NewStatus) -> Result<(), String> {
-        let url = format!("{}/status", set_path(set));
-        let body = status_body(&url, set, status.json())?;
-        let (st, resp) = self
-            .client
-            .request(Method::PUT, &url, Some(body.to_string()))
-            .await
-            .map_err(|e| format!("PUT {url}: {e:#}"))?;
-        status_outcome(&url, st, &resp)
+        put_set_status(&self.client, set, status.json()).await
     }
+}
+
+async fn put_set_status(
+    client: &ApiClient,
+    set: &StatefulSet,
+    status: Value,
+) -> Result<(), String> {
+    let url = format!("{}/status", set_path(set));
+    let body = status_body(&url, set, status)?;
+    let (st, resp) = client
+        .request(Method::PUT, &url, Some(body.to_string()))
+        .await
+        .map_err(|e| format!("PUT {url}: {e:#}"))?;
+    status_outcome(&url, st, &resp)
 }
 
 /// A conflict is an error: the counts were computed from a stale set, so the sync must requeue
@@ -1189,6 +1196,79 @@ mod tests {
         pin(&mut live);
         assert_eq!(live["metadata"]["resourceVersion"], "7");
         assert_eq!(live["metadata"]["ownerReferences"][0]["kind"], "StatefulSet");
+    }
+
+    #[tokio::test]
+    async fn the_status_put_on_the_wire_is_pinned_to_the_cached_resource_version() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!("u7s-sts-wire-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![pair.cert.der().clone()],
+            rustls::pki_types::PrivateKeyDer::Pkcs8(pair.signing_key.serialize_der().into()),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut buf = Vec::new();
+            let body = loop {
+                let mut chunk = [0u8; 4096];
+                let n = tls.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_string();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let len = head
+                        .lines()
+                        .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap()))
+                        .unwrap_or(0);
+                    if body.len() >= len {
+                        break (head.lines().next().unwrap().to_string(), body.to_string());
+                    }
+                }
+            };
+            tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .unwrap();
+            let _ = tx.send(body);
+        });
+        let d = dir.display();
+        let kubeconfig = dir.join("kubeconfig");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "server: https://127.0.0.1:{port}\ncertificate-authority: {d}/cert.pem\n\
+                 client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
+            ),
+        )
+        .unwrap();
+        let client =
+            ApiClient::from(politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap());
+        put_set_status(&client, &set(Some("42")), json!({"replicas": 1}))
+            .await
+            .unwrap();
+        let (line, body) = rx.await.unwrap();
+        assert!(line.starts_with("PUT /apis/apps/v1/namespaces/ns/statefulsets/web/status"));
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            body["metadata"]["resourceVersion"], "42",
+            "the request that reaches the apiserver must carry the pin; without it a concurrent \
+             writer's change to the set is overwritten"
+        );
+        assert_eq!(body["status"]["replicas"], 1);
     }
 
     #[tokio::test]

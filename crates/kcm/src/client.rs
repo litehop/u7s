@@ -42,8 +42,10 @@ impl Bucket {
 }
 
 /// A [`HyperApiClient`] whose request methods are throttled to a token bucket and retry a 429
-/// that names a delay. `Deref` exposes the rest (watches), which upstream also builds on the
-/// same client but which do not pass through here.
+/// that names a delay. `Deref` exposes the rest (watches): client-go's `Request.Watch`
+/// deliberately takes no token ("We specifically don't want to rate limit watches"), so
+/// they do not pass through here. Each retry takes a token again, as `withRetry.Before`
+/// throttles retried requests.
 pub struct ApiClient {
     inner: HyperApiClient,
     bucket: Option<Bucket>,
@@ -146,6 +148,8 @@ fn retry_after(status: StatusCode, body: &str) -> Option<Duration> {
         .map(Duration::from_secs)
 }
 
+/// Exists only until persistentvolume_binder moves to [`ApiClient`].
+///
 /// What `api::update_live` needs of a client, so a caller still holding a bare
 /// [`HyperApiClient`] compiles beside throttled [`ApiClient`]s.
 pub(crate) trait Transport {
