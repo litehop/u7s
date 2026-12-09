@@ -11,6 +11,10 @@ for _flannel_render_fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_
   eval "$(awk -v f="$_flannel_render_fn" '$0 == f "() {" {p=1} p {print} p && /^}$/ {exit}' "$_flannel_render_install_sh")"
 done
 unset _flannel_render_install_sh _flannel_render_fn
+declare -F render_flannel derive_pod_mtu >/dev/null || {
+  echo "flannel-render.sh: render_flannel/derive_pod_mtu not found in install.sh (renamed or reformatted?)" >&2
+  return 1
+}
 
 # Renders manifests/flannel.yaml (stdin to stdout) for a dev/CI node whose
 # <iface> has MTU <nic mtu>. Args: <iface> <nic mtu> <v4 pod cidr> <v6 pod

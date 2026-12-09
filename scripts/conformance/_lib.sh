@@ -565,6 +565,7 @@ rig_stage_manifests() {
   local POD_CLUSTER_CIDR="$RIG_POD_CIDR_V4" POD_CLUSTER_CIDR_IPV4="$RIG_POD_CIDR_V4" POD_CLUSTER_CIDR_IPV6=""
   local SERVICE_CIDR_IPV4="" SERVICE_CIDR_IPV6=""
   root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+  # Depends on scripts/lib/flannel-render.sh, which extracts install.sh's renderers by name.
   # shellcheck source=scripts/lib/flannel-render.sh
   . "$root/scripts/lib/flannel-render.sh"
   if [ "$dual" -eq 1 ]; then
