@@ -23,7 +23,10 @@ use super::generic::{lookup, validate_path_segment};
 use super::json_patch::{
     apply_json_patch, detect_patch_type, is_dry_run_header, ssa_body_to_json, PatchType,
 };
-use super::resource::{get_namespaced_resource, get_resource, inject_type_meta};
+use super::resource::{
+    get_namespaced_resource, get_resource, inject_type_meta, object_at_request_version,
+    storage_bytes,
+};
 
 /// Merge incoming metadata onto the current object's metadata, preserving fields that
 /// must never change via a status subresource write.
@@ -449,8 +452,7 @@ pub async fn put_resource_status<S: Store>(
     let (mut current, rv) = loop {
         let stored = gu.read_existing().await?;
         gu.check_client_pin()?;
-        let mut current = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut current = object_at_request_version(&stored.value, &group, &version, &plural)?;
         let before_write = current.body.clone();
         // node_authz's own doc comment on restrict_node_self_write: upstream's NodeRestriction
         // admission plugin runs on every subresource, not just the main resource — a
@@ -553,7 +555,8 @@ pub async fn put_resource_status<S: Store>(
             inject_type_meta(&mut current.body, &group, &version, &meta.kind);
             return Ok(Json(current.body));
         }
-        if let Some(rv) = gu.commit(current.to_bytes()).await? {
+        let bytes = storage_bytes(&group, &version, &plural, &current, Some(&stored.value))?;
+        if let Some(rv) = gu.commit(bytes).await? {
             break (current, rv);
         }
     };
@@ -600,8 +603,7 @@ pub async fn patch_resource_status<S: Store>(
     );
     let (mut current, rv) = loop {
         let stored = gu.read_existing().await?;
-        let mut current = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut current = object_at_request_version(&stored.value, &group, &version, &plural)?;
         let before_write = current.body.clone();
         // See put_resource_status's node_before comment: same gap applies to PATCH /status.
         let node_before = if group.is_empty() && plural == "nodes" {
@@ -741,7 +743,8 @@ pub async fn patch_resource_status<S: Store>(
             inject_type_meta(&mut current.body, &group, &version, &meta.kind);
             return Ok(Json(current.body));
         }
-        if let Some(rv) = gu.commit(current.to_bytes()).await? {
+        let bytes = storage_bytes(&group, &version, &plural, &current, Some(&stored.value))?;
+        if let Some(rv) = gu.commit(bytes).await? {
             break (current, rv);
         }
     };
@@ -870,8 +873,7 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
     let (mut current, kind, rv) = loop {
         let stored = gu.read_existing().await?;
         gu.check_client_pin()?;
-        let mut current = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut current = object_at_request_version(&stored.value, &group, &version, &plural)?;
         if let Some(ctx) = &cr_ctx {
             current.body = super::cr::convert_cr_to_request_version(
                 &state,
@@ -968,7 +970,8 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
         }
 
         let storage_obj = to_storage_object(&state, cr_ctx.as_ref(), &group, &current).await?;
-        if let Some(rv) = gu.commit(storage_obj.to_bytes()).await? {
+        let bytes = storage_bytes(&group, &version, &plural, &storage_obj, Some(&stored.value))?;
+        if let Some(rv) = gu.commit(bytes).await? {
             break (current, kind, rv);
         }
     };
@@ -1055,8 +1058,7 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
     );
     let (mut current, kind, rv) = loop {
         let stored = gu.read_existing().await?;
-        let mut current = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut current = object_at_request_version(&stored.value, &group, &version, &plural)?;
         if let Some(ctx) = &cr_ctx {
             current.body = super::cr::convert_cr_to_request_version(
                 &state,
@@ -1190,7 +1192,8 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
         }
 
         let storage_obj = to_storage_object(&state, cr_ctx.as_ref(), &group, &current).await?;
-        if let Some(rv) = gu.commit(storage_obj.to_bytes()).await? {
+        let bytes = storage_bytes(&group, &version, &plural, &storage_obj, Some(&stored.value))?;
+        if let Some(rv) = gu.commit(bytes).await? {
             break (current, kind, rv);
         }
     };

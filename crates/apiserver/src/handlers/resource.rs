@@ -508,7 +508,8 @@ pub(crate) async fn create_resource<S: Store>(
     let new_rv = loop {
         let key = group_object_key(&group, &plural, None, &name);
         let put_start = std::time::Instant::now();
-        let result = state.store.put(&key, obj.to_bytes(), Some(0)).await;
+        let bytes = storage_bytes(&group, &version, &plural, &obj, None)?;
+        let result = state.store.put(&key, bytes, Some(0)).await;
         tracing::debug!(
             key = %key,
             elapsed_ms = put_start.elapsed().as_millis() as u64,
@@ -864,10 +865,12 @@ pub(crate) async fn replace_resource<S: Store>(
             node_before_replace,
             old_object,
         ) = if needs_stored_read {
-            let parsed = gu
-                .read()
-                .await?
-                .and_then(|stored| serde_json::from_slice::<serde_json::Value>(&stored.value).ok());
+            let parsed = match gu.read().await? {
+                Some(stored) => {
+                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
+                }
+                None => None,
+            };
 
             // Stale-resourceVersion PUTs must 409, not fall through into the immutability
             // checks below using the (by-then-moved-on) freshly-read `parsed` — see
@@ -1118,7 +1121,10 @@ pub(crate) async fn replace_resource<S: Store>(
             return Ok(Json(obj.body).into_response());
         }
 
-        if let Some(rv) = gu.commit(obj.to_bytes()).await? {
+        if let Some(rv) = gu
+            .commit(storage_bytes(&group, &version, &plural, &obj, None)?)
+            .await?
+        {
             break (obj, rv);
         }
     };
@@ -1238,8 +1244,7 @@ pub(crate) async fn delete_resource<S: Store>(
         check_preconditions(delete_opts.preconditions.as_ref(), &key, &stored.value)
             .map_err(|e| e.into_status(&group, &plural, &name, &meta.kind))?;
 
-        let mut obj = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut obj = object_at_request_version(&stored.value, &group, &version, &plural)?;
         crate::node_authz::restrict_node_resource_slice(
             &user.username,
             &user.groups,
@@ -1292,7 +1297,8 @@ pub(crate) async fn delete_resource<S: Store>(
             }
             // Soft-delete: persist modified object, return it.
             let expected_rv = parse_resource_version(obj.resource_version())?;
-            let new_rv = match state.store.put(&key, obj.to_bytes(), expected_rv).await {
+            let bytes = storage_bytes(&group, &version, &plural, &obj, None)?;
+            let new_rv = match state.store.put(&key, bytes, expected_rv).await {
                 Ok(rv) => rv,
                 Err(StoreError::RevisionMismatch { .. }) => {
                     // A concurrent write advanced the stored revision between our read and
@@ -1764,7 +1770,7 @@ pub(crate) async fn do_patch<S: Store>(
             state.store.clone(),
             ns_key,
             key.to_string(),
-            obj.to_bytes(),
+            storage_bytes(group, version, plural, &obj, None)?,
             svc_alloc,
         )
         .await?;
@@ -1790,8 +1796,7 @@ pub(crate) async fn do_patch<S: Store>(
                     .await
                     .map_err(|e| Status::internal(e.to_string()))?
                     .ok_or_else(|| Status::not_found(group, plural, name))?;
-                let mut current = Object::from_bytes(&stored.value)
-                    .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+                let mut current = object_at_request_version(&stored.value, group, version, plural)?;
                 let race_svc_spec = (group.is_empty() && plural == "services")
                     .then(|| current.body["spec"].clone());
                 // Full body (not just spec): restrict_node_self_write below also needs
@@ -1968,7 +1973,7 @@ pub(crate) async fn do_patch<S: Store>(
                 let (put, _) = crate::service_alloc::put_committing(
                     state.store.clone(),
                     key.to_string(),
-                    current.to_bytes(),
+                    storage_bytes(group, version, plural, &current, None)?,
                     expected_rv,
                     race_svc_alloc,
                 )
@@ -2056,8 +2061,7 @@ pub(crate) async fn do_patch<S: Store>(
     );
     loop {
         let stored = gu.read_existing().await?;
-        let mut current = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut current = object_at_request_version(&stored.value, group, version, plural)?;
         // Immutability check: if the stored Secret or ConfigMap has `immutable: true`,
         // snapshot data/binaryData/stringData before the patch is applied so the rejection
         // below (after the patch) can be scoped to changes that actually touch them or
@@ -2373,11 +2377,7 @@ pub(crate) async fn do_patch<S: Store>(
         ) || super::csr::is_csr(group, plural)
             || super::defaults::generation_tracked_field(group, plural).is_some();
         let old_object = if kind_reads_old_object {
-            Some(
-                Object::from_bytes(&stored.value)
-                    .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?
-                    .body,
-            )
+            Some(object_at_request_version(&stored.value, group, version, plural)?.body)
         } else {
             crate::admission::load_old_object_for_admission(state, &admission_ctx, &stored.value)
                 .await?
@@ -2565,8 +2565,9 @@ pub(crate) async fn do_patch<S: Store>(
                 ));
             }
         }
+        let bytes = storage_bytes(group, version, plural, &current, None)?;
         let (put, svc_alloc) =
-            crate::service_alloc::commit_on_task(svc_alloc, gu.pending(current.to_bytes())).await?;
+            crate::service_alloc::commit_on_task(svc_alloc, gu.pending(bytes)).await?;
         match put {
             Ok(new_rv) => {
                 current.set_resource_version(new_rv);
@@ -3576,7 +3577,7 @@ pub(crate) async fn create_namespaced_resource<S: Store>(
             state.store.clone(),
             Some(ns_key.clone()),
             key.clone(),
-            obj.to_bytes(),
+            storage_bytes(&group, &version, &plural, &obj, None)?,
             svc_alloc.take(),
         )
         .await?;
@@ -3960,10 +3961,12 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             object_existed,
             old_object,
         ) = if needs_stored_read {
-            let parsed = gu
-                .read()
-                .await?
-                .and_then(|stored| serde_json::from_slice::<serde_json::Value>(&stored.value).ok());
+            let parsed = match gu.read().await? {
+                Some(stored) => {
+                    stored_value_at_request_version(&stored.value, &group, &version, &plural)?
+                }
+                None => None,
+            };
 
             // Stale-resourceVersion PUTs must 409, not fall through into the immutability
             // checks below using the (by-then-moved-on) freshly-read `parsed` — see
@@ -4359,8 +4362,9 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         // a namespace mid-deletion, a bypass POST already closes via this same store method.
         // The write (and its commit, for a Service) runs on its own task so a client disconnect
         // cannot drop the reservations of an object that has landed.
+        let bytes = storage_bytes(&group, &version, &plural, &obj, None)?;
         let (written, _) =
-            crate::service_alloc::commit_on_task(svc_alloc, gu.pending(obj.to_bytes())).await?;
+            crate::service_alloc::commit_on_task(svc_alloc, gu.pending(bytes)).await?;
         match written {
             Ok(rv) => break (obj, rv, object_existed),
             Err(WriteFailure::Retry) => continue,
@@ -4466,8 +4470,7 @@ pub(crate) async fn delete_namespaced_resource<S: Store>(
         check_preconditions(delete_opts.preconditions.as_ref(), &key, &stored.value)
             .map_err(|e| e.into_status(&group, &plural, &name, &meta.kind))?;
 
-        let mut obj = Object::from_bytes(&stored.value)
-            .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+        let mut obj = object_at_request_version(&stored.value, &group, &version, &plural)?;
 
         // Admission webhook pipeline (mutating then validating; a mutating
         // webhook may only allow or deny a DELETE). Run against the freshest read on every attempt, before the soft/hard-delete
@@ -4516,7 +4519,8 @@ pub(crate) async fn delete_namespaced_resource<S: Store>(
                 return Ok(Json(soft).into_response());
             }
             let expected_rv = parse_resource_version(obj.resource_version())?;
-            let new_rv = match state.store.put(&key, obj.to_bytes(), expected_rv).await {
+            let bytes = storage_bytes(&group, &version, &plural, &obj, None)?;
+            let new_rv = match state.store.put(&key, bytes, expected_rv).await {
                 Ok(rv) => rv,
                 Err(StoreError::RevisionMismatch { .. }) => {
                     // A concurrent write advanced the stored revision between our read and
@@ -5721,6 +5725,57 @@ pub(crate) async fn write_flowcontrol_status<S: Store>(
     if let Ok(new_rv) = store.put(key, bytes, Some(stored_rv)).await {
         obj_body["metadata"]["resourceVersion"] = serde_json::Value::String(new_rv.to_string());
     }
+}
+
+/// The bytes to persist for a request-version object: hub kinds are converted and stamped at
+/// their storage version, every other kind is stored as is. `spec_from` pins the spec to a
+/// stored row for status writes.
+pub(crate) fn storage_bytes(
+    group: &str,
+    version: &str,
+    plural: &str,
+    obj: &Object,
+    spec_from: Option<&Bytes>,
+) -> Result<Bytes, crate::status::StatusError> {
+    let stored = spec_from
+        .map(|b| serde_json::from_slice::<serde_json::Value>(b))
+        .transpose()
+        .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+    match crate::convert::to_storage(group, plural, version, &obj.body, stored.as_ref())
+        .map_err(|e| Status::bad_request(e.to_string()))?
+    {
+        Some(body) => Ok(Object { body }.to_bytes()),
+        None => Ok(obj.to_bytes()),
+    }
+}
+
+/// Decodes a stored row into an object shaped at the request version (the patch/PUT base).
+pub(crate) fn object_at_request_version(
+    stored: &Bytes,
+    group: &str,
+    version: &str,
+    plural: &str,
+) -> Result<Object, crate::status::StatusError> {
+    let mut obj = Object::from_bytes(stored)
+        .map_err(|e| Status::internal(format!("corrupt stored object: {e}")))?;
+    crate::convert::to_request_version(group, plural, version, &mut obj.body)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    Ok(obj)
+}
+
+/// [`object_at_request_version`] for callers that tolerate an unparseable row as absent.
+pub(crate) fn stored_value_at_request_version(
+    stored: &Bytes,
+    group: &str,
+    version: &str,
+    plural: &str,
+) -> Result<Option<serde_json::Value>, crate::status::StatusError> {
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(stored) else {
+        return Ok(None);
+    };
+    crate::convert::to_request_version(group, plural, version, &mut v)
+        .map_err(|e| Status::internal(e.to_string()))?;
+    Ok(Some(v))
 }
 
 pub(crate) fn inject_type_meta(
