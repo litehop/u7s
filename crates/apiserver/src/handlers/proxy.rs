@@ -11615,10 +11615,11 @@ mod tests {
             .header(axum::http::header::CONTENT_LENGTH, STREAMED_BODY_BYTES)
             .body(body)
             .unwrap();
-        let Ok(resp) = tokio::time::timeout(UPLOAD_TEST_TIMEOUT, router.oneshot(req)).await else {
+        let Ok(resp) = tokio::time::timeout(LARGE_BODY_TEST_TIMEOUT, router.oneshot(req)).await
+        else {
             panic!(
-                "streaming a 64 MiB body did not finish in 60 s: generator produced {}, backend \
-                 consumed {}",
+                "streaming {STREAMED_BODY_BYTES} B did not finish in {LARGE_BODY_TEST_TIMEOUT:?}: \
+                 generator produced {}, backend consumed {}",
                 produced.load(SeqCst),
                 consumed.load(SeqCst)
             );
@@ -11978,9 +11979,9 @@ mod tests {
             })
         };
         for t in tasks {
-            let status = tokio::time::timeout(std::time::Duration::from_secs(60), t)
+            let status = tokio::time::timeout(UPLOAD_TEST_TIMEOUT, t)
                 .await
-                .expect("upload did not finish in 60 s")
+                .unwrap_or_else(|_| panic!("upload did not finish within {UPLOAD_TEST_TIMEOUT:?}"))
                 .unwrap();
             assert_eq!(status, StatusCode::OK, "{wire:?} upload was refused");
         }
@@ -12068,6 +12069,10 @@ mod tests {
     }
 
     const UPLOAD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// The slowest 64 MiB transfer measured locally is ~0.28 s uninstrumented, so this is
+    /// >35x headroom: a transfer that needs it is stalled, not slow.
+    const LARGE_BODY_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
     async fn pod_upload_peak_vs_baseline(wire: Wire, uploads: usize) {
         static SINK: AtomicU64 = AtomicU64::new(0);
