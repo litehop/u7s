@@ -14,7 +14,7 @@ use crate::{
     workqueue,
 };
 use hyper::Method;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -206,7 +206,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     .await
 }
 
-async fn get_pod(client: &HyperApiClient, ns: &str, name: &str) -> Result<Option<String>, String> {
+async fn get_pod(client: &ApiClient, ns: &str, name: &str) -> Result<Option<String>, String> {
     let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
     let (st, body) = client
         .request(Method::GET, &path, None)
@@ -219,7 +219,7 @@ async fn get_pod(client: &HyperApiClient, ns: &str, name: &str) -> Result<Option
     }
 }
 
-async fn create(client: &HyperApiClient, ns: &str, claim: &Value) -> Result<(), String> {
+async fn create(client: &ApiClient, ns: &str, claim: &Value) -> Result<(), String> {
     let path = format!("/api/v1/namespaces/{ns}/persistentvolumeclaims");
     let (st, body) = client
         .request(Method::POST, &path, Some(claim.to_string()))

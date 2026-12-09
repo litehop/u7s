@@ -1,8 +1,8 @@
 //! Finalizer arithmetic shared by the PV, PVC and VolumeAttributesClass protection controllers.
 
 use crate::api::update_live;
+use crate::client::ApiClient;
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -61,7 +61,7 @@ pub fn finalizers_after(step: &Step, finalizers: &[String], finalizer: &str) -> 
 /// retries on fresh state instead of overwriting its finalizer list. A 404 means the object is
 /// already gone.
 pub async fn apply(
-    client: &HyperApiClient,
+    client: &ApiClient,
     path: &str,
     step: Step,
     finalizers: &[String],
@@ -99,7 +99,7 @@ pub struct LiveMeta {
 }
 
 /// `None` if the object is gone.
-pub async fn fetch(client: &HyperApiClient, path: &str) -> Result<Option<Live>, String> {
+pub async fn fetch(client: &ApiClient, path: &str) -> Result<Option<Live>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await

@@ -21,7 +21,7 @@ use crate::{
 };
 use hyper::{Method, StatusCode};
 use plan::*;
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashMap},
@@ -59,7 +59,7 @@ struct PodEntry {
 }
 
 struct Controller<'a> {
-    client: &'a HyperApiClient,
+    client: &'a ApiClient,
     recorder: &'a Recorder,
     pods: &'a Informer<Pod>,
     pvs: &'a Informer<Pv>,
@@ -80,7 +80,7 @@ struct Controller<'a> {
 }
 
 async fn request(
-    client: &HyperApiClient,
+    client: &ApiClient,
     method: Method,
     path: &str,
     body: Option<&Value>,
@@ -91,7 +91,7 @@ async fn request(
         .map_err(|e| format!("{e:#}"))
 }
 
-async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<String>, String> {
+async fn get_json(client: &ApiClient, path: &str) -> Result<Option<String>, String> {
     let (st, body) = request(client, Method::GET, path, None).await?;
     match st {
         StatusCode::NOT_FOUND => Ok(None),

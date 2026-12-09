@@ -3,7 +3,7 @@
 
 use crate::informer::enc;
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap},
@@ -189,7 +189,7 @@ where
     Ok(parse(&lists[0], &lists[1]))
 }
 
-pub async fn fetch(client: &HyperApiClient) -> Result<Discovered, String> {
+pub async fn fetch(client: &ApiClient) -> Result<Discovered, String> {
     fetch_with(|path| async move {
         client
             .request_accept(Method::GET, path, ACCEPT_AGGREGATED)

@@ -1,8 +1,8 @@
 //! Request and response helpers shared by every controller that writes through the apiserver.
 
+use crate::client::{ApiClient, Transport};
 use crate::expectations::Expectations;
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
 use serde_json::Value;
 use std::future::Future;
 
@@ -198,11 +198,7 @@ pub(crate) fn settle_delete(
     }
 }
 
-pub(crate) async fn create_pod(
-    client: &HyperApiClient,
-    path: &str,
-    body: String,
-) -> Result<(), String> {
+pub(crate) async fn create_pod(client: &ApiClient, path: &str, body: String) -> Result<(), String> {
     let (st, resp) = client
         .request(Method::POST, path, Some(body))
         .await
@@ -215,11 +211,7 @@ pub(crate) async fn create_pod(
 }
 
 /// Whether the pod was deleted; `false` if it was already gone.
-pub(crate) async fn delete_pod(
-    client: &HyperApiClient,
-    ns: &str,
-    name: &str,
-) -> Result<bool, String> {
+pub(crate) async fn delete_pod(client: &ApiClient, ns: &str, name: &str) -> Result<bool, String> {
     let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
     let (st, body) = client
         .request(Method::DELETE, &path, None)
@@ -243,7 +235,7 @@ pub(crate) async fn delete_pod(
 /// retry here: a 409 is returned as an error for the caller's requeue. `None`: the object is gone;
 /// `Some` is the written object, whose resourceVersion a follow-up write must pin.
 pub(crate) async fn update_live(
-    client: &HyperApiClient,
+    client: &impl Transport,
     path: &str,
     put_path: &str,
     mutate: impl FnOnce(&mut Value),
@@ -309,7 +301,7 @@ pub(crate) fn merge_patch(target: &mut Value, patch: &Value) {
     }
 }
 
-pub(crate) async fn get_json(client: &HyperApiClient, path: &str) -> Result<Option<Value>, String> {
+pub(crate) async fn get_json(client: &impl Transport, path: &str) -> Result<Option<Value>, String> {
     let (st, body) = client
         .request(Method::GET, path, None)
         .await

@@ -462,7 +462,13 @@ async fn rolling_update_replaces_pods_within_max_unavailable_and_trims_history()
         revs[1]["revision"], 3,
         "the current revision is numbered above every old one"
     );
-    let d = get_ds(&admin, "agent").await;
+    let d = eventually(
+        "status did not settle on the updated daemon set",
+        WITHIN,
+        || get_ds(&admin, "agent"),
+        |d| d["status"]["updatedNumberScheduled"] == 3 && d["status"]["numberAvailable"] == 3,
+    )
+    .await;
     assert_eq!(d["status"]["updatedNumberScheduled"], 3);
     assert_eq!(d["status"]["numberAvailable"], 3);
     assert_eq!(d["status"]["numberUnavailable"], 0);

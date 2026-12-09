@@ -26,9 +26,9 @@
 //! typical. Before, with the message uncapped, neither bound held. (A message of control
 //! characters JSON-escapes up to 6x; no call site produces one.)
 
+use crate::client::ApiClient;
 use hyper::StatusCode;
 use jiff::Timestamp;
-use politeia::HyperApiClient;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -170,7 +170,7 @@ impl PostQueue {
     }
 }
 
-async fn post_event(client: &HyperApiClient, p: Post) {
+async fn post_event(client: &ApiClient, p: Post) {
     match client
         .request(hyper::Method::POST, &p.path, Some(p.body))
         .await
@@ -182,7 +182,7 @@ async fn post_event(client: &HyperApiClient, p: Post) {
 }
 
 impl Recorder {
-    pub fn new(client: Arc<HyperApiClient>, component: &'static str) -> Self {
+    pub fn new(client: Arc<ApiClient>, component: &'static str) -> Self {
         Recorder {
             queue: PostQueue::spawn(QUEUE_MAX, move |p| {
                 let client = client.clone();

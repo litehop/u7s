@@ -24,7 +24,7 @@ use crate::{
     workqueue::{self, Queue},
 };
 use hyper::{Method, StatusCode};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -83,7 +83,7 @@ enum Failure {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     budgets: Arc<Informer<Budget>>,
     pods: Arc<Informer<Pod>>,
     rcs: Arc<Informer<ReplicationController>>,

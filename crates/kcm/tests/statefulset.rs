@@ -759,3 +759,68 @@ async fn revision_history_limit_trims_old_revisions_but_never_one_a_pod_uses() {
         "the current and update revisions are never trimmed: {live:?}"
     );
 }
+
+/// Sum of `apiserver_request_total` over the lines holding every fragment.
+async fn requests(admin: &Admin, fragments: &[&str]) -> i64 {
+    let (st, body) = admin
+        .0
+        .request(Method::GET, "/metrics", None)
+        .await
+        .unwrap();
+    assert!(st.is_success(), "{st}");
+    body.lines()
+        .filter(|l| l.starts_with("apiserver_request_total{"))
+        .filter(|l| fragments.iter().all(|f| l.contains(f)))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum::<f64>() as i64
+}
+
+/// A Parallel burst larger than the apiserver's per-controller write seats used to be answered
+/// with 429s: every rejection aborted the slow start and the next sync replayed the burst, so a
+/// 2000-pod set cost 4x the requests of upstream. Status is written with one request, not a
+/// read followed by a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parallel_burst_costs_one_create_per_pod_and_no_rejected_or_read_back_requests() {
+    const N: usize = 100;
+    let api = Apiserver::start("sts-burst").await;
+    let admin = api.admin();
+    let _kcm = Kcm::start(&api, CONTROLLERS);
+    create_set(
+        &admin,
+        "burst",
+        json!({"replicas": N, "podManagementPolicy": "Parallel"}),
+    )
+    .await;
+    eventually_hang_guard(
+        "status never counted every pod",
+        HANG_GUARD,
+        || async { get_set(&admin, "burst").await["status"]["replicas"].as_i64() },
+        |r| *r == Some(N as i64),
+    )
+    .await;
+    let rejected = requests(&admin, &["code=\"429\""]).await;
+    assert_eq!(
+        rejected, 0,
+        "a rejected create aborts the burst and replays it"
+    );
+    let creates = requests(
+        &admin,
+        &["statefulset-controller", "verb=\"create\"", "code=\"201\""],
+    )
+    .await;
+    assert_eq!(
+        creates,
+        N as i64 + 1,
+        "one create per pod plus the set's one ControllerRevision"
+    );
+    let reads = requests(
+        &admin,
+        &[
+            "resource=\"statefulsets\"",
+            "verb=\"get\"",
+            "statefulset-controller",
+        ],
+    )
+    .await;
+    assert_eq!(reads, 0, "a status write must not first read the set back");
+}

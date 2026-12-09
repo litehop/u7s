@@ -29,7 +29,7 @@ use crate::{
 use hyper::{Method, StatusCode};
 use jiff::tz::TimeZone;
 use logic::{normal, warning, Decision, Delta, Idle, Work};
-use politeia::HyperApiClient;
+use crate::client::ApiClient;
 use serde_json::{json, Value};
 use std::{
     sync::Arc,
@@ -76,7 +76,7 @@ fn job_path(ns: &str, name: &str) -> String {
 }
 
 struct Controller {
-    client: Arc<HyperApiClient>,
+    client: Arc<ApiClient>,
     cron_jobs: Arc<Informer<CronJob>>,
     jobs: Arc<Informer<Job>>,
     queue: Queue,
