@@ -116,9 +116,18 @@ async fn terminating_namespace_is_not_given_a_default_sa() {
         .unwrap();
     assert!(st.is_success(), "delete ns: {st} {b}");
 
-    let _kcm = Kcm::start(&api, CONTROLLERS);
+    let kcm = Kcm::start_logged(&api, CONTROLLERS);
     create_ns(&admin, "marker").await;
     eventually_sa(&admin, "marker", "controller never started", |_| true).await;
+    let log = kcm.log();
+    assert!(
+        log.contains("creating default ServiceAccount in namespace marker"),
+        "the create log line is the probe below; without it the assertion proves nothing"
+    );
+    assert!(
+        !log.contains("creating default ServiceAccount in namespace dying"),
+        "the Active check must stop the create itself: a rejected create is swallowed as tolerated, so the SA absence alone cannot show it"
+    );
     assert!(
         get_sa(&admin, "dying").await.is_none(),
         "a terminating namespace must not be repopulated"

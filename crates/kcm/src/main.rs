@@ -146,14 +146,15 @@ fn flags() -> Result<Args, String> {
 // malloc arena (~2 MiB resident each, measured), which dominated the idle footprint. The blocking
 // pool (hostname lookups at informer start) is capped at one thread for the same reason: four
 // concurrent lookups left four arenas behind.
+fn runtime() -> tokio::runtime::Builder {
+    let mut b = tokio::runtime::Builder::new_current_thread();
+    b.enable_all().max_blocking_threads(1);
+    b
+}
+
 fn main() {
     let thp = u7s_version::thp::disable();
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .max_blocking_threads(1)
-        .build()
-        .expect("tokio runtime")
-        .block_on(run(thp));
+    runtime().build().expect("tokio runtime").block_on(run(thp));
 }
 
 async fn run(thp: Result<(), std::io::Error>) {
@@ -228,4 +229,16 @@ async fn run(thp: Result<(), std::io::Error>) {
         c.cleanup();
     }
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn blocking_pool_is_capped_at_one_thread_to_keep_idle_memory_flat() {
+        let debug = format!("{:?}", super::runtime());
+        assert!(
+            debug.contains("max_blocking_threads: 1,"),
+            "each extra blocking thread leaves a ~2 MiB malloc arena behind; got: {debug}"
+        );
+    }
 }
