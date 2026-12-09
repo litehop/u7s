@@ -177,6 +177,18 @@ fn unbind_patch(pv: &Pv) -> Value {
     }
 }
 
+fn assign_class_patch(claim: &Claim, class: &str) -> Value {
+    json!({"metadata": {"resourceVersion": claim.metadata.resource_version},
+           "spec": {"storageClassName": class}})
+}
+
+fn provisioner_patch(claim: &Claim, provisioner: &str) -> Value {
+    json!({"metadata": {
+        "resourceVersion": claim.metadata.resource_version,
+        "annotations": {ANN_BETA_STORAGE_PROVISIONER: provisioner,
+                        ANN_STORAGE_PROVISIONER: provisioner}}})
+}
+
 fn claim_rv(c: &Claim) -> Result<String, String> {
     require_rv(&c.metadata.name, c.metadata.resource_version.as_deref()).map(str::to_owned)
 }
@@ -327,8 +339,7 @@ impl Binder<'_> {
                 update(
                     self.client,
                     &claim_path(ns, name),
-                    &json!({"metadata": {"resourceVersion": claim.metadata.resource_version},
-                            "spec": {"storageClassName": class}}),
+                    &assign_class_patch(&claim, &class),
                 )
                 .await
                 .map(|_| ())
@@ -344,10 +355,7 @@ impl Binder<'_> {
                     update(
                         self.client,
                         &claim_path(ns, name),
-                        &json!({"metadata": {
-                            "resourceVersion": claim.metadata.resource_version,
-                            "annotations": {ANN_BETA_STORAGE_PROVISIONER: provisioner,
-                                            ANN_STORAGE_PROVISIONER: provisioner}}}),
+                        &provisioner_patch(&claim, &provisioner),
                     )
                     .await?;
                 }
@@ -591,6 +599,8 @@ mod tests {
             ("unbind of a controller-made reservation", unbind_patch(&bound_by_us)),
             ("reserve", reserve_patch(&v, &claim(json!({}))).unwrap()),
             ("claim bind", claim_bind_patch(&c, "other").unwrap()),
+            ("assign class", assign_class_patch(&c, "gold")),
+            ("provisioner annotations", provisioner_patch(&c, "csi.example")),
         ] {
             assert!(
                 require_pinned("p", &patch).is_err(),
@@ -598,6 +608,36 @@ mod tests {
             );
         }
         assert!(require_pinned("p", &unbind_patch(&pv(json!({})))).is_ok());
+    }
+
+    #[tokio::test]
+    async fn update_refuses_an_unpinned_change_before_any_request() {
+        let dir = std::env::temp_dir().join(format!("u7s-pvb-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
+        std::fs::write(dir.join("cert.pem"), pair.cert.pem()).unwrap();
+        std::fs::write(dir.join("key.pem"), pair.signing_key.serialize_pem()).unwrap();
+        let d = dir.display();
+        let kubeconfig = dir.join("kubeconfig");
+        std::fs::write(
+            &kubeconfig,
+            format!(
+                "server: https://127.0.0.1:1\ncertificate-authority: {d}/cert.pem\n\
+                 client-certificate: {d}/cert.pem\nclient-key: {d}/key.pem\n"
+            ),
+        )
+        .unwrap();
+        let client = politeia::kubeconfig_client(kubeconfig.to_str().unwrap()).unwrap();
+        let mut v = pv(json!({}));
+        v.metadata.resource_version = None;
+        let err = update(&client, "/api/v1/persistentvolumes/v", &unbind_patch(&v))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("no resourceVersion"),
+            "update() must apply the pin guard (the server is unreachable, so any request \
+             would fail differently); got: {err}"
+        );
     }
 
     #[test]
