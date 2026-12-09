@@ -1053,6 +1053,37 @@ mod tests {
         rejected("reportingController=kubelet", "", "events");
     }
 
+    /// A hub-kind row the read tail cannot convert must not match: LIST/DELETE-collection would
+    /// otherwise act on a row they cannot render, while a stored-shape match (name here) would
+    /// hide the conversion failure from every selector-scoped caller.
+    #[test]
+    fn matches_defaulted_rejects_a_hub_row_that_fails_conversion_and_accepts_a_valid_one() {
+        let selector = sel("metadata.name=h", "autoscaling", "horizontalpodautoscalers");
+        let row = |api_version: &str| {
+            json!({
+                "apiVersion": api_version, "kind": "HorizontalPodAutoscaler",
+                "metadata": {"name": "h", "namespace": "d"},
+                "spec": {"maxReplicas": 5}
+            })
+        };
+        assert!(selector.matches(&row("autoscaling/v9")));
+        assert!(selector.matches_defaulted(
+            "autoscaling",
+            "v2",
+            "horizontalpodautoscalers",
+            &row("autoscaling/v1")
+        ));
+        assert!(
+            !selector.matches_defaulted(
+                "autoscaling",
+                "v2",
+                "horizontalpodautoscalers",
+                &row("autoscaling/v9")
+            ),
+            "a row with no spoke must not match through its raw stored shape"
+        );
+    }
+
     /// A core-stored Event must match events.k8s.io selectors on LIST/DELETE-collection and be
     /// delivered converted by WATCH at both groups; matching the stored shape would hide it
     /// from every events.k8s.io informer.
@@ -1098,6 +1129,7 @@ mod tests {
                 "",
                 &sel(selector, group, "events"),
             )
+            .unwrap()
             .unwrap_or_else(|| panic!("{group} watch must deliver the event for {selector}"));
             serde_json::from_slice::<Value>(&bytes).unwrap()["object"].clone()
         };

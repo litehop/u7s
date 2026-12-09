@@ -18,10 +18,12 @@ vm_create() {
   local name="$1" logdir="$2" args i
   case "$BACKEND" in
     lima)
+      # start forks the shared user-v2 usernet daemon, which inherits cwd and outlives the gate;
+      # run it from $HOME so a worktree cwd is never pinned. HERE is absolute, so create is unaffected.
       args=(--name "$name" --tty=false)
       [ -n "$MEMORY" ] && args+=(--memory "$MEMORY")
       limactl create "${args[@]}" "$HERE/u7s-vps-1g.yaml" >"$logdir/lima-create.log" 2>&1 \
-        && limactl start "$name" >"$logdir/lima-start.log" 2>&1 ;;
+        && (cd "$HOME" && command limactl start "$name") >"$logdir/lima-start.log" 2>&1 ;;
     gcp)
       U7S_GCP_MACHINE_TYPE="$GCP_GATE_MACHINE_TYPE" gcp_vps_create "$name" "$(gcp_zone)" 2>&1 | gcp_redact >"$logdir/gcp-create.log" || return 1
       for i in $(seq 1 "$GCP_SSH_TRIES"); do

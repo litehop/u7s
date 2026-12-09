@@ -4,7 +4,6 @@
 use hyper::{Method, StatusCode};
 use politeia::{BearerSource, HyperApiClient, SwapConnector};
 use std::future::Future;
-use std::ops::Deref;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -42,20 +41,12 @@ impl Bucket {
 }
 
 /// A [`HyperApiClient`] whose request methods are throttled to a token bucket and retry a 429
-/// that names a delay. `Deref` exposes the rest (watches): client-go's `Request.Watch`
-/// deliberately takes no token ("We specifically don't want to rate limit watches"), so
-/// they do not pass through here. Each retry takes a token again, as `withRetry.Before`
+/// that names a delay. Watches are the one explicit exception: client-go's `Request.Watch`
+/// takes no token ("We specifically don't want to rate limit watches"). Each retry takes a token again, as `withRetry.Before`
 /// throttles retried requests.
 pub struct ApiClient {
     inner: HyperApiClient,
     bucket: Option<Bucket>,
-}
-
-impl Deref for ApiClient {
-    type Target = HyperApiClient;
-    fn deref(&self) -> &HyperApiClient {
-        &self.inner
-    }
 }
 
 impl From<HyperApiClient> for ApiClient {
@@ -111,6 +102,15 @@ impl ApiClient {
     ) -> anyhow::Result<(StatusCode, String)> {
         self.throttled(|| self.inner.request_accept(method.clone(), path, accept))
             .await
+    }
+
+    pub(crate) async fn watch_stream_accept(
+        &self,
+        url: &str,
+        accept: &str,
+        on_event: impl FnMut(serde_json::Value),
+    ) -> anyhow::Result<()> {
+        self.inner.watch_stream_accept(url, accept, on_event).await
     }
 
     async fn throttled<F, Fut>(&self, call: F) -> anyhow::Result<(StatusCode, String)>
