@@ -1,0 +1,292 @@
+{
+  "schema_version": 1,
+  "kcm_mode": "R",
+  "kcm_controllers": "--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-certificatesigningrequest-cleaner-controller,-persistentvolume-expander-controller,-resourceclaim-controller,-device-taint-eviction-controller,-ttl-controller,-legacy-serviceaccount-token-cleaner-controller,-validatingadmissionpolicy-status-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-kube-apiserver-serving-clustertrustbundle-publisher-controller,-podcertificaterequest-cleaner-controller,-podgroup-protection-controller",
+  "rust_controllers": "",
+  "thp": "always madvise [never]",
+  "kcm_restarts_after_cells": 0,
+  "git_sha": "4b3bd072dfd77206eb73c91105fa1a935e8ffde7",
+  "git_dirty": false,
+  "date": "2026-12-09",
+  "vm": {
+    "name": "lima-node-4",
+    "kernel": "7.0.0-44-generic",
+    "vcpus": 8,
+    "mem_total_kb": 8103492,
+    "arch": "aarch64"
+  },
+  "host": {
+    "os": "Darwin 27.2.0",
+    "ncpu": 12
+  },
+  "cells": {
+    "idle": {
+      "window_s": 61,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 18.94,
+          "pss_anon_peak_mib": 18.95,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 35,
+          "fds_peak": 35,
+          "cpu_s": 0.26
+        },
+        "go": {
+          "pss_anon_mib": 34.79,
+          "pss_anon_peak_mib": 34.96,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.82,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 0.46
+        }
+      },
+      "requests": {
+        "total": 12,
+        "per_s": 0.2,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 0,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 0,
+          "other": 52,
+          "node-controller": 0,
+          "endpointslice-controller": 0,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 0,
+          "replicaset-controller": 0,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 6,
+          "generic-garbage-collector": 6
+        }
+      },
+      "created_s": null
+    },
+    "dep250": {
+      "window_s": 94,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 46.69,
+          "pss_anon_peak_mib": 46.69,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 37,
+          "fds_peak": 37,
+          "cpu_s": 3
+        },
+        "go": {
+          "pss_anon_mib": 39.39,
+          "pss_anon_peak_mib": 39.48,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.57,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 1.12
+        }
+      },
+      "requests": {
+        "total": 304,
+        "per_s": 3.23,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 7,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 4,
+          "other": 854,
+          "node-controller": 0,
+          "endpointslice-controller": 0,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 0,
+          "replicaset-controller": 277,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 8,
+          "generic-garbage-collector": 8
+        }
+      },
+      "created_s": 13
+    },
+    "sts250": {
+      "window_s": 94,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 46.7,
+          "pss_anon_peak_mib": 47.97,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 35,
+          "fds_peak": 37,
+          "cpu_s": 3.4
+        },
+        "go": {
+          "pss_anon_mib": 39.7,
+          "pss_anon_peak_mib": 39.72,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.38,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 1.32
+        }
+      },
+      "requests": {
+        "total": 296,
+        "per_s": 3.15,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 0,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 2,
+          "other": 843,
+          "node-controller": 0,
+          "endpointslice-controller": 0,
+          "statefulset-controller": 278,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 0,
+          "replicaset-controller": 0,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 8,
+          "generic-garbage-collector": 8
+        }
+      },
+      "created_s": 14
+    },
+    "restart1": {
+      "window_s": 80,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 47.97,
+          "pss_anon_peak_mib": 47.97,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 35,
+          "fds_peak": 37,
+          "cpu_s": 14.64
+        },
+        "go": {
+          "pss_anon_mib": 35.43,
+          "pss_anon_peak_mib": 35.43,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.44,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 0.99
+        }
+      },
+      "requests": {
+        "total": 226,
+        "per_s": 2.83,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 37,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 122,
+          "other": 202,
+          "node-controller": 2,
+          "endpointslice-controller": 0,
+          "statefulset-controller": 0,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 2,
+          "replicaset-controller": 38,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 8,
+          "generic-garbage-collector": 17
+        }
+      },
+      "created_s": null
+    },
+    "restart2": {
+      "window_s": 80,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 47.97,
+          "pss_anon_peak_mib": 47.97,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 35,
+          "fds_peak": 35,
+          "cpu_s": 15.25
+        },
+        "go": {
+          "pss_anon_mib": 32.79,
+          "pss_anon_peak_mib": 33.43,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.38,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 1.1
+        }
+      },
+      "requests": {
+        "total": 141,
+        "per_s": 1.76,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 0,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 118,
+          "other": 72,
+          "node-controller": 2,
+          "endpointslice-controller": 0,
+          "statefulset-controller": 0,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 2,
+          "replicaset-controller": 0,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 8,
+          "generic-garbage-collector": 11
+        }
+      },
+      "created_s": null
+    },
+    "sts2000": {
+      "window_s": 181,
+      "procs": {
+        "apiserver": {
+          "pss_anon_mib": 339.56,
+          "pss_anon_peak_mib": 339.65,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 27.7,
+          "fds": 41,
+          "fds_peak": 43,
+          "cpu_s": 33.06
+        },
+        "go": {
+          "pss_anon_mib": 61.79,
+          "pss_anon_peak_mib": 62.37,
+          "anon_huge_mib": 0,
+          "pss_file_mib": 59.88,
+          "fds": 15,
+          "fds_peak": 15,
+          "cpu_s": 6.47
+        }
+      },
+      "requests": {
+        "total": 2058,
+        "per_s": 11.37,
+        "by_user": {
+          "service-account-controller": 0,
+          "deployment-controller": 0,
+          "endpoint-controller": 0,
+          "system:kube-controller-manager": 2,
+          "other": 974,
+          "node-controller": 0,
+          "endpointslice-controller": 0,
+          "statefulset-controller": 2028,
+          "certificate-controller": 0,
+          "daemon-set-controller": 0,
+          "namespace-controller": 0,
+          "replicaset-controller": 0,
+          "root-ca-cert-publisher": 0,
+          "resourcequota-controller": 14,
+          "generic-garbage-collector": 14
+        }
+      },
+      "created_s": 101
+    }
+  }
+}
