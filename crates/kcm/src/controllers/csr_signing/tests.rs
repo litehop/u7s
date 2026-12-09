@@ -339,3 +339,35 @@ fn a_recreated_request_with_the_same_name_never_gets_the_certificate_judged_for_
     assert!(recreated["status"]["certificate"].is_null());
 }
 
+#[tokio::test]
+async fn a_csr_recreated_between_get_and_put_conflicts_and_gets_no_certificate() {
+    let approved = |uid: &str, rv: &str| {
+        json!({"metadata": {"uid": uid, "resourceVersion": rv},
+            "status": {"conditions": [{"type": "Approved", "status": "True"}]}})
+    };
+    let old = approved("old", "1");
+    let store = std::cell::RefCell::new(old.clone());
+    let recreated = approved("new", "2");
+    let outcome = json!({"certificate": "Zm9v"});
+    let res = write_status_live(
+        "old",
+        &outcome,
+        "/status",
+        async { Ok(Some(old)) },
+        |body| {
+            *store.borrow_mut() = recreated.clone();
+            let sent: Value = serde_json::from_str(&body).unwrap();
+            let mut stored = store.borrow_mut();
+            let rv = &sent["metadata"]["resourceVersion"];
+            if !rv.is_null() && rv != &stored["metadata"]["resourceVersion"] {
+                return std::future::ready(Ok((StatusCode::CONFLICT, "conflict".into())));
+            }
+            *stored = sent;
+            std::future::ready(Ok((StatusCode::OK, String::new())))
+        },
+    )
+    .await;
+    assert!(res.is_err(), "a 409 must requeue so the CSR is judged again: {res:?}");
+    assert_eq!(*store.borrow(), recreated, "the recreated CSR must not receive the old one's certificate");
+}
+
