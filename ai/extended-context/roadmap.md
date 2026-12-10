@@ -78,19 +78,19 @@ excluded) under 128 MiB. Peak PSS 2026-10-15: kubelet 82-114 MiB, KCM
 Releases must pass the 1 GiB / 1 vCPU no-swap burst test: WordPress +
 MariaDB, then a 20-pod burst. Lowered to 20 pods by the operator on
 2026-11-05. Harness: `scripts/release-gate/`
-(`mayor-6uez9`); noisy hosts yield an INVALID verdict that `--confirm`
-re-runs.
+(`mayor-6uez9`); noisy hosts yield INVALID, re-run by `--confirm`.
 
-Overload is not a goal: u7s does not aim to survive extreme bursts. Limits
-are documented instead via date/git-hash-stamped capacity benchmarks that
-the CHANGELOG cites (`mayor-jedol`). Evidence (`mayor-pzhtd`, two GCP runs):
-a kubepods memory cap does not make a 1 GiB / 1 vCPU node recover.
+Overload is not a goal; limits are documented via stamped capacity
+benchmarks the CHANGELOG cites (`mayor-jedol`). A kubepods memory cap does
+not make a 1 GiB node recover (`mayor-pzhtd`).
 
 The authoritative gate runs on a real 1-vCPU GCP VM (n1-custom-1-1024,
 operator 2026-11-04); Not fully built:
-`mayor-p3ktl` is in progress and `mayor-6uez9` is open-partial. Operator
-2026-10-23: no rush to cut a release. Cert rotation (`mayor-xdw6u.11`)
-blocks a release (operator 2026-10-20).
+`mayor-p3ktl` is in progress and `mayor-6uez9` is open-partial. Cert
+rotation no longer blocks releases (operator 2026-10-23): leaf rotation is
+proven by pki-rotation-e2e (#1918); `mayor-bjuu2` makes it required.
+EXPERIMENT `144d9880` on GCP (`mayor-3g1og`): default install (with beep)
+passed 4/4, burst 7-10 s, no OOM; without-beep not run (no opt-out).
 
 ### Gate 5 — Correctness beyond Conformance (ongoing, opportunistic)
 Representative workloads (WordPress+MariaDB, GPU-request, Argo CD) and
