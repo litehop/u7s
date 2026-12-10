@@ -807,8 +807,10 @@ fn jittered_watch_timeout_secs(random: u64) -> u64 {
     MIN_WATCH_TIMEOUT_SECS + random % MIN_WATCH_TIMEOUT_SECS
 }
 
+/// `timeoutSeconds=0` counts as unset, as in upstream's `ListResource` (`timeout == 0 &&
+/// minRequestTimeout > 0` takes the jittered default).
 fn watch_timeout_secs(requested: Option<u64>) -> u64 {
-    requested.unwrap_or_else(|| {
+    requested.filter(|&t| t != 0).unwrap_or_else(|| {
         let mut bytes = [0u8; 8];
         aws_lc_rs::rand::fill(&mut bytes).expect("system RNG available");
         jittered_watch_timeout_secs(u64::from_le_bytes(bytes))
@@ -1058,7 +1060,9 @@ async fn watch_generic_impl<S: Store>(
     } else {
         // Per-client cap first, then the server-wide pool: SAs are free to mint, so the
         // per-client budget alone does not bound the aggregate.
-        let sem = state.watch_limit.semaphore_for(&username);
+        let sem = state
+            .watch_limit
+            .semaphore_for_class(&username, watch_class);
         let client_permit = sem.try_acquire_owned().map_err(|_| {
             crate::metrics::record_request_total(
                 "watch",
@@ -1075,7 +1079,7 @@ async fn watch_generic_impl<S: Store>(
             crate::status::Status::too_many_requests_retry_after(
                 format!(
                     "watch limit exceeded for user \"{username}\": maximum {} concurrent watch streams",
-                    crate::state::watch_caps(&username).0
+                    crate::state::client_cap(watch_class)
                 ),
                 crate::state::WATCH_RETRY_AFTER_SECONDS,
             )
@@ -3174,6 +3178,17 @@ mod tests {
             samples.len() > 1,
             "a constant default re-synchronises every reconnect storm"
         );
+    }
+
+    #[test]
+    fn zero_timeout_seconds_is_unset_like_upstream_so_it_gets_the_jitter() {
+        for _ in 0..50 {
+            let t = watch_timeout_secs(Some(0));
+            assert!(
+                (1800..3600).contains(&t),
+                "timeoutSeconds=0 must not close the watch at once (upstream get.go treats 0 as unset): {t}"
+            );
+        }
     }
 
     #[test]

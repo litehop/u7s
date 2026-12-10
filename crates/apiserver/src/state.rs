@@ -299,7 +299,15 @@ pub const MAX_NODE_WATCHES_GLOBAL: usize = 512;
 /// budget. Addons hold single-digit watches each (kube-proxy ~5).
 pub const MAX_PRIORITY_LEVEL_WATCHES_GLOBAL: usize = 256;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Per-identity cap inside the reserved pool. Addons hold single-digit watches (kube-proxy
+/// ~5, CoreDNS ~3), so 16 is ~3x the largest and leaves room for an addon with a few more
+/// informers. A runaway identity then holds 16 x ~16 KiB = 256 KiB and takes 1/16 of the
+/// pool, so kube-proxy and CoreDNS keep their watches however it behaves.
+pub const MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT: usize = 16;
+const _: () =
+    assert!(MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT * 8 <= MAX_PRIORITY_LEVEL_WATCHES_GLOBAL);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum WatchClass {
     Exempt,
     Kcm,
@@ -336,21 +344,11 @@ pub fn watch_class_for(username: &str, priority_level: Option<&str>) -> WatchCla
     }
 }
 
-/// `(per-client, server-wide)` watch caps that apply to `username`; the second is the size
-/// of the pool its class draws from.
-pub fn watch_caps(username: &str) -> (usize, usize) {
-    (
-        client_cap(watch_class(username)),
-        pool_capacity(watch_class(username)),
-    )
-}
-
-/// Per-client cap of `class`. Level-reserved identities keep the ordinary per-client cap.
-fn client_cap(class: WatchClass) -> usize {
+/// Per-client cap of `class`.
+pub fn client_cap(class: WatchClass) -> usize {
     match class {
-        WatchClass::Exempt | WatchClass::Ordinary | WatchClass::PriorityLevel => {
-            MAX_WATCHES_PER_CLIENT
-        }
+        WatchClass::Exempt | WatchClass::Ordinary => MAX_WATCHES_PER_CLIENT,
+        WatchClass::PriorityLevel => MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT,
         WatchClass::Kcm => MAX_KCM_WATCHES,
         WatchClass::Scheduler => MAX_SCHEDULER_WATCHES,
         WatchClass::ControllerSa => MAX_CONTROLLER_SA_WATCHES,
@@ -379,7 +377,7 @@ pub fn is_exempt_username(username: &str) -> bool {
 
 /// Identities with reserved capacity: they draw from the reserved watch pool and the
 /// reserved in-flight seats, so a tenant exhausting the ordinary pools cannot lock out the
-/// control plane, but each is still capped (per-class watch caps from `watch_caps`:
+/// control plane, but each is still capped (per-class watch caps from `client_cap`:
 /// `MAX_KCM_WATCHES`, `MAX_SCHEDULER_WATCHES`, `MAX_CONTROLLER_SA_WATCHES`,
 /// `MAX_NODE_WATCHES`; per-identity in-flight share). Kubelets (`system:node:<name>`, O=system:nodes), the controller-manager,
 /// the scheduler and the kube-system ServiceAccounts the controller-manager runs its
@@ -401,13 +399,15 @@ pub fn is_system_priority_username(username: &str) -> bool {
             .is_some_and(|sa| KCM_CONTROLLER_SERVICE_ACCOUNTS.contains(&sa))
 }
 
+type ClientSemaphores = HashMap<(String, WatchClass), Arc<Semaphore>>;
+
 /// Watch stream concurrency limiter: a semaphore per authenticated username plus one
 /// server-wide semaphore. Each watch stream acquires permits for its lifetime and releases
 /// them when the stream ends (RAII). Attempts beyond MAX_WATCHES_PER_CLIENT, or beyond the
 /// global cap for ordinary identities, are rejected with HTTP 429.
 #[derive(Clone)]
 pub struct WatchLimitState {
-    inner: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    inner: Arc<Mutex<ClientSemaphores>>,
     global: Arc<Semaphore>,
     control_plane: Arc<Semaphore>,
     node: Arc<Semaphore>,
@@ -462,11 +462,19 @@ impl WatchLimitState {
     }
 
     /// Return the Semaphore for the given client key, creating one if absent, sized by the
-    /// key's class (`watch_caps`).
+    /// key's class (`client_cap`).
     pub fn semaphore_for(&self, client_key: &str) -> Arc<Semaphore> {
-        let cap = watch_caps(client_key).0;
+        self.semaphore_for_class(client_key, watch_class(client_key))
+    }
+
+    /// Like `semaphore_for` with an explicit class, so identities classified into a reserved
+    /// priority level get that class's per-client cap. The class is part of the map key: an
+    /// identity that is `Ordinary` on a cold APF cache and `PriorityLevel` later does not
+    /// keep the larger cap.
+    pub fn semaphore_for_class(&self, client_key: &str, class: WatchClass) -> Arc<Semaphore> {
+        let cap = client_cap(class);
         let mut map = self.inner.lock().unwrap();
-        map.entry(client_key.to_string())
+        map.entry((client_key.to_string(), class))
             .or_insert_with(|| Arc::new(Semaphore::new(cap)))
             .clone()
     }
@@ -2420,11 +2428,14 @@ mod tests {
     #[test]
     fn watch_caps_follow_the_operator_class_table() {
         let sa = "system:serviceaccount:kube-system:deployment-controller";
-        assert_eq!(watch_caps("system:kube-controller-manager").0, 1024);
-        assert_eq!(watch_caps("system:kube-scheduler").0, 64);
-        assert_eq!(watch_caps(sa).0, 8);
-        assert_eq!(watch_caps("system:node:n1").0, MAX_NODE_WATCHES);
-        assert_eq!(watch_caps("alice").0, MAX_WATCHES_PER_CLIENT);
+        assert_eq!(
+            client_cap(watch_class("system:kube-controller-manager")),
+            1024
+        );
+        assert_eq!(client_cap(watch_class("system:kube-scheduler")), 64);
+        assert_eq!(client_cap(watch_class(sa)), 8);
+        assert_eq!(client_cap(watch_class("system:node:n1")), MAX_NODE_WATCHES);
+        assert_eq!(client_cap(watch_class("alice")), MAX_WATCHES_PER_CLIENT);
     }
 
     #[test]
@@ -2519,6 +2530,40 @@ mod tests {
             limits.try_acquire_global(WatchClass::Ordinary).is_none(),
             "the ordinary pool must stay full"
         );
+    }
+
+    #[test]
+    fn one_reserved_level_identity_cannot_starve_kube_proxy_and_coredns() {
+        let limits = WatchLimitState::default();
+        let open = |user: &str| {
+            let class = watch_class_for(user, Some("workload-high"));
+            let client = limits
+                .semaphore_for_class(user, class)
+                .try_acquire_owned()
+                .ok()?;
+            let pool = limits.try_acquire_global(class)?;
+            Some((client, pool))
+        };
+        let runaway = "system:serviceaccount:kube-system:compromised-addon";
+        let mut held = Vec::new();
+        while let Some(permits) = open(runaway) {
+            held.push(permits);
+        }
+        assert_eq!(
+            held.len(),
+            MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT,
+            "a reserved-level identity must stop at its own cap, not the pool size"
+        );
+        for addon in [
+            "system:serviceaccount:kube-system:kube-proxy",
+            "system:serviceaccount:kube-system:coredns",
+        ] {
+            for _ in 0..8 {
+                held.push(open(addon).unwrap_or_else(|| {
+                    panic!("{addon} starved by one runaway reserved-level identity")
+                }));
+            }
+        }
     }
 
     #[test]
