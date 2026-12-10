@@ -112,15 +112,7 @@ async fn admit_approval<S: Store>(
         new,
         |mutated| {
             let mut out = status_write_strategy(old, mutated, "certificates.k8s.io/v1", KIND)?;
-            let conditions = out["status"]["conditions"].clone();
-            out["status"] = old["status"].clone();
-            if conditions.is_null() {
-                out["status"]
-                    .as_object_mut()
-                    .map(|s| s.remove("conditions"));
-            } else {
-                out["status"]["conditions"] = conditions;
-            }
+            keep_only_conditions_change(old, &mut out);
             super::csr::validate_approval_conditions(old, &out)?;
             Ok(out)
         },
@@ -307,29 +299,11 @@ pub async fn patch_approval<S: Store>(
             &crate::util::utc_now_rfc3339(),
         );
 
-        // Restore protected fields — spec and status.certificate must never change via
-        // /approval, for every patch type (not just PatchType::Json).
-        match spec_before {
-            serde_json::Value::Null => {
-                // Make sure spec wasn't introduced by the patch (a CSR always has one,
-                // but a stored object shouldn't gain a spec it didn't have).
-                if let Some(m) = current.body.as_object_mut() {
-                    m.remove("spec");
-                }
-            }
-            v => current.body["spec"] = v,
-        }
-        match &status_before.certificate {
-            Some(cert) => {
-                current.body["status"]["certificate"] = serde_json::Value::String(cert.clone());
-            }
-            None => {
-                // Make sure it wasn't introduced by the patch.
-                if let Some(s) = crate::util::object_mut(&mut current.body, "status") {
-                    s.remove("certificate");
-                }
-            }
-        }
+        restore_protected_fields(
+            &mut current.body,
+            spec_before,
+            status_before.certificate.as_deref(),
+        );
 
         current.body =
             admit_approval(&state, &name, &user, &headers, &old_body, current.body).await?;
@@ -348,6 +322,50 @@ pub async fn patch_approval<S: Store>(
 
     current.set_resource_version(new_rv);
     Ok(Json(current.body))
+}
+
+/// `out.status` becomes the stored status with only `conditions` taken from `out`; a stored
+/// object without a status gains one only if `out` carries conditions.
+fn keep_only_conditions_change(old: &serde_json::Value, out: &mut serde_json::Value) {
+    let conditions = out["status"]["conditions"].clone();
+    match old.get("status") {
+        Some(s) => out["status"] = s.clone(),
+        None => {
+            out.as_object_mut().map(|m| m.remove("status"));
+        }
+    }
+    if conditions.is_null() {
+        if let Some(s) = crate::util::object_mut(out, "status") {
+            s.remove("conditions");
+        }
+    } else {
+        out["status"]["conditions"] = conditions;
+    }
+}
+
+/// Restore the fields `/approval` must never change — `spec` and `status.certificate` — for
+/// every patch type. A field the stored object lacked is removed, never left as `null`.
+fn restore_protected_fields(
+    body: &mut serde_json::Value,
+    spec_before: serde_json::Value,
+    certificate_before: Option<&str>,
+) {
+    match spec_before {
+        serde_json::Value::Null => {
+            if let Some(m) = body.as_object_mut() {
+                m.remove("spec");
+            }
+        }
+        v => body["spec"] = v,
+    }
+    match certificate_before {
+        Some(cert) => body["status"]["certificate"] = serde_json::Value::String(cert.to_owned()),
+        None => {
+            if let Some(s) = crate::util::object_mut(body, "status") {
+                s.remove("certificate");
+            }
+        }
+    }
 }
 
 /// Validate that every JSON Patch op targeting `/approval` addresses only
@@ -422,6 +440,42 @@ mod tests {
     use u7s_store::SqliteStore;
 
     use crate::handlers::test_support::make_state;
+
+    /// A merge patch with no `status` on a status-less CSR must leave it status-less:
+    /// `status: null` would be stored and served, which strict clients reject.
+    #[test]
+    fn restore_protected_fields_on_status_less_body_adds_no_null() {
+        let mut body = json!({"spec": {"signerName": "x"}});
+        restore_protected_fields(&mut body, json!({"signerName": "x"}), None);
+        assert_eq!(body, json!({"spec": {"signerName": "x"}}));
+    }
+
+    /// A certificate the patch smuggled in is dropped, the stored one restored.
+    #[test]
+    fn restore_protected_fields_resets_spec_and_certificate() {
+        let mut body = json!({"spec": {"signerName": "evil"}, "status": {"certificate": "new"}});
+        restore_protected_fields(&mut body, json!({"signerName": "x"}), None);
+        assert_eq!(body, json!({"spec": {"signerName": "x"}, "status": {}}));
+        restore_protected_fields(&mut body, json!({"signerName": "x"}), Some("old"));
+        assert_eq!(body["status"]["certificate"], "old");
+    }
+
+    /// PUT /approval of a body carrying no conditions to a status-less CSR must not create
+    /// `status: null`.
+    #[test]
+    fn keep_only_conditions_change_on_status_less_object_adds_no_null() {
+        let old = json!({"spec": {}});
+        let mut out = json!({"spec": {}});
+        keep_only_conditions_change(&old, &mut out);
+        assert_eq!(out, old);
+        let mut with =
+            json!({"status": {"conditions": [{"type": "Approved"}], "certificate": "c"}});
+        keep_only_conditions_change(&old, &mut with);
+        assert_eq!(
+            with,
+            json!({"status": {"conditions": [{"type": "Approved"}]}})
+        );
+    }
 
     fn json_headers() -> axum::http::HeaderMap {
         let mut h = axum::http::HeaderMap::new();

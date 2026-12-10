@@ -806,7 +806,9 @@ pub(crate) fn populate_condition_timestamps(
     now: &str,
 ) {
     let old_conditions = csr_conditions(old);
-    let Some(conditions) = crate::util::array_mut(&mut new["status"], "conditions") else {
+    let Some(conditions) = crate::util::path_mut(new, &["status"])
+        .and_then(|status| crate::util::array_mut(status, "conditions"))
+    else {
         return;
     };
     for c in conditions {
@@ -3869,6 +3871,16 @@ jM1qzaNxAp+05IBrgXkfOr8eqwGpH7/ICzhwsSKgc4Z0+d0=
         assert_eq!(c[0]["lastUpdateTime"], "2021-01-01T00:00:00Z");
         assert_eq!(c[1]["lastTransitionTime"], "2030-01-01T00:00:00Z");
         assert_eq!(c[1]["lastUpdateTime"], "2030-01-01T00:00:00Z");
+    }
+
+    /// A status-less CSR written through `/status` or `/approval` must stay status-less: a
+    /// `status: null` is stored and served, and strict clients reject it.
+    #[test]
+    fn populate_timestamps_does_not_insert_status_into_status_less_body() {
+        let old = serde_json::json!({"spec": {}});
+        let mut new = old.clone();
+        populate_condition_timestamps(&mut new, &old, "2030-01-01T00:00:00Z");
+        assert_eq!(new, old, "status must not be created as null");
     }
 
     /// `kubectl get csr [name]` asks for a Table; the dedicated CSR GET/LIST handlers must honour
