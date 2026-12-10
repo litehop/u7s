@@ -9,7 +9,10 @@
 #
 #   scripts/e2e-pki-rotation/intermediate-rotation.sh --kubeconfig temp/u7s/kubeconfig \
 #       --workdir temp/u7s --port <PORT> --intermediate-lifetime <secs> \
-#       [--scheduler] [--vm <VM> --kubelet-port <KP>]
+#       [--scheduler] [--rust-kcm] [--vm <VM> --kubelet-port <KP>]
+# --rust-kcm (needs --vm) also checks u7s-kcm; the stack must then be up with
+# `run-all.sh --rust-kcm --embedded-scheduler false`, and the run fails if u7s-kcm is missing,
+# duplicated, never reloaded its TLS material, or logged new TLS/connection errors.
 #
 # Asserts, with polling and deadlines (never fixed sleeps):
 #   1. the served chain is leaf + intermediate, verifies to the root, and the leaf alone does not
@@ -95,14 +98,16 @@ while [[ $# -gt 0 ]]; do
     --vm) VM="$2"; shift 2 ;;
     --kubelet-port) KUBELET_PORT="$2"; shift 2 ;;
     --scheduler) WITH_SCHED=1; shift ;;
+    --rust-kcm) RUST_KCM=1; shift ;;
     --intermediate-lifetime) INTERMEDIATE_LIFETIME="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 [ -n "$KC" ] && [ -n "$WORKDIR" ] && [ -n "$PORT" ] && [ -n "$INTERMEDIATE_LIFETIME" ] || {
-  echo "usage: $0 --kubeconfig <path> --workdir <path> --port <N> --intermediate-lifetime <s> [--scheduler] [--vm <name> --kubelet-port <N>]" >&2
+  echo "usage: $0 --kubeconfig <path> --workdir <path> --port <N> --intermediate-lifetime <s> [--scheduler] [--rust-kcm] [--vm <name> --kubelet-port <N>]" >&2
   exit 1
 }
+[ -z "${RUST_KCM:-}" ] || [ -n "$VM" ] || { echo "error: --rust-kcm needs --vm (u7s-kcm runs in the VM)" >&2; exit 1; }
 [ -z "$VM" ] || [ -n "$KUBELET_PORT" ] || {
   echo "error: --vm needs --kubelet-port (the kubelet serving cert is read through it)" >&2
   exit 1
@@ -256,7 +261,7 @@ APISERVER_PID="$(pgrep -f "$(workdir_kill_pattern apiserver "$ABS_WORKDIR")" | s
 
 if [ "$WITH_SCHED" = 1 ] || [ -n "$VM" ]; then
   SCHED_PID="$(pgrep -f "$(workdir_kill_pattern scheduler "$ABS_WORKDIR")" | sed -n 1p || true)"
-  [ -n "$SCHED_PID" ] || fail "no standalone u7s-scheduler process for $ABS_WORKDIR"
+  [ -n "$SCHED_PID" ] || fail "no standalone u7s-scheduler process for $ABS_WORKDIR (bring the stack up with --embedded-scheduler false, which --rust-kcm also requires)"
   RELOADS_PREV="$(grep -c "TLS material changed on disk" "$WORKDIR/scheduler.log" || true)"
 fi
 
