@@ -1,4 +1,4 @@
-# Vendored from litehop/beep v0.7.1 (deploy/base, rendered -- no kustomize at install time),
+# Vendored from litehop/beep v0.9.0 (deploy/base, rendered -- no kustomize at install time),
 # u7s's default Service type=LoadBalancer provider (the k3s klipper-lb role), applied via the
 # well-known-manifest-folder mechanism (docs/decisions/well-known-manifest-folder.md).
 #
@@ -222,7 +222,7 @@ spec:
         # the geneve0 rp_filter=0 write (persisted in the host's /etc/sysctl.d/60-beep.conf)
         # must happen before the unprivileged controller starts.
         - name: node-prep
-          image: docker.io/valerauko/beep-lb@sha256:4d1342c54b4ce7cdb8f2d2daaa23fc4213a043965102734df9810b184031027a
+          image: docker.io/valerauko/beep-lb@sha256:c68a066a642912051d29288583636e616732129fc39ace8e38b15e3c92145d0c
           securityContext:
             privileged: true
           args:
@@ -232,7 +232,7 @@ spec:
               mountPath: /etc/sysctl.d/60-beep.conf
       containers:
         - name: servicelb-controller
-          image: docker.io/valerauko/beep-lb@sha256:4d1342c54b4ce7cdb8f2d2daaa23fc4213a043965102734df9810b184031027a
+          image: docker.io/valerauko/beep-lb@sha256:c68a066a642912051d29288583636e616732129fc39ace8e38b15e3c92145d0c
           resources:
             requests:
               cpu: 25m

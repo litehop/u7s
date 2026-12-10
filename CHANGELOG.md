@@ -9,6 +9,18 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Changed
 
+- The bundled beep LoadBalancer is now v0.9.0.
+  - Its redirected-return packet mark is now `0x00003000` (was `0xbeeb0001`),
+    clear of kube-proxy, Cilium, Calico and Tailscale marks. This is
+    defensive: no released beep overlapped kube-proxy's `0x4000`/`0x8000`, so
+    existing clusters were unaffected.
+  - The CONFIG map pin is recreated on first start (16 to 96 bytes).
+  - The `FRONT_MISSES` map pin is recreated on first start (2 to 4 slots), so
+    its counters reset.
+  - Egress now drops a backend's oversized TCP and UDP reply fragments bound
+    for external clients instead of leaking them with the pod's source
+    address. Keep replies within the pod MTU.
+
 - **Breaking:** node names longer than 63 characters, accepted by
   v0.4.5 through v0.4.7, are no longer supported, matching upstream's
   hostname-label limit. `install.sh` refuses them and such Nodes fail
