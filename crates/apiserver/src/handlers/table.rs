@@ -74,10 +74,26 @@ pub fn finalize_table(
     table
 }
 
+/// Table for a LIST response.
 pub fn build_table(
     group: &str,
     plural: &str,
     objects: impl IntoIterator<Item = serde_json::Value>,
+) -> serde_json::Value {
+    build_table_for(group, plural, objects, false)
+}
+
+/// Table for a single-object GET. Upstream prints a lone StorageClass without the `(default)`
+/// marker, which only its list printer computes.
+pub fn build_object_table(group: &str, plural: &str, obj: serde_json::Value) -> serde_json::Value {
+    build_table_for(group, plural, [obj], true)
+}
+
+fn build_table_for(
+    group: &str,
+    plural: &str,
+    objects: impl IntoIterator<Item = serde_json::Value>,
+    single: bool,
 ) -> serde_json::Value {
     match (group, plural) {
         ("", "pods") => build_pod_table(objects),
@@ -99,26 +115,291 @@ pub fn build_table(
         ("certificates.k8s.io", "certificatesigningrequests") => build_csr_table(objects),
         ("autoscaling", "horizontalpodautoscalers") => build_hpa_table(objects),
         ("apiregistration.k8s.io", "apiservices") => build_apiservice_table(objects),
+        _ => build_remaining_table(group, plural, objects, single),
+    }
+}
+
+const NAME_DOC: &str = "Name must be unique within a namespace. Is required when creating resources, although some resources may allow a client to request the generation of an appropriate name automatically. Name is primarily intended for creation idempotence and configuration definition. Cannot be updated. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names#names";
+const AGE_DOC: &str = "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.";
+const CONTAINERS_DOC: &str = "Names of each container in the template.";
+const IMAGES_DOC: &str = "Images referenced by each container in the template.";
+
+fn name_col() -> serde_json::Value {
+    col("Name", NAME_DOC, "string")
+}
+
+fn age_col() -> serde_json::Value {
+    col("Age", AGE_DOC, "string")
+}
+
+/// Tables for every built-in kind that has a printer in upstream `printers.go` beyond the
+/// hand-written builders above, plus the Name/Age fallback upstream also uses for kinds
+/// without one (limitranges, roles, clusterroles).
+fn build_remaining_table(
+    group: &str,
+    plural: &str,
+    objects: impl IntoIterator<Item = serde_json::Value>,
+    single: bool,
+) -> serde_json::Value {
+    let cols = |extra: Vec<serde_json::Value>| {
+        let mut all = vec![name_col()];
+        all.extend(extra);
+        all
+    };
+    let with_age = |mut extra: Vec<serde_json::Value>| {
+        extra.push(age_col());
+        cols(extra)
+    };
+    let s = "string";
+    match (group, plural) {
+        ("", "podtemplates") => kind_table(
+            cols(vec![
+                col("Containers", CONTAINERS_DOC, s),
+                col("Images", IMAGES_DOC, s),
+                col("Pod Labels", "The labels for the pod template.", s),
+            ]),
+            "PodTemplate",
+            objects,
+            podtemplate_row,
+        ),
+        ("policy", "poddisruptionbudgets") => kind_table(
+            with_age(vec![
+                col(
+                    "Min Available",
+                    "The minimum number of pods that must be available.",
+                    s,
+                ),
+                col(
+                    "Max Unavailable",
+                    "The maximum number of pods that may be unavailable.",
+                    s,
+                ),
+                col(
+                    "Allowed Disruptions",
+                    "Calculated number of pods that may be disrupted at this time.",
+                    "integer",
+                ),
+            ]),
+            "PodDisruptionBudget",
+            objects,
+            pdb_row,
+        ),
+        ("", "replicationcontrollers") => kind_table(
+            with_age(vec![
+                col("Desired", "Replicas is the number of desired replicas. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller", "integer"),
+                col("Current", "Replicas is the most recently observed number of replicas. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller", "integer"),
+                col("Ready", "The number of ready replicas for this replication controller.", "integer"),
+            ])
+            .into_iter()
+            .chain([
+                wide_col("Containers", CONTAINERS_DOC, s),
+                wide_col("Images", IMAGES_DOC, s),
+                wide_col("Selector", "Selector is a label query over pods that should match the Replicas count. If Selector is empty, it is defaulted to the labels present on the Pod template. Label keys and values that must match in order to be controlled by this replication controller, if empty defaulted to labels on Pod template. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors", s),
+            ])
+            .collect(),
+            "ReplicationController",
+            objects,
+            replicationcontroller_row,
+        ),
+        ("", "endpoints") => kind_table(
+            with_age(vec![col("Endpoints", "The set of all endpoints is the union of all subsets. Addresses are placed into subsets according to the IPs they share. A single address with multiple ports, some of which are ready and some of which are not (because they come from different containers) will result in the address being displayed in different subsets for the different ports. No address will appear in both Addresses and NotReadyAddresses in the same subset. Sets of addresses and ports that comprise a service.", s)]),
+            "Endpoints",
+            objects,
+            endpoints_row,
+        ),
+        ("", "events") | ("events.k8s.io", "events") => kind_table(
+            vec![
+                col("Last Seen", "The time at which the most recent occurrence of this event was recorded.", s),
+                col("Type", "Type of this event (Normal, Warning), new types could be added in the future", s),
+                col("Reason", "This should be a short, machine understandable string that gives the reason for the transition into the object's current status.", s),
+                col("Object", "The object that this event is about.", s),
+                wide_col("Subobject", "If referring to a piece of an object instead of an entire object, this string should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2]. For example, if the object reference is to a container within a pod, this would take on a value like: \"spec.containers{name}\" (where \"name\" refers to the name of the container that triggered the event) or if no container name is specified \"spec.containers[2]\" (container with index 2 in this pod). This syntax is chosen only to have some well-defined way of referencing a part of an object.", s),
+                wide_col("Source", "The component reporting this event. Should be a short machine understandable string.", s),
+                col("Message", "A human-readable description of the status of this operation.", s),
+                wide_col("First Seen", "The time at which the event was first recorded. (Time of server receipt is in TypeMeta.)", s),
+                wide_col("Count", "The number of times this event has occurred.", s),
+                wide_col("Name", NAME_DOC, s),
+            ],
+            "Event",
+            objects,
+            event_row,
+        ),
+        ("", "resourcequotas") => kind_table(
+            with_age(vec![
+                col(
+                    "Request",
+                    "Request represents a minimum amount of cpu/memory that a container may consume.",
+                    s,
+                ),
+                col(
+                    "Limit",
+                    "Limits control the maximum amount of cpu/memory that a container may use independent of contention on the node.",
+                    s,
+                ),
+            ]),
+            "ResourceQuota",
+            objects,
+            resourcequota_row,
+        ),
+        ("apps", "controllerrevisions") => kind_table(
+            with_age(vec![
+                col("Controller", "Controller of the object", s),
+                col("Revision", "Revision indicates the revision of the state represented by Data.", s),
+            ]),
+            "ControllerRevision",
+            objects,
+            controllerrevision_row,
+        ),
+        ("networking.k8s.io", "ingresses") => kind_table(
+            with_age(vec![
+                col(
+                    "Class",
+                    "The name of the IngressClass resource that should be used for additional configuration",
+                    s,
+                ),
+                col(
+                    "Hosts",
+                    "Hosts that incoming requests are matched against before the ingress rule",
+                    s,
+                ),
+                col(
+                    "Address",
+                    "Address is a list containing ingress points for the load-balancer",
+                    s,
+                ),
+                col("Ports", "Ports of TLS configurations that open", s),
+            ]),
+            "Ingress",
+            objects,
+            ingress_row,
+        ),
+        ("networking.k8s.io", "ingressclasses") => kind_table(
+            with_age(vec![
+                col(
+                    "Controller",
+                    "Controller that is responsible for handling this class",
+                    s,
+                ),
+                col(
+                    "Parameters",
+                    "A reference to a resource with additional parameters",
+                    s,
+                ),
+            ]),
+            "IngressClass",
+            objects,
+            ingressclass_row,
+        ),
+        ("networking.k8s.io", "networkpolicies") => kind_table(
+            with_age(vec![col(
+                "Pod-Selector",
+                "podSelector selects the pods to which this NetworkPolicy object applies. The array of rules is applied to any pods selected by this field. An empty selector matches all pods in the policy's namespace. Multiple network policies can select the same set of pods. In this case, the ingress rules for each are combined additively. This field is optional. If it is not specified, it defaults to an empty selector.",
+                s,
+            )]),
+            "NetworkPolicy",
+            objects,
+            networkpolicy_row,
+        ),
+        ("networking.k8s.io", "servicecidrs") => kind_table(
+            with_age(vec![col(
+                "CIDRs",
+                "cidrs defines the IP blocks in CIDR notation (e.g. \"192.168.0.0/24\" or \"2001:db8::/64\") from which to assign service cluster IPs. Max of two CIDRs is allowed, one of each IP family. This field is immutable.",
+                s,
+            )]),
+            "ServiceCIDR",
+            objects,
+            servicecidr_row,
+        ),
+        ("networking.k8s.io", "ipaddresses") => kind_table(
+            cols(vec![col(
+                "ParentRef",
+                "parentRef references the resource that an IPAddress is attached to. An IPAddress must reference a parent object.",
+                s,
+            )]),
+            "IPAddress",
+            objects,
+            ipaddress_row,
+        ),
+        ("discovery.k8s.io", "endpointslices") => kind_table(
+            with_age(vec![
+                col(
+                    "AddressType",
+                    "addressType specifies the type of address carried by this EndpointSlice. All addresses in this slice must be the same type. This field is immutable after creation. The following address types are currently supported: * IPv4: Represents an IPv4 Address. * IPv6: Represents an IPv6 Address. * FQDN: Represents a Fully Qualified Domain Name. (Deprecated) The EndpointSlice controller only generates, and kube-proxy only processes, slices of addressType \"IPv4\" and \"IPv6\". No semantics are defined for the \"FQDN\" type.",
+                    s,
+                ),
+                col("Ports", "ports specifies the list of network ports exposed by each endpoint in this slice. Each port must have a unique name. Each slice may include a maximum of 100 ports. Services always have at least 1 port, so EndpointSlices generated by the EndpointSlice controller will likewise always have at least 1 port. EndpointSlices used for other purposes may have an empty ports list.", s),
+                col("Endpoints", "endpoints is a list of unique endpoints in this slice. Each slice may include a maximum of 1000 endpoints.", s),
+            ]),
+            "EndpointSlice",
+            objects,
+            endpointslice_row,
+        ),
+        ("rbac.authorization.k8s.io", "rolebindings" | "clusterrolebindings") => {
+            let (kind, role_doc, noun) = if plural == "rolebindings" {
+                ("RoleBinding", "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.", "roleBinding")
+            } else {
+                ("ClusterRoleBinding", "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.", "clusterRoleBinding")
+            };
+            kind_table(
+                cols(vec![
+                    col("Role", role_doc, s),
+                    age_col(),
+                    wide_col("Users", &format!("Users in the {noun}"), s),
+                    wide_col("Groups", &format!("Groups in the {noun}"), s),
+                    wide_col("ServiceAccounts", &format!("ServiceAccounts in the {noun}"), s),
+                ]),
+                kind,
+                objects,
+                rolebinding_row,
+            )
+        }
+        ("storage.k8s.io", "storageclasses") => {
+            let objects: Vec<serde_json::Value> = objects.into_iter().collect();
+            let default = if single {
+                None
+            } else {
+                effective_default_storage_class(&objects)
+            };
+            kind_table(
+                with_age(vec![
+                    col("Provisioner", "provisioner indicates the type of the provisioner.", s),
+                    col("ReclaimPolicy", "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class. Defaults to Delete.", s),
+                    col("VolumeBindingMode", "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.  When unset, VolumeBindingImmediate is used. This field is only honored by servers that enable the VolumeScheduling feature.", s),
+                    col("AllowVolumeExpansion", "allowVolumeExpansion shows whether the storage class allow volume expand.", s),
+                ]),
+                "StorageClass",
+                objects,
+                |obj| storageclass_row(obj, default.as_deref()),
+            )
+        }
         _ => build_generic_table(objects),
     }
 }
 
-fn col(name: &str, description: &str, typ: &str) -> serde_json::Value {
+fn plain_col(name: &str, description: &str, typ: &str, priority: i64) -> serde_json::Value {
     serde_json::json!({
         "name": name,
         "type": typ,
         "description": description,
-        "priority": 0
+        "priority": priority
     })
 }
 
+/// A column named `Name` carries `format: "name"` so kubectl renders it as `kind/name` under
+/// `-o name`-style output, as every upstream printer that lists the object name does.
+fn with_name_format(mut column: serde_json::Value) -> serde_json::Value {
+    if column["name"] == "Name" {
+        column["format"] = serde_json::Value::from("name");
+    }
+    column
+}
+
+fn col(name: &str, description: &str, typ: &str) -> serde_json::Value {
+    with_name_format(plain_col(name, description, typ, 0))
+}
+
 fn wide_col(name: &str, description: &str, typ: &str) -> serde_json::Value {
-    serde_json::json!({
-        "name": name,
-        "type": typ,
-        "description": description,
-        "priority": 1
-    })
+    with_name_format(plain_col(name, description, typ, 1))
 }
 
 // ── Pods ──────────────────────────────────────────────────────────────────────
@@ -1252,7 +1533,7 @@ fn pvc_row(obj: serde_json::Value) -> serde_json::Value {
             .capacity
             .as_ref()
             .and_then(|c| c.get("storage"))
-            .cloned()
+            .map(|q| canonical_quantity(q))
             .unwrap_or_default();
         let modes = access_modes_short_string(status.access_modes.as_deref().unwrap_or(&[]));
         (capacity, modes)
@@ -1376,7 +1657,7 @@ fn pv_row(obj: serde_json::Value) -> serde_json::Value {
         .capacity
         .as_ref()
         .and_then(|c| c.get("storage"))
-        .cloned()
+        .map(|q| canonical_quantity(q))
         .unwrap_or_default();
     let access_modes = access_modes_short_string(spec.access_modes.as_deref().unwrap_or(&[]));
     let reclaim_policy = spec.persistent_volume_reclaim_policy.unwrap_or_default();
@@ -1689,7 +1970,7 @@ fn format_hpa_metrics(obj: &serde_json::Value) -> String {
     const MAX: usize = 2;
     let quantity = |v: &serde_json::Value| -> Option<String> {
         v.as_str()
-            .map(str::to_string)
+            .map(canonical_quantity)
             .or_else(|| v.as_i64().map(|n| n.to_string()))
     };
     let qty_or = |v: &serde_json::Value, default: &str| quantity(v).unwrap_or(default.to_string());
@@ -1849,6 +2130,707 @@ fn generic_row(obj: serde_json::Value) -> serde_json::Value {
         "cells": [name, age],
         "object": object_ref
     })
+}
+
+// ── Remaining built-in kinds ──────────────────────────────────────────────────
+
+type Cells = Vec<serde_json::Value>;
+
+fn kind_table(
+    columns: Vec<serde_json::Value>,
+    kind: &str,
+    objects: impl IntoIterator<Item = serde_json::Value>,
+    row: impl Fn(&serde_json::Value) -> Cells,
+) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = objects
+        .into_iter()
+        .map(|obj| serde_json::json!({"cells": row(&obj), "object": make_object_ref(&obj, kind)}))
+        .collect();
+    serde_json::json!({
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "Table",
+        "columnDefinitions": columns,
+        "rows": rows
+    })
+}
+
+fn text(v: &serde_json::Value) -> &str {
+    v.as_str().unwrap_or("")
+}
+
+/// Upstream `translateTimestampSince`: an unset or unparsable timestamp reads `<unknown>`.
+fn since(v: &serde_json::Value) -> String {
+    age_string(text(v))
+}
+
+fn name_and_age(obj: &serde_json::Value, middle: Cells) -> Cells {
+    let mut cells = vec![obj["metadata"]["name"].clone()];
+    cells.extend(middle);
+    cells.push(since(&obj["metadata"]["creationTimestamp"]).into());
+    cells
+}
+
+fn count(v: &serde_json::Value) -> usize {
+    v.as_array().map_or(0, Vec::len)
+}
+
+fn labels_cell(v: &serde_json::Value) -> String {
+    let map: Option<BTreeMap<String, String>> = serde_json::from_value(v.clone()).ok();
+    label_map_to_string(map.as_ref())
+}
+
+fn container_cells(containers: &serde_json::Value) -> (String, String) {
+    let names: Vec<&str> = containers
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|c| text(&c["name"]))
+        .collect();
+    let images: Vec<&str> = containers
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|c| text(&c["image"]))
+        .collect();
+    (names.join(","), images.join(","))
+}
+
+/// `IntOrString.String()`.
+fn int_or_string(v: &serde_json::Value) -> Option<String> {
+    v.as_i64()
+        .map(|n| n.to_string())
+        .or_else(|| v.as_str().map(str::to_string))
+}
+
+fn list_with_more(list: &[String], more: bool, total: usize, max: usize) -> String {
+    let joined = list.join(",");
+    if more {
+        format!("{joined} + {} more...", total - max)
+    } else if joined.is_empty() {
+        "<unset>".to_string()
+    } else {
+        joined
+    }
+}
+
+fn podtemplate_row(obj: &serde_json::Value) -> Cells {
+    let template = &obj["template"];
+    let (names, images) = container_cells(&template["spec"]["containers"]);
+    vec![
+        obj["metadata"]["name"].clone(),
+        names.into(),
+        images.into(),
+        labels_cell(&template["metadata"]["labels"]).into(),
+    ]
+}
+
+fn pdb_row(obj: &serde_json::Value) -> Cells {
+    let or_na = |v: &serde_json::Value| int_or_string(v).unwrap_or_else(|| "N/A".to_string());
+    name_and_age(
+        obj,
+        vec![
+            or_na(&obj["spec"]["minAvailable"]).into(),
+            or_na(&obj["spec"]["maxUnavailable"]).into(),
+            obj["status"]["disruptionsAllowed"]
+                .as_i64()
+                .unwrap_or(0)
+                .into(),
+        ],
+    )
+}
+
+fn replicationcontroller_row(obj: &serde_json::Value) -> Cells {
+    let (names, images) = container_cells(&obj["spec"]["template"]["spec"]["containers"]);
+    let mut cells = name_and_age(
+        obj,
+        vec![
+            obj["spec"]["replicas"].as_i64().unwrap_or(0).into(),
+            obj["status"]["replicas"].as_i64().unwrap_or(0).into(),
+            obj["status"]["readyReplicas"].as_i64().unwrap_or(0).into(),
+        ],
+    );
+    cells.extend([
+        names.into(),
+        images.into(),
+        labels_cell(&obj["spec"]["selector"]).into(),
+    ]);
+    cells
+}
+
+fn endpoints_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![format_endpoints(&obj["subsets"]).into()])
+}
+
+/// Port of printers.go `formatEndpoints` (ports filter nil).
+fn format_endpoints(subsets: &serde_json::Value) -> String {
+    let subsets = subsets.as_array().map_or(&[][..], Vec::as_slice);
+    if subsets.is_empty() {
+        return "<none>".to_string();
+    }
+    const MAX: usize = 3;
+    let mut list: Vec<String> = Vec::new();
+    let mut more = false;
+    let mut total = 0;
+    for ss in subsets {
+        let addresses = ss["addresses"].as_array().map_or(&[][..], Vec::as_slice);
+        let ports = ss["ports"].as_array().map_or(&[][..], Vec::as_slice);
+        if ports.is_empty() {
+            total += addresses.len();
+            for addr in addresses {
+                if list.len() == MAX {
+                    more = true;
+                    break;
+                }
+                list.push(text(&addr["ip"]).to_string());
+            }
+            continue;
+        }
+        for port in ports {
+            total += addresses.len();
+            for addr in addresses {
+                if list.len() == MAX {
+                    more = true;
+                    break;
+                }
+                let ip = text(&addr["ip"]);
+                let port = port["port"].as_i64().unwrap_or(0);
+                list.push(if ip.contains(':') {
+                    format!("[{ip}]:{port}")
+                } else {
+                    format!("{ip}:{port}")
+                });
+            }
+        }
+    }
+    let joined = list.join(",");
+    if more {
+        format!("{joined} + {} more...", total - MAX)
+    } else {
+        joined
+    }
+}
+
+fn endpointslice_row(obj: &serde_json::Value) -> Cells {
+    const MAX: usize = 3;
+    let ports: Vec<String> = obj["ports"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|p| match (p["port"].as_i64(), p["name"].as_str()) {
+            (Some(n), _) => n.to_string(),
+            (None, Some(name)) => name.to_string(),
+            (None, None) => "*".to_string(),
+        })
+        .collect();
+    let addresses: Vec<String> = obj["endpoints"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .flat_map(|e| e["addresses"].as_array().map_or(&[][..], Vec::as_slice))
+        .map(|a| text(a).to_string())
+        .collect();
+    let shown = |all: &[String]| {
+        list_with_more(&all[..all.len().min(MAX)], all.len() > MAX, all.len(), MAX)
+    };
+    name_and_age(
+        obj,
+        vec![
+            obj["addressType"].clone(),
+            shown(&ports).into(),
+            shown(&addresses).into(),
+        ],
+    )
+}
+
+fn event_row(obj: &serde_json::Value) -> Cells {
+    // events.k8s.io/v1 and core/v1 share storage, so either field spelling may be present.
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| &obj[*k])
+            .find(|v| !v.is_null())
+            .unwrap_or(&serde_json::Value::Null)
+    };
+    let involved = pick(&["involvedObject", "regarding"]);
+    let series = &obj["series"];
+    let first = pick(&["firstTimestamp", "deprecatedFirstTimestamp"]);
+    let first_seen = if text(first).is_empty() {
+        since(&obj["eventTime"])
+    } else {
+        since(first)
+    };
+    let last = pick(&["lastTimestamp", "deprecatedLastTimestamp"]);
+    let mut last_seen = if text(last).is_empty() {
+        first_seen.clone()
+    } else {
+        since(last)
+    };
+    let mut events = pick(&["count", "deprecatedCount"]).as_i64().unwrap_or(0);
+    if series.is_object() {
+        last_seen = since(&series["lastObservedTime"]);
+        events = series["count"].as_i64().unwrap_or(0);
+    } else if events == 0 {
+        events = 1;
+    }
+    let kind = text(&involved["kind"]).to_lowercase();
+    let target = if text(&involved["name"]).is_empty() {
+        kind
+    } else {
+        format!("{kind}/{}", text(&involved["name"]))
+    };
+    let source = pick(&["source", "deprecatedSource"]);
+    let component = [
+        &source["component"],
+        &obj["reportingController"],
+        &obj["reportingComponent"],
+    ]
+    .into_iter()
+    .map(text)
+    .find(|s| !s.is_empty())
+    .unwrap_or("");
+    let instance = [&source["host"], &obj["reportingInstance"]]
+        .into_iter()
+        .map(text)
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let source = if instance.is_empty() {
+        component.to_string()
+    } else {
+        format!("{component}, {instance}")
+    };
+    vec![
+        last_seen.into(),
+        obj["type"].clone(),
+        obj["reason"].clone(),
+        target.into(),
+        involved["fieldPath"].clone(),
+        source.into(),
+        text(pick(&["message", "note"])).trim().into(),
+        first_seen.into(),
+        events.into(),
+        obj["metadata"]["name"].clone(),
+    ]
+}
+
+fn resourcequota_row(obj: &serde_json::Value) -> Cells {
+    let (mut requests, mut limits) = (Vec::new(), Vec::new());
+    let hard: BTreeMap<String, serde_json::Value> =
+        serde_json::from_value(obj["status"]["hard"].clone()).unwrap_or_default();
+    for (resource, hard_qty) in &hard {
+        let used = int_or_string(&obj["status"]["used"][resource])
+            .map_or_else(|| "0".to_string(), |q| canonical_quantity(&q));
+        let entry = format!(
+            "{resource}: {used}/{}",
+            int_or_string(hard_qty).map_or_else(String::new, |q| canonical_quantity(&q))
+        );
+        if resource.starts_with("limits.") {
+            limits.push(entry);
+        } else {
+            requests.push(entry);
+        }
+    }
+    name_and_age(
+        obj,
+        vec![requests.join(", ").into(), limits.join(", ").into()],
+    )
+}
+
+fn controllerrevision_row(obj: &serde_json::Value) -> Cells {
+    let controller = obj["metadata"]["ownerReferences"]
+        .as_array()
+        .and_then(|refs| refs.iter().find(|r| r["controller"] == true))
+        .map_or_else(
+            || "<none>".to_string(),
+            |r| {
+                let group = text(&r["apiVersion"])
+                    .split_once('/')
+                    .map_or("", |(g, _)| g);
+                let kind = text(&r["kind"]);
+                let group_kind = if group.is_empty() {
+                    kind.to_string()
+                } else {
+                    format!("{kind}.{group}")
+                };
+                if group_kind.is_empty() {
+                    text(&r["name"]).to_string()
+                } else {
+                    format!("{}/{}", group_kind.to_lowercase(), text(&r["name"]))
+                }
+            },
+        );
+    name_and_age(
+        obj,
+        vec![
+            controller.into(),
+            obj["revision"].as_i64().unwrap_or(0).into(),
+        ],
+    )
+}
+
+fn ingress_row(obj: &serde_json::Value) -> Cells {
+    const MAX: usize = 3;
+    let rules = obj["spec"]["rules"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    let mut hosts: Vec<&str> = Vec::new();
+    let mut more = false;
+    for rule in rules {
+        if hosts.len() == MAX {
+            more = true;
+        }
+        if !more && !text(&rule["host"]).is_empty() {
+            hosts.push(text(&rule["host"]));
+        }
+    }
+    let hosts = if hosts.is_empty() {
+        "*".to_string()
+    } else if more {
+        format!("{} + {} more...", hosts.join(","), rules.len() - MAX)
+    } else {
+        hosts.join(",")
+    };
+    let addresses: std::collections::BTreeSet<&str> = obj["status"]["loadBalancer"]["ingress"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|i| {
+            [&i["ip"], &i["hostname"]]
+                .into_iter()
+                .map(text)
+                .find(|s| !s.is_empty())
+        })
+        .collect();
+    let ports = if count(&obj["spec"]["tls"]) > 0 {
+        "80, 443"
+    } else {
+        "80"
+    };
+    name_and_age(
+        obj,
+        vec![
+            obj["spec"]["ingressClassName"]
+                .as_str()
+                .unwrap_or("<none>")
+                .into(),
+            hosts.into(),
+            addresses.into_iter().collect::<Vec<_>>().join(",").into(),
+            ports.into(),
+        ],
+    )
+}
+
+fn ingressclass_row(obj: &serde_json::Value) -> Cells {
+    let params = &obj["spec"]["parameters"];
+    let parameters = if params.is_object() {
+        let group = params["apiGroup"]
+            .as_str()
+            .map_or_else(String::new, |g| format!(".{g}"));
+        format!("{}{group}/{}", text(&params["kind"]), text(&params["name"]))
+    } else {
+        "<none>".to_string()
+    };
+    let mut cells = name_and_age(
+        obj,
+        vec![obj["spec"]["controller"].clone(), parameters.into()],
+    );
+    if obj["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"] == "true" {
+        cells[0] = format!("{} (default)", text(&obj["metadata"]["name"])).into();
+    }
+    cells
+}
+
+fn networkpolicy_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(
+        obj,
+        vec![format_label_selector(&obj["spec"]["podSelector"]).into()],
+    )
+}
+
+/// Port of `metav1.FormatLabelSelector`: requirements sorted by key, `<none>` when empty.
+fn format_label_selector(selector: &serde_json::Value) -> String {
+    let mut requirements: Vec<(String, String)> = Vec::new();
+    if let Some(labels) = selector["matchLabels"].as_object() {
+        for (k, v) in labels {
+            requirements.push((k.clone(), format!("{k}={}", text(v))));
+        }
+    }
+    for expr in selector["matchExpressions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+    {
+        let key = text(&expr["key"]);
+        let mut values: Vec<&str> = expr["values"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(text)
+            .collect();
+        values.sort_unstable();
+        let rendered = match text(&expr["operator"]) {
+            "In" if !values.is_empty() => format!("{key} in ({})", values.join(",")),
+            "NotIn" if !values.is_empty() => format!("{key} notin ({})", values.join(",")),
+            "Exists" if values.is_empty() => key.to_string(),
+            "DoesNotExist" if values.is_empty() => format!("!{key}"),
+            _ => return "<error>".to_string(),
+        };
+        requirements.push((key.to_string(), rendered));
+    }
+    requirements.sort_by(|a, b| a.0.cmp(&b.0));
+    if requirements.is_empty() {
+        return "<none>".to_string();
+    }
+    requirements
+        .into_iter()
+        .map(|(_, r)| r)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn servicecidr_row(obj: &serde_json::Value) -> Cells {
+    let cidrs: Vec<&str> = obj["spec"]["cidrs"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(text)
+        .collect();
+    name_and_age(obj, vec![cidrs.join(",").into()])
+}
+
+/// Upstream appends the Age cell here although the printer declares no Age column; the
+/// extra cell is dropped so every row matches its column count.
+fn ipaddress_row(obj: &serde_json::Value) -> Cells {
+    let parent = &obj["spec"]["parentRef"];
+    let parent_ref = if parent.is_object() {
+        let mut s = group_resource(&parent["group"], &parent["resource"]).to_lowercase();
+        if !text(&parent["namespace"]).is_empty() {
+            s = format!("{s}/{}", text(&parent["namespace"]));
+        }
+        format!("{s}/{}", text(&parent["name"]))
+    } else {
+        "<none>".to_string()
+    };
+    vec![obj["metadata"]["name"].clone(), parent_ref.into()]
+}
+
+/// `schema.GroupResource.String()`.
+fn group_resource(group: &serde_json::Value, resource: &serde_json::Value) -> String {
+    match text(group) {
+        "" => text(resource).to_string(),
+        g => format!("{}.{g}", text(resource)),
+    }
+}
+
+fn rolebinding_row(obj: &serde_json::Value) -> Cells {
+    let (mut users, mut groups, mut accounts) = (Vec::new(), Vec::new(), Vec::new());
+    for subject in obj["subjects"].as_array().map_or(&[][..], Vec::as_slice) {
+        match text(&subject["kind"]) {
+            "ServiceAccount" => accounts.push(format!(
+                "{}/{}",
+                text(&subject["namespace"]),
+                text(&subject["name"])
+            )),
+            "User" => users.push(text(&subject["name"]).to_string()),
+            "Group" => groups.push(text(&subject["name"]).to_string()),
+            _ => {}
+        }
+    }
+    let mut cells = name_and_age(
+        obj,
+        vec![format!(
+            "{}/{}",
+            text(&obj["roleRef"]["kind"]),
+            text(&obj["roleRef"]["name"])
+        )
+        .into()],
+    );
+    cells.extend([
+        users.join(", ").into(),
+        groups.join(", ").into(),
+        accounts.join(", ").into(),
+    ]);
+    cells
+}
+
+fn is_default_storage_class(obj: &serde_json::Value) -> bool {
+    [
+        "storageclass.kubernetes.io/is-default-class",
+        "storageclass.beta.kubernetes.io/is-default-class",
+    ]
+    .iter()
+    .any(|k| obj["metadata"]["annotations"][*k] == "true")
+}
+
+/// Port of `getEffectiveDefaultStorageClass`: the newest default-annotated class wins, the
+/// alphabetically first name on a tie.
+fn effective_default_storage_class(items: &[serde_json::Value]) -> Option<String> {
+    let created =
+        |o: &serde_json::Value| parse_rfc3339_to_secs(text(&o["metadata"]["creationTimestamp"]));
+    let name = |o: &serde_json::Value| text(&o["metadata"]["name"]).to_string();
+    items
+        .iter()
+        .filter(|o| is_default_storage_class(o))
+        .fold(None::<&serde_json::Value>, |best, o| match best {
+            None => Some(o),
+            Some(b) if created(o) > created(b) => Some(o),
+            Some(b) if created(o) == created(b) && name(o) < name(b) => Some(o),
+            keep => keep,
+        })
+        .map(name)
+}
+
+fn storageclass_row(obj: &serde_json::Value, effective_default: Option<&str>) -> Cells {
+    let name = text(&obj["metadata"]["name"]);
+    let shown = if effective_default == Some(name) {
+        format!("{name} (default)")
+    } else {
+        name.to_string()
+    };
+    let mut cells = name_and_age(
+        obj,
+        vec![
+            obj["provisioner"].clone(),
+            obj["reclaimPolicy"].as_str().unwrap_or("Delete").into(),
+            obj["volumeBindingMode"]
+                .as_str()
+                .unwrap_or("Immediate")
+                .into(),
+            obj["allowVolumeExpansion"]
+                .as_bool()
+                .unwrap_or(false)
+                .into(),
+        ],
+    );
+    cells[0] = shown.into();
+    cells
+}
+
+// ── Quantities ────────────────────────────────────────────────────────────────
+
+/// Canonical text of a Kubernetes quantity, as `resource.Quantity.String()` prints it: `1000m`
+/// reads `1`, `2000` reads `2k`, `1536Mi` stays binary. Unparsable input prints as written.
+fn canonical_quantity(raw: &str) -> String {
+    parse_canonical_quantity(raw).unwrap_or_else(|| raw.to_string())
+}
+
+/// Bound on a quantity's decimal exponent so the arithmetic below cannot overflow on
+/// user-supplied input; larger exponents print as written.
+const MAX_QUANTITY_EXPONENT: u32 = 1_000_000;
+
+fn parse_canonical_quantity(raw: &str) -> Option<String> {
+    #[derive(PartialEq)]
+    enum Format {
+        Binary,
+        DecimalSi,
+        DecimalExponent,
+    }
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let number_end = rest
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(rest.len());
+    let (number, suffix) = rest.split_at(number_end);
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    if whole.len() + fraction.len() == 0 || whole.len() + fraction.len() > 18 {
+        return None;
+    }
+    let mut mantissa: i128 = format!("{whole}{fraction}").parse().ok()?;
+    let mut exponent = -(fraction.len() as i32);
+    let format = match suffix {
+        "Ki" | "Mi" | "Gi" | "Ti" | "Pi" | "Ei" => {
+            let power = ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei"]
+                .iter()
+                .position(|s| *s == suffix)?
+                + 1;
+            mantissa *= 1024i128.pow(power as u32);
+            Format::Binary
+        }
+        "n" | "u" | "m" | "" | "k" | "M" | "G" | "T" | "P" | "E" => {
+            exponent += match suffix {
+                "n" => -9,
+                "u" => -6,
+                "m" => -3,
+                "" => 0,
+                "k" => 3,
+                "M" => 6,
+                "G" => 9,
+                "T" => 12,
+                "P" => 15,
+                _ => 18,
+            };
+            Format::DecimalSi
+        }
+        _ => {
+            let digits = suffix.strip_prefix(['e', 'E'])?;
+            let signed = digits.strip_prefix('+').unwrap_or(digits);
+            let parsed = signed.parse::<i32>().ok()?;
+            if parsed.unsigned_abs() > MAX_QUANTITY_EXPONENT {
+                return None;
+            }
+            exponent += parsed;
+            Format::DecimalExponent
+        }
+    };
+    let sign = if negative && mantissa != 0 { "-" } else { "" };
+    if mantissa == 0 {
+        return Some("0".to_string());
+    }
+    if format == Format::Binary {
+        let magnitude_below_1024 = exponent < 0 && mantissa < 1024 * 10i128.pow(-exponent as u32)
+            || exponent >= 0 && mantissa < 1024;
+        let integral = if exponent < 0 {
+            let divisor = 10i128.pow(-exponent as u32);
+            (mantissa % divisor == 0).then_some(mantissa / divisor)
+        } else {
+            Some(mantissa * 10i128.pow(exponent as u32))
+        };
+        if let (false, Some(mut n)) = (magnitude_below_1024, integral) {
+            let mut power = 0;
+            while power < 6 && n % 1024 == 0 {
+                n /= 1024;
+                power += 1;
+            }
+            let suffix = ["", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei"][power];
+            return Some(format!("{sign}{n}{suffix}"));
+        }
+    }
+    while mantissa % 10 == 0 {
+        mantissa /= 10;
+        exponent += 1;
+    }
+    match exponent.rem_euclid(3) {
+        1 => {
+            mantissa *= 10;
+            exponent -= 1;
+        }
+        2 => {
+            mantissa *= 100;
+            exponent -= 2;
+        }
+        _ => {}
+    }
+    let suffix = if format == Format::DecimalExponent {
+        if exponent == 0 {
+            String::new()
+        } else {
+            format!("e{exponent}")
+        }
+    } else {
+        match exponent {
+            -9 => "n".to_string(),
+            -6 => "u".to_string(),
+            -3 => "m".to_string(),
+            0 => String::new(),
+            3 => "k".to_string(),
+            6 => "M".to_string(),
+            9 => "G".to_string(),
+            12 => "T".to_string(),
+            15 => "P".to_string(),
+            18 => "E".to_string(),
+            other => format!("e{other}"),
+        }
+    };
+    Some(format!("{sign}{mantissa}{suffix}"))
 }
 
 // ── Custom resources ──────────────────────────────────────────────────────────
@@ -2072,6 +3054,10 @@ fn age_string(creation_ts: &str) -> String {
         format!("{secs}s")
     }
 }
+
+#[cfg(test)]
+#[path = "table_kind_tests.rs"]
+mod kind_tests;
 
 #[cfg(test)]
 mod tests {

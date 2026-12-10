@@ -317,7 +317,7 @@ async fn get_resource_as<S: Store>(
             .as_str()
             .map(str::to_string);
         let api_version = super::table::table_api_version(accept);
-        let built = super::table::build_table(&group, &plural, vec![obj]);
+        let built = super::table::build_object_table(&group, &plural, obj);
         return Ok(Json(super::table::finalize_table(
             built,
             &api_version,
@@ -3359,7 +3359,7 @@ pub(crate) async fn get_namespaced_resource<S: Store>(
             .as_str()
             .map(str::to_string);
         let api_version = super::table::table_api_version(accept);
-        let built = super::table::build_table(&group, &plural, vec![obj]);
+        let built = super::table::build_object_table(&group, &plural, obj);
         return Ok(Json(super::table::finalize_table(
             built,
             &api_version,
