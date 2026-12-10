@@ -360,7 +360,9 @@ pub async fn apply_limit_ranges<S: Store>(
     // Process init containers and regular containers.
     let container_keys = ["initContainers", "containers"];
     for key in &container_keys {
-        if let Some(containers) = crate::util::array_mut(&mut body["spec"], key) {
+        if let Some(containers) = crate::util::path_mut(&mut body, &["spec"])
+            .and_then(|spec| crate::util::array_mut(spec, key))
+        {
             for container in containers {
                 let name = container["name"]
                     .as_str()
@@ -817,6 +819,37 @@ mod tests {
             json!("64Mi"),
             "LimitRange default memory request (64Mi) must be injected"
         );
+    }
+
+    /// A pod body without `spec` must come back without `spec`: indexing it mutably would store
+    /// `"spec": null`, which strict clients reject.
+    #[tokio::test]
+    async fn apply_limit_ranges_does_not_autovivify_absent_pod_spec() {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        let lr = json!({
+            "apiVersion": "v1", "kind": "LimitRange",
+            "metadata": { "name": "limits", "namespace": "test-ns" },
+            "spec": { "limits": [{ "type": "Container", "default": { "cpu": "500m" } }] }
+        });
+        store
+            .put(
+                "/registry/limitranges/test-ns/limits",
+                bytes::Bytes::from(serde_json::to_vec(&lr).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        let pod = json!({"metadata": {"name": "p", "namespace": "test-ns"}});
+        let result = apply_limit_ranges(&state, pod.clone(), "test-ns", "pods")
+            .await
+            .unwrap();
+        assert_eq!(result, pod);
     }
 
     /// When a container sets an explicit limit but no request, the request must
