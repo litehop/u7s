@@ -49,7 +49,8 @@ RG_JIFFIES_PER_SEC=100
 RG_VM_KILL_PATTERN='^bash /var/tmp/rg/[a-z-]+\.sh'
 
 # Kills PID and every descendant (the ssh client sits several processes below a backgrounded
-# shell function); descendants are listed first because killing the parent reparents them.
+# shell function); the walk is parent-first and every PID is collected before any kill, so
+# killing a parent cannot reparent a child out of the list.
 rg_kill_tree() {
   local queue="$1" all="" p
   while [ -n "${queue// /}" ]; do
