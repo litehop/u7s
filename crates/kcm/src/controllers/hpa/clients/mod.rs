@@ -9,6 +9,7 @@ pub mod scale;
 
 use crate::client::ApiClient;
 use hyper::{Method, StatusCode};
+use serde::Deserialize;
 use std::future::Future;
 use std::time::Duration;
 
@@ -42,6 +43,16 @@ impl Http for ApiClient {
 
 pub(crate) const JSON: &str = "application/json";
 
+/// A list that the apiserver may serve as an explicit `null`, which Go decodes as an empty
+/// slice; serde's `default` alone rejects it.
+pub(crate) fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// The apiserver's explanation of a failed response: the Status message when the body has one.
 pub(crate) fn failure(method: &str, path: &str, status: StatusCode, body: &str) -> String {
     let message = serde_json::from_str::<serde_json::Value>(body)
@@ -57,10 +68,11 @@ pub(crate) fn failure(method: &str, path: &str, status: StatusCode, body: &str) 
 /// metric or condition time, so it sorts before any real transition.
 pub(crate) const ZERO_TIME_MS: i64 = -62_135_596_800_000;
 
-/// A timestamp in epoch milliseconds. Null or empty is Go's zero time, not an error, so a pod
-/// whose metric carries no time counts as unready as upstream does.
+/// A timestamp in epoch milliseconds. Null (or absent) is Go's zero time, so a pod whose metric
+/// carries no time counts as unready as upstream does; an empty string is an error, as
+/// `metav1.Time` rejects it.
 pub(crate) fn timestamp_ms(s: Option<&str>) -> Result<i64, String> {
-    match s.filter(|s| !s.is_empty()) {
+    match s {
         None => Ok(ZERO_TIME_MS),
         Some(s) => crate::time::parse_time(s)
             .map(|secs| secs * 1000)
@@ -68,11 +80,9 @@ pub(crate) fn timestamp_ms(s: Option<&str>) -> Result<i64, String> {
     }
 }
 
-/// A pod time in epoch milliseconds: null or empty is `None`.
+/// A pod time in epoch milliseconds: null is `None`, an empty string an error.
 pub(crate) fn optional_timestamp_ms(s: Option<&str>) -> Result<Option<i64>, String> {
-    s.filter(|s| !s.is_empty())
-        .map(|s| timestamp_ms(Some(s)))
-        .transpose()
+    s.map(|s| timestamp_ms(Some(s))).transpose()
 }
 
 /// A metric window in milliseconds.

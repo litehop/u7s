@@ -45,6 +45,7 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
         "endpointslice-mirroring-controller" => "endpointslicemirroring-controller",
         "ephemeral-volume-controller" => "ephemeral-volume-controller",
         "garbage-collector-controller" => "generic-garbage-collector",
+        "horizontal-pod-autoscaler-controller" => "horizontal-pod-autoscaler",
         "job-controller" => "job-controller",
         "namespace-controller" => "namespace-controller",
         "node-ipam-controller" | "node-lifecycle-controller" | "taint-eviction-controller" => {

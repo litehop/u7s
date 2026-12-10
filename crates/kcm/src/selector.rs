@@ -5,11 +5,13 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Op {
+pub enum Op {
     In,
     NotIn,
     Exists,
     DoesNotExist,
+    Gt,
+    Lt,
 }
 
 #[derive(Clone, Debug)]
@@ -85,6 +87,29 @@ impl IntoSelector for BTreeMap<String, String> {
 }
 
 impl Selector {
+    /// `labels.Nothing()`: matches no label set, where the default selector matches every one.
+    pub fn nothing() -> Selector {
+        Selector {
+            labels: Vec::new(),
+            exprs: vec![Requirement {
+                key: String::new(),
+                op: Op::In,
+                values: Vec::new(),
+            }],
+        }
+    }
+
+    /// A selector from already validated requirements, as `labels.Parse` builds it.
+    pub fn from_requirements(reqs: Vec<(String, Op, Vec<String>)>) -> Selector {
+        Selector {
+            labels: Vec::new(),
+            exprs: reqs
+                .into_iter()
+                .map(|(key, op, values)| Requirement { key, op, values })
+                .collect(),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty() && self.exprs.is_empty()
     }
@@ -100,6 +125,20 @@ impl Selector {
                     Op::NotIn => !have.is_some_and(|v| r.values.iter().any(|w| w == v)),
                     Op::Exists => have.is_some(),
                     Op::DoesNotExist => have.is_none(),
+                    Op::Gt | Op::Lt => {
+                        let (Some(have), [want]) = (have, r.values.as_slice()) else {
+                            return false;
+                        };
+                        let (Ok(have), Ok(want)) = (have.parse::<i64>(), want.parse::<i64>())
+                        else {
+                            return false;
+                        };
+                        if r.op == Op::Gt {
+                            have > want
+                        } else {
+                            have < want
+                        }
+                    }
                 }
             })
     }
