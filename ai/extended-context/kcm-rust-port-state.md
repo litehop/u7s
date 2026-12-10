@@ -9,8 +9,7 @@ kind: initiative-state
 `docs/decisions/kcm-rust-port-local-first-separate-process.md`. Phase 4 memory and
 conformance gates passed (gate below); projection P not evaluated, so the gates
 doc's continue-condition is pending. Finished-phase measurements and per-controller deviations:
-`kcm-rust-port-history.md`. Decision table D1-D8, memory gate, verification
-protocol and trim validation: `kcm-rust-port-gates.md`.
+`kcm-rust-port-history.md`. Decision table D1-D8, gates, verification: `kcm-rust-port-gates.md`.
 
 ## Operator decision (2026-11-25) and what follows
 
@@ -34,10 +33,8 @@ releases.
 Targets: u7s-kcm at most 8 MiB Pss_Anon at idle, with 100 stabilized pods and on
 restart with 100 pods present (operator, 2026-11-30); Pod cache at most N = 960
 bytes/pod (`scripts/conformance/kcm-pod-bytes.txt`), enforced by
-`tests/bytes_per_pod.rs`. A 2026-12-04 re-measure after toleration interning read
-335 / 407 / 560 B/pod at 1k / 5k / 10k pods (aarch64 VM, in-process Pss delta,
-allocator count 610) but x86_64 CI read 710 at 5k, so N = 704 failed
-`test-coverage` and 960 stays; derive any new N from x86_64.
+`tests/bytes_per_pod.rs`. The aarch64 VM reads 407 B/pod at 5k but x86_64 CI
+reads 710, so 960 stays; derive any new N from x86_64.
 
 ## Phase plan
 
@@ -83,8 +80,7 @@ Memory, install mode, lima-node-2, 5 interleaved R/H/T runs, Pss_Anon MiB median
 (`docs/benchmarks/2026-12-04-247ff3be-lima-kcm-mem`). Projection P not evaluated
 (`kcm-memory-projection.sh` does not exist); `u7s-kcm` alone against the 8 MiB
 target was not re-measured. 2-node `--rust-kcm`: parallel 459/460, disruptive 2/2
-(Go baseline 460/460); the failure (in-place resize, fresh pod `cpu.max`
-`2000 200000`, expected `1000 100000`) is kubelet/CRI-O side and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
+(Go baseline 460/460); the one failure (in-place resize) is kubelet/CRI-O side and passed on rerun. Harness: `scripts/bench/kcm-mem-ab.sh --modes "R H T"`.
 
 ## Phase 6 needs more than Phase 4
 
@@ -132,8 +128,6 @@ price is one LIST per HPA per sync.
 - Idle watch (7 starts): 0 informers 0.36 MiB; the first adds 2.3 MiB once;
   marginal 0.05-0.07 MiB per watch; 70 informers 5.8-7.6 MiB, so per-kind GC
   informers do not fit. u7s serves 67 list/watch/delete resources plus one per CRD.
-- Restart with 100 pods, 14 controllers: 4584, 5748, 5320 kB (3 starts).
-- GC graph prototype: 203 B/object at 390 objects, 234 at 1470 (N = 300).
 - Node 1.9 kB (limit 2560), Namespace 0.9 kB (limit 1280).
 - Apiserver feed for GC: per-feed LIST projection CPU and broadcast lag at 200 ev/s
   are unmeasured.
