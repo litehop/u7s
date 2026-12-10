@@ -1,40 +1,34 @@
 ---
-updated: 2026-12-09T19:12 JST
+updated: 2026-12-10T09:25 JST
 ---
-# Dashboard — 2026-12-09 (handoff)
-**Stance:** alpha; correctness > security > perf > features; match upstream unless a recorded reason; pre-existing is no mitigation; queue on green, never `--admin`; to operator: upstream divergences, security, and changes to how components fit together.
-**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-09` and `brief-require-call-site-revert-test`.
+# Dashboard — 2026-12-10
+**Stance:** alpha; correctness > security > perf > features; match upstream unless a significant security/perf gain keeps API compat (`operator-match-upstream-default-divergence-bar`); test timeouts minimal and measured (`upstream-test-timeouts-are-ceilings-not-targets`); pre-existing is no mitigation; queue on green, never `--admin`; to operator: upstream divergences, security, component-fit changes. HPA and the KCM port come first.
+**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-09-evening`.
 
 ## 🎯 Operator
-- Nothing is waiting on the operator.
+- Nothing waiting.
 
-## Decisions today (details in bead notes)
-- Built-in conversion uses upstream's hub-type indirection; hub-codec Q1–Q7 accepted as recommended (`cqoy1`).
-- HPA controller gets ported after the hub codec, before the Go KCM is removed (`x65t2.33`).
-- #2562: keep the pod-GC UID precondition (a recorded divergence), drop the root-CA `binaryData` stripping (`sxkij`).
+## Next (in order)
+- `4hg91` **P1**: konnectivity tunnel proxy hang (~0.2-1%/iter under load); `send_request` (proxy.rs ~3374) never returns after the backend replied — production code. Next steps in bd notes; gdb fails on aarch64 Lima, use lldb or x86_64 `lima-workload`.
+- `gwg5v` (blocks `x65t2.33` HPA port): checkpoint `9a51d771` on `worker/agent-a66fb7edfd9636fb4`, no PR. Lowering procs is OK; the 45-60 min watchdog is not — raise only by each spec's inherent upstream wait, then record the Go-KCM HPA baseline.
+- Follow-ons: `z7yaa`, `lr7m4`, `ypbvb`, `phxr2`, `3rjou`, `uotjl`, `pdfh3`, `89mdg`, `yf1ds`, `lwrjq`; `rq5k7.11` blocked on politeia. KCM ship gate: `36orq.11`.
 
-## State at handoff
-- No workers are running, no worker worktrees remain, and all VMs are stopped. The only open PR is Renovate's #2560.
-
-## Next
-- Hub codec: `w2igc` (SSA managedFields across versions) → `x65t2.33` HPA controller port. Follow-ons: `j9w5a` (DeleteCollection raw commit, strict decode, legacy Event rows), `ve231` (watch ERROR on conversion failure), `o847w` (lock poisoning; touches admission.rs).
-- KCM ship gate (`rq5k7`): request amplification fixed (#2564, under Go). Still to do: `rq5k7.5` RBAC check, `rq5k7.11` Retry-After header, `rq5k7.12` drop `Deref`, final 2-node conformance + delta audits, Phase 6 switch-over (`36orq.11`), HPA port.
-- Tooling: `yiloe` (tick: merge race + stale auto-merge re-arm), `ckrwd`, `5bj43`.
-
-## ✅ This session
-Merged #2556–#2571 except #2560 (16 PRs): hub codec foundation + read/write paths + Events + admission, closing a matchConditions bypass (`itigc`, `hxizy`, `4fxvs`, `nm779`, `zk5n1`, `ih860`); KCM burst memory, benchmark, hardening, rate limiter, pin guards (`rq5k7.6`, `830eh`, `sxkij`, `x65t2.50/.51/.55`, `oyjd6.9`, `rq5k7.7/.9/.10`); `xd8rd`, `x65t2.45`, `y260v`. Closed without PR: `cqoy1`, `rq5k7.8`, `cub9w`.
+## ✅ Merged last session (#2573-#2590)
+- Hub codec / SSA across versions (#2576, #2577, #2586, #2588); quota (#2584, #2589); KCM (#2574, #2578, #2582); proxy test bounds (#2583, #2587, #2590); tooling (#2573, #2581).
 
 <!-- BEGIN AUTO: open-prs -->
-- #2560 chore(deps): update rust crate jiff to v1.1.1 (`renovate/jiff-1.x-lockfile`, CLEAN)
+- #2591 chore: bead snapshot and dashboard at session handoff (2026-12-10) (`mayor/handoff-2026-12-10`, BLOCKED)
 <!-- END AUTO: open-prs -->
 <!-- BEGIN AUTO: worktrees -->
-None (no active worker worktrees).
+- `/Users/balint.erdos/litehop/u7s/ai/worktrees/agent-a66fb7edfd9636fb4` (`worker/agent-a66fb7edfd9636fb4`)
+- `/Users/balint.erdos/litehop/u7s/ai/worktrees/agent-adc96122c0316e372` (`worker/agent-adc96122c0316e372`)
+- `/Users/balint.erdos/litehop/u7s/temp/review-scratch/handoff-2026-12-10` (`?`)
 <!-- END AUTO: worktrees -->
 <!-- BEGIN AUTO: cron-loops -->
 15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
 <!-- END AUTO: cron-loops -->
 <!-- BEGIN AUTO: repo-state -->
-As of 2026-12-09T10:12:20Z (last tick) — Branch `main` @ `f7657296`, dirty, up to date with origin/main.
+As of 2026-12-10T00:23:47Z (last tick) — Branch `main` @ `12f15147`, dirty, up to date with origin/main.
 <!-- END AUTO: repo-state -->
 <!-- BEGIN AUTO: review-queue -->
 0 pending review-queue entries.
