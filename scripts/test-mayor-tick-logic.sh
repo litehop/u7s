@@ -2274,6 +2274,29 @@ assert "...and the confirmed PR keeps the branch out of worktree_anomalies" \
   "$([ "$(jq -r '.worktree_anomalies | length' "$TICK_STATE")" = "0" ] && echo 1 || echo 0)"
 
 # ---------------------------------------------------------------------------
+# bd ready caps its output at 100 unless --limit 0 is passed; without it,
+# every ready bead past the 100th never surfaces as dispatchable. The stub
+# returns 150 beads only when --limit 0 is present, else the capped 100.
+# ---------------------------------------------------------------------------
+STUB_READY_CAP_BIN="$WORKDIR/stub-ready-cap"
+mkdir -p "$STUB_READY_CAP_BIN"
+cat > "$STUB_READY_CAP_BIN/bd" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1" = ready ]; then
+  n=100
+  [[ " $* " == *" --limit 0 "* ]] && n=150
+  jq -nc --argjson n "$n" '[range($n) | {id: "ready-\(.)"}]'
+  exit 0
+fi
+exit 1
+EOF
+cp "$STUB_EMPTY_BIN/gh" "$STUB_READY_CAP_BIN/gh"
+chmod +x "$STUB_READY_CAP_BIN/bd" "$STUB_READY_CAP_BIN/gh"
+run_full_tick "$STUB_READY_CAP_BIN"
+assert "bd ready is read unlimited, so beads past bd's default first 100 still reach bd_ready_ids and get dispatched" \
+  "$([ "$(jq -r '.bd_ready_ids | length' "$TICK_STATE")" = "150" ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""
