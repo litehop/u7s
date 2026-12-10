@@ -241,12 +241,24 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# A fresh image's first-boot unattended-upgrades held the dpkg lock for over 5 min and made
+# install.sh's apt-get give up; disabling it (and the timers that restart it) removes the race.
+disable_unattended_upgrades() {
+  vps ssh "$1" -- 'sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; true' \
+    || fail "disabling unattended-upgrades on $1"
+}
+
+# up VPS [ARGS]: creates the VPS and returns once it is reachable with unattended-upgrades disabled,
+# so no later apt (install.sh, wg_keygen, the evidence tools) can meet its dpkg lock.
 up() {
   local n="$1"; shift
   CREATED+=("$n")
   vps up ${STACK_ARGS[@]+"${STACK_ARGS[@]}"} "$@" "$n" 2>&1 | redact >"$OUT/up-$n.log" || fail "creating $n (see $OUT/up-$n.log)"
   for _ in $(seq 1 30); do
-    vps ssh "$n" -- true >/dev/null 2>&1 && return 0
+    if vps ssh "$n" -- true >/dev/null 2>&1; then
+      disable_unattended_upgrades "$n"
+      return 0
+    fi
     sleep "$SLEEP"
   done
   fail "$n never became reachable over IAP ssh"
@@ -429,7 +441,7 @@ YAML
 # wg_keygen NODE: installs wireguard-tools and makes the key pair on NODE; prints only the public key.
 # The private key stays in /etc/wireguard/wg0.key (0600) and never reaches argv, stdin or a log.
 wg_keygen() {
-  vps ssh "$1" -- 'sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; sudo apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq wireguard-tools >/dev/null && sudo sh -c "umask 077; mkdir -p /etc/wireguard; wg genkey | tee /etc/wireguard/wg0.key | wg pubkey"'
+  vps ssh "$1" -- 'sudo apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq wireguard-tools >/dev/null && sudo sh -c "umask 077; mkdir -p /etc/wireguard; wg genkey | tee /etc/wireguard/wg0.key | wg pubkey"'
 }
 
 # wg_conf MY_TUNNEL_IP [PEER_TUNNEL_IP PEER_PUBKEY PEER_ENDPOINT_IP]...: wg0.conf without its

@@ -185,6 +185,15 @@ run() {
   RES="$(cat "$TMP"/res/* 2>/dev/null || true)"
 }
 
+# disabled_before LOG NODE PATTERN: 1 when NODE's first unattended-upgrades disable precedes its first
+# PATTERN ssh, i.e. before any apt or install.sh can meet the dpkg lock.
+disabled_before() {
+  local d a
+  d="$(grep -n "u7s-e2e-t-$2 .*disable --now unattended-upgrades.service" <<<"$1" | head -1 | cut -d: -f1)"
+  a="$(grep -n "u7s-e2e-t-$2 .*$3" <<<"$1" | head -1 | cut -d: -f1)"
+  [ -n "$d" ] && [ -n "$a" ] && [ "$d" -lt "$a" ] && echo 1 || echo 0
+}
+
 # --- arg parsing
 run
 assert "no --release exits 2 before touching GCP (else a typo creates billable VPSes)" "$(rc_is 2)$([ -z "$LOG" ] && echo 1 || echo 0)"
@@ -199,6 +208,8 @@ assert "an unknown flag exits 2 without creating VPSes" "$(rc_is 2)$(hasnt 'inst
 unset STUB_BEEP
 run --release v0.4.0-snapshot.1
 assert "a release without beep passes the install+join asserts" "$(rc_is 0)$(has 'RESULT: PASS' "$OUT")"
+assert "default path: cp and w1 disable unattended-upgrades before install.sh's apt (a 5+ min dpkg lock hold failed the join)" \
+  "$(disabled_before "$LOG" cp 'sudo bash /tmp/install.sh')$(disabled_before "$LOG" w1 'install.sh')"
 assert "the LoadBalancer check reports SKIPPED when beep is absent (older releases cannot serve it)" \
   "$(has 'SKIPPED: loadbalancer' "$OUT")"
 assert "no client VPS is created when the LB check is skipped" "$(hasnt 'u7s-e2e-t-client' "$LOG")"
@@ -301,6 +312,8 @@ run --release v0.4.0-snapshot.1 --dual-stack
 dual_out="$OUT"; dual_log="$LOG"; dual_stdin="$STDIN"
 fw="$(grep 'firewall-rules create' <<<"$dual_log" || true)"
 assert "--dual-stack passes on a healthy dual-stack stub cluster" "$(rc_is 0)$(has 'RESULT: PASS' "$dual_out")"
+assert "--dual-stack: cp and w1 disable unattended-upgrades before install.sh's apt" \
+  "$(disabled_before "$dual_log" cp 'sudo bash /tmp/install.sh')$(disabled_before "$dual_log" w1 'install.sh')"
 assert "every VPS (cp, w1, client, probe) is IPV4_IPV6 with a premium external v6 address (a v4-only VPS cannot carry the v6 path)" \
   "$([ "$(grep -c 'stack-type=IPV4_IPV6' <<<"$dual_log")" = 4 ] && echo 1 || echo 0)$([ "$(grep -c 'ipv6-network-tier=PREMIUM' <<<"$dual_log")" = 4 ] && echo 1 || echo 0)"
 assert "--dual-stack defaults the cluster VPSes to e2-standard-2 (the sonobuoy subset saturates e2-micro) while the curl-only probe stays e2-micro" \
@@ -685,7 +698,7 @@ assert "the mesh has six peer entries (cp, w1 and the client each peer the other
 assert "wg0 gets the three tunnel addresses and MTU 1380 on every VPS (the VPC's 1460 minus WireGuard's 80)" \
   "$(has 'Address = 10.200.0.1/24' "$STDIN")$(has 'Address = 10.200.0.2/24' "$STDIN")$(has 'Address = 10.200.0.3/24' "$STDIN")$([ "$(grep -c 'MTU = 1380' <<<"$STDIN")" = 3 ] && echo 1 || echo 0)$([ "$(grep -c 'PersistentKeepalive = 25' <<<"$STDIN")" = 6 ] && echo 1 || echo 0)"
 assert "unattended-upgrades is stopped on all three VPSes before apt runs (it held the dpkg lock for 5+ min on an e2-micro and failed install.sh's apt-get)" \
-  "$([ "$(grep -c 'disable --now unattended-upgrades.service' <<<"$LOG")" = 3 ] && echo 1 || echo 0)"
+  "$([ "$(grep -c 'disable --now unattended-upgrades.service' <<<"$LOG")" = 3 ] && echo 1 || echo 0)$(disabled_before "$LOG" cp 'wg genkey')$(disabled_before "$LOG" w1 'wg genkey')$(disabled_before "$LOG" client 'wg genkey')$(disabled_before "$LOG" cp 'sudo bash /tmp/install.sh')"
 assert "the tunnel is proven with a full-MTU DF ping cp->w1 and client->cp, client->w1 before install (1380 - 28 = 1352)" \
   "$(has 'u7s-e2e-t-cp --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")$(has 'u7s-e2e-t-client --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.1' "$LOG")$(has 'u7s-e2e-t-client --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")"
 assert "the cp node is found by its wg0 InternalIP" "$(has 'node/u7s-e2e-t-cp.zone.internal' "$LOG")"
