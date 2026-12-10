@@ -21,6 +21,7 @@ pub struct Ctx {
     pub cluster_signing: Arc<csr_signing::Flags>,
     pub resource_quota: Arc<resourcequota::Flags>,
     pub namespace: Arc<namespace::Flags>,
+    pub hpa: Arc<hpa::Flags>,
 }
 
 macro_rules! controllers {
@@ -58,6 +59,7 @@ controllers![
     endpointslice_mirroring,
     ephemeral_volume,
     garbage_collector,
+    hpa,
     job,
     namespace,
     node_ipam,
@@ -78,8 +80,6 @@ controllers![
     ttl_after_finished,
     volumeattributesclass_protection,
 ];
-
-pub mod hpa;
 
 #[cfg(test)]
 mod tests {
