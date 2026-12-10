@@ -31,7 +31,7 @@ assert "the rest of an HPA focus stays at 3 procs: 4 procs left three 1->3->5 sp
   "$(eq "$(default_procs "$HPA" parallel)" 3)"
 assert "--unsafe-focus cannot skip specs, so it keeps the single 3-proc pass that fits the node" \
   "$(eq "$(default_procs "$HPA" parallel 1)/$(pass_list "$HPA" 1)" "3/disruptive parallel")"
-assert "HPA focus runs a heavy pass between disruptive and parallel (run-all.sh reads the LAST pass's results)" \
+assert "HPA focus runs a heavy pass between disruptive and parallel (the suite runner reads the LAST pass's results)" \
   "$(eq "$(pass_list "$HPA" 0)" "disruptive heavy parallel")"
 assert "non-HPA focus never gets a heavy pass" \
   "$(eq "$(pass_list 'ConfigMap' 0)/$(pass_list '' 0)" "disruptive parallel/disruptive parallel")"
@@ -45,7 +45,7 @@ assert "repeated pure HPA alternatives still count as an HPA focus" \
 # The heavy regex must pick exactly the 5->3->1 specs and the 7-pod percentage
 # spec, and the parallel pass must skip exactly that set: otherwise a spec runs
 # twice or in neither pass.
-matches() { printf '%s\n' "$2" | grep -Eq "$1" && echo 1 || echo 0; }
+matches() { grep -Eq "$1" <<<"$2" && echo 1 || echo 0; }
 # HPA_HEAVY_SPECS is a ginkgo (RE2) regex; the bracket escapes behave the same in ERE.
 S5='[sig-autoscaling] [Feature:HPA] Horizontal pod autoscaling (scale resource: CPU) ReplicaSet Should scale from 5 pods to 3 pods and then from 3 pods to 1 pod [Slow]'
 S7='[sig-autoscaling] [Feature:HPA] Horizontal pod autoscaling (non-default behavior) with scale limited by percentage should scale down no more than given percentage of current Pods per minute'
