@@ -917,8 +917,10 @@ fn adopt_scheduling_directives(old_t: &mut Value, new_t: &Value) {
 /// new `resources`.
 fn adopt_container_resources(old_spec: &mut Value, new_spec: &Value) {
     for list in ["containers", "initContainers"] {
-        let (Some(old_c), Some(new_c)) = (old_spec[list].as_array_mut(), new_spec[list].as_array())
-        else {
+        let (Some(old_c), Some(new_c)) = (
+            crate::util::array_mut(old_spec, list),
+            new_spec[list].as_array(),
+        ) else {
             continue;
         };
         if old_c.len() != new_c.len() {

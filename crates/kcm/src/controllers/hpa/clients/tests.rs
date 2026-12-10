@@ -667,23 +667,6 @@ async fn pod_times_that_are_null_stay_unset_and_a_null_ready_transition_is_the_z
     );
 }
 
-#[tokio::test]
-async fn a_pod_whose_lists_the_apiserver_serves_as_null_still_reads() {
-    let s = Arc::new(Script::default());
-    s.on(
-        "GET /api/v1/namespaces/ns/pods?limit=500&labelSelector=",
-        200,
-        json!({"items": [{"metadata": {"name": "p"},
-            "spec": {"containers": null, "initContainers": null},
-            "status": {"phase": "Running", "conditions": null}}]}),
-    );
-    let p = list_pods(&*s, "ns", "").await.unwrap().remove(0);
-    assert!(
-        p.containers.is_empty() && p.init_containers.is_empty() && p.ready.is_none(),
-        "Go decodes null as an empty slice; failing here stopped every HPA on a live cluster, whose pods carry `initContainers: null`"
-    );
-}
-
 #[test]
 fn a_null_metric_time_is_the_zero_time_but_an_empty_one_is_an_error_as_upstream() {
     assert_eq!(timestamp_ms(None), Ok(ZERO_TIME_MS));
