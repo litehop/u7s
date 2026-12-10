@@ -51,8 +51,8 @@ data. No clean flag lever remains; rewrite-only residual (2026-10-21, loaded
 
 ### Gate 1 — Conformance floor ✓ CLEARED, with known blind spots
 Full sonobuoy Conformance passes: single-node first green 2026-07-24.
-Latest recorded (1.37.3, two-node, iptables kube-proxy): 460/460 + 2/2
-disruptive on 2026-10-14; a re-run is pending.
+Latest (1.37.3, two-node lima-node-5 + lima-node-smoke, d474926a,
+2026-12-10): 460/460 + 2/2 disruptive.
 
 Green is necessary, not sufficient (single-node bias, security surface).
 Any regression preempts perf.
