@@ -82,6 +82,18 @@ assert_true() {
   fi
 }
 
+# wait_until <secs> <cmd...>: polls cmd until it succeeds or the deadline passes. A fixed sleep
+# before an assertion races the sampler's first tick on a loaded host (the full script-test
+# suite runs ~dozens of scripts in parallel), failing a run that would pass given a moment.
+wait_until() {
+  local deadline=$(( SECONDS + $1 ))
+  shift
+  until "$@"; do
+    [ "$SECONDS" -lt "$deadline" ] || return 1
+    sleep 0.1
+  done
+}
+
 find_free_port() {
   local port
   for _ in $(seq 1 30); do
@@ -209,10 +221,11 @@ WORKDIR1="$(cd "$WORKDIR1" && pwd)"
 ( exec -a "u7s-apiserver --kubeconfig $WORKDIR1/kubeconfig" nc -l "$PORT1" < "$NC_STDIN_FIFO" ) &
 STANDIN_PID=$!
 LEFTOVER_PIDS+=("$STANDIN_PID")
-sleep 0.3
+wait_until 30 pgrep -f "u7s-apiserver --kubeconfig $WORKDIR1/kubeconfig" >/dev/null || true
 
 bash "$SCRIPT" start --workdir "$WORKDIR1" --interval 1 --port "$PORT1" --vm no-such-vm-1
-sleep 2.2
+wait_until 30 grep -q ",host,${STANDIN_PID},apiserver," "$WORKDIR1/rss.csv" || true
+wait_until 30 grep -q "^[^,]*,/registry/pods/,7,4$" "$WORKDIR1/ring-age.csv" || true
 
 SAMPLER_PID1="$(cat "$WORKDIR1/sample-run-metrics.pid" 2>/dev/null || true)"
 if [ -n "$SAMPLER_PID1" ]; then
