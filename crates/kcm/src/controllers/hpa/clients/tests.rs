@@ -197,6 +197,28 @@ async fn a_stale_aggregated_version_is_not_mapped_because_its_resources_are_unkn
 }
 
 #[tokio::test]
+async fn a_stale_preferred_custom_metrics_version_yields_the_next_known_one_as_client_go_drops_stale_versions() {
+    let s = Arc::new(Script::default());
+    s.on("GET /api", 200, list(vec![]));
+    s.on(
+        "GET /apis",
+        200,
+        list(vec![group(
+            "custom.metrics.k8s.io",
+            vec![
+                json!({"version": "v1beta2", "freshness": "Stale", "resources": []}),
+                version("v1beta1", vec![]),
+            ],
+        )]),
+    );
+    assert_eq!(
+        Discovery::new(s).custom_metrics_version().await.unwrap(),
+        "v1beta1",
+        "SplitGroupsAndResources leaves stale versions out of the group, so upstream never picks one"
+    );
+}
+
+#[tokio::test]
 async fn custom_metrics_version_prefers_the_servers_choice_among_those_the_client_speaks() {
     let s = cluster();
     let d = Discovery::new(s.clone());
@@ -645,13 +667,33 @@ async fn pod_times_that_are_null_stay_unset_and_a_null_ready_transition_is_the_z
     );
 }
 
+#[tokio::test]
+async fn a_pod_whose_lists_the_apiserver_serves_as_null_still_reads() {
+    let s = Arc::new(Script::default());
+    s.on(
+        "GET /api/v1/namespaces/ns/pods?limit=500&labelSelector=",
+        200,
+        json!({"items": [{"metadata": {"name": "p"},
+            "spec": {"containers": null, "initContainers": null},
+            "status": {"phase": "Running", "conditions": null}}]}),
+    );
+    let p = list_pods(&*s, "ns", "").await.unwrap().remove(0);
+    assert!(
+        p.containers.is_empty() && p.init_containers.is_empty() && p.ready.is_none(),
+        "Go decodes null as an empty slice; failing here stopped every HPA on a live cluster, whose pods carry `initContainers: null`"
+    );
+}
+
 #[test]
-fn a_null_or_empty_metric_time_is_the_zero_time_so_the_pod_counts_as_unready() {
+fn a_null_metric_time_is_the_zero_time_but_an_empty_one_is_an_error_as_upstream() {
     assert_eq!(timestamp_ms(None), Ok(ZERO_TIME_MS));
-    assert_eq!(timestamp_ms(Some("")), Ok(ZERO_TIME_MS));
     assert_eq!(timestamp_ms(Some("1970-01-01T00:00:01Z")), Ok(1000));
     assert!(timestamp_ms(Some("yesterday")).is_err());
-    assert_eq!(optional_timestamp_ms(Some("")), Ok(None));
+    assert!(
+        timestamp_ms(Some("")).is_err(),
+        "metav1.Time fails the read on an empty string; treating it as unset would scale on data upstream refuses"
+    );
+    assert!(optional_timestamp_ms(Some("")).is_err());
     assert_eq!(optional_timestamp_ms(None), Ok(None));
 }
 

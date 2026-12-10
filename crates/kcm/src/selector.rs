@@ -85,6 +85,18 @@ impl IntoSelector for BTreeMap<String, String> {
 }
 
 impl Selector {
+    /// `labels.Nothing()`: matches no label set, where the default selector matches every one.
+    pub fn nothing() -> Selector {
+        Selector {
+            labels: Vec::new(),
+            exprs: vec![Requirement {
+                key: String::new(),
+                op: Op::In,
+                values: Vec::new(),
+            }],
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.labels.is_empty() && self.exprs.is_empty()
     }
