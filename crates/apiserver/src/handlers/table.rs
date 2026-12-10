@@ -379,11 +379,7 @@ fn build_remaining_table(
             )
         }
         ("storage.k8s.io", "volumeattributesclasses") => kind_table(
-            with_age(vec![col(
-                "DriverName",
-                "Name of the CSI driver. This field is immutable.",
-                s,
-            )]),
+            with_age(vec![col("DriverName", docs::VAC_DRIVER_NAME, s)]),
             "VolumeAttributesClass",
             objects,
             volumeattributesclass_row,
@@ -391,14 +387,10 @@ fn build_remaining_table(
         ("storage.k8s.io", "volumeattachments") => kind_table(
             vec![
                 name_col(),
-                name_format_col(
-                    "Attacher",
-                    "attacher indicates the name of the volume driver that MUST handle this request.",
-                    s,
-                ),
-                col("PV", "persistentVolumeName represents the name of the persistent volume to attach.", s),
-                col("Node", "nodeName represents the node that the volume should be attached to.", s),
-                col("Attached", "attached indicates the volume is successfully attached.", "boolean"),
+                name_format_col("Attacher", docs::VA_ATTACHER, s),
+                col("PV", docs::VA_PV, s),
+                col("Node", docs::VA_NODE, s),
+                col("Attached", docs::VA_ATTACHED, "boolean"),
                 age_col(),
             ],
             "VolumeAttachment",
@@ -417,12 +409,12 @@ fn build_remaining_table(
         ),
         ("storage.k8s.io", "csidrivers") => kind_table(
             with_age(vec![
-                col("AttachRequired", "attachRequired indicates this CSI volume driver requires an attach operation.", "boolean"),
-                col("PodInfoOnMount", "podInfoOnMount indicates this CSI volume driver requires additional pod information during mount operations.", "boolean"),
-                col("StorageCapacity", "storageCapacity indicates that the CSI volume driver wants pod scheduling to consider the storage capacity.", "boolean"),
-                col("TokenRequests", "tokenRequests indicates the CSI driver needs pods' service account tokens it is mounting volume for.", s),
-                col("RequiresRepublish", "requiresRepublish indicates the CSI driver wants NodePublishVolume being periodically called.", "boolean"),
-                col("Modes", "volumeLifecycleModes defines what kind of volumes this CSI volume driver supports.", s),
+                col("AttachRequired", docs::CSI_ATTACH_REQUIRED, "boolean"),
+                col("PodInfoOnMount", docs::CSI_POD_INFO, "boolean"),
+                col("StorageCapacity", docs::CSI_STORAGE_CAPACITY, "boolean"),
+                col("TokenRequests", docs::CSI_TOKEN_REQUESTS, s),
+                col("RequiresRepublish", docs::CSI_REQUIRES_REPUBLISH, "boolean"),
+                col("Modes", docs::CSI_MODES, s),
             ]),
             "CSIDriver",
             objects,
@@ -430,38 +422,30 @@ fn build_remaining_table(
         ),
         ("storage.k8s.io", "csistoragecapacities") => kind_table(
             cols(vec![
-                col("StorageClassName", "storageClassName represents the name of the StorageClass that the reported capacity applies to.", s),
-                col("Capacity", "capacity is the value reported by the CSI driver in its GetCapacityResponse.", s),
+                col("StorageClassName", docs::CSC_STORAGE_CLASS_NAME, s),
+                col("Capacity", docs::CSC_CAPACITY, s),
             ]),
             "CSIStorageCapacity",
             objects,
             csistoragecapacity_row,
         ),
         ("node.k8s.io", "runtimeclasses") => kind_table(
-            with_age(vec![col(
-                "Handler",
-                "handler specifies the underlying runtime and configuration that the CRI implementation will use to handle pods of this class.",
-                s,
-            )]),
+            with_age(vec![col("Handler", "", s)]),
             "RuntimeClass",
             objects,
             runtimeclass_row,
         ),
         ("coordination.k8s.io", "leases") => kind_table(
-            with_age(vec![col(
-                "Holder",
-                "holderIdentity contains the identity of the holder of a current lease.",
-                s,
-            )]),
+            with_age(vec![col("Holder", docs::LEASE_HOLDER, s)]),
             "Lease",
             objects,
             lease_row,
         ),
         ("coordination.k8s.io", "leasecandidates") => kind_table(
             with_age(vec![
-                col("LeaseName", "LeaseName is the name of the lease for which this candidate is contending.", s),
-                col("BinaryVersion", "BinaryVersion is the binary version of the candidate.", s),
-                col("EmulationVersion", "EmulationVersion is the emulation version of the candidate.", s),
+                col("LeaseName", "leaseName is the name of the lease for which this candidate is contending. This field is immutable.", s),
+                col("BinaryVersion", "", s),
+                col("EmulationVersion", "", s),
             ]),
             "LeaseCandidate",
             objects,
@@ -477,9 +461,9 @@ fn build_remaining_table(
             });
             kind_table(
                 cols(vec![
-                    col("PriorityLevel", "`name` is the name of the priority level configuration being referenced.", s),
-                    col("MatchingPrecedence", "`matchingPrecedence` is used to choose among the FlowSchemas that match a given request.", s),
-                    col("DistinguisherMethod", "`distinguisherMethod` defines how to compute the flow distinguisher for requests that match this schema.", s),
+                    col("PriorityLevel", docs::FS_PRIORITY_LEVEL, s),
+                    col("MatchingPrecedence", docs::FS_MATCHING_PRECEDENCE, s),
+                    col("DistinguisherMethod", docs::FS_DISTINGUISHER, s),
                     age_col(),
                     col("MissingPL", "references a broken or non-existent PriorityLevelConfiguration", s),
                 ]),
@@ -490,11 +474,11 @@ fn build_remaining_table(
         }
         ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => kind_table(
             with_age(vec![
-                col("Type", "`type` indicates whether this priority level is subject to limitation on request execution.", s),
-                col("NominalConcurrencyShares", "`nominalConcurrencyShares` (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level.", s),
-                col("Queues", "`queues` is the number of queues for this priority level.", s),
-                col("HandSize", "`handSize` is a small positive number that configures the shuffle sharding of requests into queues.", s),
-                col("QueueLengthLimit", "`queueLengthLimit` is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time.", s),
+                col("Type", docs::PLC_TYPE, s),
+                col("NominalConcurrencyShares", docs::PLC_NCS, s),
+                col("Queues", docs::PLC_QUEUES, s),
+                col("HandSize", docs::PLC_HAND_SIZE, s),
+                col("QueueLengthLimit", docs::PLC_QUEUE_LENGTH_LIMIT, s),
             ]),
             "PriorityLevelConfiguration",
             objects,
@@ -548,23 +532,19 @@ fn build_remaining_table(
             admissionpolicybinding_row,
         ),
         ("certificates.k8s.io", "clustertrustbundles") => kind_table(
-            cols(vec![col(
-                "SignerName",
-                "signerName indicates the associated signer, if any.",
-                s,
-            )]),
+            cols(vec![col("SignerName", docs::CTB_SIGNER_NAME, s)]),
             "ClusterTrustBundle",
             objects,
             clustertrustbundle_row,
         ),
         ("certificates.k8s.io", "podcertificaterequests") => kind_table(
             cols(vec![
-                col("PodName", "podName is the name of the pod into which the certificate will be mounted.", s),
-                col("ServiceAccountName", "serviceAccountName is the name of the service account the pod is running as.", s),
-                col("NodeName", "nodeName is the name of the node the pod is assigned to.", s),
-                col("SignerName", "signerName indicates the requested signer.", s),
+                col("PodName", docs::PCR_POD_NAME, s),
+                col("ServiceAccountName", docs::PCR_SERVICE_ACCOUNT, s),
+                col("NodeName", docs::PCR_NODE_NAME, s),
+                col("SignerName", docs::PCR_SIGNER_NAME, s),
                 col("State", "Is the request Pending, Issued, Denied, or Failed?", s),
-                col("UnverifiedUserAnnotations", "unverifiedUserAnnotations allows pod authors to pass additional information to the signer implementation.", s),
+                col("UnverifiedUserAnnotations", docs::PCR_ANNOTATIONS, s),
             ]),
             "PodCertificateRequest",
             objects,
@@ -588,9 +568,9 @@ fn build_remaining_table(
         ),
         ("resource.k8s.io", "resourceslices") => kind_table(
             with_age(vec![
-                col("Node", "nodeName identifies the node which provides the resources in this pool.", s),
-                col("Driver", "driver identifies the DRA driver providing the capacity information.", s),
-                col("Pool", "Name is used as part of the pool name.", s),
+                col("Node", docs::RS_NODE, s),
+                col("Driver", docs::RS_DRIVER, s),
+                col("Pool", docs::RS_POOL, s),
             ]),
             "ResourceSlice",
             objects,
@@ -598,10 +578,10 @@ fn build_remaining_table(
         ),
         ("resource.k8s.io", "devicetaintrules") => kind_table(
             cols(vec![
-                col("Key", "The taint key to be applied to a device.", s),
-                col("Value", "The taint value corresponding to the taint key.", s),
-                col("Effect", "The effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.", s),
-                col("TimeAdded", "TimeAdded represents the time at which the taint was added.", s),
+                col("Key", docs::DT_KEY, s),
+                col("Value", docs::DT_VALUE, s),
+                col("Effect", docs::DT_EFFECT, s),
+                col("TimeAdded", docs::DT_TIME_ADDED, s),
                 age_col(),
             ]),
             "DeviceTaintRule",
@@ -3036,7 +3016,7 @@ fn leasecandidate_row(obj: &serde_json::Value) -> Cells {
         vec![
             spec["leaseName"].clone(),
             spec["binaryVersion"].clone(),
-            spec["emulationVersion"].clone(),
+            text(&spec["emulationVersion"]).into(),
         ],
     )
 }
@@ -3118,7 +3098,10 @@ fn admissionpolicybinding_row(obj: &serde_json::Value) -> Cells {
     } else {
         "<unset>".to_string()
     };
-    name_and_age(obj, vec![obj["spec"]["policyName"].clone(), param.into()])
+    name_and_age(
+        obj,
+        vec![text(&obj["spec"]["policyName"]).into(), param.into()],
+    )
 }
 
 /// The generated protobuf `LabelSelector.String()` upstream prints for a selector-only ParamRef.
@@ -3605,6 +3588,9 @@ fn age_string(creation_ts: &str) -> String {
         format!("{secs}s")
     }
 }
+
+#[path = "table_upstream_docs.rs"]
+mod docs;
 
 #[cfg(test)]
 #[path = "table_kind_tests.rs"]
