@@ -51,14 +51,16 @@ RG_VM_KILL_PATTERN='^bash /var/tmp/rg/[a-z-]+\.sh'
 # Kills PID and every descendant (the ssh client sits several processes below a backgrounded
 # shell function); descendants are listed first because killing the parent reparents them.
 rg_kill_tree() {
-  local pids="$1" p i=1
-  while [ "$i" -le "$(wc -w <<<"$pids")" ]; do
-    p="$(cut -d' ' -f"$i" <<<"$pids")"
-    pids="$pids $(pgrep -P "$p" 2>/dev/null | tr '\n' ' ')"
-    i=$((i + 1))
+  local queue="$1" all="" p
+  while [ -n "${queue// /}" ]; do
+    # shellcheck disable=SC2086
+    set -- $queue
+    p="$1"; shift
+    all="$all $p"
+    queue="$* $(pgrep -P "$p" 2>/dev/null | tr '\n' ' ')"
   done
   # shellcheck disable=SC2086
-  kill $pids 2>/dev/null
+  [ -z "${all// /}" ] || kill $all 2>/dev/null
   return 0
 }
 
