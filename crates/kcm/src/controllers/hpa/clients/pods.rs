@@ -2,48 +2,15 @@
 //! reads its pod lister; u7s keeps no such cache (the shared pod projection omits requests,
 //! Ready times and `startTime`), so a cluster pays only when an HPA exists.
 
-use super::{failure, milli_value, timestamp, Http, JSON};
+use super::{failure, optional_timestamp_ms, timestamp_ms, Http, JSON};
+use crate::controllers::hpa::quantity::milli_value;
+use crate::controllers::hpa::replica::{CondStatus, ContainerInfo, Phase, PodInfo, ReadyCondition};
 use crate::informer::enc;
+use crate::narrow::PackedLabels;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
 const PAGE_LIMIT: usize = 500;
-
-/// What the replica calculator reads of a pod. Times are seconds since the epoch, requests are
-/// milli-units by resource name.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PodInput {
-    pub name: String,
-    pub phase: String,
-    pub deletion_timestamp: Option<i64>,
-    pub start_time: Option<i64>,
-    pub ready: Option<ReadyCondition>,
-    pub containers: Vec<ContainerInput>,
-    pub init_containers: Vec<InitContainerInput>,
-    /// `spec.resources.requests`.
-    pub pod_requests: Option<BTreeMap<String, i64>>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadyCondition {
-    /// `True`, `False` or `Unknown`.
-    pub status: String,
-    pub last_transition_time: Option<i64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ContainerInput {
-    pub name: String,
-    pub requests: BTreeMap<String, i64>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct InitContainerInput {
-    pub name: String,
-    pub requests: BTreeMap<String, i64>,
-    /// `restartPolicy: Always`, a sidecar that runs beside the containers.
-    pub restartable: bool,
-}
 
 #[derive(Deserialize, Default)]
 struct PodList {
@@ -74,6 +41,8 @@ struct RawPod {
 struct RawMeta {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    labels: PackedLabels,
     deletion_timestamp: Option<String>,
 }
 
@@ -85,6 +54,7 @@ struct RawSpec {
     #[serde(default)]
     init_containers: Vec<RawContainer>,
     resources: Option<RawResources>,
+    overhead: Option<BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -121,22 +91,54 @@ struct RawCondition {
     last_transition_time: Option<String>,
 }
 
-fn requests(r: Option<RawResources>) -> Result<BTreeMap<String, i64>, String> {
-    r.and_then(|r| r.requests)
-        .into_iter()
+fn quantities(
+    m: Option<BTreeMap<String, String>>,
+    what: &str,
+) -> Result<BTreeMap<String, i64>, String> {
+    m.into_iter()
         .flatten()
         .map(|(k, v)| match milli_value(&v) {
             Some(m) => Ok((k, m)),
-            None => Err(format!("invalid quantity {v:?} for request {k}")),
+            None => Err(format!("invalid quantity {v:?} for {what} {k}")),
         })
         .collect()
 }
 
-fn time(s: Option<String>) -> Result<Option<i64>, String> {
-    s.as_deref().map(timestamp).transpose()
+fn requests(r: Option<RawResources>) -> Result<BTreeMap<String, i64>, String> {
+    quantities(r.and_then(|r| r.requests), "request")
 }
 
-fn convert(p: RawPod) -> Result<PodInput, String> {
+fn phase(s: &str) -> Phase {
+    match s {
+        "Pending" => Phase::Pending,
+        "Running" => Phase::Running,
+        "Succeeded" => Phase::Succeeded,
+        "Failed" => Phase::Failed,
+        _ => Phase::Unknown,
+    }
+}
+
+fn cond_status(s: &str) -> CondStatus {
+    match s {
+        "True" => CondStatus::True,
+        "False" => CondStatus::False,
+        _ => CondStatus::Unknown,
+    }
+}
+
+fn containers(cs: Vec<RawContainer>, init: bool) -> Result<Vec<ContainerInfo>, String> {
+    cs.into_iter()
+        .map(|c| {
+            Ok(ContainerInfo {
+                restartable: init && c.restart_policy.as_deref() == Some("Always"),
+                name: c.name,
+                requests: requests(c.resources)?,
+            })
+        })
+        .collect()
+}
+
+fn convert(p: RawPod) -> Result<PodInfo, String> {
     let name = p.metadata.name;
     let ctx = |e: String| format!("pod {name}: {e}");
     let ready = p
@@ -146,52 +148,29 @@ fn convert(p: RawPod) -> Result<PodInput, String> {
         .find(|c| c.type_ == "Ready")
         .map(|c| {
             Ok(ReadyCondition {
-                status: c.status,
-                last_transition_time: time(c.last_transition_time)?,
+                status: cond_status(&c.status),
+                last_transition_ms: timestamp_ms(c.last_transition_time.as_deref())?,
             })
         })
         .transpose()
-        .map_err(ctx)?;
-    let containers = p
-        .spec
-        .containers
-        .into_iter()
-        .map(|c| {
-            Ok(ContainerInput {
-                name: c.name,
-                requests: requests(c.resources)?,
-            })
-        })
-        .collect::<Result<_, String>>()
-        .map_err(ctx)?;
-    let init_containers = p
-        .spec
-        .init_containers
-        .into_iter()
-        .map(|c| {
-            Ok(InitContainerInput {
-                restartable: c.restart_policy.as_deref() == Some("Always"),
-                name: c.name,
-                requests: requests(c.resources)?,
-            })
-        })
-        .collect::<Result<_, String>>()
         .map_err(ctx)?;
     let pod_requests = p
         .spec
         .resources
-        .filter(|r| r.requests.is_some())
         .map(|r| requests(Some(r)))
         .transpose()
-        .map_err(ctx)?;
-    Ok(PodInput {
-        deletion_timestamp: time(p.metadata.deletion_timestamp).map_err(ctx)?,
-        start_time: time(p.status.start_time).map_err(ctx)?,
-        phase: p.status.phase,
+        .map_err(ctx)?
+        .unwrap_or_default();
+    Ok(PodInfo {
+        labels: p.metadata.labels,
+        deleting: p.metadata.deletion_timestamp.is_some(),
+        start_time_ms: optional_timestamp_ms(p.status.start_time.as_deref()).map_err(ctx)?,
+        phase: phase(&p.status.phase),
         ready,
-        containers,
-        init_containers,
+        containers: containers(p.spec.containers, false).map_err(ctx)?,
+        init_containers: containers(p.spec.init_containers, true).map_err(ctx)?,
         pod_requests,
+        overhead: quantities(p.spec.overhead, "overhead").map_err(ctx)?,
         name,
     })
 }
@@ -202,7 +181,7 @@ pub async fn list_pods<H: Http>(
     http: &H,
     namespace: &str,
     selector: &str,
-) -> Result<Vec<PodInput>, String> {
+) -> Result<Vec<PodInfo>, String> {
     let base = format!(
         "/api/v1/namespaces/{}/pods?limit={PAGE_LIMIT}&labelSelector={}",
         enc(namespace),
