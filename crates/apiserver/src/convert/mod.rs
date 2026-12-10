@@ -76,6 +76,12 @@ pub(crate) fn spoke(group: &str, kind: &str, version: &str) -> Option<&'static S
         .map(|(_, s)| *s)
 }
 
+/// Whether `kind` at `api_version` is served through spokes, so every version conversion
+/// round-trips through the hub.
+pub(crate) fn is_hub_object(api_version: &str, kind: &str) -> bool {
+    is_hub_kind(split_api_version(api_version).0, kind)
+}
+
 fn is_hub_kind(group: &str, kind: &str) -> bool {
     spokes().keys().any(|(g, k, _)| *g == group && *k == kind)
 }

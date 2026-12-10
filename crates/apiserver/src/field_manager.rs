@@ -745,7 +745,12 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
-    let cross_version = managers.iter().any(|m| m.api_version != req.api_version);
+    // A hub kind round-trips through the hub even at one version, re-adding defaults the
+    // prune then counts as still set.
+    let cross_version = managers.iter().any(|m| m.api_version != req.api_version)
+        || applied["kind"]
+            .as_str()
+            .is_some_and(|k| crate::convert::is_hub_object(req.api_version, k));
     let mut merged = Value::Null;
     if cross_version {
         merged = live.clone();
@@ -878,8 +883,9 @@ fn sort_for_removal(paths: &mut [Path]) {
 /// in its previous set and no longer sends, minus what another manager or the applier's new
 /// set still owns at any version. The previous set is removed from `merged` at the version it
 /// was recorded in, each manager's version then adds back what its managers own (path
-/// membership only), and the result is converted to the request's version, where conversion
-/// defaults come back.
+/// membership only), addBackDanglingItems puts back everything outside the previous set that
+/// the pruning dropped, and the result is converted to the request's version, where
+/// conversion defaults come back.
 fn prune(
     merged: &Value,
     managers: &[Manager],
@@ -907,7 +913,7 @@ fn prune(
     let mut last: Vec<Path> = previous.set.iter().cloned().collect();
     sort_for_removal(&mut last);
     for p in &last {
-        remove_member(&mut pruned, p);
+        remove_items_member(&mut pruned, p);
     }
     let mut at_version: BTreeMap<&str, PathSet> = BTreeMap::new();
     for (i, m) in managers.iter().enumerate() {
@@ -945,7 +951,7 @@ fn prune(
         sort_for_removal(&mut lost);
         let mut next = m.clone();
         for q in &lost {
-            remove_member(&mut next, q);
+            remove_items_member(&mut next, q);
         }
         (current, pruned, from) = (m, next, version);
     }
@@ -963,7 +969,7 @@ fn prune(
     sort_for_removal(&mut dangling);
     let mut pruned = at_last;
     for q in &dangling {
-        remove_member(&mut pruned, q);
+        remove_items_member(&mut pruned, q);
     }
     let from = previous.api_version.as_str();
     // Converting through the hub even at the same version would re-add the hub's defaults.
@@ -1003,12 +1009,29 @@ impl ApplyPlan {
     /// Delete the fields this apply dropped, then record the new ownership on `obj`.
     pub(crate) fn remove_dropped_fields(&self, obj: &mut Value) {
         for path in &self.removals {
-            remove_member(obj, path);
+            remove_items_member(obj, path);
         }
     }
 
     pub(crate) fn record(&self, obj: &mut Value) {
         write_managers(obj, &self.managers);
+    }
+}
+
+/// `RemoveItems` as `prune` uses it: a struct field left with no child is itself in the set
+/// that is subtracted (`EnsureNamedFieldsAreMembers` makes every named field a member), so it
+/// goes entirely instead of lingering as an empty object a conversion would still read as set.
+fn remove_items_member(obj: &mut Value, path: &Path) {
+    remove_member(obj, path);
+    let mut ancestor = path.as_slice();
+    while let Some((_, parent)) = ancestor.split_last() {
+        let emptied = !parent.is_empty()
+            && get_at_mut(obj, parent).is_some_and(|v| v.as_object().is_some_and(|o| o.is_empty()));
+        if !emptied {
+            return;
+        }
+        remove_member(obj, &parent.to_vec());
+        ancestor = parent;
     }
 }
 
@@ -1911,28 +1934,72 @@ mod tests {
         }
     }
 
-    /// A v2 applier that re-applies at v1 without the CPU target must see the field reset to its
-    /// default, as upstream prunes at v2 and the default is re-added on the way back; keeping the
-    /// old 50 would leave a value nobody configures any more.
+    /// A v2 applier that re-applies at v1 without the CPU target keeps the previous 50. A real
+    /// kube-apiserver v1.37.3+k3s1 does: converting the pruned object back to v2 re-adds the
+    /// default CPU metric, so structured-merge-diff's addBackDanglingItems finds nothing lost.
+    /// Resetting to the default 80 would diverge from every real cluster.
     #[test]
-    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back() {
+    fn v2_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value_as_upstream_does() {
         let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
         assert_eq!(cpu_of(&live), Some(50));
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
-        assert_eq!(cpu_of(&live), Some(80), "{live}");
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
     }
 
-    /// Every real cluster has another v2 manager (the HPA controller owns status), so the
-    /// prune must also reset the default when one exists; converting the pruned object to that
-    /// manager's version re-adds the default metric, which must not count as the field surviving.
+    /// Same as above with another v2 manager present, as on every real cluster (the HPA
+    /// controller owns status). Observed 50 on a real kube-apiserver v1.37.3+k3s1.
     #[test]
-    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back_beside_another_v2_manager() {
+    fn v2_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value_beside_another_v2_manager()
+    {
         let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
         let mut other = hpa_without_cpu("autoscaling/v2");
         other["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
         let live = apply_hpa(&live, &other, "team-b", false).unwrap();
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    /// A v1 applier dropping the CPU target at v1 keeps it (observed 50 on a real
+    /// kube-apiserver v1.37.3+k3s1): v1 has no way to say "unset", the default re-added on
+    /// conversion keeps the metric path in the pruned set.
+    #[test]
+    fn v1_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    /// A v2 applier dropping the CPU metric at v2 ends up on the default 80 (observed on a real
+    /// kube-apiserver v1.37.3+k3s1) once the request-version defaults are applied on write,
+    /// not on the old value.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v2_gets_the_default() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        let mut live =
+            apply_hpa(&live, &hpa_without_cpu("autoscaling/v2"), "team-a", false).unwrap();
+        crate::convert::default_for_request(
+            "autoscaling",
+            "v2",
+            "horizontalpodautoscalers",
+            &mut live,
+        );
         assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// The v1 behavior annotation with its policies, as accepted by a real kube-apiserver
+    /// v1.37.3+k3s1, is pruned when a v2 apply no longer sends it: behavior is gone and
+    /// minReplicas is back at its default of 1.
+    #[test]
+    fn v1_behavior_annotation_with_policies_is_pruned_by_a_v2_reapply() {
+        let mut v1 = hpa_v1(50);
+        v1["metadata"]["annotations"] = json!({
+            "autoscaling.alpha.kubernetes.io/behavior": r#"{"ScaleDown":{"StabilizationWindowSeconds":120,"Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]}}"#
+        });
+        v1["spec"]["minReplicas"] = json!(2);
+        let live = apply_hpa(&Value::Null, &v1, "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(50), "team-a", false).unwrap();
+        assert!(live["spec"].get("behavior").is_none(), "{live}");
+        assert!(live["spec"].get("minReplicas").is_none(), "{live}");
     }
 
     /// A v1 applier dropping the CPU target at v2 keeps the metric: f:spec/f:metrics is atomic
