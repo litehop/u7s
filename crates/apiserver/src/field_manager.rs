@@ -4019,7 +4019,7 @@ mod tests {
         }
     }
 
-    /// Oracle k3s v1.37.3+k3s1 (`temp/research/oracle.out` cells CM i/ii/iii/iv): an applier's
+    /// Oracle k3s v1.37.3+k3s1 (oracle table in the PR description, cells CM i/ii/iii/iv): an applier's
     /// string map is never marked with `.`, whatever the map is called; a non-empty map
     /// lists only its keys, an empty one is the bare `f:<map>: {}`. A `.` here makes
     /// `kubectl get --show-managed-fields` and every managedFields consumer diverge for
@@ -4077,7 +4077,7 @@ mod tests {
             .unwrap_or(Value::Null)
     }
 
-    /// Oracle k3s v1.37.3+k3s1 (`oracle.out` cells CM v, v3): an Update that CREATES a map
+    /// Oracle k3s v1.37.3+k3s1 (oracle table in the PR description, cells CM v, v3): an Update that CREATES a map
     /// owns the map itself (`.`), one that only adds a key to an existing map owns just the
     /// key. Without `.` a later write that removes the map leaves its owner dangling.
     #[test]
@@ -4590,6 +4590,41 @@ mod tests {
         );
         assert_eq!(
             total, 690,
+            "the table generated from the 1.37 swagger changed; regenerate deliberately and update this count"
+        );
+    }
+
+    /// A map that is missing from the table gets no `.` when an Update creates it, and one
+    /// that is atomic would be treated as a member map instead of a leaf; both change what
+    /// `kubectl get --show-managed-fields` shows.
+    #[test]
+    fn builtin_map_table_has_the_map_fields_and_no_atomic_ones() {
+        let map = |api: &str, kind: &str, path: &str| {
+            BUILTIN_MAPS
+                .get(format!("{api} {kind}").as_str())
+                .is_some_and(|s| s.contains(path))
+        };
+        assert!(map("v1", "ConfigMap", "data"));
+        assert!(map("v1", "ConfigMap", "binaryData"));
+        assert!(map("v1", "Pod", "metadata.labels"));
+        assert!(map("v1", "Service", "metadata.annotations"));
+        assert!(map("apps/v1", "Deployment", "spec.selector.matchLabels"));
+        assert!(!map("v1", "Pod", "spec.nodeSelector"), "atomic, not a map");
+        assert!(!map("v1", "Service", "spec.selector"), "atomic, not a map");
+        let atomic_and_map: Vec<_> = BUILTIN_ATOMICS
+            .iter()
+            .flat_map(|(key, paths)| paths.iter().map(move |p| (*key, *p)))
+            .filter(|(key, p)| BUILTIN_MAPS.get(key).is_some_and(|s| s.contains(p)))
+            .collect();
+        assert!(atomic_and_map.is_empty(), "{atomic_and_map:?}");
+        let total: usize = BUILTIN_MAPS.values().map(HashSet::len).sum();
+        assert_eq!(
+            total,
+            include_str!("../data/ssa-map-paths.txt").lines().count(),
+            "every generated line must load"
+        );
+        assert_eq!(
+            total, 611,
             "the table generated from the 1.37 swagger changed; regenerate deliberately and update this count"
         );
     }

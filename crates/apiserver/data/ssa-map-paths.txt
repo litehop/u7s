@@ -71,7 +71,6 @@ apps/v1 DaemonSet spec.template.spec.ephemeralContainers.resources.limits
 apps/v1 DaemonSet spec.template.spec.ephemeralContainers.resources.requests
 apps/v1 DaemonSet spec.template.spec.initContainers.resources.limits
 apps/v1 DaemonSet spec.template.spec.initContainers.resources.requests
-apps/v1 DaemonSet spec.template.spec.nodeSelector
 apps/v1 DaemonSet spec.template.spec.overhead
 apps/v1 DaemonSet spec.template.spec.resources.limits
 apps/v1 DaemonSet spec.template.spec.resources.requests
@@ -104,7 +103,6 @@ apps/v1 Deployment spec.template.spec.ephemeralContainers.resources.limits
 apps/v1 Deployment spec.template.spec.ephemeralContainers.resources.requests
 apps/v1 Deployment spec.template.spec.initContainers.resources.limits
 apps/v1 Deployment spec.template.spec.initContainers.resources.requests
-apps/v1 Deployment spec.template.spec.nodeSelector
 apps/v1 Deployment spec.template.spec.overhead
 apps/v1 Deployment spec.template.spec.resources.limits
 apps/v1 Deployment spec.template.spec.resources.requests
@@ -137,7 +135,6 @@ apps/v1 ReplicaSet spec.template.spec.ephemeralContainers.resources.limits
 apps/v1 ReplicaSet spec.template.spec.ephemeralContainers.resources.requests
 apps/v1 ReplicaSet spec.template.spec.initContainers.resources.limits
 apps/v1 ReplicaSet spec.template.spec.initContainers.resources.requests
-apps/v1 ReplicaSet spec.template.spec.nodeSelector
 apps/v1 ReplicaSet spec.template.spec.overhead
 apps/v1 ReplicaSet spec.template.spec.resources.limits
 apps/v1 ReplicaSet spec.template.spec.resources.requests
@@ -170,7 +167,6 @@ apps/v1 StatefulSet spec.template.spec.ephemeralContainers.resources.limits
 apps/v1 StatefulSet spec.template.spec.ephemeralContainers.resources.requests
 apps/v1 StatefulSet spec.template.spec.initContainers.resources.limits
 apps/v1 StatefulSet spec.template.spec.initContainers.resources.requests
-apps/v1 StatefulSet spec.template.spec.nodeSelector
 apps/v1 StatefulSet spec.template.spec.overhead
 apps/v1 StatefulSet spec.template.spec.resources.limits
 apps/v1 StatefulSet spec.template.spec.resources.requests
@@ -244,7 +240,6 @@ batch/v1 CronJob spec.jobTemplate.spec.template.spec.ephemeralContainers.resourc
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.ephemeralContainers.resources.requests
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.initContainers.resources.limits
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.initContainers.resources.requests
-batch/v1 CronJob spec.jobTemplate.spec.template.spec.nodeSelector
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.overhead
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.resources.limits
 batch/v1 CronJob spec.jobTemplate.spec.template.spec.resources.requests
@@ -277,7 +272,6 @@ batch/v1 Job spec.template.spec.ephemeralContainers.resources.limits
 batch/v1 Job spec.template.spec.ephemeralContainers.resources.requests
 batch/v1 Job spec.template.spec.initContainers.resources.limits
 batch/v1 Job spec.template.spec.initContainers.resources.requests
-batch/v1 Job spec.template.spec.nodeSelector
 batch/v1 Job spec.template.spec.overhead
 batch/v1 Job spec.template.spec.resources.limits
 batch/v1 Job spec.template.spec.resources.requests
@@ -343,7 +337,6 @@ networking.k8s.io/v1 ServiceCIDR metadata.labels
 node.k8s.io/v1 RuntimeClass metadata.annotations
 node.k8s.io/v1 RuntimeClass metadata.labels
 node.k8s.io/v1 RuntimeClass overhead.podFixed
-node.k8s.io/v1 RuntimeClass scheduling.nodeSelector
 policy/v1 Eviction metadata.annotations
 policy/v1 Eviction metadata.labels
 policy/v1 PodDisruptionBudget metadata.annotations
@@ -516,7 +509,6 @@ v1 Pod spec.ephemeralContainers.resources.limits
 v1 Pod spec.ephemeralContainers.resources.requests
 v1 Pod spec.initContainers.resources.limits
 v1 Pod spec.initContainers.resources.requests
-v1 Pod spec.nodeSelector
 v1 Pod spec.overhead
 v1 Pod spec.resources.limits
 v1 Pod spec.resources.requests
@@ -560,7 +552,6 @@ v1 PodTemplate template.spec.ephemeralContainers.resources.limits
 v1 PodTemplate template.spec.ephemeralContainers.resources.requests
 v1 PodTemplate template.spec.initContainers.resources.limits
 v1 PodTemplate template.spec.initContainers.resources.requests
-v1 PodTemplate template.spec.nodeSelector
 v1 PodTemplate template.spec.overhead
 v1 PodTemplate template.spec.resources.limits
 v1 PodTemplate template.spec.resources.requests
@@ -576,7 +567,6 @@ v1 PodTemplate template.spec.volumes.projected.sources.clusterTrustBundle.labelS
 v1 PodTemplate template.spec.volumes.projected.sources.podCertificate.userAnnotations
 v1 ReplicationController metadata.annotations
 v1 ReplicationController metadata.labels
-v1 ReplicationController spec.selector
 v1 ReplicationController spec.template.metadata.annotations
 v1 ReplicationController spec.template.metadata.labels
 v1 ReplicationController spec.template.spec.affinity.podAffinity.preferredDuringSchedulingIgnoredDuringExecution.podAffinityTerm.labelSelector.matchLabels
@@ -593,7 +583,6 @@ v1 ReplicationController spec.template.spec.ephemeralContainers.resources.limits
 v1 ReplicationController spec.template.spec.ephemeralContainers.resources.requests
 v1 ReplicationController spec.template.spec.initContainers.resources.limits
 v1 ReplicationController spec.template.spec.initContainers.resources.requests
-v1 ReplicationController spec.template.spec.nodeSelector
 v1 ReplicationController spec.template.spec.overhead
 v1 ReplicationController spec.template.spec.resources.limits
 v1 ReplicationController spec.template.spec.resources.requests
@@ -618,6 +607,5 @@ v1 Secret metadata.labels
 v1 Secret stringData
 v1 Service metadata.annotations
 v1 Service metadata.labels
-v1 Service spec.selector
 v1 ServiceAccount metadata.annotations
 v1 ServiceAccount metadata.labels

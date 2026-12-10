@@ -1,5 +1,5 @@
 # Lists every built-in object field Kubernetes' OpenAPI schema types as a map
-# (`additionalProperties`, e.g. labels, ConfigMap data), as
+# (`additionalProperties`, e.g. labels, ConfigMap data; atomic maps are leaves, not listed), as
 # "<apiVersion> <Kind> <dotted path>" with list items transparent. Input: swagger.json.
 . as $root
 | def deref:
@@ -13,7 +13,9 @@
     | ($n | refname) as $ref
     | if $ref != "" and ($seen | index($ref)) then empty else
         ($seen + [$ref]) as $s2
-        | (if $d.additionalProperties and ($d.properties | not) then $path else empty end),
+        | (if $d.additionalProperties and ($d.properties | not)
+              and ($d["x-kubernetes-map-type"] != "atomic" and $n["x-kubernetes-map-type"] != "atomic")
+            then $path else empty end),
           (if $d.properties then $d.properties | to_entries[] | maps(.value; join($path; .key); $s2) else empty end),
           (if $d.items then maps($d.items; $path; $s2) else empty end),
           (if ($d.additionalProperties | type) == "object" then maps($d.additionalProperties; join($path; "*"); $s2) else empty end)
