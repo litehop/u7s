@@ -696,7 +696,9 @@ fn default_namespace(obj: &mut serde_json::Value) {
 /// Quantity values are copied verbatim (not re-parsed) so the persisted object matches
 /// upstream's `DeepCopy` semantics exactly, byte-for-byte.
 fn default_limitrange(obj: &mut serde_json::Value) {
-    let Some(items) = crate::util::array_mut(&mut obj["spec"], "limits") else {
+    let Some(items) = crate::util::path_mut(obj, &["spec"])
+        .and_then(|spec| crate::util::array_mut(spec, "limits"))
+    else {
         return;
     };
     for item in items {
@@ -870,7 +872,9 @@ fn default_role_ref_api_group(obj: &mut serde_json::Value) {
 /// NetworkPolicy on the node, not just the one that omitted `protocol`.
 fn default_networkpolicy(obj: &mut serde_json::Value) {
     for direction in ["ingress", "egress"] {
-        let Some(rules) = crate::util::array_mut(&mut obj["spec"], direction) else {
+        let Some(rules) = crate::util::path_mut(obj, &["spec"])
+            .and_then(|spec| crate::util::array_mut(spec, direction))
+        else {
             continue;
         };
         for rule in rules.iter_mut() {
@@ -2235,6 +2239,19 @@ mod tests {
         let mut lr = serde_json::json!({"spec": {}});
         default_limitrange(&mut lr);
         assert_eq!(lr, serde_json::json!({"spec": {}}));
+    }
+
+    /// `spec` is optional on LimitRange and NetworkPolicy upstream; a body without it must not
+    /// be stored with `"spec": null`, which strict clients reject.
+    #[test]
+    fn defaulting_does_not_autovivify_absent_spec_as_null() {
+        let mut np = serde_json::json!({"metadata": {"name": "n"}});
+        default_networkpolicy(&mut np);
+        assert_eq!(np, serde_json::json!({"metadata": {"name": "n"}}));
+
+        let mut lr = serde_json::json!({"metadata": {"name": "l"}});
+        default_limitrange(&mut lr);
+        assert_eq!(lr, serde_json::json!({"metadata": {"name": "l"}}));
     }
 
     /// Stripping null template metadata must not create a `metadata: null` on a template that
