@@ -63,7 +63,9 @@ async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -
                              Content-Length: {}\r\n\r\n{body}",
                             body.len()
                         );
-                        if tls.write_all(resp.as_bytes()).await.is_err() {
+                        if tls.write_all(resp.as_bytes()).await.is_err()
+                            || tls.flush().await.is_err()
+                        {
                             return;
                         }
                     }

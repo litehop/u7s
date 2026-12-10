@@ -12,6 +12,7 @@
 #![allow(dead_code)]
 
 pub mod behavior;
+pub mod clients;
 pub mod conditions;
 pub mod metrics_calc;
 pub mod quantity;
