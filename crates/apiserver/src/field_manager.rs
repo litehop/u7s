@@ -745,22 +745,15 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
-    // A hub kind round-trips through the hub even at one version, re-adding defaults the
-    // prune then counts as still set.
-    let cross_version = managers.iter().any(|m| m.api_version != req.api_version)
-        || applied["kind"]
-            .as_str()
-            .is_some_and(|k| crate::convert::is_hub_object(req.api_version, k));
     let mut merged = Value::Null;
-    if cross_version {
+    if me.is_some() || managers.iter().any(|m| m.api_version != req.api_version) {
         merged = live.clone();
         crate::patch::strategic_merge_patch_ssa(&mut merged, applied).map_err(|e| {
             crate::status::Status::internal(format!("failed to merge the applied config: {e:?}"))
         })?;
     }
     let dropped = match me {
-        Some(i) if cross_version => prune(&merged, &managers, i, &ext, req)?,
-        Some(i) => managers[i].set.difference(&ext.set).cloned().collect(),
+        Some(i) => prune(&merged, &managers, i, &ext, req)?,
         None => PathSet::new(),
     };
 
@@ -807,7 +800,11 @@ pub(crate) fn plan_apply(
         .filter(|p| {
             // Still applied, just with a different shape (atomic list <-> keyed items): the
             // field is not dropped, so neither it nor its items may be deleted.
-            let covered_by_atomic = ext.values.keys().any(|q| p.starts_with(q));
+            // An explicit empty struct is a member but holds nothing: its old children go.
+            let covered_by_atomic = ext
+                .values
+                .iter()
+                .any(|(q, v)| p.starts_with(q) && v.as_object().is_none_or(|o| !o.is_empty()));
             let still_applied_below = ext
                 .set
                 .range((*p).clone()..)
@@ -910,10 +907,11 @@ fn prune(
         return Ok(PathSet::new());
     };
     let mut pruned = at_last.clone();
-    let mut last: Vec<Path> = previous.set.iter().cloned().collect();
+    let last_set = ensure_named_fields(&previous.set);
+    let mut last: Vec<Path> = last_set.iter().cloned().collect();
     sort_for_removal(&mut last);
     for p in &last {
-        remove_items_member(&mut pruned, p);
+        remove_member(&mut pruned, p);
     }
     let mut at_version: BTreeMap<&str, PathSet> = BTreeMap::new();
     for (i, m) in managers.iter().enumerate() {
@@ -942,16 +940,16 @@ fn prune(
         ) else {
             continue;
         };
-        let pruned_set = extract(&p, req.schema).set;
-        let mut lost: Vec<Path> = extract(&m, req.schema)
-            .set
+        let pruned_set = ensure_named_fields(&extract(&p, req.schema).set);
+        let managed = ensure_named_fields(&managed);
+        let mut lost: Vec<Path> = ensure_named_fields(&extract(&m, req.schema).set)
             .into_iter()
             .filter(|q| !pruned_set.contains(q) && !owns(&managed, q))
             .collect();
         sort_for_removal(&mut lost);
         let mut next = m.clone();
         for q in &lost {
-            remove_items_member(&mut next, q);
+            remove_member(&mut next, q);
         }
         (current, pruned, from) = (m, next, version);
     }
@@ -960,16 +958,15 @@ fn prune(
     let Some(pruned) = convert(&pruned, from, &previous.api_version)? else {
         return Ok(PathSet::new());
     };
-    let pruned_set = extract(&pruned, req.schema).set;
-    let mut dangling: Vec<Path> = extract(&at_last, req.schema)
-        .set
+    let pruned_set = ensure_named_fields(&extract(&pruned, req.schema).set);
+    let mut dangling: Vec<Path> = ensure_named_fields(&extract(&at_last, req.schema).set)
         .into_iter()
-        .filter(|q| !pruned_set.contains(q) && previous.set.contains(q))
+        .filter(|q| !pruned_set.contains(q) && last_set.contains(q))
         .collect();
     sort_for_removal(&mut dangling);
     let mut pruned = at_last;
     for q in &dangling {
-        remove_items_member(&mut pruned, q);
+        remove_member(&mut pruned, q);
     }
     let from = previous.api_version.as_str();
     // Converting through the hub even at the same version would re-add the hub's defaults.
@@ -981,13 +978,41 @@ fn prune(
         };
         pruned
     };
-    let remaining = extract(&pruned, req.schema).set;
-    Ok(extract(merged, req.schema)
-        .set
+    let remaining = ensure_named_fields(&extract(&pruned, req.schema).set);
+    let applied = ensure_named_fields(&ext.set);
+    Ok(ensure_named_fields(&extract(merged, req.schema).set)
         .difference(&remaining)
-        .filter(|p| !ext.set.contains(*p))
+        .filter(|p| !applied.contains(*p))
         .cloned()
         .collect())
+}
+
+/// `EnsureNamedFieldsAreMembers`: an object field with a member beneath it is itself a member,
+/// so removing it takes everything under it. Identity fields no manager owns are never
+/// ancestors of a member, or `metadata` would go with its labels.
+fn ensure_named_fields(set: &PathSet) -> PathSet {
+    let mut out = set.clone();
+    for p in set {
+        for n in 1..p.len() {
+            let q = &p[..n];
+            if q[n - 1].starts_with("f:") && !holds_unowned(q) {
+                out.insert(q.to_vec());
+            }
+        }
+    }
+    out
+}
+
+fn holds_unowned(path: &[String]) -> bool {
+    let Some(names) = path
+        .iter()
+        .map(|e| e.strip_prefix("f:"))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let dotted = format!("{}.", names.join("."));
+    UNOWNED.iter().any(|u| u.starts_with(&dotted))
 }
 
 impl ApplyPlan {
@@ -1009,7 +1034,7 @@ impl ApplyPlan {
     /// Delete the fields this apply dropped, then record the new ownership on `obj`.
     pub(crate) fn remove_dropped_fields(&self, obj: &mut Value) {
         for path in &self.removals {
-            remove_items_member(obj, path);
+            remove_member(obj, path);
         }
     }
 
@@ -1018,23 +1043,9 @@ impl ApplyPlan {
     }
 }
 
-/// `RemoveItems` as `prune` uses it: a struct field left with no child is itself in the set
-/// that is subtracted (`EnsureNamedFieldsAreMembers` makes every named field a member), so it
-/// goes entirely instead of lingering as an empty object a conversion would still read as set.
-fn remove_items_member(obj: &mut Value, path: &Path) {
-    remove_member(obj, path);
-    let mut ancestor = path.as_slice();
-    while let Some((_, parent)) = ancestor.split_last() {
-        let emptied = !parent.is_empty()
-            && get_at_mut(obj, parent).is_some_and(|v| v.as_object().is_some_and(|o| o.is_empty()));
-        if !emptied {
-            return;
-        }
-        remove_member(obj, &parent.to_vec());
-        ancestor = parent;
-    }
-}
-
+/// `RemoveItems` for one member: the field or list item goes with everything under it. A map
+/// or list the removal leaves empty becomes null (the typed walker's `w.out == nil`), which the
+/// object then drops; only that one level, the parent keeps its now-absent entry.
 fn remove_member(obj: &mut Value, path: &Path) {
     let Some((last, parent_path)) = path.split_last() else {
         return;
@@ -1042,26 +1053,18 @@ fn remove_member(obj: &mut Value, path: &Path) {
     let Some(parent) = get_at_mut(obj, parent_path) else {
         return;
     };
-    if let Some(f) = last.strip_prefix("f:") {
+    let emptied = if let Some(f) = last.strip_prefix("f:") {
         let Some(map) = parent.as_object_mut() else {
             return;
         };
-        let removable = match map.get(f) {
-            Some(Value::Object(o)) => o.is_empty(),
-            Some(_) => true,
-            None => false,
+        map.remove(f).is_some() && map.is_empty()
+    } else {
+        let Some(arr) = parent.as_array_mut() else {
+            return;
         };
-        if removable {
-            map.remove(f);
-        }
-        return;
-    }
-    let emptied = match parent.as_array_mut() {
-        Some(arr) => {
-            arr.retain(|i| !elem_matches(i, last));
-            arr.is_empty()
-        }
-        None => return,
+        let before = arr.len();
+        arr.retain(|i| !elem_matches(i, last));
+        arr.len() < before && arr.is_empty()
     };
     if emptied {
         if let Some((field, grandparent)) = parent_path.split_last() {
@@ -1632,14 +1635,11 @@ mod tests {
     }
 
     fn hpa_at(live: &Value, version: &str) -> Value {
-        crate::convert::between(
-            "HorizontalPodAutoscaler",
-            live["apiVersion"].as_str().unwrap(),
-            version,
-            live,
-        )
-        .unwrap()
-        .unwrap()
+        let (group, v) = version.split_once('/').unwrap_or(("", version));
+        let hub = crate::convert::decode_stored(live.clone())
+            .unwrap()
+            .unwrap();
+        crate::convert::encode(group, live["kind"].as_str().unwrap(), v, &hub).unwrap()
     }
 
     /// Applies `applied` onto `live` the way a request at `applied`'s version sees it, and
@@ -1957,6 +1957,243 @@ mod tests {
         let live = apply_hpa(&live, &other, "team-b", false).unwrap();
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
         assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    fn pod_spec(extra: Value) -> Value {
+        let mut spec = json!({"containers": [{"name": "c", "image": "busybox"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "d", "namespace": "ns"},
+            "spec": {"selector": {"matchLabels": {"app": "d"}},
+                "template": {"metadata": {"labels": {"app": "d"}}, "spec": spec}}
+        })
+    }
+
+    fn with_strategy(mut d: Value, strategy: Value) -> Value {
+        d["spec"]["strategy"] = strategy;
+        d
+    }
+
+    fn preferred_affinity() -> Value {
+        json!({"affinity": {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 1, "preference": {"matchExpressions": [{"key": "k", "operator": "Exists"}]}}]}}})
+    }
+
+    fn first_apply(body: Value, manager: &str) -> Value {
+        let mut live = body.clone();
+        plan_apply(&Value::Null, &body, false, &req(manager))
+            .unwrap()
+            .record(&mut live);
+        live
+    }
+
+    fn owns_path(obj: &Value, manager: &str, parts: &[&str]) -> bool {
+        owner_paths(obj, manager).contains(&path(parts))
+    }
+
+    const POD: [&str; 3] = ["f:spec", "f:template", "f:spec"];
+
+    fn pod_path<'a>(tail: &[&'a str]) -> Vec<&'a str> {
+        POD.iter().chain(tail).copied().collect()
+    }
+
+    /// Oracle k3s v1.37.3+k3s1 (Deployment, no hub): `a` applies
+    /// `affinity.nodeAffinity.preferred...`, `b` applies `nodeAffinity: {}`, `a` re-applies
+    /// without it. Real result: `affinity: {}` with `nodeAffinity` absent (the emptied map is
+    /// nulled), `b` still owns `f:affinity` and `f:nodeAffinity`, `a` owns nothing under them.
+    /// An ownership-blind removal of every emptied ancestor would also delete `affinity`, which
+    /// `b` owns.
+    #[test]
+    fn emptied_struct_another_manager_owns_survives_a_drop_oracle_cell1() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        let empty_node_affinity = pod_spec(json!({"affinity": {"nodeAffinity": {}}}));
+        apply(&mut live, &empty_node_affinity, "b", false).unwrap();
+        apply(&mut live, &pod_spec(json!({})), "a", false).unwrap();
+        let spec = &live["spec"]["template"]["spec"];
+        assert_eq!(
+            spec["affinity"],
+            json!({}),
+            "affinity is owned by b and must survive: {live}"
+        );
+        assert!(
+            owns_path(&live, "b", &pod_path(&["f:affinity", "f:nodeAffinity"])),
+            "{:?}",
+            owner_paths(&live, "b")
+        );
+        assert!(
+            owner_paths(&live, "a")
+                .iter()
+                .all(|p| !p.iter().any(|e| e == "f:affinity")),
+            "a dropped affinity: {:?}",
+            owner_paths(&live, "a")
+        );
+    }
+
+    /// Oracle cell 1 on the Deployment strategy, as the review asked: `rollingUpdate` stays
+    /// owned by `b` and `maxSurge` leaves `a`.
+    #[test]
+    fn rolling_update_another_manager_owns_survives_a_drop_oracle_cell1_deployment() {
+        let rolling = |s: Value| with_strategy(pod_spec(json!({})), s);
+        let mut live = first_apply(
+            rolling(json!({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 2}})),
+            "a",
+        );
+        apply(
+            &mut live,
+            &rolling(json!({"type": "RollingUpdate", "rollingUpdate": {}})),
+            "b",
+            false,
+        )
+        .unwrap();
+        apply(
+            &mut live,
+            &rolling(json!({"type": "RollingUpdate"})),
+            "a",
+            false,
+        )
+        .unwrap();
+        assert!(
+            owns_path(&live, "b", &["f:spec", "f:strategy", "f:rollingUpdate"]),
+            "{live}"
+        );
+        assert!(
+            !owner_paths(&live, "a")
+                .iter()
+                .any(|p| p.last().is_some_and(|e| e == "f:maxSurge")),
+            "a dropped maxSurge: {live}"
+        );
+        assert!(
+            live["spec"]["strategy"]["rollingUpdate"]
+                .get("maxSurge")
+                .is_none(),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell 2 (k3s v1.37.3+k3s1): a single manager that drops an undefaulted nested
+    /// struct loses the whole parent (`affinity` absent, not `{}`).
+    #[test]
+    fn single_manager_dropping_an_undefaulted_struct_removes_the_whole_parent_oracle_cell2() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        apply(&mut live, &pod_spec(json!({})), "a", false).unwrap();
+        assert!(
+            live["spec"]["template"]["spec"].get("affinity").is_none(),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell 3 (k3s v1.37.3+k3s1): the same manager swapping
+    /// `nodeAffinity.preferred...` for `nodeAffinity: {}` ends with `affinity: {}`, the emptied
+    /// `nodeAffinity` nulled, and still owns both.
+    #[test]
+    fn same_manager_switching_to_an_explicit_empty_struct_keeps_ownership_oracle_cell3() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        apply(
+            &mut live,
+            &pod_spec(json!({"affinity": {"nodeAffinity": {}}})),
+            "a",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            live["spec"]["template"]["spec"]["affinity"],
+            json!({}),
+            "{live}"
+        );
+        assert!(owns_path(
+            &live,
+            "a",
+            &pod_path(&["f:affinity", "f:nodeAffinity"])
+        ));
+    }
+
+    fn core_event(extra: Value) -> Value {
+        let mut e = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "involvedObject": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "type": "Normal", "reason": "R",
+            "eventTime": "2026-01-01T00:00:00.000000Z", "action": "A",
+            "reportingComponent": "rc", "reportingInstance": "ri"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    /// Oracle cell 4a (k3s v1.37.3+k3s1): a core v1 Event applied twice by one manager at v1,
+    /// the second without `count`, `message`, `source` and the timestamps, loses them.
+    #[test]
+    fn core_event_reapplied_at_v1_drops_the_omitted_fields_oracle_cell4a() {
+        let full = core_event(json!({
+            "message": "M", "source": {"component": "c1"}, "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:00:00Z"
+        }));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let live = apply_hpa(&live, &core_event(json!({})), "a", false).unwrap();
+        for gone in ["count", "message", "firstTimestamp", "lastTimestamp"] {
+            assert!(live.get(gone).is_none(), "{gone} must be pruned: {live}");
+        }
+        assert!(live["source"].get("component").is_none(), "{live}");
+    }
+
+    /// Oracle cell 4b (k3s v1.37.3+k3s1): a core v1 Event applied, then re-applied by the same
+    /// manager at events.k8s.io/v1 without `count`/`message`/`source`: the real apiserver
+    /// keeps all of them (`deprecatedCount: 3`, `note: M`, `deprecatedSource`), and `a` ends
+    /// with one entry at events.k8s.io/v1.
+    #[test]
+    fn event_reapplied_at_the_other_group_keeps_what_conversion_maps_back_oracle_cell4b() {
+        let full = core_event(json!({
+            "message": "M", "source": {"component": "c1"}, "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:00:00Z"
+        }));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let evt = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "regarding": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "reportingController": "rc", "reportingInstance": "ri", "action": "A",
+            "type": "Normal", "reason": "R"
+        });
+        let live = apply_hpa(&live, &evt, "a", false).unwrap();
+        assert_eq!(live["deprecatedCount"], json!(3), "{live}");
+        assert_eq!(live["note"], json!("M"), "{live}");
+        assert_eq!(live["deprecatedSource"]["component"], json!("c1"), "{live}");
+        let versions: Vec<_> = read_managers(&live)
+            .into_iter()
+            .map(|m| (m.name, m.api_version))
+            .collect();
+        assert_eq!(versions, [("a".into(), "events.k8s.io/v1".into())]);
+    }
+
+    /// Oracle cell 4c (k3s v1.37.3+k3s1): a manager at core v1 vanishes from managedFields when
+    /// another applies at events.k8s.io/v1, because the converter treats the other group's
+    /// version as missing; reversed (events then core) the dropped `message` is likewise kept.
+    #[test]
+    fn cross_group_event_apply_drops_the_other_groups_manager_oracle_cell4c() {
+        let full = core_event(json!({"message": "M"}));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let live = apply_hpa(&live, &core_event(json!({"message": "M"})), "b", false).unwrap();
+        let evt = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "regarding": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "reportingController": "rc", "reportingInstance": "ri", "action": "A",
+            "type": "Normal", "reason": "R"
+        });
+        let live = apply_hpa(&live, &evt, "a", false).unwrap();
+        let names: Vec<_> = read_managers(&live).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["a"], "b's core v1 entry must be dropped: {live}");
+
+        let back = core_event(json!({}));
+        let live = apply_hpa(&live, &back, "a", false).unwrap();
+        assert_eq!(live["message"], json!("M"), "{live}");
     }
 
     /// A v1 applier dropping the CPU target at v1 keeps it (observed 50 on a real
