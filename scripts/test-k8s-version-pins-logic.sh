@@ -57,4 +57,12 @@ else
   FAIL=1
 fi
 
+MEASURED_CRIO="1.37.3-1.1"
+if [ "$install_crio_full" = "$MEASURED_CRIO" ] && [ "$lima_crio_full" = "$MEASURED_CRIO" ]; then
+  echo "PASS: CRIO_VERSION $install_crio_full is the idle-memory-measured pin"
+else
+  echo "FAIL: CRIO_VERSION install.sh '${install_crio_full:-<none>}' / lima '${lima_crio_full:-<none>}' != measured pin '$MEASURED_CRIO' -- 1.37.4 holds 36-37 MiB anon at idle vs 16-23 MiB on 1.37.3, +13-20 MiB on a 1 GiB node; re-measure crio Pss_Anon at idle with the gate workload (<= ~25 MiB) and update MEASURED_CRIO, install.sh and lima/kubelet.yaml together"
+  FAIL=1
+fi
+
 exit "$FAIL"

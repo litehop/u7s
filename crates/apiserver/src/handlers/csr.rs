@@ -806,7 +806,7 @@ pub(crate) fn populate_condition_timestamps(
     now: &str,
 ) {
     let old_conditions = csr_conditions(old);
-    let Some(conditions) = new["status"]["conditions"].as_array_mut() else {
+    let Some(conditions) = crate::util::array_mut(&mut new["status"], "conditions") else {
         return;
     };
     for c in conditions {

@@ -696,7 +696,7 @@ fn default_namespace(obj: &mut serde_json::Value) {
 /// Quantity values are copied verbatim (not re-parsed) so the persisted object matches
 /// upstream's `DeepCopy` semantics exactly, byte-for-byte.
 fn default_limitrange(obj: &mut serde_json::Value) {
-    let Some(items) = obj["spec"]["limits"].as_array_mut() else {
+    let Some(items) = crate::util::array_mut(&mut obj["spec"], "limits") else {
         return;
     };
     for item in items {
@@ -870,11 +870,11 @@ fn default_role_ref_api_group(obj: &mut serde_json::Value) {
 /// NetworkPolicy on the node, not just the one that omitted `protocol`.
 fn default_networkpolicy(obj: &mut serde_json::Value) {
     for direction in ["ingress", "egress"] {
-        let Some(rules) = obj["spec"][direction].as_array_mut() else {
+        let Some(rules) = crate::util::array_mut(&mut obj["spec"], direction) else {
             continue;
         };
         for rule in rules.iter_mut() {
-            let Some(ports) = rule["ports"].as_array_mut() else {
+            let Some(ports) = crate::util::array_mut(rule, "ports") else {
                 continue;
             };
             for port in ports.iter_mut() {
@@ -896,11 +896,11 @@ fn default_networkpolicy(obj: &mut serde_json::Value) {
 /// `endpointslicecache.go` does not recognize the empty string as TCP and silently
 /// programs no dataplane rule for that port.
 fn default_endpoints(obj: &mut serde_json::Value) {
-    let Some(subsets) = obj["subsets"].as_array_mut() else {
+    let Some(subsets) = crate::util::array_mut(obj, "subsets") else {
         return;
     };
     for subset in subsets.iter_mut() {
-        let Some(ports) = subset["ports"].as_array_mut() else {
+        let Some(ports) = crate::util::array_mut(subset, "ports") else {
             continue;
         };
         for port in ports.iter_mut() {
@@ -2202,6 +2202,31 @@ fn default_exact_device_request_counts(requests: &mut serde_json::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Defaulting an object that omits its lists must leave them omitted: a Go client or
+    /// strict decoder treats `"ingress": null` / `"subsets": null` as a wire divergence.
+    #[test]
+    fn defaulting_does_not_autovivify_absent_lists_as_null() {
+        let mut np = serde_json::json!({"spec": {"podSelector": {}}});
+        default_networkpolicy(&mut np);
+        assert_eq!(np, serde_json::json!({"spec": {"podSelector": {}}}));
+
+        let mut np = serde_json::json!({"spec": {"ingress": [{"from": []}]}});
+        default_networkpolicy(&mut np);
+        assert_eq!(np, serde_json::json!({"spec": {"ingress": [{"from": []}]}}));
+
+        let mut ep = serde_json::json!({"metadata": {"name": "e"}});
+        default_endpoints(&mut ep);
+        assert_eq!(ep, serde_json::json!({"metadata": {"name": "e"}}));
+
+        let mut ep = serde_json::json!({"subsets": [{"addresses": []}]});
+        default_endpoints(&mut ep);
+        assert_eq!(ep, serde_json::json!({"subsets": [{"addresses": []}]}));
+
+        let mut lr = serde_json::json!({"spec": {}});
+        default_limitrange(&mut lr);
+        assert_eq!(lr, serde_json::json!({"spec": {}}));
+    }
 
     /// A tenant who could mint `system-*` or >1e9 classes could outrank kube-system pods and
     /// preempt them; only the two exact built-ins may use the reserved range.
