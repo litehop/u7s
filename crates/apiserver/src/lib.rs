@@ -3779,568 +3779,271 @@ async fn seed_cluster_info(
     ))
 }
 
-/// Seed the default API Priority and Fairness resources.
+/// Seed the default API Priority and Fairness resources: exactly the mandatory and suggested
+/// objects of upstream release-1.37 `flowcontrol/bootstrap/default.go`.
 ///
 /// A real kube-apiserver seeds these via its `priority-and-fairness-config-consumer`
-/// post-start hook. We don't have that hook, so we seed them at startup instead.
-/// Without these defaults, the APF conformance test times out waiting for the state
-/// to converge (FlowSchema .status.conditions[Ready] never becomes True without the
-/// PriorityLevelConfiguration it references existing).
+/// post-start hook. We don't have that hook, so we seed them at startup instead, with
+/// unconditional puts so the canonical values are rewritten on every start. Without them,
+/// the APF conformance test times out waiting for FlowSchema status to converge, and
+/// resource requests classify into no priority level.
 async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
     use bytes::Bytes;
     use u7s_store::Store;
 
     const GROUP: &str = "flowcontrol.apiserver.k8s.io";
-    const TS: &str = "2024-01-01T00:00:00Z";
 
-    // Seed 8 default PriorityLevelConfigurations.
-    // Uses unconditional put (None version) so the canonical values are
-    // always written on startup, just like seed_rbac does for ClusterRoles.
+    for (plural, name, body) in bootstrap_flowcontrol_objects() {
+        let key = keys::group_object_key(GROUP, plural, None, &name);
+        store
+            .put(&key, Bytes::from(body.to_string()), None)
+            .await
+            .map_err(|e| anyhow::anyhow!("seed {plural} {name}: {e}"))?;
+        tracing::info!("seeded {plural}: {name}");
+    }
 
-    // exempt — system:masters requests bypass all queuing
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "exempt");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "exempt", "uid": "00000000-0000-0000-0000-000000000100",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Exempt", "exempt": {} },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration exempt: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: exempt");
-
-    // catch-all — last-resort bucket for unclassified requests
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "catch-all");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "catch-all", "uid": "00000000-0000-0000-0000-000000000101",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 5,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 128, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration catch-all: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: catch-all");
-
-    // system — for kube-system service accounts
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "system");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "system", "uid": "00000000-0000-0000-0000-000000000102",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 30,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 64, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration system: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: system");
-
-    // leader-election — for controller leader elections
-    let key = keys::group_object_key(
-        GROUP,
-        "prioritylevelconfigurations",
-        None,
-        "leader-election",
-    );
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "leader-election", "uid": "00000000-0000-0000-0000-000000000103",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 10,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 16, "handSize": 4, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration leader-election: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: leader-election");
-
-    // workload-high — for high-priority workload controllers
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "workload-high");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "workload-high", "uid": "00000000-0000-0000-0000-000000000104",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 40,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 128, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration workload-high: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: workload-high");
-
-    // workload-low — for low-priority workload controllers
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "workload-low");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "workload-low", "uid": "00000000-0000-0000-0000-000000000105",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 100,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 128, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration workload-low: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: workload-low");
-
-    // global-default — catch-most bucket for authenticated requests
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "global-default");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "global-default", "uid": "00000000-0000-0000-0000-000000000106",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 20,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 128, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration global-default: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: global-default");
-
-    // node-high — for node-critical requests (node status, kubelet heartbeat)
-    let key = keys::group_object_key(GROUP, "prioritylevelconfigurations", None, "node-high");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "PriorityLevelConfiguration",
-        "metadata": { "name": "node-high", "uid": "00000000-0000-0000-0000-000000000107",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": { "type": "Limited", "limited": {
-            "nominalConcurrencyShares": 40,
-            "limitResponse": { "type": "Queue",
-                "queuing": { "queues": 64, "handSize": 6, "queueLengthLimit": 50 } }
-        } },
-        "status": { "conditions": [{ "type": "Ready", "status": "True",
-                                      "lastTransitionTime": TS,
-                                      "reason": "Found",
-                                      "message": "This PriorityLevelConfiguration is ensured." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed PriorityLevelConfiguration node-high: {e}"))?;
-    tracing::info!("seeded PriorityLevelConfiguration: node-high");
-
-    // Seed 13 default FlowSchemas.
-    // Each references a PriorityLevelConfiguration by name.
-
-    // exempt — for system:masters; no queuing at all
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "exempt");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "exempt", "uid": "00000000-0000-0000-0000-000000000200",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 1,
-            "priorityLevelConfiguration": { "name": "exempt" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:masters" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema exempt: {e}"))?;
-    tracing::info!("seeded FlowSchema: exempt");
-
-    // probes — for unauthenticated health check probes
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "probes");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "probes", "uid": "00000000-0000-0000-0000-000000000201",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 2,
-            "priorityLevelConfiguration": { "name": "exempt" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:unauthenticated" } }],
-                        "nonResourceRules": [{ "verbs": ["get"],
-                                               "nonResourceURLs": ["/healthz", "/readyz", "/livez"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema probes: {e}"))?;
-    tracing::info!("seeded FlowSchema: probes");
-
-    // system-leader-election — for kcm/scheduler leader elections
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "system-leader-election");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "system-leader-election", "uid": "00000000-0000-0000-0000-000000000202",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 100,
-            "priorityLevelConfiguration": { "name": "leader-election" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "ServiceAccount",
-                                       "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
-                        "resourceRules": [{ "verbs": ["get", "create", "update"],
-                                            "apiGroups": ["coordination.k8s.io"],
-                                            "resources": ["leases"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema system-leader-election: {e}"))?;
-    tracing::info!("seeded FlowSchema: system-leader-election");
-
-    // endpoint-controller — endpoints/endpointslice controllers
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "endpoint-controller");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "endpoint-controller", "uid": "00000000-0000-0000-0000-000000000203",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 150,
-            "priorityLevelConfiguration": { "name": "workload-high" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [
-                            { "kind": "ServiceAccount", "serviceAccount": { "name": "endpoint-controller", "namespace": "kube-system" } },
-                            { "kind": "ServiceAccount", "serviceAccount": { "name": "endpointslice-controller", "namespace": "kube-system" } },
-                            { "kind": "ServiceAccount", "serviceAccount": { "name": "endpointslicemirroring-controller", "namespace": "kube-system" } }
-                        ],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema endpoint-controller: {e}"))?;
-    tracing::info!("seeded FlowSchema: endpoint-controller");
-
-    // workload-leader-election — for workload-level leader elections
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "workload-leader-election");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "workload-leader-election", "uid": "00000000-0000-0000-0000-000000000204",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 200,
-            "priorityLevelConfiguration": { "name": "leader-election" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "ServiceAccount",
-                                       "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
-                        "resourceRules": [{ "verbs": ["get", "create", "update"],
-                                            "apiGroups": ["coordination.k8s.io"],
-                                            "resources": ["leases"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema workload-leader-election: {e}"))?;
-    tracing::info!("seeded FlowSchema: workload-leader-election");
-
-    // system-node-high — high-priority node requests (heartbeat, status updates)
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "system-node-high");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "system-node-high", "uid": "00000000-0000-0000-0000-000000000205",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 400,
-            "priorityLevelConfiguration": { "name": "node-high" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:nodes" } }],
-                        "resourceRules": [
-                            { "verbs": ["get", "create", "update", "patch"],
-                              "apiGroups": [""], "resources": ["nodes", "nodes/status"] },
-                            { "verbs": ["get", "create", "update", "patch"],
-                              "apiGroups": ["coordination.k8s.io"], "resources": ["leases"] }
-                        ] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema system-node-high: {e}"))?;
-    tracing::info!("seeded FlowSchema: system-node-high");
-
-    // system-nodes — general node requests
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "system-nodes");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "system-nodes", "uid": "00000000-0000-0000-0000-000000000206",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 500,
-            "priorityLevelConfiguration": { "name": "system" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:nodes" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema system-nodes: {e}"))?;
-    tracing::info!("seeded FlowSchema: system-nodes");
-
-    // kube-controller-manager — KCM requests
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "kube-controller-manager");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "kube-controller-manager", "uid": "00000000-0000-0000-0000-000000000207",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 800,
-            "priorityLevelConfiguration": { "name": "workload-high" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "User", "user": { "name": "system:kube-controller-manager" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema kube-controller-manager: {e}"))?;
-    tracing::info!("seeded FlowSchema: kube-controller-manager");
-
-    // kube-scheduler — scheduler requests
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "kube-scheduler");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "kube-scheduler", "uid": "00000000-0000-0000-0000-000000000208",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 800,
-            "priorityLevelConfiguration": { "name": "workload-high" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "User", "user": { "name": "system:kube-scheduler" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema kube-scheduler: {e}"))?;
-    tracing::info!("seeded FlowSchema: kube-scheduler");
-
-    // kube-system-service-accounts — all service accounts in kube-system
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "kube-system-service-accounts");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "kube-system-service-accounts", "uid": "00000000-0000-0000-0000-000000000209",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 900,
-            "priorityLevelConfiguration": { "name": "workload-high" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "ServiceAccount",
-                                       "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema kube-system-service-accounts: {e}"))?;
-    tracing::info!("seeded FlowSchema: kube-system-service-accounts");
-
-    // service-accounts — all service accounts in all namespaces
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "service-accounts");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "service-accounts", "uid": "00000000-0000-0000-0000-000000000210",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 9000,
-            "priorityLevelConfiguration": { "name": "workload-low" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:serviceaccounts" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema service-accounts: {e}"))?;
-    tracing::info!("seeded FlowSchema: service-accounts");
-
-    // global-default — catch-most for authenticated users
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "global-default");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "global-default", "uid": "00000000-0000-0000-0000-000000000211",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 9900,
-            "priorityLevelConfiguration": { "name": "global-default" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:authenticated" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema global-default: {e}"))?;
-    tracing::info!("seeded FlowSchema: global-default");
-
-    // catch-all — last resort for unauthenticated or unmatched requests
-    let key = keys::group_object_key(GROUP, "flowschemas", None, "catch-all");
-    let body = serde_json::json!({
-        "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
-        "kind": "FlowSchema",
-        "metadata": { "name": "catch-all", "uid": "00000000-0000-0000-0000-000000000212",
-                       "creationTimestamp": TS,
-                       "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
-        "spec": {
-            "matchingPrecedence": 10000,
-            "priorityLevelConfiguration": { "name": "catch-all" },
-            "distinguisherMethod": { "type": "ByUser" },
-            "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:unauthenticated" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
-                        "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
-        },
-        "status": { "conditions": [{ "type": "Dangling", "status": "False",
-                                      "lastTransitionTime": TS, "reason": "Found",
-                                      "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
-    });
-    store
-        .put(&key, Bytes::from(body.to_string()), None)
-        .await
-        .map_err(|e| anyhow::anyhow!("seed FlowSchema catch-all: {e}"))?;
-    tracing::info!("seeded FlowSchema: catch-all");
+    // Earlier releases seeded these two, which upstream's bootstrap set does not contain.
+    // Only auto-managed copies go: one a user took over (annotation not "true") stays.
+    for name in ["endpoint-controller", "workload-leader-election"] {
+        let key = keys::group_object_key(GROUP, "flowschemas", None, name);
+        let Some(existing) = store
+            .get(&key)
+            .await
+            .map_err(|e| anyhow::anyhow!("read stale FlowSchema {name}: {e}"))?
+        else {
+            continue;
+        };
+        let auto_managed = serde_json::from_slice::<serde_json::Value>(&existing.value)
+            .ok()
+            .is_some_and(|v| {
+                v["metadata"]["annotations"]["apf.kubernetes.io/autoupdate-spec"] == "true"
+            });
+        if auto_managed {
+            store
+                .delete(&key, Some(existing.revision))
+                .await
+                .map_err(|e| anyhow::anyhow!("delete stale FlowSchema {name}: {e}"))?;
+            tracing::info!("removed non-upstream FlowSchema: {name}");
+        }
+    }
 
     Ok(())
+}
+
+/// Every upstream-bootstrap PriorityLevelConfiguration, then FlowSchema, as
+/// `(plural, name, object)`. Field values are copied from upstream's `default.go`.
+fn bootstrap_flowcontrol_objects() -> Vec<(&'static str, String, serde_json::Value)> {
+    use serde_json::{json, Value};
+
+    const TS: &str = "2024-01-01T00:00:00Z";
+
+    let plc = |uid: u32, name: &str, spec: Value| {
+        let body = json!({
+            "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
+            "kind": "PriorityLevelConfiguration",
+            "metadata": { "name": name, "uid": format!("00000000-0000-0000-0000-{uid:012x}"),
+                           "creationTimestamp": TS,
+                           "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
+            "spec": spec,
+            "status": { "conditions": [{ "type": "Ready", "status": "True",
+                                          "lastTransitionTime": TS,
+                                          "reason": "Found",
+                                          "message": "This PriorityLevelConfiguration is ensured." }] }
+        });
+        ("prioritylevelconfigurations", name.to_owned(), body)
+    };
+    let limited = |shares: i64, lendable: i64, queuing: Option<(i64, i64, i64)>| {
+        let limit_response = match queuing {
+            Some((queues, hand_size, queue_length_limit)) => json!({ "type": "Queue",
+                "queuing": { "queues": queues, "handSize": hand_size,
+                             "queueLengthLimit": queue_length_limit } }),
+            None => json!({ "type": "Reject" }),
+        };
+        json!({ "type": "Limited", "limited": {
+            "nominalConcurrencyShares": shares, "lendablePercent": lendable,
+            "limitResponse": limit_response } })
+    };
+
+    let user = |name: &str| json!({ "kind": "User", "user": { "name": name } });
+    let group = |name: &str| json!({ "kind": "Group", "group": { "name": name } });
+    let kube_system_sa = || {
+        json!({ "kind": "ServiceAccount",
+        "serviceAccount": { "name": "*", "namespace": "kube-system" } })
+    };
+    let resource_rule =
+        |verbs: &[&str], api_groups: &[&str], resources: &[&str], cluster_scope: bool| {
+            let mut rule = json!({ "verbs": verbs, "apiGroups": api_groups,
+            "resources": resources, "namespaces": ["*"] });
+            if cluster_scope {
+                rule["clusterScope"] = json!(true);
+            }
+            rule
+        };
+    let all_resources = || resource_rule(&["*"], &["*"], &["*"], true);
+    let all_non_resources = || json!({ "verbs": ["*"], "nonResourceURLs": ["*"] });
+    let fs = |uid: u32,
+              name: &str,
+              level: &str,
+              precedence: i64,
+              distinguisher: Option<&str>,
+              rules: Value| {
+        let mut spec = json!({ "matchingPrecedence": precedence,
+            "priorityLevelConfiguration": { "name": level }, "rules": rules });
+        if let Some(d) = distinguisher {
+            spec["distinguisherMethod"] = json!({ "type": d });
+        }
+        let body = json!({
+            "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
+            "kind": "FlowSchema",
+            "metadata": { "name": name, "uid": format!("00000000-0000-0000-0000-{uid:012x}"),
+                           "creationTimestamp": TS,
+                           "annotations": { "apf.kubernetes.io/autoupdate-spec": "true" } },
+            "spec": spec,
+            "status": { "conditions": [{ "type": "Dangling", "status": "False",
+                                          "lastTransitionTime": TS, "reason": "Found",
+                                          "message": "This FlowSchema references a valid PriorityLevelConfiguration." }] }
+        });
+        ("flowschemas", name.to_owned(), body)
+    };
+
+    vec![
+        plc(
+            0x100,
+            "exempt",
+            json!({ "type": "Exempt",
+            "exempt": { "nominalConcurrencyShares": 0, "lendablePercent": 0 } }),
+        ),
+        plc(0x101, "catch-all", limited(5, 0, None)),
+        plc(0x102, "system", limited(30, 33, Some((64, 6, 50)))),
+        plc(0x103, "leader-election", limited(10, 0, Some((16, 4, 50)))),
+        plc(0x104, "workload-high", limited(40, 50, Some((128, 6, 50)))),
+        plc(0x105, "workload-low", limited(100, 90, Some((128, 6, 50)))),
+        plc(0x106, "global-default", limited(20, 50, Some((128, 6, 50)))),
+        plc(0x107, "node-high", limited(40, 25, Some((64, 6, 50)))),
+        fs(
+            0x200,
+            "exempt",
+            "exempt",
+            1,
+            None,
+            json!([{
+            "subjects": [group("system:masters")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x201,
+            "probes",
+            "exempt",
+            2,
+            None,
+            json!([{
+            "subjects": [group("system:unauthenticated"), group("system:authenticated")],
+            "nonResourceRules": [{ "verbs": ["get"],
+                                   "nonResourceURLs": ["/healthz", "/readyz", "/livez"] }] }]),
+        ),
+        fs(
+            0x202,
+            "system-leader-election",
+            "leader-election",
+            100,
+            Some("ByUser"),
+            json!([{
+            "subjects": [user("system:kube-controller-manager"), user("system:kube-scheduler"),
+                         kube_system_sa()],
+            "resourceRules": [resource_rule(&["get", "create", "update"],
+                                            &["coordination.k8s.io"], &["leases"], false)] }]),
+        ),
+        fs(
+            0x205,
+            "system-node-high",
+            "node-high",
+            400,
+            Some("ByUser"),
+            json!([{
+            "subjects": [group("system:nodes")],
+            "resourceRules": [
+                resource_rule(&["*"], &[""], &["nodes", "nodes/status"], true),
+                resource_rule(&["*"], &["coordination.k8s.io"], &["leases"], false)] }]),
+        ),
+        fs(
+            0x206,
+            "system-nodes",
+            "system",
+            500,
+            Some("ByUser"),
+            json!([{
+            "subjects": [group("system:nodes")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x207,
+            "kube-controller-manager",
+            "workload-high",
+            800,
+            Some("ByNamespace"),
+            json!([{
+            "subjects": [user("system:kube-controller-manager")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x208,
+            "kube-scheduler",
+            "workload-high",
+            800,
+            Some("ByNamespace"),
+            json!([{
+            "subjects": [user("system:kube-scheduler")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x209,
+            "kube-system-service-accounts",
+            "workload-high",
+            900,
+            Some("ByNamespace"),
+            json!([{
+            "subjects": [kube_system_sa()],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x210,
+            "service-accounts",
+            "workload-low",
+            9000,
+            Some("ByUser"),
+            json!([{
+            "subjects": [group("system:serviceaccounts")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x211,
+            "global-default",
+            "global-default",
+            9900,
+            Some("ByUser"),
+            json!([{
+            "subjects": [group("system:unauthenticated"), group("system:authenticated")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+        fs(
+            0x212,
+            "catch-all",
+            "catch-all",
+            10000,
+            Some("ByUser"),
+            json!([{
+            "subjects": [group("system:unauthenticated"), group("system:authenticated")],
+            "resourceRules": [all_resources()],
+            "nonResourceRules": [all_non_resources()] }]),
+        ),
+    ]
 }
 
 /// Seed the default `kubernetes` ServiceCIDR object.
@@ -5766,6 +5469,121 @@ mod tests {
         );
     }
 
+    /// Two tenants minting ServiceAccounts hold the whole ordinary watch pool at real
+    /// capacity. kube-proxy and CoreDNS land in `workload-high` under the bootstrap
+    /// FlowSchemas and must still get watches, or they cannot reconnect after a restart and
+    /// the node loses service routing and DNS; a third tenant must still be refused, so the
+    /// reservation is by priority level and not an open door.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tenants_filling_ordinary_watch_pool_cannot_starve_workload_high_system_watches() {
+        use crate::handlers::watch::{watch_generic, WatchConfig};
+
+        let store = make_store();
+        seed_flowcontrol(&store).await.expect("seed must not fail");
+        let state = state::AppState::new(
+            Arc::new(store),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        state.init_flowcontrol_cache().await;
+
+        let level_of = |username: &str| -> String {
+            let namespace = username.split(':').nth(2).expect("serviceaccount username");
+            let groups = vec![
+                "system:serviceaccounts".to_owned(),
+                format!("system:serviceaccounts:{namespace}"),
+                "system:authenticated".to_owned(),
+            ];
+            let schemas = state.flowcontrol_cache.flow_schemas.read().unwrap().clone();
+            let levels = state
+                .flowcontrol_cache
+                .priority_levels
+                .read()
+                .unwrap()
+                .clone();
+            apf::classify(
+                &schemas.expect("flowschemas seeded"),
+                &levels.expect("priority levels seeded"),
+                &apf::RequestDigest {
+                    username,
+                    groups: &groups,
+                    verb: "watch",
+                    api_group: "",
+                    resource: "configmaps",
+                    subresource: "",
+                    namespace: None,
+                    is_resource_request: true,
+                    path: "",
+                },
+            )
+            .expect("bootstrap FlowSchemas classify every authenticated request")
+            .priority_level_name
+        };
+        let watch = |username: String| {
+            let state = state.clone();
+            let level = level_of(&username);
+            async move {
+                apf::with_priority_level(
+                    Some(level),
+                    watch_generic(
+                        state,
+                        WatchConfig {
+                            prefix: "/registry/test/".into(),
+                            api_version: "v1".into(),
+                            kind: "ConfigMap".into(),
+                            from_revision: 0,
+                            initial_items: None,
+                            explicit_no_initial_events: false,
+                            label_selector: None,
+                            field_selector: None,
+                            allow_watch_bookmarks: false,
+                            username,
+                            as_partial_object_metadata: false,
+                            group: "".into(),
+                            plural: "".into(),
+                            timeout_seconds: None,
+                        },
+                    ),
+                )
+                .await
+            }
+        };
+
+        assert_eq!(
+            level_of("system:serviceaccount:tenant-a:sa"),
+            "workload-low"
+        );
+        assert_eq!(
+            level_of("system:serviceaccount:kube-system:kube-proxy"),
+            "workload-high"
+        );
+
+        let mut held = Vec::new();
+        for tenant in ["tenant-a", "tenant-b"] {
+            for _ in 0..state::MAX_WATCHES_PER_CLIENT {
+                let user = format!("system:serviceaccount:{tenant}:sa");
+                held.push(
+                    watch(user)
+                        .await
+                        .expect("tenant watch within the ordinary pool"),
+                );
+            }
+        }
+        assert_eq!(held.len(), state::MAX_WATCHES_GLOBAL);
+
+        let over = watch("system:serviceaccount:tenant-c:sa".into())
+            .await
+            .expect_err("a third tenant must not get a watch from a full ordinary pool");
+        assert_eq!(over.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        for sa in ["kube-proxy", "coredns"] {
+            watch(format!("system:serviceaccount:kube-system:{sa}"))
+                .await
+                .unwrap_or_else(|_| panic!("kube-system:{sa} starved by tenant watches"));
+        }
+    }
+
     #[tokio::test]
     async fn seed_flowcontrol_creates_required_default_objects() {
         // The APF conformance test expects default FlowSchemas and PriorityLevelConfigurations
@@ -5807,13 +5625,11 @@ mod tests {
             );
         }
 
-        // All 13 default FlowSchemas must exist.
+        // All 11 upstream-1.37 FlowSchemas must exist.
         for name in [
             "exempt",
             "probes",
             "system-leader-election",
-            "endpoint-controller",
-            "workload-leader-election",
             "system-node-high",
             "system-nodes",
             "kube-controller-manager",
@@ -5837,6 +5653,296 @@ mod tests {
                 "FlowSchema '{name}' must have correct kind"
             );
         }
+    }
+
+    /// Transcribed by hand from upstream release-1.37
+    /// `staging/src/k8s.io/apiserver/pkg/apis/flowcontrol/bootstrap/default.go`, deliberately not
+    /// built from the seed's own helpers: drift in any field (a clusterScope, a subject, a verb
+    /// list, a share) changes which priority level a request lands in, so kube-proxy, kubelets and
+    /// controllers silently classify differently from a real cluster.
+    fn upstream_1_37_flowcontrol_specs() -> Vec<(&'static str, &'static str, serde_json::Value)> {
+        use serde_json::json;
+        let queue = |q: i64, h: i64| json!({ "type": "Queue", "queuing": { "queues": q, "handSize": h, "queueLengthLimit": 50 } });
+        let limited = |shares: i64, lendable: i64, lr: serde_json::Value| {
+            json!({ "type": "Limited", "limited": { "nominalConcurrencyShares": shares,
+                "lendablePercent": lendable, "limitResponse": lr } })
+        };
+        let g = |n: &str| json!({ "kind": "Group", "group": { "name": n } });
+        let u = |n: &str| json!({ "kind": "User", "user": { "name": n } });
+        let sa = json!({ "kind": "ServiceAccount", "serviceAccount": { "name": "*", "namespace": "kube-system" } });
+        let all = json!({ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"],
+            "namespaces": ["*"], "clusterScope": true });
+        let non_all = json!({ "verbs": ["*"], "nonResourceURLs": ["*"] });
+        let fs = |prec: i64, level: &str, dm: Option<&str>, rules: serde_json::Value| {
+            let mut s = json!({ "matchingPrecedence": prec,
+                "priorityLevelConfiguration": { "name": level }, "rules": rules });
+            if let Some(dm) = dm {
+                s["distinguisherMethod"] = json!({ "type": dm });
+            }
+            s
+        };
+        let authn = || vec![g("system:unauthenticated"), g("system:authenticated")];
+        vec![
+            (
+                "prioritylevelconfigurations",
+                "exempt",
+                json!({ "type": "Exempt",
+                "exempt": { "nominalConcurrencyShares": 0, "lendablePercent": 0 } }),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "catch-all",
+                limited(5, 0, json!({ "type": "Reject" })),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "system",
+                limited(30, 33, queue(64, 6)),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "node-high",
+                limited(40, 25, queue(64, 6)),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "leader-election",
+                limited(10, 0, queue(16, 4)),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "workload-high",
+                limited(40, 50, queue(128, 6)),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "workload-low",
+                limited(100, 90, queue(128, 6)),
+            ),
+            (
+                "prioritylevelconfigurations",
+                "global-default",
+                limited(20, 50, queue(128, 6)),
+            ),
+            (
+                "flowschemas",
+                "exempt",
+                fs(
+                    1,
+                    "exempt",
+                    None,
+                    json!([{
+                "subjects": [g("system:masters")], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "probes",
+                fs(
+                    2,
+                    "exempt",
+                    None,
+                    json!([{
+                "subjects": authn(),
+                "nonResourceRules": [{ "verbs": ["get"],
+                    "nonResourceURLs": ["/healthz", "/readyz", "/livez"] }] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "system-leader-election",
+                fs(
+                    100,
+                    "leader-election",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": [u("system:kube-controller-manager"), u("system:kube-scheduler"), sa.clone()],
+                "resourceRules": [{ "verbs": ["get", "create", "update"],
+                    "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+                    "namespaces": ["*"] }] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "system-node-high",
+                fs(
+                    400,
+                    "node-high",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": [g("system:nodes")],
+                "resourceRules": [
+                    { "verbs": ["*"], "apiGroups": [""], "resources": ["nodes", "nodes/status"],
+                      "namespaces": ["*"], "clusterScope": true },
+                    { "verbs": ["*"], "apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
+                      "namespaces": ["*"] }] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "system-nodes",
+                fs(
+                    500,
+                    "system",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": [g("system:nodes")], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "kube-controller-manager",
+                fs(
+                    800,
+                    "workload-high",
+                    Some("ByNamespace"),
+                    json!([{
+                "subjects": [u("system:kube-controller-manager")], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "kube-scheduler",
+                fs(
+                    800,
+                    "workload-high",
+                    Some("ByNamespace"),
+                    json!([{
+                "subjects": [u("system:kube-scheduler")], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "kube-system-service-accounts",
+                fs(
+                    900,
+                    "workload-high",
+                    Some("ByNamespace"),
+                    json!([{
+                "subjects": [sa.clone()], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "service-accounts",
+                fs(
+                    9000,
+                    "workload-low",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": [g("system:serviceaccounts")], "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "global-default",
+                fs(
+                    9900,
+                    "global-default",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": authn(), "resourceRules": [all.clone()],
+                "nonResourceRules": [non_all.clone()] }]),
+                ),
+            ),
+            (
+                "flowschemas",
+                "catch-all",
+                fs(
+                    10000,
+                    "catch-all",
+                    Some("ByUser"),
+                    json!([{
+                "subjects": authn(), "resourceRules": [all], "nonResourceRules": [non_all] }]),
+                ),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn seeded_flowcontrol_set_equals_upstream_1_37_exactly() {
+        const GROUP: &str = "flowcontrol.apiserver.k8s.io";
+        let store = make_store();
+        seed_flowcontrol(&store).await.expect("seed must not fail");
+
+        let mut want_names = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for (plural, name, want_spec) in upstream_1_37_flowcontrol_specs() {
+            want_names.entry(plural).or_default().push(name);
+            let obj = store
+                .get(&keys::group_object_key(GROUP, plural, None, name))
+                .await
+                .expect("get must not fail")
+                .unwrap_or_else(|| panic!("{plural}/{name} is in upstream's bootstrap set"));
+            let got: serde_json::Value = serde_json::from_slice(&obj.value).expect("valid json");
+            assert_eq!(
+                got["spec"], want_spec,
+                "{plural}/{name} drifted from upstream 1.37"
+            );
+            assert_eq!(
+                got["metadata"]["annotations"]["apf.kubernetes.io/autoupdate-spec"], "true",
+                "{plural}/{name} must be auto-managed like upstream's bootstrap objects"
+            );
+        }
+        for (plural, mut names) in want_names {
+            names.sort_unstable();
+            let listed = store
+                .list(
+                    keys::group_list_prefix(GROUP, plural, None),
+                    u7s_store::ListOptions::default(),
+                )
+                .await
+                .expect("list must not fail");
+            let mut got: Vec<String> = listed
+                .items
+                .iter()
+                .map(|o| {
+                    serde_json::from_slice::<serde_json::Value>(&o.value).unwrap()["metadata"]
+                        ["name"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            got.sort_unstable();
+            assert_eq!(got, names, "seeded {plural} must be exactly upstream's set");
+        }
+    }
+
+    #[tokio::test]
+    async fn seed_removes_stale_auto_managed_flowschemas_but_keeps_user_owned() {
+        use bytes::Bytes;
+        const GROUP: &str = "flowcontrol.apiserver.k8s.io";
+        let store = make_store();
+        let managed = keys::group_object_key(GROUP, "flowschemas", None, "endpoint-controller");
+        let owned = keys::group_object_key(GROUP, "flowschemas", None, "workload-leader-election");
+        for (key, name, auto) in [
+            (&managed, "endpoint-controller", "true"),
+            (&owned, "workload-leader-election", "false"),
+        ] {
+            let body = serde_json::json!({ "apiVersion": "flowcontrol.apiserver.k8s.io/v1",
+                "kind": "FlowSchema", "metadata": { "name": name,
+                    "annotations": { "apf.kubernetes.io/autoupdate-spec": auto } },
+                "spec": { "matchingPrecedence": 150 } });
+            store
+                .put(key, Bytes::from(body.to_string()), None)
+                .await
+                .unwrap();
+        }
+        seed_flowcontrol(&store).await.expect("seed must not fail");
+        assert!(
+            store.get(&managed).await.unwrap().is_none(),
+            "an auto-managed FlowSchema outside upstream's set must be removed on upgrade"
+        );
+        assert!(
+            store.get(&owned).await.unwrap().is_some(),
+            "a FlowSchema the user took over (autoupdate false) must survive the seed"
+        );
     }
 
     #[tokio::test]
