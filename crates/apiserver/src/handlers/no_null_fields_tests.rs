@@ -35,7 +35,14 @@ async fn call(
 ) -> (StatusCode, Value) {
     let mut req = Request::builder().method(method).uri(uri);
     if body.is_some() {
-        req = req.header("content-type", "application/json");
+        req = req.header(
+            "content-type",
+            if method == "PATCH" {
+                "application/merge-patch+json"
+            } else {
+                "application/json"
+            },
+        );
     }
     let mut req = req
         .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
@@ -423,9 +430,36 @@ fn base64_pem(pem: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(pem)
 }
 
-/// The `(group, version, plural, kind, namespaced)` of every stored built-in resource the
-/// router advertises, one version per `(group, plural)`.
-async fn served_kinds(router: &axum::Router) -> Vec<(String, String, String, String, bool)> {
+/// One discovery entry: `name` is `plural` or `plural/subresource`.
+struct Served {
+    group: String,
+    version: String,
+    name: String,
+    kind: String,
+    namespaced: bool,
+    verbs: Vec<String>,
+}
+
+impl Served {
+    fn has(&self, verb: &str) -> bool {
+        self.verbs.iter().any(|v| v == verb)
+    }
+
+    fn writable(&self) -> bool {
+        self.has("update") || self.has("patch") || self.has("create")
+    }
+
+    fn api_version(&self) -> String {
+        if self.group.is_empty() {
+            self.version.clone()
+        } else {
+            format!("{}/{}", self.group, self.version)
+        }
+    }
+}
+
+/// Every resource and subresource the router advertises, in every served version.
+async fn served(router: &axum::Router) -> Vec<Served> {
     let mut gvs = vec![(String::new(), "v1".to_string())];
     let (_, groups) = call(router, "GET", "/apis", None).await;
     for g in groups["groups"].as_array().unwrap() {
@@ -436,121 +470,231 @@ async fn served_kinds(router: &axum::Router) -> Vec<(String, String, String, Str
             ));
         }
     }
-    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for (g, v) in gvs {
-        let uri = if g.is_empty() {
+    for (group, version) in gvs {
+        let uri = if group.is_empty() {
             "/api/v1".to_string()
         } else {
-            format!("/apis/{g}/{v}")
+            format!("/apis/{group}/{version}")
         };
         let (_, l) = call(router, "GET", &uri, None).await;
         for r in l["resources"].as_array().into_iter().flatten() {
-            let name = r["name"].as_str().unwrap();
-            let stored = r["verbs"].as_array().unwrap().iter().any(|v| v == "create")
-                && r["verbs"].as_array().unwrap().iter().any(|v| v == "get");
-            if name.contains('/') || !stored || !seen.insert((g.clone(), name.to_owned())) {
-                continue;
-            }
-            out.push((
-                g.clone(),
-                v.clone(),
-                name.to_owned(),
-                r["kind"].as_str().unwrap().to_owned(),
-                r["namespaced"].as_bool().unwrap(),
-            ));
+            out.push(Served {
+                group: group.clone(),
+                version: version.clone(),
+                name: r["name"].as_str().unwrap().to_owned(),
+                kind: r["kind"].as_str().unwrap().to_owned(),
+                namespaced: r["namespaced"].as_bool().unwrap(),
+                verbs: r["verbs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect(),
+            });
         }
     }
     out
 }
 
+/// The writes a client sends to a subresource, as `(method, body)`. `parent` is the stored
+/// parent object as served; `None` means the subresource has no case, which the test reports.
+fn subresource_writes(
+    group: &str,
+    sub: &str,
+    parent: &Value,
+    name: &str,
+    ns: Option<&str>,
+) -> Option<Vec<(&'static str, Value)>> {
+    let part = sub.split_once('/').map(|(_, s)| s)?;
+    match (group, sub, part) {
+        (_, _, "status") | ("certificates.k8s.io", _, "approval") => {
+            Some(vec![("PUT", parent.clone()), ("PATCH", json!({}))])
+        }
+        (_, _, "scale") => {
+            let mut meta = json!({"name": name});
+            if let Some(ns) = ns {
+                meta["namespace"] = json!(ns);
+            }
+            Some(vec![
+                (
+                    "PUT",
+                    json!({"apiVersion": "autoscaling/v1", "kind": "Scale", "metadata": meta,
+                        "spec": {"replicas": 1}}),
+                ),
+                ("PATCH", json!({"spec": {"replicas": 1}})),
+            ])
+        }
+        ("", "pods/binding", _) => Some(vec![(
+            "POST",
+            json!({"apiVersion": "v1", "kind": "Binding", "metadata": {"name": name},
+                "target": {"kind": "Node", "name": "n"}}),
+        )]),
+        ("", "pods/ephemeralcontainers", _) => Some(vec![
+            ("PUT", parent.clone()),
+            (
+                "PATCH",
+                json!({"spec": {"ephemeralContainers": [{"name": "dbg", "image": "busybox"}]}}),
+            ),
+        ]),
+        ("", "pods/eviction", _) => Some(vec![(
+            "POST",
+            json!({"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": name}}),
+        )]),
+        ("", "pods/resize", _) => Some(vec![
+            ("PUT", parent.clone()),
+            (
+                "PATCH",
+                json!({"spec": {"containers": [{"name": "c", "resources": {"requests": {}}}]}}),
+            ),
+        ]),
+        _ => None,
+    }
+}
+
+fn report_nulls(kind: &str, what: &str, v: &Value, problems: &mut BTreeSet<String>) {
+    let mut found = Vec::new();
+    nulls(v, kind, "", &mut found);
+    if !found.is_empty() {
+        problems.insert(format!(
+            "{kind} {what} serves explicit null at {found:?}; upstream omits an empty \
+             field, and a strict client rejects null for a list or map"
+        ));
+    }
+}
+
 /// A `null` where upstream omits the field breaks strict decoders (generated clients, protobuf
 /// JSON) and diverges from the wire format. The usual cause is a mutable `v["a"]["b"]` look-up
-/// that inserts `null` for a missing key; every kind's minimal object is checked so a new
-/// autovivifying site fails here rather than in a client.
+/// that inserts `null` for a missing key; every kind's minimal object is created, written back
+/// (PUT, empty merge PATCH) and written through each of its writable subresources, in every
+/// served version, so a new autovivifying site fails here rather than in a client.
 #[tokio::test]
 async fn minimal_object_of_every_builtin_kind_is_stored_and_served_without_null() {
     let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
     let state = make_state_with_store(store.clone());
     seed_namespace(&state, "ns").await;
+    super::test_support::grant_signer_verb(&state, "admin", "approve", "example.com/s");
     let router = crate::build_router(state);
 
     let cases = cases();
-    let mut problems = Vec::new();
-    let mut names = BTreeSet::new();
-    for (group, version, plural, kind, namespaced) in served_kinds(&router).await {
-        let Some((_, _, body)) = cases.iter().find(|(g, p, _)| *g == group && *p == plural) else {
-            problems.push(format!(
+    let all = served(&router).await;
+    let mut problems = BTreeSet::new();
+    for res in all.iter().filter(|r| r.name.contains('/') && r.writable()) {
+        if subresource_writes(&res.group, &res.name, &Value::Null, "x", None).is_none() {
+            problems.insert(format!(
+                "{}/{} ({}) is a served writable subresource but has no write case in \
+                 subresource_writes(): add one so its write path is checked for autovivified nulls",
+                res.group, res.name, res.kind
+            ));
+        }
+    }
+    for res in all
+        .iter()
+        .filter(|r| !r.name.contains('/') && r.has("create") && r.has("get"))
+    {
+        let (group, version, plural, kind) = (&res.group, &res.version, &res.name, &res.kind);
+        let Some((_, _, body)) = cases.iter().find(|(g, p, _)| g == group && p == plural) else {
+            problems.insert(format!(
                 "{kind} ({group}/{plural}) is served but has no minimal object in cases(): add one so \
                  its create path is checked for autovivified nulls"
             ));
             continue;
         };
         let mut obj = body.clone();
-        let api_version = if group.is_empty() {
-            version.clone()
-        } else {
-            format!("{group}/{version}")
-        };
-        obj["apiVersion"] = json!(api_version);
+        obj["apiVersion"] = json!(res.api_version());
         obj["kind"] = json!(kind);
         if obj["metadata"]["name"].is_null() {
             obj["metadata"]["name"] = json!("nn");
         }
         let name = obj["metadata"]["name"].as_str().unwrap().to_owned();
-        let base = match (group.is_empty(), namespaced) {
-            (true, true) => format!("/api/v1/namespaces/ns/{plural}"),
-            (true, false) => format!("/api/v1/{plural}"),
-            (false, true) => format!("/apis/{group}/{version}/namespaces/ns/{plural}"),
-            (false, false) => format!("/apis/{group}/{version}/{plural}"),
+        let ns = res.namespaced.then_some("ns");
+        let base = match (group.is_empty(), ns) {
+            (true, Some(_)) => format!("/api/v1/namespaces/ns/{plural}"),
+            (true, None) => format!("/api/v1/{plural}"),
+            (false, Some(_)) => format!("/apis/{group}/{version}/namespaces/ns/{plural}"),
+            (false, None) => format!("/apis/{group}/{version}/{plural}"),
         };
+        let label = format!("{kind} {version}");
+        let item = format!("{base}/{name}");
         let (status, created) = call(&router, "POST", &base, Some(&obj)).await;
         if status != StatusCode::CREATED {
-            problems.push(format!(
-                "{kind}: minimal object refused ({status}): {created}"
+            problems.insert(format!(
+                "{label}: minimal object refused ({status}): {created}"
             ));
             continue;
         }
-        let (_, got) = call(&router, "GET", &format!("{base}/{name}"), None).await;
+        let (_, got) = call(&router, "GET", &item, None).await;
         let (_, list) = call(&router, "GET", &base, None).await;
-        names.insert(name.clone());
-        for (what, v) in [
-            ("create response", &created),
-            ("GET", &got),
-            ("LIST item", &list["items"][0]),
-        ] {
+        report_nulls(&label, "create response", &created, &mut problems);
+        report_nulls(&label, "GET", &got, &mut problems);
+        report_nulls(&label, "LIST item", &list["items"][0], &mut problems);
+
+        let mut writes = vec![
+            (item.clone(), "PUT", got.clone()),
+            (item.clone(), "PATCH", json!({})),
+        ];
+        for sub in all.iter().filter(|s| {
+            s.group == *group
+                && s.version == *version
+                && s.name.split_once('/').is_some_and(|(p, _)| p == plural)
+                && s.writable()
+        }) {
+            let sub_uri = format!("{item}/{}", sub.name.split_once('/').unwrap().1);
+            for (m, b) in subresource_writes(group, &sub.name, &got, &name, ns).unwrap_or_default()
+            {
+                writes.push((sub_uri.clone(), m, b));
+            }
+        }
+        // Eviction deletes the pod, so it goes last.
+        writes.sort_by_key(|(uri, ..)| uri.ends_with("/eviction"));
+        for (uri, method, mut body) in writes {
+            if method == "PUT" && body["kind"] == *kind {
+                let (_, current) = call(&router, "GET", &item, None).await;
+                body["metadata"]["resourceVersion"] =
+                    current["metadata"]["resourceVersion"].clone();
+            }
+            let what = format!("{method} {}", uri.strip_prefix(&base).unwrap_or(&uri));
+            let (status, resp) = call(&router, method, &uri, Some(&body)).await;
+            if !status.is_success() {
+                problems.insert(format!("{label}: {what} refused ({status}): {resp}"));
+                continue;
+            }
+            report_nulls(&label, &format!("{what} response"), &resp, &mut problems);
+            let (_, after) = call(&router, "GET", &item, None).await;
+            report_nulls(&label, &format!("GET after {what}"), &after, &mut problems);
+        }
+
+        let stored = store
+            .list("/registry/", u7s_store::ListOptions::default())
+            .await
+            .unwrap();
+        for entry in stored.items {
+            let v: Value = serde_json::from_slice(&entry.value).unwrap();
+            if v["metadata"]["name"].as_str() != Some(name.as_str()) {
+                continue;
+            }
             let mut found = Vec::new();
-            nulls(v, &kind, "", &mut found);
+            nulls(&v, v["kind"].as_str().unwrap_or(""), "", &mut found);
             if !found.is_empty() {
-                problems.push(format!(
-                    "{kind} {what} serves explicit null at {found:?}; upstream omits an empty \
-                     field, and a strict client rejects null for a list or map"
+                problems.insert(format!(
+                    "{} ({version}) is stored with explicit null at {found:?}: every reader, \
+                     including controllers deserializing into typed lists, inherits it",
+                    entry.key
                 ));
             }
         }
-    }
-
-    let stored = store
-        .list("/registry/", u7s_store::ListOptions::default())
-        .await
-        .unwrap();
-    for item in stored.items {
-        let v: Value = serde_json::from_slice(&item.value).unwrap();
-        let is_probe = v["metadata"]["name"]
-            .as_str()
-            .is_some_and(|n| names.contains(n));
-        if !is_probe {
-            continue;
-        }
-        let mut found = Vec::new();
-        nulls(&v, v["kind"].as_str().unwrap_or(""), "", &mut found);
-        if !found.is_empty() {
-            problems.push(format!(
-                "{} is stored with explicit null at {found:?}: every reader, including controllers \
-                 deserializing into typed lists, inherits it",
-                item.key
-            ));
+        // Probes must not influence each other (a LimitRange would default every later pod's
+        // resources) and the next version needs the name free. Roles stay: bindings reference them.
+        if !matches!(plural.as_str(), "roles" | "clusterroles") {
+            let (status, resp) = call(&router, "DELETE", &item, None).await;
+            if !status.is_success() && status != StatusCode::NOT_FOUND {
+                problems.insert(format!("{label}: cleanup DELETE {status}: {resp}"));
+            }
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    assert!(
+        problems.is_empty(),
+        "{}",
+        problems.into_iter().collect::<Vec<_>>().join("\n")
+    );
 }
