@@ -8,6 +8,7 @@
 //! `HPAGeneration`, `HPAOptimizedSelectorStore`, `HPAScaleToZero`, `StaleControllerConsistencyHPA`
 //! (all Beta, on since 1.37) and `PodLevelResources` (Beta, on since 1.34).
 
+// Nothing calls this module yet; removed when the controller is wired.
 #![allow(dead_code)]
 
 pub mod behavior;

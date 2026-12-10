@@ -218,7 +218,7 @@ fn milli_quantity(m: i64) -> Quantity {
 /// Go's `%+v` of a `*metav1.LabelSelector`, which is the generated `String()`.
 pub fn selector_display(selector: Option<&Value>) -> String {
     let Some(sel) = selector.filter(|s| !s.is_null()) else {
-        return "<nil>".to_string();
+        return "nil".to_string();
     };
     let mut labels = String::from("map[string]string{");
     if let Some(m) = sel.get("matchLabels").and_then(Value::as_object) {
@@ -657,8 +657,8 @@ mod tests {
         assert_eq!(s.object.unwrap().current.value.unwrap().0, "1500m");
         let (s, name) = object_status(&spec, Target::AverageValue(1), 2000);
         assert_eq!(
-            name, "external metric rps(<nil>)",
-            "upstream names per-pod object metrics 'external'"
+            name, "external metric rps(nil)",
+            "upstream names per-pod object metrics 'external', and a nil LabelSelector prints as \"nil\""
         );
         assert_eq!(s.object.unwrap().current.average_value.unwrap().0, "2");
         let ext = ExternalMetricSource {
