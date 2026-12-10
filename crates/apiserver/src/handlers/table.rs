@@ -97,6 +97,8 @@ pub fn build_table(
         ("", "persistentvolumeclaims") => build_pvc_table(objects),
         ("", "persistentvolumes") => build_pv_table(objects),
         ("certificates.k8s.io", "certificatesigningrequests") => build_csr_table(objects),
+        ("autoscaling", "horizontalpodautoscalers") => build_hpa_table(objects),
+        ("apiregistration.k8s.io", "apiservices") => build_apiservice_table(objects),
         _ => build_generic_table(objects),
     }
 }
@@ -1578,6 +1580,245 @@ fn human_duration(secs: i64) -> String {
         };
     }
     format!("{}y", hours / 24 / 365)
+}
+
+// ── HorizontalPodAutoscalers ──────────────────────────────────────────────────
+
+fn build_hpa_table(objects: impl IntoIterator<Item = serde_json::Value>) -> serde_json::Value {
+    let columns = vec![
+        col("Name", "Name of the resource", "string"),
+        col(
+            "Reference",
+            "scaleTargetRef points to the target resource to scale.",
+            "string",
+        ),
+        col(
+            "Targets",
+            "metrics contains the specifications used to calculate the desired replica count.",
+            "string",
+        ),
+        col(
+            "MinPods",
+            "minReplicas is the lower limit for the number of replicas to which the autoscaler can scale down.",
+            "string",
+        ),
+        col(
+            "MaxPods",
+            "maxReplicas is the upper limit for the number of replicas to which the autoscaler can scale up.",
+            "string",
+        ),
+        col(
+            "Replicas",
+            "currentReplicas is current number of replicas of pods managed by this autoscaler.",
+            "string",
+        ),
+        col("Age", "Time since creation", "string"),
+    ];
+    let rows: Vec<serde_json::Value> = objects.into_iter().map(hpa_row).collect();
+    serde_json::json!({
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "Table",
+        "columnDefinitions": columns,
+        "rows": rows
+    })
+}
+
+fn hpa_row(obj: serde_json::Value) -> serde_json::Value {
+    let meta = parse_metadata(&obj);
+    let name = meta.name.clone().unwrap_or_default();
+    let age = age_string(meta.creation_timestamp.as_deref().unwrap_or(""));
+    let spec = &obj["spec"];
+    let reference = format!(
+        "{}/{}",
+        spec["scaleTargetRef"]["kind"].as_str().unwrap_or(""),
+        spec["scaleTargetRef"]["name"].as_str().unwrap_or("")
+    );
+    let min_pods = spec["minReplicas"]
+        .as_i64()
+        .map_or_else(|| "<unset>".to_string(), |n| n.to_string());
+    serde_json::json!({
+        "cells": [
+            name,
+            reference,
+            format_hpa_metrics(&obj),
+            min_pods,
+            spec["maxReplicas"].as_i64().unwrap_or(0),
+            obj["status"]["currentReplicas"].as_i64().unwrap_or(0),
+            age
+        ],
+        "object": make_object_ref(&obj, "HorizontalPodAutoscaler")
+    })
+}
+
+/// Port of printers.go `formatHPAMetrics`. An autoscaling/v1 object has no `metrics` list, so
+/// its single CPU target is read as the Resource metric upstream's v1-to-internal conversion
+/// produces.
+fn format_hpa_metrics(obj: &serde_json::Value) -> String {
+    let v1_cpu = obj["spec"]["targetCPUUtilizationPercentage"]
+        .as_i64()
+        .map(|target| {
+            let spec = serde_json::json!({
+                "type": "Resource",
+                "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": target}}
+            });
+            let status = match obj["status"]["currentCPUUtilizationPercentage"].as_i64() {
+                Some(cur) => serde_json::json!({
+                    "type": "Resource",
+                    "resource": {"name": "cpu", "current": {"averageUtilization": cur}}
+                }),
+                None => serde_json::Value::Null,
+            };
+            (spec, status)
+        });
+    let (specs, statuses): (Vec<serde_json::Value>, Vec<serde_json::Value>) = match v1_cpu {
+        Some((s, st)) => (vec![s], vec![st]),
+        None => (
+            obj["spec"]["metrics"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+            obj["status"]["currentMetrics"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    };
+    if specs.is_empty() {
+        return "<none>".to_string();
+    }
+    const MAX: usize = 2;
+    let quantity = |v: &serde_json::Value| -> Option<String> {
+        v.as_str()
+            .map(str::to_string)
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+    };
+    let qty_or = |v: &serde_json::Value, default: &str| quantity(v).unwrap_or(default.to_string());
+    let percent = |v: &serde_json::Value| v.as_i64().map(|n| format!("{n}%"));
+    let mut list: Vec<String> = Vec::new();
+    for (i, spec) in specs.iter().enumerate() {
+        let status = statuses.get(i).unwrap_or(&serde_json::Value::Null);
+        let entry = match spec["type"].as_str().unwrap_or("") {
+            kind @ ("External" | "Object") => {
+                let key = kind.to_ascii_lowercase();
+                let (s, st) = (&spec[&key], &status[&key]);
+                if let Some(avg) = quantity(&s["target"]["averageValue"]) {
+                    format!(
+                        "{}/{avg} (avg)",
+                        qty_or(&st["current"]["averageValue"], "<unknown>")
+                    )
+                } else {
+                    let current = if st.is_null() {
+                        "<unknown>".to_string()
+                    } else {
+                        qty_or(&st["current"]["value"], "<nil>")
+                    };
+                    format!("{current}/{}", qty_or(&s["target"]["value"], "<nil>"))
+                }
+            }
+            "Pods" => {
+                let current = if status["pods"].is_null() {
+                    "<unknown>".to_string()
+                } else {
+                    qty_or(&status["pods"]["current"]["averageValue"], "<nil>")
+                };
+                format!(
+                    "{current}/{}",
+                    qty_or(&spec["pods"]["target"]["averageValue"], "<nil>")
+                )
+            }
+            kind @ ("Resource" | "ContainerResource") => {
+                let key = if kind == "Resource" {
+                    "resource"
+                } else {
+                    "containerResource"
+                };
+                let (s, st) = (&spec[key], &status[key]);
+                let rname = s["name"].as_str().unwrap_or("");
+                if let Some(avg) = quantity(&s["target"]["averageValue"]) {
+                    let current = if st.is_null() {
+                        "<unknown>".to_string()
+                    } else {
+                        qty_or(&st["current"]["averageValue"], "<nil>")
+                    };
+                    format!("{rname}: {current}/{avg}")
+                } else {
+                    let current = percent(&st["current"]["averageUtilization"])
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    let target = percent(&s["target"]["averageUtilization"])
+                        .unwrap_or_else(|| "<auto>".to_string());
+                    format!("{rname}: {current}/{target}")
+                }
+            }
+            _ => "<unknown type>".to_string(),
+        };
+        list.push(entry);
+    }
+    let count = list.len();
+    list.truncate(MAX);
+    let joined = list.join(", ");
+    if count > MAX {
+        format!("{joined} + {} more...", count - MAX)
+    } else {
+        joined
+    }
+}
+
+// ── APIServices ───────────────────────────────────────────────────────────────
+
+fn build_apiservice_table(
+    objects: impl IntoIterator<Item = serde_json::Value>,
+) -> serde_json::Value {
+    let columns = vec![
+        col("Name", "Name of the resource", "string"),
+        col(
+            "Service",
+            "The reference to the service that hosts this API endpoint.",
+            "string",
+        ),
+        col("Available", "Whether this service is available.", "string"),
+        col("Age", "Time since creation", "string"),
+    ];
+    let rows: Vec<serde_json::Value> = objects.into_iter().map(apiservice_row).collect();
+    serde_json::json!({
+        "apiVersion": "meta.k8s.io/v1",
+        "kind": "Table",
+        "columnDefinitions": columns,
+        "rows": rows
+    })
+}
+
+fn apiservice_row(obj: serde_json::Value) -> serde_json::Value {
+    let meta = parse_metadata(&obj);
+    let name = meta.name.clone().unwrap_or_default();
+    let age = age_string(meta.creation_timestamp.as_deref().unwrap_or(""));
+    let service = if obj["spec"]["service"].is_object() {
+        format!(
+            "{}/{}",
+            obj["spec"]["service"]["namespace"].as_str().unwrap_or(""),
+            obj["spec"]["service"]["name"].as_str().unwrap_or("")
+        )
+    } else {
+        "Local".to_string()
+    };
+    let available = obj["status"]["conditions"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["type"] == "Available"))
+        .map_or_else(
+            || "Unknown".to_string(),
+            |c| {
+                let status = c["status"].as_str().unwrap_or("");
+                match c["reason"].as_str() {
+                    Some(reason) if status != "True" && !reason.is_empty() => {
+                        format!("{status} ({reason})")
+                    }
+                    _ => status.to_string(),
+                }
+            },
+        );
+    serde_json::json!({
+        "cells": [name, service, available, age],
+        "object": make_object_ref(&obj, "APIService")
+    })
 }
 
 fn build_generic_table(objects: impl IntoIterator<Item = serde_json::Value>) -> serde_json::Value {
@@ -3351,5 +3592,167 @@ mod tests {
         ] {
             assert_eq!(human_duration(secs), want, "{secs}s");
         }
+    }
+
+    fn hpa_cells(spec: serde_json::Value, status: serde_json::Value) -> Vec<serde_json::Value> {
+        let obj = serde_json::json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": {"name": "web", "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": spec,
+            "status": status
+        });
+        let table = build_table("autoscaling", "horizontalpodautoscalers", vec![obj]);
+        table["rows"][0]["cells"].as_array().unwrap().clone()
+    }
+
+    /// Without these columns `kubectl get hpa` shows only NAME/AGE, hiding the scale target,
+    /// current vs target load and replica bounds an operator reads it for.
+    #[test]
+    fn hpa_table_has_upstream_columns_and_cells() {
+        let obj = serde_json::json!({
+            "metadata": {"name": "web", "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": {
+                "scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                "minReplicas": 2, "maxReplicas": 10,
+                "metrics": [{"type": "Resource", "resource": {"name": "cpu",
+                    "target": {"type": "Utilization", "averageUtilization": 50}}}]
+            },
+            "status": {"currentReplicas": 3, "currentMetrics": [{"type": "Resource",
+                "resource": {"name": "cpu", "current": {"averageUtilization": 20}}}]}
+        });
+        let table = build_table("autoscaling", "horizontalpodautoscalers", vec![obj]);
+        let names: Vec<&str> = table["columnDefinitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Name",
+                "Reference",
+                "Targets",
+                "MinPods",
+                "MaxPods",
+                "Replicas",
+                "Age"
+            ]
+        );
+        let cells = &table["rows"][0]["cells"];
+        assert_eq!(cells[0], "web");
+        assert_eq!(cells[1], "Deployment/web");
+        assert_eq!(cells[2], "cpu: 20%/50%");
+        assert_eq!(cells[3], "2");
+        assert_eq!(cells[4], 10);
+        assert_eq!(cells[5], 3);
+    }
+
+    /// TARGETS is how an operator sees whether metrics are flowing: a metric the controller has
+    /// not reported must read `<unknown>`, an unset utilization target `<auto>`.
+    #[test]
+    fn hpa_targets_follow_upstream_formatting() {
+        let none = hpa_cells(serde_json::json!({"maxReplicas": 5}), serde_json::json!({}));
+        assert_eq!(none[2], "<none>");
+        assert_eq!(none[3], "<unset>", "unset minReplicas prints <unset>");
+        assert_eq!(none[5], 0);
+
+        let unknown = hpa_cells(
+            serde_json::json!({"metrics": [
+                {"type": "Resource", "resource": {"name": "cpu", "target": {"type": "Utilization"}}},
+                {"type": "Pods", "pods": {"target": {"averageValue": "100m"}}},
+                {"type": "External", "external": {"target": {"averageValue": "5"}}},
+                {"type": "Object", "object": {"target": {"value": "10"}}},
+            ]}),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            unknown[2], "cpu: <unknown>/<auto>, <unknown>/100m + 2 more...",
+            "at most two metrics are listed, the rest counted"
+        );
+
+        let avg = hpa_cells(
+            serde_json::json!({"metrics": [
+                {"type": "Resource", "resource": {"name": "memory", "target": {"averageValue": "1Gi"}}},
+                {"type": "Object", "object": {"target": {"averageValue": "5"}}},
+            ]}),
+            serde_json::json!({"currentMetrics": [
+                {"type": "Resource", "resource": {"name": "memory", "current": {"averageValue": "512Mi"}}},
+                {"type": "Object", "object": {"current": {"averageValue": "3"}}},
+            ]}),
+        );
+        assert_eq!(avg[2], "memory: 512Mi/1Gi, 3/5 (avg)");
+    }
+
+    /// An autoscaling/v1 HPA carries its CPU target in `targetCPUUtilizationPercentage`;
+    /// upstream prints it as the cpu Resource metric, so a v1 `kubectl get hpa` must too.
+    #[test]
+    fn hpa_v1_cpu_target_prints_as_resource_metric() {
+        let obj = serde_json::json!({
+            "apiVersion": "autoscaling/v1",
+            "metadata": {"name": "web", "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": {"scaleTargetRef": {"kind": "Deployment", "name": "web"},
+                     "maxReplicas": 4, "targetCPUUtilizationPercentage": 80},
+            "status": {"currentReplicas": 1, "currentCPUUtilizationPercentage": 35}
+        });
+        let table = build_table("autoscaling", "horizontalpodautoscalers", vec![obj]);
+        assert_eq!(table["rows"][0]["cells"][2], "cpu: 35%/80%");
+    }
+
+    fn apiservice_cells(
+        spec: serde_json::Value,
+        status: serde_json::Value,
+    ) -> Vec<serde_json::Value> {
+        let obj = serde_json::json!({
+            "metadata": {"name": "v1beta1.metrics.k8s.io", "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": spec,
+            "status": status
+        });
+        let table = build_table("apiregistration.k8s.io", "apiservices", vec![obj]);
+        table["rows"][0]["cells"].as_array().unwrap().clone()
+    }
+
+    /// `kubectl get apiservice` is the first stop when an aggregated API is down; SERVICE and
+    /// AVAILABLE (with the failure reason) are what it exists to show.
+    #[test]
+    fn apiservice_table_shows_service_and_availability_like_upstream() {
+        let obj = serde_json::json!({
+            "metadata": {"name": "v1.", "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": {}
+        });
+        let table = build_table("apiregistration.k8s.io", "apiservices", vec![obj]);
+        let names: Vec<&str> = table["columnDefinitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["Name", "Service", "Available", "Age"]);
+        assert_eq!(table["rows"][0]["cells"][1], "Local");
+        assert_eq!(
+            table["rows"][0]["cells"][2], "Unknown",
+            "no Available condition yet reads Unknown"
+        );
+
+        let svc = serde_json::json!({"namespace": "kube-system", "name": "metrics-server"});
+        let up = apiservice_cells(
+            serde_json::json!({"service": svc}),
+            serde_json::json!({"conditions": [{"type": "Available", "status": "True", "reason": "Passed"}]}),
+        );
+        assert_eq!(up[1], "kube-system/metrics-server");
+        assert_eq!(up[2], "True", "reason is hidden when available");
+
+        let down = apiservice_cells(
+            serde_json::json!({"service": svc}),
+            serde_json::json!({"conditions": [{"type": "Available", "status": "False", "reason": "MissingEndpoints"}]}),
+        );
+        assert_eq!(down[2], "False (MissingEndpoints)");
+
+        let no_reason = apiservice_cells(
+            serde_json::json!({"service": svc}),
+            serde_json::json!({"conditions": [{"type": "Available", "status": "False"}]}),
+        );
+        assert_eq!(no_reason[2], "False");
     }
 }
