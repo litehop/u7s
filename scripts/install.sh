@@ -2402,6 +2402,10 @@ apt_get update -qq
 # Pinned so user installs run the same runtime the Lima rig tests; bump with
 # lima/kubelet.yaml. --allow-downgrades lets a re-run on a host carrying a
 # newer cri-o converge to the pin instead of aborting.
+# Do not bump to 1.37.4: crio holds 36-37 MiB anon at idle on a 1 GiB node vs
+# 16-23 MiB on 1.37.3. Before any bump, re-measure crio Pss_Anon at idle with
+# the gate workload (must stay <= ~25 MiB), then update the measured-pin list in
+# scripts/test-k8s-version-pins-logic.sh.
 CRIO_VERSION="1.37.3-1.1"
 apt_install --allow-downgrades "cri-o=${CRIO_VERSION}" crun conmon
 # Do NOT add a 10-crun.conf drop-in pointing at /usr/bin/crun: CRI-O ships its
