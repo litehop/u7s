@@ -82,6 +82,9 @@ pub(crate) struct Request<'a> {
 pub(crate) struct ApplyPlan {
     /// Fields the manager applied before, no longer applies, and nobody else owns.
     removals: Vec<Path>,
+    /// Removals whose emptied parent stays as a null: the CRD schema does not describe it, so
+    /// the apiserver's structural null pruning never reaches it.
+    keep_null: PathSet,
     managers: Vec<Manager>,
     mine: Option<usize>,
 }
@@ -884,8 +887,19 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
+    let keep_null = removals
+        .iter()
+        .filter(|p| {
+            req.schema.is_some_and(|s| {
+                p.split_last()
+                    .is_some_and(|(_, parent)| !parent.is_empty() && !described(parent, s))
+            })
+        })
+        .cloned()
+        .collect();
     Ok(ApplyPlan {
         removals,
+        keep_null,
         managers,
         mine,
     })
@@ -1063,6 +1077,27 @@ fn is_named(path: &[String], schema: Option<&Value>) -> bool {
     true
 }
 
+/// Whether the CRD schema describes the field at `path` (declared under `properties`, or a key
+/// of an `additionalProperties` map): the apiserver prunes a null there. Beneath a subtree the
+/// schema leaves open (preserve-unknown, or no `properties`) a null is data and stays.
+fn described(path: &[String], schema: &Value) -> bool {
+    let mut node = schema;
+    for e in path {
+        let next = match e.strip_prefix("f:") {
+            Some(name) => node
+                .get("properties")
+                .and_then(|p| p.get(name))
+                .or_else(|| node.get("additionalProperties").filter(|v| v.is_object())),
+            None => node.get("items").filter(|v| v.is_object()),
+        };
+        match next {
+            Some(n) => node = n,
+            None => return false,
+        }
+    }
+    true
+}
+
 fn holds_unowned(path: &[String]) -> bool {
     let Some(names) = path
         .iter()
@@ -1094,7 +1129,7 @@ impl ApplyPlan {
     /// Delete the fields this apply dropped, then record the new ownership on `obj`.
     pub(crate) fn remove_dropped_fields(&self, obj: &mut Value) {
         for path in &self.removals {
-            remove_member(obj, path, false);
+            remove_member(obj, path, self.keep_null.contains(path));
         }
     }
 
@@ -3550,6 +3585,12 @@ mod tests {
             "type": "object",
             "properties": {
                 "n": {"type": "string"},
+                "s": {"type": "object", "additionalProperties": {"type": "string"}},
+                "pu": {"type": "object", "x-kubernetes-preserve-unknown-fields": true},
+                "np": {"type": "object"},
+                "wrap": {"type": "object", "properties": {
+                    "inner": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}
+                }},
                 "m": {"type": "object", "additionalProperties": {
                     "type": "object",
                     "properties": {
@@ -3568,13 +3609,17 @@ mod tests {
     /// Apply as the CR handler does (request schema = the CRD schema), then default `z` the way
     /// the apiserver's post-merge defaulting does: unowned by any manager.
     fn crd_apply(live: &mut Value, spec: Value, manager: &str) {
+        crd_try_apply(live, spec, manager).unwrap();
+    }
+
+    fn crd_try_apply(live: &mut Value, spec: Value, manager: &str) -> Result<(), Vec<Conflict>> {
         let applied = widget(spec);
         let r = Request {
             api_version: "o.test/v1",
             schema: Some(map_crd_schema()),
             ..req(manager)
         };
-        let plan = plan_apply(live, &applied, false, &r).unwrap();
+        let plan = plan_apply(live, &applied, false, &r).map_err(conflicts_of)?;
         let mut merged = if live.is_null() {
             applied.clone()
         } else {
@@ -3591,6 +3636,7 @@ mod tests {
             }
         }
         *live = merged;
+        Ok(())
     }
 
     const M: [&str; 2] = ["f:spec", "f:m"];
@@ -3700,5 +3746,140 @@ mod tests {
         assert_eq!(live["metadata"]["labels"], json!({"l2": "2"}), "{live}");
         assert!(owns_path(&live, "a", &["f:metadata", "f:labels", "f:l2"]));
         assert!(!owns_path(&live, "a", &["f:metadata", "f:labels", "f:l1"]));
+    }
+
+    /// Oracle k3s v1.37.3+k3s1, cell (e): `b` applies ConfigMap `labels: {app: x}`, `a` applies
+    /// `labels: {}` without force. Real result: no conflict, `labels = {app: x}`, `a` owns
+    /// `f:labels`. An empty granular map changes nothing, so it cannot conflict.
+    #[test]
+    fn empty_labels_over_another_managers_labels_is_not_a_conflict_oracle_cell_e() {
+        let cm = |labels: Value| {
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "c", "labels": labels}})
+        };
+        let mut live = first_apply(cm(json!({"app": "x"})), "b");
+        apply(&mut live, &cm(json!({})), "a", false).expect("no conflict");
+        assert_eq!(live["metadata"]["labels"], json!({"app": "x"}), "{live}");
+        assert!(owns_path(&live, "a", &["f:metadata", "f:labels"]), "{live}");
+    }
+
+    /// Oracle cell (f1): CRD `additionalProperties: string` map, `b` applies `s: {a: b}`, `a`
+    /// applies `s: {}` without force. Real result: no conflict, `s = {a: b}`, `a` owns `f:s`,
+    /// `b` owns `f:s.f:a` (no `.`).
+    #[test]
+    fn crd_string_map_applied_empty_over_another_managers_entries_is_not_a_conflict_oracle_cell_f1()
+    {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"s": {"a": "b"}}), "b");
+        crd_try_apply(&mut live, json!({"s": {}}), "a").expect("no conflict");
+        assert_eq!(live["spec"]["s"], json!({"a": "b"}), "{live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:s"]), "{live}");
+        assert!(owns_path(&live, "b", &["f:spec", "f:s", "f:a"]), "{live}");
+        assert!(!owns_path(&live, "b", &["f:spec", "f:s"]), "{live}");
+    }
+
+    /// Oracle cell (f2) control: `a` applies `s: {a: c}` over `b`'s `{a: b}`. Real result:
+    /// conflict with `b` on `.spec.s.a`.
+    #[test]
+    fn crd_string_map_value_change_conflicts_with_its_owner_oracle_cell_f2() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"s": {"a": "b"}}), "b");
+        let err = crd_try_apply(&mut live, json!({"s": {"a": "c"}}), "a").unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(
+            (err[0].manager.as_str(), err[0].field.as_str()),
+            ("b", ".spec.s.a")
+        );
+    }
+
+    /// Oracle cell (g1): `pu` is `x-kubernetes-preserve-unknown-fields`. `a` applies
+    /// `pu: {a: {b: 1}}`, then `pu: {a: {}}`. Real managedFields after step 1: `f:a` carries `.`
+    /// and `f:b`; after step 2 `f:a` alone. Real object after step 2: `pu = {a: null}` (the
+    /// emptied map is nulled, not removed).
+    #[test]
+    fn preserve_unknown_subtree_marks_each_object_as_a_member_oracle_cell_g1() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        let a = ["f:spec", "f:pu", "f:a"];
+        assert!(owns_path(&live, "a", &a), "`.` marker on f:a: {live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu"]), "{live}");
+        crd_apply(&mut live, json!({"pu": {"a": {}}}), "a");
+        assert_eq!(live["spec"]["pu"], json!({"a": null}), "{live}");
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (g2): `a` applies `pu: {a: {b: 1}}`, then drops `pu`. Real result: `pu` gone.
+    #[test]
+    fn preserve_unknown_subtree_dropped_whole_is_removed_oracle_cell_g2() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        crd_apply(&mut live, json!({"n": "1"}), "a");
+        assert!(live["spec"]["pu"].is_null(), "{live}");
+    }
+
+    /// Oracle cell (g3): the same under a declared property (`wrap.inner`): `inner = {a: null}`
+    /// after `a` re-applies `inner: {a: {}}`, `a` owns `f:inner.f:a`.
+    #[test]
+    fn preserve_unknown_subtree_beneath_a_declared_field_behaves_alike_oracle_cell_g3() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"wrap": {"inner": {"a": {"b": 1}}}}), "a");
+        let a = ["f:spec", "f:wrap", "f:inner", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        crd_apply(&mut live, json!({"wrap": {"inner": {"a": {}}}}), "a");
+        assert_eq!(live["spec"]["wrap"]["inner"], json!({"a": null}), "{live}");
+        assert!(owns_path(&live, "a", &a), "{live}");
+    }
+
+    /// Oracle cell (g4): a `type: object` field with no `properties` and no preserve flag is
+    /// pruned to `{}`, yet managedFields still record `f:a` with `.` and `f:b`, and after
+    /// `a` re-applies `np: {a: {}}` only `f:a`.
+    #[test]
+    fn schemaless_object_records_ownership_though_pruned_oracle_cell_g4() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"np": {"a": {"b": 1}}}), "a");
+        let a = ["f:spec", "f:np", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:np", "f:a", "f:b"]));
+        crd_apply(&mut live, json!({"np": {"a": {}}}), "a");
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(!owns_path(&live, "a", &["f:spec", "f:np", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (g5): `a` applies `pu.a.b`, `b` applies `pu.a.c`, `a` re-applies `pu.a: {}`.
+    /// Real result: `pu = {a: {c: 2}}`; `a` owns `f:a`; `b` keeps `f:a` (with `.`) and `f:c`.
+    #[test]
+    fn preserve_unknown_field_of_another_manager_survives_a_drop_oracle_cell_g5() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        crd_apply(&mut live, json!({"pu": {"a": {"c": 2}}}), "b");
+        crd_apply(&mut live, json!({"pu": {"a": {}}}), "a");
+        assert_eq!(live["spec"]["pu"], json!({"a": {"c": 2}}), "{live}");
+        let a = ["f:spec", "f:pu", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(owns_path(&live, "b", &a), "{live}");
+        assert!(owns_path(&live, "b", &["f:spec", "f:pu", "f:a", "f:c"]));
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (h): Deployment pod-template `nodeSelector` is an atomic map. `b` applies
+    /// `{a: b}`, `a` applies `{}` without force. Real result: conflict with `b` on
+    /// `.spec.template.spec.nodeSelector`, object unchanged. u7s models no atomic map (built-in
+    /// or CRD `x-kubernetes-map-type: atomic`): `b` owns `f:nodeSelector.f:a`, not the map, so
+    /// nothing conflicts. Same before and after the empty-map change.
+    #[test]
+    #[ignore = "atomic maps are not modelled; known divergence"]
+    fn empty_node_selector_conflicts_with_the_manager_that_owns_it_oracle_cell_h() {
+        let mut live = first_apply(pod_spec(json!({"nodeSelector": {"a": "b"}})), "b");
+        let err = apply(
+            &mut live,
+            &pod_spec(json!({"nodeSelector": {}})),
+            "a",
+            false,
+        )
+        .expect_err("atomic map replaced by {}");
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].field, ".spec.template.spec.nodeSelector");
     }
 }
