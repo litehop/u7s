@@ -1585,7 +1585,7 @@ write_join_runner() {
     echo 'ensure_jq() { :; }'
     echo 'CONFIG_FILE="$STATE_DIR/config"; DEFAULT_SERVICE_CIDR=10.96.0.0/12'
     grep '^JOIN_TOKEN_TTL_SECONDS=' "$INSTALL"
-    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 cluster_info_ca_pem discover_cluster_ca read_join_token mint_join_token; do
+    for fn in ipv4_to_int int_to_ipv4 ip6_to_hex ip6_hex_to_str ip6_mask_hex ip6_prefix_equal ip6_add_hex parse_cidr parse_cidr_list cidrs_overlap kcm_node_cidr_mask_flags default_cluster_dns cluster_families_from_cidrs generate_node_csr issue_cp_kubelet_identity current_client_cert worker_enable_ipv6_forwarding wait_for_joined_node b64url hmac_pad hmac_sha256 cluster_info_ca_pem discover_cluster_ca read_join_token rand_alnum mint_join_token; do
       awk "/^${fn}\\(\\) \\{/,/^\\}/" "$INSTALL"
     done
     echo "$body"
@@ -1643,6 +1643,28 @@ assert "mint writes no static token-auth-file (a file entry never expires and is
 assert "mint passes the Secret to kubectl on stdin, never argv (token secret visible to every local user via ps otherwise)" \
   "$(grep -qF "$(mint_field token-secret)" "$JOIN_CA_DIR/kubectl-argv" && echo 0 || echo 1)"
 mint_token="$(mint_field token-id).$(mint_field token-secret)"
+assert "mint token id is 6 and secret 16 chars of [a-z0-9] (the apiserver rejects any other shape, so a mint outside it makes every join fail)" \
+  "$(grep -qE '^[a-z0-9]{6}\.[a-z0-9]{16}$' <<<"$mint_token" && echo 1 || echo 0)"
+MANY_RUNNER="$JOIN_WORK/many.sh"
+write_join_runner "$MANY_RUNNER" '
+kubectl() {
+  case "$*" in
+    *"config view"*) printf "https://cp.example:6443" ;;
+    *"create -f -"*) cat >> "$STATE_DIR/many-secrets.jsonl" ;;
+  esac
+}
+for _ in $(seq 300); do mint_join_token; done >/dev/null'
+many_state="$JOIN_WORK/cp-state-many"
+cp -R "$JOIN_CA_DIR" "$many_state"
+bash "$MANY_RUNNER" "$many_state" >/dev/null 2>&1
+many_secrets="$(jq -r '.stringData["token-secret"]' "$many_state/many-secrets.jsonl")"
+many_ids="$(jq -r '.stringData["token-id"]' "$many_state/many-secrets.jsonl")"
+assert "300 mints all yield a 16-char [a-z0-9] secret and 6-char [a-z0-9] id" \
+  "$([ "$(printf '%s\n' "$many_secrets" | grep -cE '^[a-z0-9]{16}$')" = 300 ] && [ "$(printf '%s\n' "$many_ids" | grep -cE '^[a-z0-9]{6}$')" = 300 ] && echo 1 || echo 0)"
+assert "every one of the 36 alphabet chars shows up in the minted secrets (a hex-only alphabet leaves the secret at 64 bits, brute-forceable offline via the HS256 cluster-info signature)" \
+  "$([ "$(printf '%s' "$many_secrets" | fold -w1 | sort -u | grep -c '[a-z0-9]')" = 36 ] && echo 1 || echo 0)"
+assert "nearly every minted secret holds a non-hex char (hex-only output means rand -hex crept back)" \
+  "$([ "$(printf '%s\n' "$many_secrets" | grep -c '[g-z]')" -ge 295 ] && echo 1 || echo 0)"
 assert "mint prints the CA pin matching the cluster CA's SPKI hash in the join command, so the operator never has to compute it" \
   "$(printf '%s' "$mint_out" | drain_grep -qF -- "--ca-cert-hash $EXPECTED_CA_HASH" && echo 1 || echo 0)"
 assert "the printed join command carries no token (a token in the command line lands in shell history and ps); the token is printed once, separately" \
