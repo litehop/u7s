@@ -2019,7 +2019,6 @@ async fn dial_kubelet_spdy(
     protocols: &[String],
 ) -> anyhow::Result<(KubeletSpdyStream, Option<String>)> {
     use rustls::pki_types::ServerName;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
 
@@ -2029,58 +2028,73 @@ async fn dial_kubelet_spdy(
         let tcp = TcpStream::connect((host.as_str(), port)).await?;
         let server_name = ServerName::try_from(host.clone())
             .map_err(|e| anyhow::anyhow!("invalid kubelet server name '{host}': {e}"))?;
-        let mut tls = TlsConnector::from(tls_config)
+        let tls = TlsConnector::from(tls_config)
             .connect(server_name, tcp)
             .await?;
 
         let request = portforward_post_request(&path, &host, port, protocols);
-        tls.write_all(request.as_bytes()).await?;
-
-        // Kubelet may pipeline the first SPDY frame in the same TCP segment as the
-        // response headers — buffer until the "\r\n\r\n" terminator, then preserve
-        // (rather than discard) any bytes read past it.
-        let mut buf = Vec::with_capacity(4096);
-        let header_end = loop {
-            let mut chunk = [0u8; 4096];
-            let n = tls.read(&mut chunk).await?;
-            if n == 0 {
-                anyhow::bail!("kubelet closed connection during SPDY upgrade");
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
-                break end;
-            }
-            if buf.len() > 64 * 1024 {
-                anyhow::bail!("kubelet SPDY upgrade response too large");
-            }
-        };
-
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let mut lines = head.lines();
-        let status: u16 = lines
-            .next()
-            .and_then(|l| l.split_whitespace().nth(1))
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| anyhow::anyhow!("malformed kubelet SPDY upgrade response"))?;
-        if status != 101 {
-            let body = String::from_utf8_lossy(&buf[header_end..]);
-            return Err(KubeletRefusedUpgrade {
-                status,
-                body: body.trim().chars().take(512).collect(),
-            }
-            .into());
-        }
-        let negotiated = lines.find_map(|l| {
-            let (name, value) = l.split_once(':')?;
-            name.eq_ignore_ascii_case("x-stream-protocol-version")
-                .then(|| value.trim().to_owned())
-        });
-
-        let prefix = bytes::Bytes::copy_from_slice(&buf[header_end..]);
-        Ok((RawStream::new_with_prefix(tls, prefix), negotiated))
+        spdy_upgrade_over(tls, &request).await
     })
     .await
     .map_err(|_| anyhow::anyhow!("timed out dialing kubelet SPDY upgrade"))?
+}
+
+/// Send the upgrade request and parse kubelet's answer. The request is flushed:
+/// a TLS stream can report the write done while the records are still queued, and
+/// nothing else drives them out before the read below waits for the reply.
+async fn spdy_upgrade_over<S>(
+    mut tls: S,
+    request: &str,
+) -> anyhow::Result<(RawStream<S>, Option<String>)>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tls.write_all(request.as_bytes()).await?;
+    tls.flush().await?;
+
+    // Kubelet may pipeline the first SPDY frame in the same TCP segment as the
+    // response headers — buffer until the "\r\n\r\n" terminator, then preserve
+    // (rather than discard) any bytes read past it.
+    let mut buf = Vec::with_capacity(4096);
+    let header_end = loop {
+        let mut chunk = [0u8; 4096];
+        let n = tls.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("kubelet closed connection during SPDY upgrade");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+            break end;
+        }
+        if buf.len() > 64 * 1024 {
+            anyhow::bail!("kubelet SPDY upgrade response too large");
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("malformed kubelet SPDY upgrade response"))?;
+    if status != 101 {
+        let body = String::from_utf8_lossy(&buf[header_end..]);
+        return Err(KubeletRefusedUpgrade {
+            status,
+            body: body.trim().chars().take(512).collect(),
+        }
+        .into());
+    }
+    let negotiated = lines.find_map(|l| {
+        let (name, value) = l.split_once(':')?;
+        name.eq_ignore_ascii_case("x-stream-protocol-version")
+            .then(|| value.trim().to_owned())
+    });
+
+    let prefix = bytes::Bytes::copy_from_slice(&buf[header_end..]);
+    Ok((RawStream::new_with_prefix(tls, prefix), negotiated))
 }
 
 /// Dial kubelet's portForward endpoint with the fixed `portforward.k8s.io` protocol.
@@ -3151,6 +3165,51 @@ fn tunnel_error(e: TunnelError, upstream: &str) -> crate::status::StatusError {
     }
 }
 
+/// Send the CONNECT and read konnectivity's answer. The request is flushed: a TLS
+/// stream can report the write done while the records are still queued, and nothing
+/// else drives them out before the read below waits for the reply.
+async fn connect_handshake<S>(stream: &mut S, connect_req: &str) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    stream
+        .write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| format!("CONNECT write: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("CONNECT flush: {e}"))?;
+    let mut resp_buf = [0u8; 256];
+    let mut total = 0usize;
+    loop {
+        if total >= resp_buf.len() {
+            return Err("CONNECT response too large".to_owned());
+        }
+        let n = stream
+            .read(&mut resp_buf[total..])
+            .await
+            .map_err(|e| format!("CONNECT read: {e}"))?;
+        if n == 0 {
+            return Err("konnectivity closed connection during CONNECT".to_owned());
+        }
+        total += n;
+        // Look for the end of the HTTP response headers (\r\n\r\n).
+        if resp_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let resp_str = std::str::from_utf8(&resp_buf[..total]).unwrap_or("");
+    if !resp_str.starts_with("HTTP/1.1 200") {
+        return Err(format!(
+            "CONNECT rejected: {}",
+            resp_str.lines().next().unwrap_or("")
+        ));
+    }
+    Ok(())
+}
+
 /// Bound a tunnel setup step; expiry is a plain failure (502) naming the step.
 async fn tunnel_step<T, E: std::fmt::Display>(
     what: &str,
@@ -3247,7 +3306,6 @@ async fn pod_proxy_via_connect_tunnel(
 ) -> Result<(u16, axum::http::HeaderMap, Body), TunnelError> {
     use hyper_util::rt::TokioIo;
     use rustls::pki_types::ServerName;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
     use tokio_rustls::TlsConnector;
 
@@ -3283,39 +3341,10 @@ async fn pod_proxy_via_connect_tunnel(
     //    response line, "HTTP/1.1 200 Connection established\r\n\r\n". The answer is a
     //    response-header wait, so it gets the header timeout.
     let connect_req = connect_request(pod_ip, port);
-    tokio::time::timeout(header_timeout_after, async {
-        tls_stream
-            .write_all(connect_req.as_bytes())
-            .await
-            .map_err(|e| format!("CONNECT write: {e}"))?;
-        let mut resp_buf = [0u8; 256];
-        let mut total = 0usize;
-        loop {
-            if total >= resp_buf.len() {
-                return Err("CONNECT response too large".to_owned());
-            }
-            let n = tls_stream
-                .read(&mut resp_buf[total..])
-                .await
-                .map_err(|e| format!("CONNECT read: {e}"))?;
-            if n == 0 {
-                return Err("konnectivity closed connection during CONNECT".to_owned());
-            }
-            total += n;
-            // Look for the end of the HTTP response headers (\r\n\r\n).
-            if resp_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
-                break;
-            }
-        }
-        let resp_str = std::str::from_utf8(&resp_buf[..total]).unwrap_or("");
-        if !resp_str.starts_with("HTTP/1.1 200") {
-            return Err(format!(
-                "CONNECT rejected: {}",
-                resp_str.lines().next().unwrap_or("")
-            ));
-        }
-        Ok(())
-    })
+    tokio::time::timeout(
+        header_timeout_after,
+        connect_handshake(&mut tls_stream, &connect_req),
+    )
     .await
     .map_err(|_| TunnelError::HeaderTimeout(header_timeout_after))??;
 
@@ -11323,7 +11352,6 @@ mod tests {
     /// replies.
     async fn spawn_konnectivity_mock(mode: Upstream, answer_connect: bool) -> (String, Vec<u8>) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use tokio::io::AsyncReadExt;
 
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
@@ -11347,22 +11375,140 @@ mod tests {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let Ok(mut stream) = acceptor.accept(tcp).await else {
+                    let Ok(stream) = acceptor.accept(tcp).await else {
                         return;
                     };
-                    let mut buf = [0u8; 512];
-                    if stream.read(&mut buf).await.is_err() {
-                        return;
-                    }
-                    if answer_connect {
-                        write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n")
-                            .await;
-                    }
-                    serve_after_request(stream, mode).await;
+                    serve_konnectivity(stream, mode, answer_connect).await;
                 });
             }
         });
         (addr, cert_der)
+    }
+
+    async fn serve_konnectivity<S>(mut stream: S, mode: Upstream, answer_connect: bool)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 512];
+        if stream.read(&mut buf).await.is_err() {
+            return;
+        }
+        if answer_connect {
+            write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        }
+        serve_after_request(stream, mode).await;
+    }
+
+    /// Run `serve` on a write-deferring server end and return what a plain client end sees
+    /// after sending `request` and waiting up to 2 s for `expect_len` bytes.
+    async fn answer_through_flush_gated<F, Fut>(
+        request: &[u8],
+        expect_len: usize,
+        serve: F,
+    ) -> Option<Vec<u8>>
+    where
+        F: FnOnce(FlushGated) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve(FlushGated {
+            inner: server,
+            queued: Vec::new(),
+        }));
+        client.write_all(request).await.unwrap();
+        let mut resp = vec![0u8; expect_len];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_exact(&mut resp),
+        )
+        .await
+        .ok()
+        .map(|r| {
+            r.unwrap();
+            resp
+        })
+    }
+
+    #[tokio::test]
+    async fn mock_konnectivity_connect_answer_reaches_peer_when_stream_defers_writes_until_flush() {
+        let resp = answer_through_flush_gated(b"CONNECT 10.0.0.1:80 HTTP/1.1\r\n\r\n", 39, |s| {
+            serve_konnectivity(s, Upstream::Silent, true)
+        })
+        .await;
+        assert!(
+            resp.is_some_and(|r| r.starts_with(b"HTTP/1.1 200 Connection")),
+            "an unflushed CONNECT answer stays queued in a TLS-backed mock and the tunnel dial waits forever"
+        );
+    }
+
+    #[tokio::test]
+    async fn mock_headers_then_stall_head_reaches_peer_when_stream_defers_writes_until_flush() {
+        let resp = answer_through_flush_gated(b"GET / HTTP/1.1\r\n\r\n", 15, |s| {
+            serve_after_request(s, Upstream::HeadersThenStall("text/plain"))
+        })
+        .await;
+        assert!(
+            resp.is_some_and(|r| r.starts_with(b"HTTP/1.1 200 OK")),
+            "an unflushed stall head stays queued in a TLS-backed mock, so the proxy's response-header timeout is never exercised"
+        );
+    }
+
+    /// A peer that answers `reply` once it has read a full request head; the returned
+    /// client end defers its writes until flushed.
+    fn replying_peer(reply: &'static [u8]) -> FlushGated {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut peer) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match peer.read(&mut buf).await {
+                    Ok(n) if n > 0 => seen.extend_from_slice(&buf[..n]),
+                    _ => return,
+                }
+            }
+            peer.write_all(reply).await.unwrap();
+            let _ = tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        FlushGated {
+            inner: client,
+            queued: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn kubelet_spdy_upgrade_request_reaches_kubelet_when_stream_defers_writes_until_flush() {
+        let client = replying_peer(
+            b"HTTP/1.1 101 Switching Protocols\r\nX-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
+        );
+        let (_, negotiated) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            spdy_upgrade_over(client, "POST /portForward HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect(
+            "the upgrade request was never flushed out of the TLS stream, so kubelet never \
+             sees it and exec/attach/portforward hang until the dial timeout",
+        )
+        .unwrap();
+        assert_eq!(negotiated.as_deref(), Some("portforward.k8s.io"));
+    }
+
+    #[tokio::test]
+    async fn konnectivity_connect_request_reaches_server_when_stream_defers_writes_until_flush() {
+        let mut client = replying_peer(b"HTTP/1.1 200 Connection established\r\n\r\n");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            connect_handshake(&mut client, "CONNECT 10.0.0.1:80 HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect(
+            "the CONNECT was never flushed out of the TLS stream, so konnectivity never \
+             sees it and every pod proxy through the tunnel times out",
+        )
+        .unwrap();
     }
 
     type ProxyFn = Arc<
