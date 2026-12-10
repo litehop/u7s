@@ -1913,11 +1913,104 @@ mod tests {
         );
         assert!(
             a.set.contains(&path(&["f:spec", "f:scaleTargetRef"])),
-            "scaleTargetRef is an atomic struct at autoscaling/v1: {:?}",
+            "oracle X1 (k3s v1.37.3+k3s1): the v1 manager keeps the whole atomic scaleTargetRef: {:?}",
             a.set
         );
         let b = owner_paths(&live, "team-b");
         assert!(b.contains(&path(&["f:spec", "f:metrics"])), "{b:?}");
+    }
+
+    fn renamed_target(mut h: Value) -> Value {
+        h["spec"]["scaleTargetRef"]["name"] = json!("e");
+        h
+    }
+
+    fn target_paths(set: &PathSet) -> Vec<String> {
+        let mut v: Vec<String> = set
+            .iter()
+            .filter(|p| p.get(1).is_some_and(|s| s == "f:scaleTargetRef"))
+            .map(|p| p[1..].join("/"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Oracle cell X1 (k3s v1.37.3+k3s1): a v2 force-apply restating the v1 manager's
+    /// scaleTargetRef leaves the v1 manager owning the whole atomic `f:scaleTargetRef` and gives
+    /// the v2 manager the granular children, so the shared target is co-owned.
+    #[test]
+    fn x1_forced_v2_apply_of_same_target_co_owns_v1_whole_and_v2_granular() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "m1", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(70), "m2", true).unwrap();
+        let m1 = entry_at(&live, "m1", "autoscaling/v1").unwrap().set;
+        assert_eq!(target_paths(&m1), ["f:scaleTargetRef"], "{m1:?}");
+        assert!(!m1.contains(&path(&["f:spec", "f:targetCPUUtilizationPercentage"])));
+        let m2 = entry_at(&live, "m2", "autoscaling/v2").unwrap().set;
+        assert_eq!(
+            target_paths(&m2),
+            [
+                "f:scaleTargetRef/f:apiVersion",
+                "f:scaleTargetRef/f:kind",
+                "f:scaleTargetRef/f:name"
+            ],
+            "{m2:?}"
+        );
+    }
+
+    /// Oracle cell X2: a v2 applier changing the name of a v1 manager's atomic target conflicts
+    /// on the whole `.spec.scaleTargetRef`, not on `.name`.
+    #[test]
+    fn x2_v2_rename_of_v1_owned_target_conflicts_on_the_whole_ref() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "m1", false).unwrap();
+        let err = apply_hpa(&live, &renamed_target(hpa_v2(50)), "m2", false).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].manager, "m1");
+        assert_eq!(err[0].api_version, "autoscaling/v1");
+        assert_eq!(err[0].field, ".spec.scaleTargetRef");
+    }
+
+    /// Oracle cell X3: forcing X2 takes the whole target away from the v1 manager.
+    #[test]
+    fn x3_forced_v2_rename_strips_the_v1_managers_target() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "m1", false).unwrap();
+        let live = apply_hpa(&live, &renamed_target(hpa_v2(50)), "m2", true).unwrap();
+        assert_eq!(live["spec"]["scaleTargetRef"]["name"], "e");
+        let m1 = entry_at(&live, "m1", "autoscaling/v1").unwrap().set;
+        assert!(target_paths(&m1).is_empty(), "{m1:?}");
+        assert!(m1.contains(&path(&["f:spec", "f:maxReplicas"])));
+        assert!(m1.contains(&path(&["f:spec", "f:targetCPUUtilizationPercentage"])));
+        let m2 = entry_at(&live, "m2", "autoscaling/v2").unwrap().set;
+        assert!(m2.contains(&path(&["f:spec", "f:scaleTargetRef", "f:name"])));
+    }
+
+    /// Oracle cell X4a: a v1 applier renaming a v2 manager's target conflicts on the granular
+    /// `.name`.
+    #[test]
+    fn x4a_v1_rename_of_v2_owned_target_conflicts_on_name() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "m2", false).unwrap();
+        let err = apply_hpa(&live, &renamed_target(hpa_v1(50)), "m1", false).unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].manager, "m2");
+        assert_eq!(err[0].api_version, "autoscaling/v2");
+        assert_eq!(err[0].field, ".spec.scaleTargetRef.name");
+    }
+
+    /// Oracle cell X4b: forcing X4a makes the v1 manager own the whole target and leaves the v2
+    /// manager the untouched children `apiVersion` and `kind`, minus `name`.
+    #[test]
+    fn x4b_forced_v1_rename_takes_name_from_v2_and_owns_whole_ref() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "m2", false).unwrap();
+        let live = apply_hpa(&live, &renamed_target(hpa_v1(50)), "m1", true).unwrap();
+        assert_eq!(live["spec"]["scaleTargetRef"]["name"], "e");
+        let m1 = entry_at(&live, "m1", "autoscaling/v1").unwrap().set;
+        assert_eq!(target_paths(&m1), ["f:scaleTargetRef"], "{m1:?}");
+        let m2 = entry_at(&live, "m2", "autoscaling/v2").unwrap().set;
+        assert_eq!(
+            target_paths(&m2),
+            ["f:scaleTargetRef/f:apiVersion", "f:scaleTargetRef/f:kind"],
+            "{m2:?}"
+        );
+        assert!(m2.contains(&path(&["f:spec", "f:metrics"])));
     }
 
     fn hpa_v2_with_behavior(cpu: i64) -> Value {
@@ -4296,12 +4389,22 @@ mod tests {
             "ClusterRoleBinding",
             "roleRef"
         ));
+        assert!(at("apps/v1", "Deployment", "spec.selector"));
+        assert!(at(
+            "apps/v1",
+            "Deployment",
+            "spec.template.spec.nodeSelector"
+        ));
         assert!(!at("v1", "Pod", "metadata.labels"));
         let total: usize = BUILTIN_ATOMICS.values().map(HashSet::len).sum();
         assert_eq!(
             total,
             include_str!("../data/ssa-atomic-paths.txt").lines().count(),
             "every generated line must load"
+        );
+        assert_eq!(
+            total, 690,
+            "the table generated from the 1.37 swagger changed; regenerate deliberately and update this count"
         );
     }
 
