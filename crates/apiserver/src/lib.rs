@@ -4005,7 +4005,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "matchingPrecedence": 1,
             "priorityLevelConfiguration": { "name": "exempt" },
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:masters" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4059,7 +4059,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
                                        "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
                         "resourceRules": [{ "verbs": ["get", "create", "update"],
                                             "apiGroups": ["coordination.k8s.io"],
-                                            "resources": ["leases"] }] }]
+                                            "resources": ["leases"], "clusterScope": true, "namespaces": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
                                       "lastTransitionTime": TS, "reason": "Found",
@@ -4088,7 +4088,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
                             { "kind": "ServiceAccount", "serviceAccount": { "name": "endpointslice-controller", "namespace": "kube-system" } },
                             { "kind": "ServiceAccount", "serviceAccount": { "name": "endpointslicemirroring-controller", "namespace": "kube-system" } }
                         ],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }] }]
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
                                       "lastTransitionTime": TS, "reason": "Found",
@@ -4116,7 +4116,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
                                        "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
                         "resourceRules": [{ "verbs": ["get", "create", "update"],
                                             "apiGroups": ["coordination.k8s.io"],
-                                            "resources": ["leases"] }] }]
+                                            "resources": ["leases"], "clusterScope": true, "namespaces": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
                                       "lastTransitionTime": TS, "reason": "Found",
@@ -4143,9 +4143,9 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:nodes" } }],
                         "resourceRules": [
                             { "verbs": ["get", "create", "update", "patch"],
-                              "apiGroups": [""], "resources": ["nodes", "nodes/status"] },
+                              "apiGroups": [""], "resources": ["nodes", "nodes/status"], "clusterScope": true, "namespaces": ["*"] },
                             { "verbs": ["get", "create", "update", "patch"],
-                              "apiGroups": ["coordination.k8s.io"], "resources": ["leases"] }
+                              "apiGroups": ["coordination.k8s.io"], "resources": ["leases"], "clusterScope": true, "namespaces": ["*"] }
                         ] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4171,7 +4171,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "system" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:nodes" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }] }]
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
                                       "lastTransitionTime": TS, "reason": "Found",
@@ -4196,7 +4196,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "workload-high" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "User", "user": { "name": "system:kube-controller-manager" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4222,7 +4222,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "workload-high" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "User", "user": { "name": "system:kube-scheduler" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4249,7 +4249,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "ServiceAccount",
                                        "serviceAccount": { "name": "*", "namespace": "kube-system" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4275,7 +4275,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "workload-low" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:serviceaccounts" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4301,7 +4301,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "global-default" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:authenticated" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -4327,7 +4327,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
             "priorityLevelConfiguration": { "name": "catch-all" },
             "distinguisherMethod": { "type": "ByUser" },
             "rules": [{ "subjects": [{ "kind": "Group", "group": { "name": "system:unauthenticated" } }],
-                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"] }],
+                        "resourceRules": [{ "verbs": ["*"], "apiGroups": ["*"], "resources": ["*"], "clusterScope": true, "namespaces": ["*"] }],
                         "nonResourceRules": [{ "verbs": ["*"], "nonResourceURLs": ["*"] }] }]
         },
         "status": { "conditions": [{ "type": "Dangling", "status": "False",
@@ -5764,6 +5764,121 @@ mod tests {
             "system:discovery binding must include system:authenticated \
              so kubectl and other clients can discover the API"
         );
+    }
+
+    /// Two tenants minting ServiceAccounts hold the whole ordinary watch pool at real
+    /// capacity. kube-proxy and CoreDNS land in `workload-high` under the bootstrap
+    /// FlowSchemas and must still get watches, or they cannot reconnect after a restart and
+    /// the node loses service routing and DNS; a third tenant must still be refused, so the
+    /// reservation is by priority level and not an open door.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tenants_filling_ordinary_watch_pool_cannot_starve_workload_high_system_watches() {
+        use crate::handlers::watch::{watch_generic, WatchConfig};
+
+        let store = make_store();
+        seed_flowcontrol(&store).await.expect("seed must not fail");
+        let state = state::AppState::new(
+            Arc::new(store),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+        state.init_flowcontrol_cache().await;
+
+        let level_of = |username: &str| -> String {
+            let namespace = username.split(':').nth(2).expect("serviceaccount username");
+            let groups = vec![
+                "system:serviceaccounts".to_owned(),
+                format!("system:serviceaccounts:{namespace}"),
+                "system:authenticated".to_owned(),
+            ];
+            let schemas = state.flowcontrol_cache.flow_schemas.read().unwrap().clone();
+            let levels = state
+                .flowcontrol_cache
+                .priority_levels
+                .read()
+                .unwrap()
+                .clone();
+            apf::classify(
+                &schemas.expect("flowschemas seeded"),
+                &levels.expect("priority levels seeded"),
+                &apf::RequestDigest {
+                    username,
+                    groups: &groups,
+                    verb: "watch",
+                    api_group: "",
+                    resource: "configmaps",
+                    subresource: "",
+                    namespace: None,
+                    is_resource_request: true,
+                    path: "",
+                },
+            )
+            .expect("bootstrap FlowSchemas classify every authenticated request")
+            .priority_level_name
+        };
+        let watch = |username: String| {
+            let state = state.clone();
+            let level = level_of(&username);
+            async move {
+                apf::with_priority_level(
+                    Some(level),
+                    watch_generic(
+                        state,
+                        WatchConfig {
+                            prefix: "/registry/test/".into(),
+                            api_version: "v1".into(),
+                            kind: "ConfigMap".into(),
+                            from_revision: 0,
+                            initial_items: None,
+                            explicit_no_initial_events: false,
+                            label_selector: None,
+                            field_selector: None,
+                            allow_watch_bookmarks: false,
+                            username,
+                            as_partial_object_metadata: false,
+                            group: "".into(),
+                            plural: "".into(),
+                            timeout_seconds: None,
+                        },
+                    ),
+                )
+                .await
+            }
+        };
+
+        assert_eq!(
+            level_of("system:serviceaccount:tenant-a:sa"),
+            "workload-low"
+        );
+        assert_eq!(
+            level_of("system:serviceaccount:kube-system:kube-proxy"),
+            "workload-high"
+        );
+
+        let mut held = Vec::new();
+        for tenant in ["tenant-a", "tenant-b"] {
+            for _ in 0..state::MAX_WATCHES_PER_CLIENT {
+                let user = format!("system:serviceaccount:{tenant}:sa");
+                held.push(
+                    watch(user)
+                        .await
+                        .expect("tenant watch within the ordinary pool"),
+                );
+            }
+        }
+        assert_eq!(held.len(), state::MAX_WATCHES_GLOBAL);
+
+        let over = watch("system:serviceaccount:tenant-c:sa".into())
+            .await
+            .expect_err("a third tenant must not get a watch from a full ordinary pool");
+        assert_eq!(over.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
+
+        for sa in ["kube-proxy", "coredns"] {
+            watch(format!("system:serviceaccount:kube-system:{sa}"))
+                .await
+                .unwrap_or_else(|_| panic!("kube-system:{sa} starved by tenant watches"));
+        }
     }
 
     #[tokio::test]

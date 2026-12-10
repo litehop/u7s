@@ -798,6 +798,23 @@ fn selector_projection_non_match(
     ))
 }
 
+const MIN_WATCH_TIMEOUT_SECS: u64 = 30 * 60;
+
+/// Upstream's default watch lifetime when the client sends no `timeoutSeconds`:
+/// `minRequestTimeout * (1 + rand[0,1))`, i.e. [1800, 3600) seconds. `random` is any
+/// uniformly random u64.
+fn jittered_watch_timeout_secs(random: u64) -> u64 {
+    MIN_WATCH_TIMEOUT_SECS + random % MIN_WATCH_TIMEOUT_SECS
+}
+
+fn watch_timeout_secs(requested: Option<u64>) -> u64 {
+    requested.unwrap_or_else(|| {
+        let mut bytes = [0u8; 8];
+        aws_lc_rs::rand::fill(&mut bytes).expect("system RNG available");
+        jittered_watch_timeout_secs(u64::from_le_bytes(bytes))
+    })
+}
+
 /// Parameters for `watch_generic`.
 ///
 /// Groups the arguments that previously caused a `clippy::too_many_arguments` warning.
@@ -1031,9 +1048,11 @@ async fn watch_generic_impl<S: Store>(
     let watch_scope = derive_watch_scope(&prefix, &plural);
     let metric_user = crate::metrics::user_label(&username);
     // Only the admin (system:masters) takes no permits. Reserved identities (kubelets,
-    // controller-manager and its ServiceAccounts, scheduler) draw from their own larger
-    // per-client cap and a separate global pool, so an exhausted tenant pool cannot starve
+    // controller-manager and its ServiceAccounts, scheduler) and requests APF classified into a
+    // reserved priority level draw from separate global pools, so an exhausted tenant pool cannot starve
     // them while a leaked control-plane credential still cannot open watches without bound.
+    let watch_class =
+        crate::state::watch_class_for(&username, crate::apf::request_priority_level().as_deref());
     let _watch_permit = if crate::state::is_exempt_username(&username) {
         None
     } else {
@@ -1063,7 +1082,7 @@ async fn watch_generic_impl<S: Store>(
         })?;
         let global_permit = state
             .watch_limit
-            .try_acquire_global(&username)
+            .try_acquire_global(watch_class)
             .ok_or_else(|| {
                 crate::metrics::record_request_total(
                     "watch",
@@ -1080,7 +1099,7 @@ async fn watch_generic_impl<S: Store>(
                 crate::status::Status::too_many_requests_retry_after(
                     format!(
                         "too many concurrent watch streams on this server: maximum {}",
-                        crate::state::watch_caps(&username).1
+                        crate::state::pool_capacity(watch_class)
                     ),
                     crate::state::WATCH_RETRY_AFTER_SECONDS,
                 )
@@ -1280,14 +1299,15 @@ async fn watch_generic_impl<S: Store>(
         // never told ADDED for it.
         let mut ever_matched: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
-        // Use the client-requested timeout. When absent, default to 30 minutes
-        // (1800s) to match the Kubernetes apiserver --min-request-timeout default.
+        // Use the client-requested timeout verbatim. When absent, a random 1800-3600s as
+        // upstream picks from --min-request-timeout (default 1800s) so that watches opened
+        // together do not all reconnect together.
         // The 5-minute value that was here caused watch streams to expire 6× more
         // often than a real apiserver, driving excessive reconnections under load and
         // context-canceled cascades in multi-hour conformance runs.
         // Watches must never be subject to a shorter general request timeout —
         // the client's timeoutSeconds is the only server-side close trigger.
-        let stream_timeout_secs = timeout_seconds.unwrap_or(30 * 60);
+        let stream_timeout_secs = watch_timeout_secs(timeout_seconds);
         let mut max_duration = pin!(sleep(Duration::from_secs(stream_timeout_secs)));
         let mut last_rv: u64 = from_revision;
 
@@ -3137,6 +3157,31 @@ mod tests {
             .unwrap_or_else(|_| panic!("a freed slot must admit a new watch"));
     }
 
+    #[test]
+    fn default_watch_timeout_spans_one_to_two_times_the_minimum_like_upstream() {
+        assert_eq!(jittered_watch_timeout_secs(0), 1800);
+        assert_eq!(jittered_watch_timeout_secs(1799), 3599);
+        assert_eq!(
+            jittered_watch_timeout_secs(1800),
+            1800,
+            "the upper bound 3600 is exclusive, as rand.Float64() < 1"
+        );
+        let samples: std::collections::HashSet<u64> = (0..200)
+            .map(|_| watch_timeout_secs(None))
+            .inspect(|t| assert!((1800..3600).contains(t), "{t} outside [1800, 3600)"))
+            .collect();
+        assert!(
+            samples.len() > 1,
+            "a constant default re-synchronises every reconnect storm"
+        );
+    }
+
+    #[test]
+    fn client_supplied_watch_timeout_is_used_verbatim_and_uncapped() {
+        assert_eq!(watch_timeout_secs(Some(5)), 5);
+        assert_eq!(watch_timeout_secs(Some(86_400)), 86_400);
+    }
+
     fn global_cap_state(capacity: usize) -> crate::state::AppState<u7s_store::SqliteStore> {
         use std::sync::Arc;
         let store = Arc::new(u7s_store::SqliteStore::new(":memory:").expect("in-memory store"));
@@ -3249,14 +3294,19 @@ mod tests {
             others.push(
                 state
                     .watch_limit
-                    .try_acquire_global("system:kube-scheduler")
+                    .try_acquire_global(crate::state::watch_class("system:kube-scheduler"))
                     .unwrap(),
             );
         }
         for sa in KCM_CONTROLLER_SERVICE_ACCOUNTS {
             let u = format!("system:serviceaccount:kube-system:{sa}");
             for _ in 0..MAX_CONTROLLER_SA_WATCHES {
-                others.push(state.watch_limit.try_acquire_global(&u).unwrap());
+                others.push(
+                    state
+                        .watch_limit
+                        .try_acquire_global(crate::state::watch_class(&u))
+                        .unwrap(),
+                );
             }
         }
         let mut held = Vec::new();
@@ -3397,7 +3447,11 @@ mod tests {
     #[tokio::test]
     async fn global_watch_permits_released_on_drop_and_not_leaked_by_client_rejection() {
         let state = global_cap_state(2);
-        let global = || state.watch_limit.try_acquire_global("tenant");
+        let global = || {
+            state
+                .watch_limit
+                .try_acquire_global(crate::state::watch_class("tenant"))
+        };
 
         let a = watch_generic(state.clone(), global_cap_cfg("a"))
             .await
