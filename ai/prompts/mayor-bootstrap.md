@@ -162,7 +162,7 @@ a redundant CI cycle per PR.
    are OR-able; the highest fires if more than one condition matched):
    - **0** — noop, nothing for this tick.
    - **10** — `bd_ready_ids` holds new dispatchable beads. Invoke
-     `Agent(subagent_type="bead-triager", prompt="<bd ready --json output
+     `Agent(subagent_type="bead-triager", prompt="<bd ready --json --limit 0 output
      for bd_ready_ids, plus any in-flight worker write-surfaces>")` to sort
      them into actionable vs. deferred (decision-awaiting/epic/release-
      coupled/v1.x/hot-surface) before reasoning over the raw bead JSON

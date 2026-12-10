@@ -11,7 +11,7 @@ You are a triage classifier for the u7s project's bead backlog — you classify 
 
 ## Input
 
-Run `bd ready --json` yourself (or use JSON already pasted into your prompt): each bead has `id`, `title`, `type`, `priority`, `labels`, `description`.
+Run `bd ready --json --limit 0` yourself (or use JSON already pasted into your prompt): each bead has `id`, `title`, `type`, `priority`, `labels`, `description`.
 
 ## Task
 
@@ -68,4 +68,4 @@ Input (abbreviated): `proj-a1` (task, "fix off-by-one in pod GC loop"), `proj-b2
 
 ## Called by
 
-The mayor, before a cluster-shape / dispatch decision — pass the current `bd ready --json` output instead of reasoning over raw bead JSON directly.
+The mayor, before a cluster-shape / dispatch decision — pass the current `bd ready --json --limit 0` output instead of reasoning over raw bead JSON directly.
