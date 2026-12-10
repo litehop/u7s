@@ -275,10 +275,8 @@ where
 {
     async fn send(&mut self, data: bytes::Bytes) -> anyhow::Result<()> {
         use tokio::io::AsyncWriteExt as _;
-        self.inner
-            .write_all(&data)
-            .await
-            .map_err(anyhow::Error::from)
+        self.inner.write_all(&data).await?;
+        self.inner.flush().await.map_err(anyhow::Error::from)
     }
 
     async fn close(&mut self) {
@@ -655,6 +653,77 @@ mod tests {
             Some(Bytes::from("socket-data")),
             "after the prefix is drained, recv() must continue reading the live socket"
         );
+    }
+
+    /// Models a TLS stream: `poll_write` only queues, bytes reach the peer on `poll_flush`.
+    struct FlushGated {
+        inner: tokio::io::DuplexStream,
+        queued: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncRead for FlushGated {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FlushGated {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.queued.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            while !this.queued.is_empty() {
+                let n = std::task::ready!(
+                    std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.queued)
+                )?;
+                this.queued.drain(..n);
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    /// `RawStreamWriter::send` must flush: over TLS the relayed exec/attach/portforward
+    /// bytes otherwise sit in rustls' buffer and the peer waits forever.
+    #[tokio::test]
+    async fn raw_stream_send_flushes_so_tls_buffered_bytes_reach_peer() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (peer, local) = tokio::io::duplex(1024);
+        let raw = RawStream::new(FlushGated {
+            inner: local,
+            queued: Vec::new(),
+        });
+        let (_reader, mut writer) = raw.split();
+        writer.send(Bytes::from("relay")).await.unwrap();
+
+        let mut peer = peer;
+        let mut buf = [0u8; 5];
+        tokio::time::timeout(std::time::Duration::from_secs(2), peer.read_exact(&mut buf))
+            .await
+            .expect("send() returned without flushing; the peer would wait forever")
+            .unwrap();
+        assert_eq!(&buf, b"relay");
     }
 
     /// RawStreamReader::recv must return None on EOF, with no prefix configured.
