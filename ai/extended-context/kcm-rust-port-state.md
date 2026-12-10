@@ -13,9 +13,7 @@ doc's continue-condition is pending. Finished-phase measurements and per-control
 
 ## Operator decision (2026-11-25) and what follows
 
-Wording and D1-D8 mapping: `kcm-rust-port-gates.md`. Gates and phases are local verification, not a shipping plan.
-
-Ship gate: measured benefit versus shipped Go KCM, full 2-node
+Wording and D1-D8 mapping: `kcm-rust-port-gates.md`. Gates and phases are local verification, not a shipping plan. Ship gate: measured benefit versus shipped Go KCM, full 2-node
 conformance, plus three audits of the ship candidate: security
 (red-team, apiserver method of `mayor-s851y`), performance (Pss_Anon, CPU) and
 code quality (epic `mayor-rq5k7`). Until then nothing ships in `install.sh` or
@@ -47,13 +45,12 @@ Order: coverage, then risk, heavy shared-Pod consumers last.
 | 2 | endpoint, endpointslice, endpointslice-mirroring | pure function of Service+Pod; registry first |
 | 3 | replicaset, replicationcontroller, deployment, cronjob, daemonset, job, statefulset (done) | core workload; owns the Pod cache decision |
 | 4 | node-ipam, disruption, resourcequota, namespace, garbage-collector, node-lifecycle + taint-eviction (epic `mayor-x65t2`) | race-sensitive, mostly integration-only coverage |
-| 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner (these four done: the join path), resource-claim, HPA if kept | storage and security, thin single-node e2e |
+| 5 | PV binder, attach-detach, expand, protection, ephemeral-volume, CSR approving/signing, bootstrap-signer, token-cleaner (these four done: the join path), resource-claim, HPA (done) | storage and security, thin single-node e2e |
 | 6 | remove Go KCM (ship-time only) | the 50 MiB binary and Go runtime go |
 
 ## Phase 5 storage controllers (2026-12-05)
 
-Ported in `u7s-kcm`: persistentvolume-protection, persistentvolumeclaim-protection,
-volumeattributesclass-protection, ephemeral-volume, persistentvolume-binder,
+Ported in `u7s-kcm`: the three protection controllers, ephemeral-volume, persistentvolume-binder,
 persistentvolume-attach-detach. Subset ported: CSI and external provisioners only. Not ported:
 in-tree provisioners, deleters and recyclers (a request is reported as a Failed volume), CSI
 migration, `PersistentVolumeClaimUnusedSinceTime`, inline CSI volumes. Cached shapes stay lean
@@ -69,7 +66,7 @@ per new shape: `tests/bytes_phase4.rs`.
 
 node-ipam: an unwired controller is loud (no `spec.podCIDRs`); a wrong allocation
 after restart (overlap, occupation order) is silent and breaks pod networking.
-A cluster with no Ready node never evicts; eviction needs two nodes.
+No Ready node never evicts; eviction needs two nodes.
 
 ## Phase 4 gate (2026-12-04, `mayor-x65t2.10`)
 
@@ -86,8 +83,7 @@ target was not re-measured. 2-node `--rust-kcm`: parallel 459/460, disruptive 2/
 
 Phase 4 does not remove Go: the Go KCM stays about 63 MiB Pss_Anon while Rust
 adds about 6, so the memory benefit arrives only at removal. Phase 6 needs only
-the controllers u7s uses, per audit mayor-x65t2.23 (operator 2026-12-04). Go
-after Phase 4: unmeasured guess, 20-40 MiB.
+the controllers u7s uses, per audit mayor-x65t2.23 (operator 2026-12-04).
 
 ## Memory traps (Phase 1)
 
@@ -99,13 +95,15 @@ after Phase 4: unmeasured guess, 20-40 MiB.
   the restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB). Restart is
   `run-all.sh --stack-only --keep-store`; 100 pods = 10 Deployments x 10 replicas.
 
-## HPA divergence from upstream (operator decision D1, 2026-12-10)
+## HPA (ported 2026-12-10, epic `mayor-x65t2.33`)
 
-The HPA lists its target's pods live by selector at each reconcile
-(`controllers/hpa/clients/pods.rs`) instead of reading a pod lister as upstream does. The
-shared pod projection omits requests, Ready times and `startTime`; extending it would charge
-every cluster, while a live LIST costs only where an HPA exists. Results are the same; the
-price is one LIST per HPA per sync.
+In `u7s-kcm`, on by default. Gate: `[Feature:HPA]` 29/29 (Go bar 29/29) at `2c1def26` with Go's
+HPA disabled (`run-all.sh --rust-kcm --focus`): 4 heavy + 25 parallel passes. Sum both
+`e2e.txt`; sonobuoy's status line reads 0 passed. Metrics: `mayor-x65t2.33.5`.
+
+Divergence (operator D1): the HPA lists its target's pods live by selector each reconcile
+(`controllers/hpa/clients/pods.rs`), not from a pod lister; the shared pod projection omits
+requests, Ready times and `startTime`. One LIST per HPA per sync.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -142,7 +140,7 @@ price is one LIST per HPA per sync.
 - Rig: `run-all.sh --rust-kcm` (host rig only) runs u7s-kcm for the names in
   `scripts/conformance/kcm-ported-controllers.txt`, excludes them from Go's
   `--controllers`, and passes `--use-service-account-credentials=true` (per-controller
-  SA tokens under the seeded `system:controller:*` roles, as Go); `rust-kcm-rbac.yaml` is gone.
+  SA tokens under the seeded `system:controller:*` roles, as Go).
 - Embedded-in-apiserver alternative: re-measure each phase end; tell operator if saving >= 4 MiB.
 - Wedged-controller detection: `mayor-n6njd`. Nightly multi-node job: `mayor-iv2yg`.
 

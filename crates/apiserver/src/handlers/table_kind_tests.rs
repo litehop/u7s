@@ -114,6 +114,13 @@ fn canonical_quantity_matches_apimachinery_string() {
         ("0.5Ki", "512"),
         ("1024", "1024"),
         ("not-a-quantity", "not-a-quantity"),
+        ("1e2147483647", "1e2147483647"),
+        ("1e-2147483648", "1e-2147483648"),
+        (
+            "0.00000000000000001e-2147483648",
+            "0.00000000000000001e-2147483648",
+        ),
+        ("1E2000000", "1E2000000"),
     ] {
         assert_eq!(
             canonical_quantity(raw),
@@ -140,7 +147,11 @@ fn pv_capacity_and_quota_cells_print_quantities_canonically() {
         }}),
     );
     let (names, cells) = table("", "resourcequotas", quota);
-    assert_eq!(names, ["Name", "Request", "Limit", "Age"]);
+    assert_eq!(
+        names,
+        ["Name", "Request", "Limit", "Age"],
+        "kubectl get resourcequota expects upstream's column order"
+    );
     assert_eq!(
         cells[1], "cpu: 500m/2, pods: 0/10",
         "a resource without usage reads 0, and quantities are canonical"
@@ -148,6 +159,16 @@ fn pv_capacity_and_quota_cells_print_quantities_canonically() {
     assert_eq!(
         cells[2], "limits.memory: 512Mi/1Gi",
         "limits.* resources go to LIMIT, not REQUEST"
+    );
+
+    let numeric = obj(
+        "n",
+        json!({"status": {"hard": {"pods": 10, "cpu": "2"}, "used": {"pods": 3, "cpu": "1"}}}),
+    );
+    let (_, cells) = table("", "resourcequotas", numeric);
+    assert_eq!(
+        cells[1], "cpu: 1/2, pods: 3/10",
+        "a JSON-number used value must print its usage, not 0, or an operator sees a full quota as empty"
     );
 }
 
@@ -262,9 +283,19 @@ fn podtemplate_lists_containers_images_and_labels() {
         }}),
     );
     let (names, cells) = table("", "podtemplates", o);
-    assert_eq!(names, ["Name", "Containers", "Images", "Pod Labels"]);
-    assert_eq!(cells[1], "app,side");
-    assert_eq!(cells[2], "nginx,busybox");
+    assert_eq!(
+        names,
+        ["Name", "Containers", "Images", "Pod Labels"],
+        "podtemplate columns must match upstream so kubectl output is identical"
+    );
+    assert_eq!(
+        cells[1], "app,side",
+        "containers print comma-joined in template order"
+    );
+    assert_eq!(
+        cells[2], "nginx,busybox",
+        "images print in container order, aligned with CONTAINERS"
+    );
     assert_eq!(
         cells[3], "a=1,b=2",
         "labels print sorted so output is stable"
@@ -286,17 +317,25 @@ fn pdb_prints_budget_and_allowed_disruptions() {
             "Max Unavailable",
             "Allowed Disruptions",
             "Age"
-        ]
+        ],
+        "PDB columns must match upstream so kubectl output is identical"
     );
-    assert_eq!(cells[1], "50%");
+    assert_eq!(cells[1], "50%", "minAvailable prints as written");
     assert_eq!(
         cells[2], "N/A",
         "an unset side reads N/A, not blank, so the operator sees which knob is in use"
     );
-    assert_eq!(cells[3], 2);
+    assert_eq!(
+        cells[3], 2,
+        "ALLOWED DISRUPTIONS is the integer status.disruptionsAllowed"
+    );
     assert_age(&cells[4], "pdb");
     let maxu = obj("pdb", json!({"spec": {"maxUnavailable": 1}}));
-    assert_eq!(table("policy", "poddisruptionbudgets", maxu).1[2], "1");
+    assert_eq!(
+        table("policy", "poddisruptionbudgets", maxu).1[2],
+        "1",
+        "an integer maxUnavailable prints as a string, like an IntOrString"
+    );
 }
 
 #[test]
@@ -333,11 +372,13 @@ fn replicationcontroller_has_replica_counts_and_wide_columns() {
     let cells = &t["rows"][0]["cells"];
     assert_eq!(
         (&cells[1], &cells[2], &cells[3]),
-        (&json!(3), &json!(2), &json!(1))
+        (&json!(3), &json!(2), &json!(1)),
+        "DESIRED/CURRENT/READY come from spec.replicas, status.replicas, status.readyReplicas"
     );
     assert_eq!(
         (&cells[5], &cells[6], &cells[7]),
-        (&json!("c"), &json!("i"), &json!("app=web"))
+        (&json!("c"), &json!("i"), &json!("app=web")),
+        "wide cells are containers, images, and the formatted selector map"
     );
 }
 
@@ -355,7 +396,8 @@ fn endpoints_cell_follows_upstream_format_endpoints() {
         ep(
             json!([{"addresses": [{"ip": "10.0.0.1"}, {"ip": "10.0.0.2"}], "ports": [{"port": 80}]}])
         ),
-        "10.0.0.1:80,10.0.0.2:80"
+        "10.0.0.1:80,10.0.0.2:80",
+        "each address pairs with each port, comma-joined"
     );
     assert_eq!(
         ep(json!([{"addresses": [{"ip": "10.0.0.1"}]}])),
@@ -402,15 +444,22 @@ fn event_core_and_events_k8s_io_shapes_print_like_upstream() {
             "First Seen",
             "Count",
             "Name"
-        ]
+        ],
+        "event columns must match upstream so kubectl get events output is identical"
     );
-    assert_eq!(cells[1], "Warning");
+    assert_eq!(cells[1], "Warning", "TYPE is the event type verbatim");
     assert_eq!(cells[3], "pod/web", "OBJECT is lower(kind)/name");
-    assert_eq!(cells[4], "spec.containers{c}");
-    assert_eq!(cells[5], "kubelet, node-1");
+    assert_eq!(
+        cells[4], "spec.containers{c}",
+        "SUBOBJECT is involvedObject.fieldPath"
+    );
+    assert_eq!(
+        cells[5], "kubelet, node-1",
+        "SOURCE joins component and host like upstream"
+    );
     assert_eq!(cells[6], "restarting", "message is trimmed");
-    assert_eq!(cells[8], 7);
-    assert_eq!(cells[9], "ev.1");
+    assert_eq!(cells[8], 7, "COUNT is the legacy count field");
+    assert_eq!(cells[9], "ev.1", "wide NAME is metadata.name");
     let t = build_table("", "events", Vec::<Value>::new());
     assert_eq!(
         (
@@ -435,8 +484,11 @@ fn event_core_and_events_k8s_io_shapes_print_like_upstream() {
         cells[3], "pod/web",
         "an event written through events.k8s.io keeps regarding/note and must still print"
     );
-    assert_eq!(cells[5], "default-scheduler, sched-0");
-    assert_eq!(cells[6], "assigned");
+    assert_eq!(
+        cells[5], "default-scheduler, sched-0",
+        "events.k8s.io SOURCE is reportingController, reportingInstance"
+    );
+    assert_eq!(cells[6], "assigned", "events.k8s.io MESSAGE is note");
     assert_eq!(cells[8], 4, "series.count wins over the legacy count");
     assert_age(&cells[0], "event last seen");
     assert_age(&cells[7], "event first seen from eventTime");
@@ -446,7 +498,10 @@ fn event_core_and_events_k8s_io_shapes_print_like_upstream() {
         json!({"involvedObject": {"kind": "Node"}, "firstTimestamp": CREATED}),
     );
     let (_, cells) = table("", "events", lone);
-    assert_eq!(cells[3], "node");
+    assert_eq!(
+        cells[3], "node",
+        "an involvedObject without a name prints just the kind"
+    );
     assert_eq!(cells[8], 1, "a singleton event reads count 1");
     assert_age(&cells[0], "last seen falls back to first seen");
 }
@@ -457,10 +512,21 @@ fn controllerrevision_names_its_controller() {
     let mut owned = o.clone();
     owned["metadata"]["ownerReferences"] = json!([{"apiVersion": "apps/v1", "kind": "StatefulSet", "name": "web", "controller": true}]);
     let (names, cells) = table("apps", "controllerrevisions", owned);
-    assert_eq!(names, ["Name", "Controller", "Revision", "Age"]);
-    assert_eq!(cells[1], "statefulset.apps/web");
-    assert_eq!(cells[2], 4);
-    assert_eq!(table("apps", "controllerrevisions", o).1[1], "<none>");
+    assert_eq!(
+        names,
+        ["Name", "Controller", "Revision", "Age"],
+        "controllerrevision columns must match upstream"
+    );
+    assert_eq!(
+        cells[1], "statefulset.apps/web",
+        "CONTROLLER is lower(kind).group/name of the controlling owner"
+    );
+    assert_eq!(cells[2], 4, "REVISION is the integer revision");
+    assert_eq!(
+        table("apps", "controllerrevisions", o).1[1],
+        "<none>",
+        "an unowned revision reads <none>"
+    );
 }
 
 #[test]
@@ -474,16 +540,27 @@ fn ingress_prints_class_hosts_address_and_ports() {
         }),
     );
     let (names, cells) = table("networking.k8s.io", "ingresses", o);
-    assert_eq!(names, ["Name", "Class", "Hosts", "Address", "Ports", "Age"]);
-    assert_eq!(cells[1], "nginx");
-    assert_eq!(cells[2], "a.io,b.io,c.io + 2 more...");
-    assert_eq!(cells[3], "5.5.5.5,lb.example");
+    assert_eq!(
+        names,
+        ["Name", "Class", "Hosts", "Address", "Ports", "Age"],
+        "ingress columns must match upstream"
+    );
+    assert_eq!(cells[1], "nginx", "CLASS is spec.ingressClassName");
+    assert_eq!(
+        cells[2], "a.io,b.io,c.io + 2 more...",
+        "only three hosts fit; the rest are counted"
+    );
+    assert_eq!(
+        cells[3], "5.5.5.5,lb.example",
+        "ADDRESS lists load-balancer ips and hostnames"
+    );
     assert_eq!(cells[4], "80, 443", "a TLS section opens 443 as well");
     let bare = obj("ing2", json!({"spec": {"rules": [{}]}}));
     let (_, cells) = table("networking.k8s.io", "ingresses", bare);
     assert_eq!(
         (&cells[1], &cells[2], &cells[4]),
-        (&json!("<none>"), &json!("*"), &json!("80"))
+        (&json!("<none>"), &json!("*"), &json!("80")),
+        "no class reads <none>, a host-less rule reads *, no TLS opens only 80"
     );
 }
 
@@ -496,13 +573,24 @@ fn ingressclass_marks_default_and_prints_parameters() {
     );
     o["metadata"]["annotations"] = json!({"ingressclass.kubernetes.io/is-default-class": "true"});
     let (names, cells) = table("networking.k8s.io", "ingressclasses", o);
-    assert_eq!(names, ["Name", "Controller", "Parameters", "Age"]);
-    assert_eq!(cells[0], "nginx (default)");
-    assert_eq!(cells[2], "IngressParameters.k8s.example.net/p");
+    assert_eq!(
+        names,
+        ["Name", "Controller", "Parameters", "Age"],
+        "ingressclass columns must match upstream"
+    );
+    assert_eq!(
+        cells[0], "nginx (default)",
+        "the default class is marked in NAME so users see which class is implicit"
+    );
+    assert_eq!(
+        cells[2], "IngressParameters.k8s.example.net/p",
+        "PARAMETERS is Kind.apiGroup/name"
+    );
     let plain = obj("x", json!({"spec": {"controller": "c"}}));
     assert_eq!(
         table("networking.k8s.io", "ingressclasses", plain).1[2],
-        "<none>"
+        "<none>",
+        "a class without parameters reads <none>"
     );
 }
 
@@ -528,8 +616,21 @@ fn networkpolicy_prints_pod_selector_like_kubectl() {
             {"key": "tier", "operator": "In", "values": ["z", "y"]},
             {"key": "dev", "operator": "DoesNotExist"}]})
         ),
-        "a=1,b=2,!dev,tier in (y,z)"
+        "a=1,b=2,!dev,tier in (y,z)",
+        "requirements sort by key with matchLabels and expressions interleaved, as selector.String() does"
     );
+    for bad in [
+        json!({"matchExpressions": [{"key": "k", "operator": "In"}]}),
+        json!({"matchExpressions": [{"key": "k", "operator": "NotIn", "values": []}]}),
+        json!({"matchExpressions": [{"key": "k", "operator": "Exists", "values": ["v"]}]}),
+        json!({"matchExpressions": [{"key": "k", "operator": "Bogus"}]}),
+    ] {
+        assert_eq!(
+            sel(bad.clone()),
+            "<error>",
+            "{bad}: upstream FormatLabelSelector prints <error> when the selector is invalid, not a synthesized requirement"
+        );
+    }
 }
 
 #[test]
@@ -539,16 +640,30 @@ fn servicecidr_and_ipaddress_cells() {
         json!({"spec": {"cidrs": ["10.96.0.0/12", "fd00::/108"]}}),
     );
     let (names, cells) = table("networking.k8s.io", "servicecidrs", o);
-    assert_eq!(names, ["Name", "CIDRs", "Age"]);
-    assert_eq!(cells[1], "10.96.0.0/12,fd00::/108");
+    assert_eq!(
+        names,
+        ["Name", "CIDRs", "Age"],
+        "servicecidr columns must match upstream"
+    );
+    assert_eq!(
+        cells[1], "10.96.0.0/12,fd00::/108",
+        "CIDRS joins both families with commas"
+    );
 
     let ip = obj(
         "10.96.0.1",
         json!({"spec": {"parentRef": {"group": "", "resource": "Services", "namespace": "default", "name": "kubernetes"}}}),
     );
     let (names, cells) = table("networking.k8s.io", "ipaddresses", ip);
-    assert_eq!(names, ["Name", "ParentRef"]);
-    assert_eq!(cells[1], "services/default/kubernetes");
+    assert_eq!(
+        names,
+        ["Name", "ParentRef"],
+        "kubectl drops upstream's extra Age cell, so IPAddress has two columns"
+    );
+    assert_eq!(
+        cells[1], "services/default/kubernetes",
+        "PARENTREF is resource/namespace/name for a core-group parent"
+    );
 }
 
 #[test]
@@ -562,15 +677,26 @@ fn endpointslice_prints_address_type_ports_and_endpoints() {
         }),
     );
     let (names, cells) = table("discovery.k8s.io", "endpointslices", o);
-    assert_eq!(names, ["Name", "AddressType", "Ports", "Endpoints", "Age"]);
-    assert_eq!(cells[1], "IPv4");
-    assert_eq!(cells[2], "80,metrics,* + 1 more...");
-    assert_eq!(cells[3], "10.0.0.1,10.0.0.2,10.0.0.3");
+    assert_eq!(
+        names,
+        ["Name", "AddressType", "Ports", "Endpoints", "Age"],
+        "endpointslice columns must match upstream"
+    );
+    assert_eq!(cells[1], "IPv4", "ADDRESSTYPE is addressType verbatim");
+    assert_eq!(
+        cells[2], "80,metrics,* + 1 more...",
+        "ports without number read name, unnamed read *, and only three fit"
+    );
+    assert_eq!(
+        cells[3], "10.0.0.1,10.0.0.2,10.0.0.3",
+        "ENDPOINTS flattens addresses across endpoints"
+    );
     let empty = obj("e", json!({"addressType": "IPv6"}));
     let (_, cells) = table("discovery.k8s.io", "endpointslices", empty);
     assert_eq!(
         (&cells[2], &cells[3]),
-        (&json!("<unset>"), &json!("<unset>"))
+        (&json!("<unset>"), &json!("<unset>")),
+        "an empty ports/endpoints list reads <unset>"
     );
 }
 
@@ -602,16 +728,27 @@ fn rolebinding_prints_role_and_wide_subject_lists() {
             ("Users", 1),
             ("Groups", 1),
             ("ServiceAccounts", 1)
-        ]
+        ],
+        "USERS/GROUPS/SERVICEACCOUNTS must be priority 1 so only -o wide shows them"
     );
     let cells = &t["rows"][0]["cells"];
-    assert_eq!(cells[1], "ClusterRole/admin");
-    assert_eq!(cells[3], "alice, bob");
-    assert_eq!(cells[4], "devs");
-    assert_eq!(cells[5], "ns/sa");
+    assert_eq!(
+        cells[1], "ClusterRole/admin",
+        "ROLE is Kind/name of roleRef"
+    );
+    assert_eq!(
+        cells[3], "alice, bob",
+        "wide USERS joins User subjects with a comma and space"
+    );
+    assert_eq!(cells[4], "devs", "wide GROUPS lists Group subjects");
+    assert_eq!(cells[5], "ns/sa", "wide SERVICEACCOUNTS is namespace/name");
     o["metadata"]["name"] = json!("crb");
     let (names, _) = table("rbac.authorization.k8s.io", "clusterrolebindings", o);
-    assert_eq!(names.len(), 6);
+    assert_eq!(
+        names.len(),
+        6,
+        "ClusterRoleBinding shares the six-column shape"
+    );
 }
 
 #[test]
@@ -663,7 +800,49 @@ fn storageclass_marks_only_the_newest_default_in_a_list() {
             "VolumeBindingMode",
             "AllowVolumeExpansion",
             "Age"
-        ]
+        ],
+        "storageclass columns must match upstream"
+    );
+}
+
+#[test]
+fn column_descriptions_are_the_upstream_swagger_doc_text() {
+    let desc = |group: &str, plural: &str, column: &str| -> String {
+        let t = build_table(group, plural, Vec::<Value>::new());
+        t["columnDefinitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == column)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        desc("", "events", "Type"),
+        "Type of this event (Normal, Warning), new types could be added in the future",
+        "clients reading Table columnDefinitions must see upstream's SwaggerDoc text, not a paraphrase"
+    );
+    assert!(
+        desc("", "replicationcontrollers", "Desired")
+            .starts_with("Replicas is the number of desired replicas."),
+        "RC Desired must carry ReplicationControllerSpec.replicas doc"
+    );
+    assert_eq!(
+        desc("rbac.authorization.k8s.io", "clusterrolebindings", "Users"),
+        "Users in the clusterRoleBinding",
+        "upstream names the kind in camelCase in the wide-column description"
+    );
+    assert_eq!(
+        desc("rbac.authorization.k8s.io", "rolebindings", "Groups"),
+        "Groups in the roleBinding",
+        "upstream names the kind in camelCase in the wide-column description"
+    );
+    assert!(
+        desc("rbac.authorization.k8s.io", "clusterrolebindings", "Role")
+            .starts_with("roleRef can only reference a ClusterRole"),
+        "ClusterRoleBinding Role must carry the v1beta1 ClusterRoleBinding.roleRef doc"
     );
 }
 
