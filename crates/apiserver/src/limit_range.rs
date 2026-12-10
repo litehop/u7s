@@ -360,7 +360,7 @@ pub async fn apply_limit_ranges<S: Store>(
     // Process init containers and regular containers.
     let container_keys = ["initContainers", "containers"];
     for key in &container_keys {
-        if let Some(containers) = body["spec"][key].as_array_mut() {
+        if let Some(containers) = crate::util::array_mut(&mut body["spec"], key) {
             for container in containers {
                 let name = container["name"]
                     .as_str()

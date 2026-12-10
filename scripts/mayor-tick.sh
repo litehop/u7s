@@ -1077,7 +1077,7 @@ cleanup_merged_worktrees() {
 # not a worker dispatch.
 check_bd_ready() {
   local out id
-  out=$(bd ready --json --exclude-type decision,epic 2>/dev/null || echo '[]')
+  out=$(bd ready --json --limit 0 --exclude-type decision,epic 2>/dev/null || echo '[]')
   while IFS= read -r id; do
     [ -n "$id" ] && BD_READY_IDS+=("$id")
   done < <(printf '%s' "$out" | jq -r '.[].id' 2>/dev/null || true)

@@ -322,7 +322,7 @@ impl<S: Store> Reserver<'_, S> {
 fn drop_type_dependent_fields(spec: &mut Value) {
     let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
     if svc_type != "NodePort" && svc_type != "LoadBalancer" {
-        for p in spec["ports"].as_array_mut().into_iter().flatten() {
+        for p in crate::util::array_mut(spec, "ports").into_iter().flatten() {
             if let Some(o) = p.as_object_mut() {
                 o.remove("nodePort");
             }

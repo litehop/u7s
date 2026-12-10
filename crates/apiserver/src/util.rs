@@ -7,6 +7,16 @@ use crate::{
     status::{Status, StatusError},
 };
 
+/// Mutable view of `v[key]` when it is an array. `v[key].as_array_mut()` is wrong here:
+/// serde_json's `IndexMut` inserts `key: null` into an object that lacks it, so a mere
+/// look-up would serve `"initContainers": null` where upstream omits the empty slice.
+pub(crate) fn array_mut<'a>(
+    v: &'a mut serde_json::Value,
+    key: &str,
+) -> Option<&'a mut Vec<serde_json::Value>> {
+    v.get_mut(key)?.as_array_mut()
+}
+
 /// Validates a filesystem path supplied at the CLI boundary.
 /// Rejects paths containing `..` components to prevent traversal.
 /// Returns the path unchanged if valid.
@@ -734,6 +744,17 @@ pub(crate) mod sentinel_test_util {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A look-up that inserts `null` makes the apiserver serve `"initContainers": null`
+    /// where upstream omits the key.
+    #[test]
+    fn array_mut_does_not_insert_absent_key() {
+        let mut v = serde_json::json!({"a": [1], "n": null});
+        assert!(array_mut(&mut v, "missing").is_none());
+        assert!(array_mut(&mut v, "n").is_none());
+        array_mut(&mut v, "a").unwrap().push(2.into());
+        assert_eq!(v, serde_json::json!({"a": [1, 2], "n": null}));
+    }
 
     // -- resolve_dhat_backtrace_depth --
 

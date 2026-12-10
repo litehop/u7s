@@ -2246,7 +2246,7 @@ fn set_disruption_target_condition(
         "message": message,
         "lastTransitionTime": now
     });
-    if let Some(conditions) = pod["status"]["conditions"].as_array_mut() {
+    if let Some(conditions) = crate::util::array_mut(&mut pod["status"], "conditions") {
         if let Some(existing) = conditions
             .iter_mut()
             .find(|c| c["type"] == "DisruptionTarget")
@@ -2866,7 +2866,7 @@ pub(crate) fn apply_status_patch(
                 if let Some(order_val) = patch_obj.get("$setElementOrder/conditions") {
                     if let (Some(order_arr), Some(conds)) = (
                         order_val.as_array(),
-                        result["status"]["conditions"].as_array_mut(),
+                        crate::util::array_mut(&mut result["status"], "conditions"),
                     ) {
                         let order: Vec<&str> = order_arr
                             .iter()
@@ -3421,7 +3421,7 @@ fn merge_resize_for_qos(
         let Some(incoming_containers) = incoming["spec"][list_key].as_array() else {
             continue;
         };
-        if let Some(stored_containers) = result["spec"][list_key].as_array_mut() {
+        if let Some(stored_containers) = crate::util::array_mut(&mut result["spec"], list_key) {
             for stored_container in stored_containers.iter_mut() {
                 let stored_name = stored_container["name"].as_str().unwrap_or("");
                 let Some(incoming_c) = incoming_containers
@@ -3525,7 +3525,7 @@ pub(crate) fn apply_resize_patch(
         let Some(incoming_containers) = incoming["spec"][list_key].as_array() else {
             continue;
         };
-        if let Some(stored_containers) = result["spec"][list_key].as_array_mut() {
+        if let Some(stored_containers) = crate::util::array_mut(&mut result["spec"], list_key) {
             for stored_container in stored_containers.iter_mut() {
                 let stored_name = stored_container["name"].as_str().unwrap_or("");
                 let Some(incoming_container) = incoming_containers
@@ -5368,7 +5368,7 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
     //
     // NOTE: use immutable index checks before mutable access — serde_json's IndexMut autovivifies
     // intermediate null entries, which would corrupt volumes that have no projected field.
-    if let Some(volumes) = pod["spec"]["volumes"].as_array_mut() {
+    if let Some(volumes) = crate::util::array_mut(&mut pod["spec"], "volumes") {
         for vol in volumes.iter_mut() {
             // Guard: only enter if the volume has an actual projected.sources array.
             let has_projected_sources = vol
@@ -5379,7 +5379,10 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
             if !has_projected_sources {
                 continue;
             }
-            if let Some(sources) = vol["projected"]["sources"].as_array_mut() {
+            if let Some(sources) = vol
+                .get_mut("projected")
+                .and_then(|p| crate::util::array_mut(p, "sources"))
+            {
                 for src in sources.iter_mut() {
                     if src.get("downwardAPI").is_some_and(|d| d.is_object()) {
                         src["downwardAPI"]
@@ -5408,7 +5411,7 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
     // but no `requests.memory`, and `limits.memory` set, still gets `requests.memory`
     // defaulted from the limit.
     for containers_key in &["containers", "initContainers"] {
-        if let Some(containers) = pod["spec"][containers_key].as_array_mut() {
+        if let Some(containers) = crate::util::array_mut(&mut pod["spec"], containers_key) {
             for container in containers {
                 let limit_keys: Vec<String> = container["resources"]["limits"]
                     .as_object()
@@ -5444,9 +5447,9 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
     // start with "address already in use".
     if pod["spec"]["hostNetwork"].as_bool().unwrap_or(false) {
         for containers_key in &["containers", "initContainers"] {
-            if let Some(containers) = pod["spec"][containers_key].as_array_mut() {
+            if let Some(containers) = crate::util::array_mut(&mut pod["spec"], containers_key) {
                 for container in containers {
-                    if let Some(ports) = container["ports"].as_array_mut() {
+                    if let Some(ports) = crate::util::array_mut(container, "ports") {
                         for port in ports {
                             let host_port_unset = port["hostPort"].as_i64().unwrap_or(0) == 0;
                             if host_port_unset {
@@ -5466,7 +5469,7 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
     // Absent fieldRef.apiVersion causes kubelet "unsupported pod version: <empty>".
     // Absent port protocol causes KCM endpointslice controller to emit ports:[].
     for containers_key in &["containers", "initContainers", "ephemeralContainers"] {
-        if let Some(containers) = pod["spec"][containers_key].as_array_mut() {
+        if let Some(containers) = crate::util::array_mut(&mut pod["spec"], containers_key) {
             for container in containers {
                 // Default terminationMessagePolicy to "File", matching upstream
                 // SetDefaults_Container. Real clients (kubectl, client-go) already stamp
@@ -5502,7 +5505,7 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
                     };
                     container["imagePullPolicy"] = serde_json::Value::String(policy.to_string());
                 }
-                if let Some(env) = container["env"].as_array_mut() {
+                if let Some(env) = crate::util::array_mut(container, "env") {
                     for var in env {
                         // Guard: only enter if valueFrom.fieldRef already exists as an
                         // object. `var["valueFrom"]["fieldRef"]` (IndexMut) would
@@ -5528,7 +5531,7 @@ pub(crate) fn apply_pod_spec_defaults(pod: &mut serde_json::Value) {
                         }
                     }
                 }
-                if let Some(ports) = container["ports"].as_array_mut() {
+                if let Some(ports) = crate::util::array_mut(container, "ports") {
                     for port in ports {
                         if port["protocol"].is_null() {
                             port["protocol"] = serde_json::Value::String("TCP".to_string());
@@ -5608,7 +5611,7 @@ pub(crate) fn apply_pod_create_defaults(pod: &mut serde_json::Value) {
             "message": "pod not yet scheduled",
             "lastTransitionTime": now
         });
-        match pod["status"]["conditions"].as_array_mut() {
+        match crate::util::array_mut(&mut pod["status"], "conditions") {
             Some(arr) => arr.push(scheduled_false),
             None => pod["status"]["conditions"] = serde_json::json!([scheduled_false]),
         }
@@ -6643,7 +6646,7 @@ pub(crate) fn inject_sa_token_volume(pod: &mut serde_json::Value, pod_name: &str
             ]
         }
     });
-    match pod["spec"]["volumes"].as_array_mut() {
+    match crate::util::array_mut(&mut pod["spec"], "volumes") {
         Some(vols) => vols.push(new_vol),
         None => pod["spec"]["volumes"] = serde_json::json!([new_vol]),
     }
@@ -6657,7 +6660,7 @@ pub(crate) fn inject_sa_token_volume(pod: &mut serde_json::Value, pod_name: &str
         "readOnly": true
     });
     for containers_key in &["containers", "initContainers"] {
-        if let Some(containers) = pod["spec"][containers_key].as_array_mut() {
+        if let Some(containers) = crate::util::array_mut(&mut pod["spec"], containers_key) {
             for container in containers.iter_mut() {
                 let already_mounted = container["volumeMounts"]
                     .as_array()
@@ -6688,6 +6691,58 @@ mod create_defaults_tests {
             .as_array()
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn assert_no_null_values(v: &serde_json::Value, path: &str) {
+        match v {
+            serde_json::Value::Null => panic!(
+                "{path} is an explicit null: upstream omits empty slices and maps, and a \
+                 strict decoder (serde struct, protobuf-JSON) rejects null for a list"
+            ),
+            serde_json::Value::Object(m) => {
+                for (k, c) in m {
+                    assert_no_null_values(c, &format!("{path}.{k}"));
+                }
+            }
+            serde_json::Value::Array(a) => {
+                for (i, c) in a.iter().enumerate() {
+                    assert_no_null_values(c, &format!("{path}[{i}]"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A pod with no initContainers/ephemeralContainers/volumes/env/ports must be stored
+    /// and served without those keys; defaulting must not autovivify them as null.
+    #[test]
+    fn create_defaults_do_not_autovivify_absent_lists_as_null() {
+        let mut pod = serde_json::json!({
+            "metadata": {"name": "p"},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
+        });
+        apply_pod_create_defaults(&mut pod);
+        assert_no_null_values(&pod["spec"], "spec");
+        for key in ["initContainers", "ephemeralContainers", "volumes"] {
+            assert!(pod["spec"].get(key).is_none(), "spec.{key} must be absent");
+        }
+        for key in ["env", "ports"] {
+            assert!(
+                pod["spec"]["containers"][0].get(key).is_none(),
+                "containers[0].{key} must be absent"
+            );
+        }
+    }
+
+    /// hostNetwork pods take a separate defaulting branch over container ports.
+    #[test]
+    fn host_network_defaults_do_not_autovivify_ports_as_null() {
+        let mut pod = serde_json::json!({
+            "metadata": {"name": "p"},
+            "spec": {"hostNetwork": true, "containers": [{"name": "c", "image": "busybox"}]}
+        });
+        apply_pod_create_defaults(&mut pod);
+        assert_no_null_values(&pod["spec"], "spec");
     }
 
     fn default_toleration(key: &str) -> serde_json::Value {
