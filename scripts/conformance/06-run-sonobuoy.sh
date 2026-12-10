@@ -42,17 +42,24 @@ PROCS=""
 # [Feature:HPA] specs each run a resource-consumer fleet whose CPU requests sum
 # to several cores; 16 of them at once exceed an 8-vCPU node's allocatable CPU,
 # so consumer pods sit Pending (NodeResourcesFit) and every spec fails with
-# "only 0 pods started". The "verify decision stability" specs assert a 10 min
+# "only 0 pods started". Allocatable is 8000m minus ~740m of system pods, i.e.
+# 14 consumer pods of 500m; the largest specs peak at 5 pods, so 3 procs
+# (15 pods only if all three peak together) is the highest count that nearly
+# always fits, and 4 procs (20 pods) did not. The "verify decision stability" specs assert a 10 min
 # stasis between two scale stages (upstream: "~20 minutes each"); measured
 # worst case 1491 s, so the namespace watchdog is 1800/2100 s. The generic
 # 3600 s suite cap already covers the measured 2966 s focus run.
+# Only a focus made of [Feature:HPA] alternatives qualifies: a mixed focus
+# (e.g. 'ConfigMap|\[Feature:HPA\]') keeps the generic procs and watchdog.
 is_hpa_focus() {
-  case "$1" in *'Feature:HPA'*) return 0 ;; esac
-  return 1
+  local rest="${1//'\[Feature:HPA\]'/}"
+  [ "$rest" != "$1" ] || return 1
+  case "$rest" in *[!\|\(\)\ ]*) return 1 ;; esac
+  return 0
 }
 
 default_procs() {
-  if is_hpa_focus "$1"; then echo 4; else echo 16; fi
+  if is_hpa_focus "$1"; then echo 3; else echo 16; fi
 }
 
 # watchdog_thresholds <focus> prints "<active-seconds> <any-phase-seconds>".
