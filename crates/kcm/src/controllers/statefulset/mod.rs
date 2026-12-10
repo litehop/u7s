@@ -1243,6 +1243,7 @@ mod tests {
             tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
                 .await
                 .unwrap();
+            tls.flush().await.unwrap();
             let _ = tx.send(body);
         });
         let d = dir.display();

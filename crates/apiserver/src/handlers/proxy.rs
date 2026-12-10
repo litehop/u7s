@@ -4870,12 +4870,11 @@ mod tests {
             let n = tokio::io::AsyncReadExt::read(&mut tls, &mut buf)
                 .await
                 .unwrap();
-            tokio::io::AsyncWriteExt::write_all(
+            write_flushed(
                 &mut tls,
                 b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\n\r\n",
             )
-            .await
-            .unwrap();
+            .await;
             String::from_utf8_lossy(&buf[..n]).into_owned()
         });
 
@@ -6652,7 +6651,7 @@ mod tests {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -6685,15 +6684,14 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
             assert!(req.starts_with("POST "), "kubelet leg must POST: {req}");
-            stream
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\n\
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 101 Switching Protocols\r\n\
                       Connection: Upgrade\r\n\
                       Upgrade: SPDY/3.1\r\n\
                       X-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            )
+            .await;
 
             let mut received = vec![0u8; CLIENT_TO_KUBELET.len()];
             stream.read_exact(&mut received).await.unwrap();
@@ -6704,7 +6702,7 @@ mod tests {
                  TCP leg"
             );
 
-            stream.write_all(KUBELET_TO_CLIENT).await.unwrap();
+            write_flushed(&mut stream, KUBELET_TO_CLIENT).await;
         });
 
         // Trust the mock kubelet's own cert — not an unrelated one — or the outbound
@@ -7121,7 +7119,7 @@ mod tests {
     async fn portforward_kubelet_leg_uses_raw_spdy_upgrade() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -7150,15 +7148,14 @@ mod tests {
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
             let _ = tx.send(request);
 
-            stream
-                .write_all(
-                    b"HTTP/1.1 101 Switching Protocols\r\n\
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 101 Switching Protocols\r\n\
                       Connection: Upgrade\r\n\
                       Upgrade: SPDY/3.1\r\n\
                       X-Stream-Protocol-Version: portforward.k8s.io\r\n\r\n",
-                )
-                .await
-                .unwrap();
+            )
+            .await;
         });
 
         let params = PortforwardParams {
@@ -7234,12 +7231,12 @@ mod tests {
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).await.unwrap();
             let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
-            stream.write_all(response).await.unwrap();
+            write_flushed(&mut stream, response).await;
             if response.starts_with(b"HTTP/1.1 101") {
                 let mut ping = [0u8; 4];
                 stream.read_exact(&mut ping).await.unwrap();
                 assert_eq!(&ping, b"ping", "client bytes must reach kubelet verbatim");
-                stream.write_all(b"pong").await.unwrap();
+                write_flushed(&mut stream, b"pong").await;
             }
             let _ = stream.shutdown().await;
         });
@@ -10268,7 +10265,7 @@ mod tests {
     async fn build_pod_proxy_client_insecure_https_skips_cert_verification() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -10292,10 +10289,11 @@ mod tests {
             let mut stream = acceptor.accept(tcp).await.unwrap();
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            )
+            .await;
         });
 
         // No CA is configured at all — only insecure_https=true should let this succeed.
@@ -10345,7 +10343,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -10384,20 +10382,16 @@ mod tests {
             let _ = tx.send(first_line);
 
             // Reply 200 Connection established.
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await
-                .unwrap();
+            write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
 
             // Serve a minimal HTTP response for the pod request that follows.
             let mut buf2 = [0u8; 512];
             let _ = stream.read(&mut buf2).await;
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
-                )
-                .await
-                .unwrap();
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .await;
         });
 
         let result = pod_proxy_via_connect_tunnel(
@@ -10460,7 +10454,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -10499,19 +10493,17 @@ mod tests {
             // Accept and acknowledge CONNECT, exactly like the plain-HTTP tunnel test.
             let mut buf = [0u8; 512];
             let _ = outer.read(&mut buf).await.unwrap();
-            outer
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await
-                .unwrap();
+            write_flushed(&mut outer, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
 
             // is_https=true must now negotiate a second TLS session over this tunnel.
             let mut inner = inner_acceptor.accept(outer).await.unwrap();
             let mut buf2 = [0u8; 512];
             let _ = inner.read(&mut buf2).await;
-            inner
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ntls ok")
-                .await
-                .unwrap();
+            write_flushed(
+                &mut inner,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\ntls ok",
+            )
+            .await;
         });
 
         // Bounded so a revert that drops the TLS upgrade fails fast instead of hanging:
@@ -10746,7 +10738,7 @@ mod tests {
     /// for the bare pod-proxy-root and named-port HTML cases.
     #[tokio::test]
     async fn pod_proxy_rewrites_relative_html_links() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -10763,7 +10755,7 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html_body}",
                 html_body.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            write_flushed(&mut stream, response.as_bytes()).await;
         });
 
         let state = make_state();
@@ -10840,7 +10832,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -10865,10 +10857,7 @@ mod tests {
 
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await.unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await
-                .unwrap();
+            write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
 
             let mut buf2 = [0u8; 512];
             let _ = stream.read(&mut buf2).await;
@@ -10877,7 +10866,7 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html_body}",
                 html_body.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            write_flushed(&mut stream, response.as_bytes()).await;
         });
 
         let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory db"));
@@ -10941,7 +10930,7 @@ mod tests {
     /// here would silently rewrite links to the wrong (pod-shaped) path.
     #[tokio::test]
     async fn service_proxy_rewrites_relative_html_links() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -10958,7 +10947,7 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html_body}",
                 html_body.len()
             );
-            stream.write_all(response.as_bytes()).await.unwrap();
+            write_flushed(&mut stream, response.as_bytes()).await;
         });
 
         let state = make_state();
@@ -11093,7 +11082,7 @@ mod tests {
     /// against a plain-HTTP loopback fake, so the loopback guard stays untouched.
     #[tokio::test]
     async fn node_proxy_forwards_upstream_content_type() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -11102,12 +11091,11 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
-                )
-                .await
-                .unwrap();
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await;
         });
 
         let resp = forward_to_kubelet(
@@ -12527,7 +12515,7 @@ mod tests {
     /// the loopback guard.
     #[tokio::test]
     async fn node_proxy_handler_forwards_request_to_node_address() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -12540,10 +12528,11 @@ mod tests {
                     let (mut stream, _) = listener.accept().await.unwrap();
                     let mut buf = [0u8; 512];
                     let _ = stream.read(&mut buf).await;
-                    stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nkubelt")
-                        .await
-                        .unwrap();
+                    write_flushed(
+                        &mut stream,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nkubelt",
+                    )
+                    .await;
                 });
 
                 let state = make_state();
@@ -12613,7 +12602,7 @@ mod tests {
     /// konnectivity proxy is configured.
     #[tokio::test]
     async fn pod_proxy_forwards_upstream_content_type() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -12625,12 +12614,8 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await;
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok",
-                )
-                .await
-                .unwrap();
+            write_flushed(&mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nok").await;
         });
 
         let state = make_state();
@@ -12728,7 +12713,7 @@ mod tests {
     /// with "unsupported cmd: ''" even though the pod was healthy and reachable.
     #[tokio::test]
     async fn pod_proxy_forwards_query_string() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -12743,10 +12728,7 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
             let _ = tx.send(request.lines().next().unwrap_or("").to_string());
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
+            write_flushed(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
         });
 
         let state = make_state();
@@ -12807,7 +12789,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::ServerConfig;
         use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -12835,20 +12817,18 @@ mod tests {
             // dedicated test, this one only cares about what follows the tunnel.
             let mut buf = [0u8; 512];
             let _ = stream.read(&mut buf).await.unwrap();
-            stream
-                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                .await
-                .unwrap();
+            write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n").await;
 
             // Read the pod's HTTP request sent over the now-open tunnel.
             let mut buf2 = [0u8; 512];
             let n = stream.read(&mut buf2).await.unwrap();
             let request = String::from_utf8_lossy(&buf2[..n]).to_string();
             let _ = tx.send(request.lines().next().unwrap_or("").to_string());
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
+            write_flushed(
+                &mut stream,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+            )
+            .await;
         });
 
         let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory db"));
@@ -13993,7 +13973,7 @@ mod tests {
     /// through its frontend Service) still dropping cmd/key/value query params.
     #[tokio::test]
     async fn service_proxy_forwards_query_string() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
 
         let (backend_ip, _upstream_guard) = test_backend_ip().await;
@@ -14008,10 +13988,7 @@ mod tests {
             let n = stream.read(&mut buf).await.unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).to_string();
             let _ = tx.send(request.lines().next().unwrap_or("").to_string());
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                .await
-                .unwrap();
+            write_flushed(&mut stream, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
         });
 
         let state = make_state();
