@@ -103,6 +103,14 @@ after Phase 4: unmeasured guess, 20-40 MiB.
   the restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB). Restart is
   `run-all.sh --stack-only --keep-store`; 100 pods = 10 Deployments x 10 replicas.
 
+## HPA divergence from upstream (operator decision D1, 2026-12-10)
+
+The HPA lists its target's pods live by selector at each reconcile
+(`controllers/hpa/clients/pods.rs`) instead of reading a pod lister as upstream does. The
+shared pod projection omits requests, Ready times and `startTime`; extending it would charge
+every cluster, while a live LIST costs only where an HPA exists. Results are the same; the
+price is one LIST per HPA per sync.
+
 ## Phase 2 decisions (operator, 2026-11-30)
 
 - One informer per resource (list path plus field selector), shared by every

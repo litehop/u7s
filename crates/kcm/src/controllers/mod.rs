@@ -78,6 +78,9 @@ controllers![
     ttl_after_finished,
     volumeattributesclass_protection,
 ];
+
+pub mod hpa;
+
 #[cfg(test)]
 mod tests {
     use super::*;
