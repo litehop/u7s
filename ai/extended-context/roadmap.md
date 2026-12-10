@@ -75,22 +75,23 @@ excluded) under 128 MiB. Peak PSS 2026-10-15: kubelet 82-114 MiB, KCM
 76-81, CRI-O 75-84, apiserver 27-31.
 
 ### Release gate — 20-pod burst on 1 GiB / 1 vCPU
-Releases must pass the 1 GiB / 1 vCPU no-swap burst test: WordPress +
-MariaDB, then a 20-pod burst. Lowered to 20 pods by the operator on
-2026-11-05. Harness: `scripts/release-gate/`
-(`mayor-6uez9`); noisy hosts yield INVALID, re-run by `--confirm`.
+Releases must pass the no-swap burst test: WordPress +
+MariaDB, then a 20-pod burst. Lowered to 20 pods by operator
+2026-11-05. Harness: `scripts/release-gate/`; noisy hosts yield INVALID, re-run by `--confirm`.
 
 Overload is not a goal; limits are documented via stamped capacity
 benchmarks the CHANGELOG cites (`mayor-jedol`). A kubepods memory cap does
-not make a 1 GiB node recover (`mayor-pzhtd`).
+not make a 1 GiB / 1 vCPU node recover (`mayor-pzhtd`).
 
-The authoritative gate runs on a real 1-vCPU GCP VM (n1-custom-1-1024,
-operator 2026-11-04); Not fully built:
-`mayor-p3ktl` is in progress and `mayor-6uez9` is open-partial. Cert
-rotation no longer blocks releases (operator 2026-10-23): leaf rotation is
-proven by pki-rotation-e2e (#1918); `mayor-bjuu2` makes it required.
-EXPERIMENT `144d9880` on GCP (`mayor-3g1og`): default install (with beep)
-passed 4/4, burst 7-10 s, no OOM; without-beep not run (no opt-out).
+The authoritative gate runs on a GCP VM (n1-custom-1-1024,
+operator 2026-11-04); not fully built: `mayor-p3ktl` in progress,
+`mayor-6uez9` open-partial. Cert rotation no longer blocks releases
+(operator 2026-10-23): proven by pki-rotation-e2e (#1918); `mayor-bjuu2`
+makes it required.
+EXPERIMENT `144d9880` (`mayor-3g1og`; unreleased main, GCP experiment mode,
+not release-authoritative; tarball hand-repacked with kubectl and CNI
+plugins, `mayor-jvkdb`): default install (with beep) passed 4/4, burst
+7-10 s, no OOM; without-beep not run (no opt-out).
 
 ### Gate 5 — Correctness beyond Conformance (ongoing, opportunistic)
 Representative workloads (WordPress+MariaDB, GPU-request, Argo CD) and
