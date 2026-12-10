@@ -3,6 +3,7 @@
 #
 # Usage: cloud-two-node.sh --release <tag> [--keep] [--dual-stack] [--machine-type <type>] [--w1-subnet <subnet>]
 #                          [--external-traffic-policy <policies>] [--beep-evidence <collector>] [--skip-sonobuoy]
+#                          [--wireguard]
 #   --release       mirror tag to install (https://u7s.dekiru.tech/<tag>/install.sh); needs a release
 #                   whose install.sh has --mint-join-token
 #   --keep          leave every VPS this run created up and print how to reach them
@@ -20,6 +21,13 @@
 #                   the request's TCP 5-tuple in the ingress node's FLOW_TABLE, then runs the MTU step
 #                   (e-mtu-*); with --dual-stack it first runs the v4-only --pod-cidr negative control
 #   --skip-sonobuoy skip the --dual-stack sonobuoy focus
+#   --wireguard     join cp and w1 over a wg0 WireGuard mesh (keys generated on each node, never leaving it;
+#                   10.200.0.1 and .2, MTU 1380, endpoints the VPC addresses): install.sh gets --iface wg0 on both,
+#                   the join URL is the tunnel address, the nodes' InternalIPs must be the wg0 addresses and
+#                   cross-node pod traffic must raise the wg0 transfer counters. Stops after webhook-smoke (the
+#                   client VPS is not on wg0, so the LoadBalancer check is skipped); rejects --dual-stack,
+#                   --beep-evidence and --external-traffic-policy. Measured on v0.4.7, two e2-micro Spot VPSes:
+#                   13.6 min wall clock, under $0.01 of compute and disk (estimate from list prices)
 # Creates VPSes cp and w1 (plus client when the release bundles beep), installs on cp, mints a
 # join token there and passes it to w1 on stdin, then asserts in order: both nodes Ready; a pod
 # pinned to w1 Running; logs/exec on it (apiserver -> InternalIP:10250); cross-node pod-to-pod;
@@ -38,7 +46,7 @@ GCP="$ROOT/scripts/gcp"
 # shellcheck source=../gcp/lib.sh
 . "$GCP/lib.sh"
 
-usage() { sed -n '2,22p' "$0" >&2; exit 2; }
+usage() { sed -n '2,30p' "$0" >&2; exit 2; }
 
 RELEASE=
 KEEP=0
@@ -48,6 +56,7 @@ W1_SUBNET="$GCP_NETWORK"
 POLICIES=
 EVIDENCE=
 SKIP_SONOBUOY=0
+WG=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --release) [ $# -ge 2 ] || usage; RELEASE="$2"; shift 2 ;;
@@ -58,6 +67,7 @@ while [ $# -gt 0 ]; do
     --external-traffic-policy) [ $# -ge 2 ] || usage; POLICIES="$2"; shift 2 ;;
     --beep-evidence) [ $# -ge 2 ] || usage; EVIDENCE="$2"; shift 2 ;;
     --skip-sonobuoy) SKIP_SONOBUOY=1; shift ;;
+    --wireguard) WG=1; shift ;;
     *) usage ;;
   esac
 done
@@ -68,6 +78,11 @@ case "$POLICIES" in ""|Cluster|Local|Cluster,Local|Local,Cluster) ;; *) usage ;;
 if [ -n "$EVIDENCE" ]; then
   [ -f "$EVIDENCE" ] && [ -r "$EVIDENCE" ] || { echo "--beep-evidence: $EVIDENCE is not a readable file" >&2; exit 2; }
   command -v jq >/dev/null || { echo "--beep-evidence needs jq locally (FLOW_TABLE check)" >&2; exit 2; }
+fi
+if [ "$WG" = 1 ]; then
+  [ "$DUAL" = 0 ] || { echo "--wireguard is IPv4 only (dual-stack over the tunnel is untested)" >&2; exit 2; }
+  [ -z "$EVIDENCE" ] || { echo "--wireguard cannot combine with --beep-evidence (its MTU asserts expect the VPC NIC, and the collector clients are not on wg0)" >&2; exit 2; }
+  [ -z "$POLICIES" ] || { echo "--wireguard skips the LoadBalancer checks, so --external-traffic-policy would do nothing" >&2; exit 2; }
 fi
 [ -n "$MACHINE_TYPE" ] || { [ "$DUAL" = 1 ] && MACHINE_TYPE=e2-standard-2; } || true
 [ -z "$MACHINE_TYPE" ] || export U7S_GCP_MACHINE_TYPE="$MACHINE_TYPE"
@@ -103,6 +118,14 @@ SONOBUOY_VERSION=0.57.5
 SONOBUOY_SHA256_AMD64=7c5c2250e5103c98f4dad2bcab86baf954e319c57c419c113f28f5060e62f129
 SONOBUOY_SHA256_ARM64=ec482b5d1ec237f4c94b6fd7be5a69f95678a4331001b3edcb6ad7835ec40695
 SONOBUOY_FOCUS='IPv6DualStack|dual-stack|DualStack|ipFamilyPolicy'
+WG_IFACE=wg0
+WG_PORT=51820
+WG_CP_IP=10.200.0.1
+WG_W1_IP=10.200.0.2
+# The VPC NIC's 1460 minus WireGuard's 80 (docs/networking-vpn.md).
+WG_MTU=1380
+WG_PROBES=20
+WG_MIN_BYTES=4096
 SONOBUOY_POLLS="${U7S_E2E_SONOBUOY_POLLS:-360}"
 SB="sudo sonobuoy --kubeconfig /var/lib/u7s/kubeconfig"
 
@@ -403,8 +426,78 @@ spec:
 YAML
 }
 
+# wg_keygen NODE: installs wireguard-tools and makes the key pair on NODE; prints only the public key.
+# The private key stays in /etc/wireguard/wg0.key (0600) and never reaches argv, stdin or a log.
+wg_keygen() {
+  vps ssh "$1" -- 'sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; sudo apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq wireguard-tools >/dev/null && sudo sh -c "umask 077; mkdir -p /etc/wireguard; wg genkey | tee /etc/wireguard/wg0.key | wg pubkey"'
+}
+
+# wg_conf MY_TUNNEL_IP PEER_TUNNEL_IP PEER_PUBKEY PEER_ENDPOINT_IP: wg0.conf without its [Interface]
+# header and PrivateKey; wg_apply puts those on the node. Only the peer's tunnel /32 is routed:
+# flannel carries pod traffic between node addresses.
+wg_conf() {
+  printf 'Address = %s/24\nListenPort = %s\nMTU = %s\n\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%s\nPersistentKeepalive = 25\n' \
+    "$1" "$WG_PORT" "$WG_MTU" "$3" "$2" "$4" "$WG_PORT"
+}
+
+# wg_apply NODE: reads wg_conf output on stdin, adds the node-local private key and brings wg0 up.
+wg_apply() {
+  vps ssh "$1" -- "sudo sh -c 'umask 077; { echo \"[Interface]\"; echo \"PrivateKey = \$(cat /etc/wireguard/wg0.key)\"; cat; } >/etc/wireguard/wg0.conf' && sudo systemctl enable --now wg-quick@$WG_IFACE"
+}
+
+# The tunnel must pass a full-MTU DF packet cp -> w1 before install.sh trusts wg0.
+wg_ping() {
+  local _
+  for _ in $(seq 1 30); do
+    on_cp "ping -c 3 -W 2 -M do -s $((WG_MTU - 28)) $WG_W1_IP" && return 0
+    sleep "$SLEEP"
+  done
+  return 1
+}
+
+# wg_up: leaves wg0 up on both nodes with WG_CP_IP / WG_W1_IP.
+wg_up() {
+  local cpk w1k pat='^[A-Za-z0-9+/]{43}=$'
+  cpk="$(wg_keygen "$CP")" || fail "generating the WireGuard key on $CP"
+  w1k="$(wg_keygen "$W1")" || fail "generating the WireGuard key on $W1"
+  [[ "$cpk" =~ $pat ]] && [[ "$w1k" =~ $pat ]] || fail "no WireGuard public key from the nodes (cp '$cpk', w1 '$w1k')"
+  step wg-configure-cp wg_apply "$CP" < <(wg_conf "$WG_CP_IP" "$WG_W1_IP" "$w1k" "$W1_VPC_IP")
+  step wg-configure-w1 wg_apply "$W1" < <(wg_conf "$WG_W1_IP" "$WG_CP_IP" "$cpk" "$CP_VPC_IP")
+  step wg-ping wg_ping
+}
+
+# wg_bytes: "<rx> <tx>" summed over cp's peers.
+wg_bytes() { on_cp "sudo wg show $WG_IFACE transfer" | awk '{rx += $2; tx += $3} END {print rx + 0, tx + 0}'; }
+
+assert_wg_nodes() {
+  local n want ips
+  for n in "$CP_NODE:$WG_CP_IP" "$W1:$WG_W1_IP"; do
+    want="${n##*:}"; n="${n%:*}"
+    ips="$(node_ips "$n")" || fail "reading InternalIPs of node $n"
+    [ "$ips" = "$want" ] || fail "node $n InternalIP is '$ips', not its $WG_IFACE address $want (the join did not go over wg0)"
+    echo "PASS: node $n InternalIP is its $WG_IFACE address $want"
+  done
+}
+
+# Pod-to-pod connects from cp to w1 must raise both wg0 counters: flannel's VXLAN rides wg0, so the
+# traffic cannot have taken the VPC path.
+assert_wg_traffic() {
+  local before after brx btx arx atx pip i
+  before="$(wg_bytes)" || fail "reading wg show transfer on $CP"
+  pip="$(on_cp "$KC get pod pin -o jsonpath='{.status.podIP}'")" || fail "reading the pod IP of pin"
+  for i in $(seq 1 "$WG_PROBES"); do
+    on_cp "$KC exec peer -- /agnhost connect $pip:8080 --timeout=10s" || fail "pod-to-pod connect $i/$WG_PROBES to $pip"
+  done
+  after="$(wg_bytes)" || fail "reading wg show transfer on $CP"
+  read -r brx btx <<<"$before"; read -r arx atx <<<"$after"
+  echo "wg show $WG_IFACE transfer on cp: before rx=$brx tx=$btx, after rx=$arx tx=$atx"
+  [ $((arx - brx)) -ge "$WG_MIN_BYTES" ] && [ $((atx - btx)) -ge "$WG_MIN_BYTES" ] \
+    || fail "$WG_PROBES cross-node pod connects moved less than $WG_MIN_BYTES B through $WG_IFACE each way: the pod traffic does not use the tunnel"
+  echo "PASS: cross-node pod traffic crossed $WG_IFACE (rx +$((arx - brx)) B, tx +$((atx - btx)) B)"
+}
+
 # The join token only ever travels on stdin: never in argv, a log or the results directory.
-join_w1() { printf '%s\n' "$1" | vps ssh "$W1" -- sudo bash /tmp/install.sh --join "https://$CP_IP:6443" --token - --ca-cert-hash "$2" --node-name "$W1"; }
+join_w1() { printf '%s\n' "$1" | vps ssh "$W1" -- sudo bash /tmp/install.sh --join "https://$CP_IP:6443" --token - --ca-cert-hash "$2" --node-name "$W1" ${IFACE_ARGS:-}; }
 apply_pods() { { pod_yaml pin "$W1"; echo ---; pod_yaml peer "$CP_NODE"; } | on_cp "$KC apply -f -"; }
 webhook_smoke() {
   vps scp "$ROOT/scripts/e2e-workload/webhook-smoke.sh" "$CP:/tmp/webhook-smoke.sh" &&
@@ -713,6 +806,16 @@ W1_IP="$(internal_ip "$W1")"
 echo "cp=$CP ($CP_IP) w1=$W1"
 
 INSTALL_ARGS=
+IFACE_ARGS=
+CP_VPC_IP="$CP_IP"
+W1_VPC_IP="$W1_IP"
+if [ "$WG" = 1 ]; then
+  wg_up
+  CP_IP="$WG_CP_IP"
+  W1_IP="$WG_W1_IP"
+  IFACE_ARGS="--iface $WG_IFACE"
+  INSTALL_ARGS=" $IFACE_ARGS"
+fi
 [ "$DUAL" = 0 ] || INSTALL_ARGS=" --cluster-cidr $DUAL_CLUSTER_CIDR --service-cidr $DUAL_SERVICE_CIDR"
 step install-cp on_cp "curl -fsSL $INSTALL_URL -o /tmp/install.sh && sudo bash /tmp/install.sh$INSTALL_ARGS"
 
@@ -744,6 +847,13 @@ if [ "$DUAL" = 1 ]; then
   step apply-ds apply_ds
   step dnsc-running on_cp "$KC wait --for=condition=Ready pod/dnsc --timeout=300s"
   step dual-workload assert_dual_workload
+fi
+
+if [ "$WG" = 1 ]; then
+  assert_wg_nodes
+  assert_wg_traffic
+  echo "SKIPPED: loadbalancer (--wireguard: the client VPS is not on $WG_IFACE and cannot reach a node address)"
+  exit 0
 fi
 
 daemonsets="$(on_cp "$KC -n kube-system get ds -o name" 2>/dev/null)" || fail "listing kube-system DaemonSets on $CP"

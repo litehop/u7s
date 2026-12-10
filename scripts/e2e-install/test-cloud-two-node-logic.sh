@@ -94,6 +94,11 @@ case "$*" in
       # The DF ping loop really runs, against a fake ping that passes up to the stub's path limit.
       *"for s in "*"ping -"*)
         all="$*"; PATH="$STUB_PINGBIN:$PATH" bash -c "${all#* -- }" ;;
+      *"ssh u7s-e2e-t-cp "*"wg genkey"*) echo "${STUB_WG_PUB_CP-ccccccccccccccccccccccccccccccccccccccccccc=}" ;;
+      *"ssh u7s-e2e-t-w1 "*"wg genkey"*) echo "${STUB_WG_PUB_W1-wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=}" ;;
+      *"wg show wg0 transfer"*)
+        n=$(( $(cat "$STUB_LOG.wg" 2>/dev/null || echo 0) + ${STUB_WG_STEP-50000} )); echo "$n" >"$STUB_LOG.wg"
+        printf 'KEY\t%s\t%s\n' "$n" "$n" ;;
       *"ssh u7s-e2e-t-probe "*"curl-rc="*) [ "$admitted" = 1 ] && echo curl-rc=0 || echo "curl-rc=${STUB_PROBE_RC-28}" ;;
       # Beep with only the v4 --pod-cidr drops v6 to the pod.
       *"ssh u7s-e2e-t-client "*"curl-rc="*) { [ -e "$STUB_LOG.v4only" ] && [ -z "${STUB_V6_LEAK:-}" ]; } && echo curl-rc=28 || echo curl-rc=0 ;;
@@ -113,12 +118,13 @@ case "$*" in
         echo "  install.sh --join https://127.0.0.1:6443 \\"
         echo "    --ca-cert-hash $STUB_HASH --tarball <path> --node-name <name>" ;;
       *"get nodes -o wide"*)
-        echo "u7s-e2e-t-w1.zone.internal Ready <none> 1m v1.37.3 10.80.0.3 <none> Ubuntu"
+        echo "u7s-e2e-t-w1.zone.internal Ready <none> 1m v1.37.3 ${STUB_NODEIP_W1-10.80.0.3} <none> Ubuntu"
         case "${STUB_NODES:-one}" in
-          one|dup) echo "u7s-e2e-t-cp.zone.internal Ready <none> 1m v1.37.3 10.80.0.2 <none> Ubuntu" ;;
+          one|dup) echo "u7s-e2e-t-cp.zone.internal Ready <none> 1m v1.37.3 ${STUB_NODEIP_CP-10.80.0.2} <none> Ubuntu" ;;
         esac
         [ "${STUB_NODES:-one}" != dup ] || echo "u7s-e2e-t-cp2.zone.internal Ready <none> 1m v1.37.3 10.80.0.2 <none> Ubuntu" ;;
       *"status.addresses"*)
+        [ -z "${STUB_NODEIP_CP:-}" ] || { case "$*" in *-cp.*) echo "$STUB_NODEIP_CP" ;; *) echo "${STUB_NODEIP_W1-10.200.0.2}" ;; esac; exit 0; }
         case "$*" in *-cp.*) echo "10.80.0.2 ${STUB_NODE_V6-2600:1900::2}" ;; *) echo "10.80.0.3 ${STUB_NODE_V6-2600:1900::3}" ;; esac ;;
       *"spec.podCIDRs"*) echo "${STUB_PODCIDRS-10.244.0.0/24 fd00:244::/64}" ;;
       *"spec.clusterIPs"*) echo "${STUB_CLUSTERIPS-10.96.0.50 fd00:96::50}" ;;
@@ -153,7 +159,7 @@ chmod +x "$TMP/bin/gcloud"
 
 # run args... -> OUT, RC, LOG (gcloud argv), STDIN (everything piped into ssh), RES (results dir contents)
 run() {
-  : >"$TMP/log"; : >"$TMP/log.stdin"; rm -rf "$TMP/res" "$TMP/log.fw" "$TMP/log.local" "$TMP/log.v4only" "$TMP/log.retr"
+  : >"$TMP/log"; : >"$TMP/log.stdin"; rm -rf "$TMP/res" "$TMP/log.fw" "$TMP/log.local" "$TMP/log.v4only" "$TMP/log.retr" "$TMP/log.wg"
   RC=0
   # The wrapper records its own PID, which exec keeps for the script, so the stub can SIGTERM exactly
   # the script (a process-table search also matches the script's subshells, whose PIDs can be lower).
@@ -628,6 +634,57 @@ STUB_CTRL_LOG="all quiet" STUB_OPS="x preempted" run "${EV_ARGS[@]}"
 assert "a preempted run skips the restore (cp is gone) and still deletes the VPSes" \
   "$(rc_is 3)$(has 'RESULT: PREEMPTED' "$OUT")$(has 'NOT RESTORED: PREEMPTED' "$OUT")$(hasnt '+= [' "$LOG")$(has 'instances delete u7s-e2e-t-cp ' "$LOG")"
 unset STUB_BEEP STUB_INGRESS STUB_INGRESS_LOCAL STUB_EVIDENCE
+
+# --- --wireguard
+CPK=ccccccccccccccccccccccccccccccccccccccccccc=
+W1K=wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=
+for bad in --dual-stack "--beep-evidence $0" "--external-traffic-policy Local"; do
+  # shellcheck disable=SC2086
+  run --release v0.4.7 --wireguard $bad
+  assert "--wireguard with $bad is rejected before any VPS exists (an unsupported combination must not bill)" \
+    "$(rc_is 2)$(hasnt 'instances create' "$LOG")"
+done
+STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_BEEP=1 run --release v0.4.7 --wireguard
+assert "--wireguard passes and skips the LoadBalancer check (the client VPS is not on wg0)" \
+  "$(rc_is 0)$(has 'SKIPPED: loadbalancer (--wireguard' "$OUT")$(hasnt 'instances create u7s-e2e-t-client' "$LOG")"
+assert "install.sh runs with --iface wg0 on cp (without it install.sh picks the VPC NIC and the join bypasses the tunnel)" \
+  "$(has 'sudo bash /tmp/install.sh --iface wg0' "$LOG")"
+assert "w1 joins the cp's tunnel address with --iface wg0, not the VPC address" \
+  "$(has '--join https://10.200.0.1:6443' "$LOG")$(hasnt '--join https://10.80.0.2' "$LOG")$(has '--node-name u7s-e2e-t-w1 --iface wg0' "$LOG")"
+assert "keys are generated on each node, so no private key crosses the wire" \
+  "$([ "$(grep -c 'wg genkey | tee /etc/wireguard/wg0.key | wg pubkey' <<<"$LOG")" = 2 ] && echo 1 || echo 0)"
+assert "no PrivateKey value reaches argv, stdin, the run log or the results (only the node-local file is read, on the node)" \
+  "$(grep -qE 'PrivateKey = [A-Za-z0-9+/]{20}' <<<"$LOG$STDIN$OUT$RES" && echo 0 || echo 1)$(has 'cat /etc/wireguard/wg0.key' "$LOG")"
+assert "each peer lists the other's public key, its /32 tunnel IP and its VPC endpoint (swapped keys would never handshake)" \
+  "$(grep -A1 "PublicKey = $W1K" <<<"$STDIN" | grep -qF 'AllowedIPs = 10.200.0.2/32' && echo 1 || echo 0)$(grep -A2 "PublicKey = $W1K" <<<"$STDIN" | grep -qF 'Endpoint = 10.80.0.3:51820' && echo 1 || echo 0)$(grep -A1 "PublicKey = $CPK" <<<"$STDIN" | grep -qF 'AllowedIPs = 10.200.0.1/32' && echo 1 || echo 0)$(grep -A2 "PublicKey = $CPK" <<<"$STDIN" | grep -qF 'Endpoint = 10.80.0.2:51820' && echo 1 || echo 0)"
+assert "wg0 gets the tunnel addresses and MTU 1380 (the VPC's 1460 minus WireGuard's 80)" \
+  "$(has 'Address = 10.200.0.1/24' "$STDIN")$(has 'Address = 10.200.0.2/24' "$STDIN")$([ "$(grep -c 'MTU = 1380' <<<"$STDIN")" = 2 ] && echo 1 || echo 0)$(has 'PersistentKeepalive = 25' "$STDIN")"
+assert "unattended-upgrades is stopped on both nodes before apt runs (it held the dpkg lock for 5+ min on an e2-micro and failed install.sh's apt-get)" \
+  "$([ "$(grep -c 'disable --now unattended-upgrades.service' <<<"$LOG")" = 2 ] && echo 1 || echo 0)"
+assert "the tunnel is proven with a full-MTU DF ping before install (1380 - 28 = 1352)" \
+  "$(has 'ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")"
+assert "the cp node is found by its wg0 InternalIP" "$(has 'node/u7s-e2e-t-cp.zone.internal' "$LOG")"
+assert "pod traffic over wg0 is reported with counters" "$(has 'PASS: cross-node pod traffic crossed wg0' "$OUT")"
+assert "cleanup still deletes both VPSes after a wireguard run" \
+  "$(has 'instances delete u7s-e2e-t-cp ' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")"
+STUB_NODEIP_CP=10.80.0.2 STUB_NODEIP_W1=10.200.0.2 run --release v0.4.7 --wireguard
+assert "a cp whose InternalIP is the VPC address fails: wg0 would be bypassed" \
+  "$(rc_is 1)$(has 'no node with InternalIP 10.200.0.1' "$OUT")"
+STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.80.0.3 run --release v0.4.7 --wireguard
+assert "a w1 that joined on its VPC address fails the InternalIP assert" \
+  "$(rc_is 1)$(has 'not its wg0 address 10.200.0.2' "$OUT")"
+STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_WG_STEP=0 run --release v0.4.7 --wireguard
+assert "flat wg0 counters fail: pod traffic that bypasses the tunnel must not pass" \
+  "$(rc_is 1)$(has 'the pod traffic does not use the tunnel' "$OUT")$(has 'RESULT: FAIL' "$OUT")"
+STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_WG_PUB_W1=notakey run --release v0.4.7 --wireguard
+assert "a bogus public key fails before any config is written" \
+  "$(rc_is 1)$(has 'no WireGuard public key' "$OUT")$(hasnt 'wg-quick@wg0' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")"
+STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_FAIL_MATCH="-M do -s 1352" run --release v0.4.7 --wireguard
+assert "a tunnel that never passes a ping fails before install and still deletes the VPSes" \
+  "$(rc_is 1)$(has 'wg-ping' "$OUT")$(hasnt 'sudo bash /tmp/install.sh --iface' "$LOG")$(has 'instances delete u7s-e2e-t-cp ' "$LOG")"
+run --release v0.4.0-snapshot.1
+assert "without --wireguard nothing touches wg0 (the default path is unchanged)" \
+  "$(rc_is 0)$(hasnt 'wg-quick' "$LOG")$(hasnt '--iface' "$LOG")"
 
 # --- redaction and interrupts
 STUB_LEAK=1 STUB_FAIL_MATCH="wait --for=condition=Ready node" run --release v0.4.0-snapshot.1

@@ -28,6 +28,23 @@ Verified on GCP with two nodes in separate VPCs (public IPs only) on
 5. Each worker: `echo <token> | sudo bash install.sh --join https://10.200.0.1:6443
    --token - --ca-cert-hash sha256:<hash> --node-name <name> --iface wg0`.
 
+## Automated check
+
+`scripts/e2e-install/cloud-two-node.sh --release <tag> --wireguard` builds this
+mesh on two Spot e2-micro VPSes in the `u7s-test` VPC and runs the two-node
+assertions over it. Each node generates its own key (the private key stays in
+`/etc/wireguard/wg0.key`); the nodes get 10.200.0.1 and 10.200.0.2 with MTU
+1380, peer each other's VPC address on UDP 51820 (the VPC's internal rule
+admits it), and install with `--iface wg0`. The join URL is the tunnel
+address. The run asserts that both InternalIPs are the wg0 addresses and that
+20 cross-node pod connects raise cp's `wg show wg0 transfer` counters in both
+directions. It skips the LoadBalancer check (the client VPS is not on wg0) and
+rejects `--dual-stack`, `--beep-evidence` and `--external-traffic-policy`.
+On `v0.4.7` it took 13.6 minutes and under $0.01 (estimated from list prices);
+the counters moved rx +206252 B, tx +304020 B. The harness disables
+unattended-upgrades first: on an e2-micro it held the dpkg lock for over 5
+minutes and failed `install.sh --join`.
+
 ## What was verified
 
 - `kubectl get nodes -o wide`: both `Ready`, `INTERNAL-IP` 10.200.0.1 and
