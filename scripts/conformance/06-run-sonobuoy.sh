@@ -46,9 +46,13 @@ PROCS=""
 # stasis between two scale stages (upstream: "~20 minutes each"); measured
 # worst case 1491 s, so the namespace watchdog is 1800/2100 s. The generic
 # 3600 s suite cap already covers the measured 2966 s focus run.
+# Only a focus made of [Feature:HPA] alternatives qualifies: a mixed focus
+# (e.g. 'ConfigMap|\[Feature:HPA\]') keeps the generic procs and watchdog.
 is_hpa_focus() {
-  case "$1" in *'Feature:HPA'*) return 0 ;; esac
-  return 1
+  local rest="${1//'\[Feature:HPA\]'/}"
+  [ "$rest" != "$1" ] || return 1
+  case "$rest" in *[!\|\(\)\ ]*) return 1 ;; esac
+  return 0
 }
 
 default_procs() {

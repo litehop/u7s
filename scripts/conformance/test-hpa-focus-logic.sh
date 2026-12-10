@@ -28,6 +28,10 @@ assert "HPA focus defaults to 4 procs so consumer pods fit the node's CPU" \
   "$(eq "$(default_procs "$HPA")" 4)"
 assert "non-HPA focus keeps the 16-proc default" \
   "$(eq "$(default_procs 'ConfigMap')/$(default_procs '')" "16/16")"
+assert "mixed focus keeps generic procs/watchdog so non-HPA specs are not slowed to 4 procs or given a 35 min namespace life" \
+  "$(eq "$(default_procs "ConfigMap|$HPA")/$(watchdog_thresholds "$HPA|ConfigMap")" "16/600 900")"
+assert "repeated pure HPA alternatives still count as an HPA focus" \
+  "$(eq "$(default_procs "($HPA|$HPA)")" 4)"
 assert "HPA watchdog outlasts the 1491 s measured decision-stability spec but stays under 35 min" \
   "$(eq "$(watchdog_thresholds "$HPA")" "1800 2100")"
 assert "non-HPA focus keeps the 10/15 min watchdog" \
