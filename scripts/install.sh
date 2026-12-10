@@ -1333,6 +1333,11 @@ EOF
 # issued needs a fresh --mint-join-token.
 JOIN_TOKEN_TTL_SECONDS=86400
 
+rand_alnum() {
+  # tr drops every byte outside [a-z0-9], so each kept char is uniform over 36 (no modulo bias).
+  head -c "$1" < <(LC_ALL=C tr -dc 'a-z0-9' < /dev/urandom)
+}
+
 mint_join_token() {
   if [ ! -f "$STATE_DIR/ca.pem" ] || [ ! -f "$STATE_DIR/kubeconfig" ]; then
     echo "error: $STATE_DIR/ca.pem or kubeconfig not found -- run install.sh's default single-node bootstrap on this control-plane node first" >&2
@@ -1341,8 +1346,8 @@ mint_join_token() {
   ensure_jq
 
   local token_id token_secret expiration
-  token_id="$(openssl rand -hex 3)"
-  token_secret="$(openssl rand -hex 8)"
+  token_id="$(rand_alnum 6)"
+  token_secret="$(rand_alnum 16)"
   expiration="$(date -u -d "@$(( $(date +%s) + JOIN_TOKEN_TTL_SECONDS ))" +%Y-%m-%dT%H:%M:%SZ)"
 
   # The Secret goes to kubectl on stdin: the token secret never appears on argv.

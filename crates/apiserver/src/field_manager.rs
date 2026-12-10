@@ -745,8 +745,17 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
+    let cross_version = managers.iter().any(|m| m.api_version != req.api_version);
+    let mut merged = Value::Null;
+    if cross_version {
+        merged = live.clone();
+        crate::patch::strategic_merge_patch_ssa(&mut merged, applied).map_err(|e| {
+            crate::status::Status::internal(format!("failed to merge the applied config: {e:?}"))
+        })?;
+    }
     let dropped = match me {
-        Some(i) => dropped_fields(live, applied, &ext, &managers[i], req)?,
+        Some(i) if cross_version => prune(&merged, &managers, i, &ext, req)?,
+        Some(i) => managers[i].set.difference(&ext.set).cloned().collect(),
         None => PathSet::new(),
     };
 
@@ -756,14 +765,6 @@ pub(crate) fn plan_apply(
         .filter(|(path, value)| get_at(live, path).is_some_and(|current| current != *value))
         .map(|(path, _)| path.clone())
         .collect();
-    let cross_version = managers.iter().any(|m| m.api_version != req.api_version);
-    let mut merged = Value::Null;
-    if cross_version {
-        merged = live.clone();
-        crate::patch::strategic_merge_patch_ssa(&mut merged, applied).map_err(|e| {
-            crate::status::Status::internal(format!("failed to merge the applied config: {e:?}"))
-        })?;
-    }
     let local = Comparison {
         touched: touched_here,
         removed: PathSet::new(),
@@ -821,10 +822,6 @@ pub(crate) fn plan_apply(
     // include those key fields) are removed; then deepest-first so a map is only emptied
     // after its entries.
     sort_for_removal(&mut removals);
-    if cross_version && !removals.is_empty() {
-        let restored = owned_at_other_versions(&merged, &removals, &managers, me, req)?;
-        removals.retain(|p| !restored.contains(p));
-    }
 
     let unchanged = me
         .is_some_and(|i| managers[i].set == ext.set && managers[i].api_version == req.api_version);
@@ -877,45 +874,65 @@ fn sort_for_removal(paths: &mut [Path]) {
     });
 }
 
-/// Structured-merge-diff's `addBackOwnedItems`: prune `removals` from `merged`, then for each
-/// version another manager recorded fields in, convert the merged and pruned objects there and
-/// drop from the pruned one only what that version's managers do not own, so a field the
-/// applier gave up survives when it is the same field to a manager at another version.
-/// Returns the removals that survive that round trip.
-fn owned_at_other_versions(
+/// Structured-merge-diff's `prune`: the fields (at the request's version) the applier owned
+/// in its previous set and no longer sends, minus what another manager or the applier's new
+/// set still owns at any version. The previous set is removed from `merged` at the version it
+/// was recorded in, each manager's version then adds back what its managers own (path
+/// membership only), and the result is converted to the request's version, where conversion
+/// defaults come back.
+fn prune(
     merged: &Value,
-    removals: &[Path],
     managers: &[Manager],
-    me: Option<usize>,
+    me: usize,
+    ext: &Extracted,
     req: &Request<'_>,
 ) -> Result<PathSet, crate::status::StatusError> {
+    let previous = &managers[me];
+    if previous.set.is_empty() {
+        return Ok(PathSet::new());
+    }
     let kind = merged["kind"].as_str().unwrap_or("");
     let convert =
         |obj: &Value, from: &str, dst: &str| match crate::convert::between(kind, from, dst, obj) {
             Ok(v) => Ok(Some(v.unwrap_or_else(|| obj.clone()))),
             Err(crate::convert::BetweenError::MissingVersion) => Ok(None),
             Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::unknown(
-                format!("failed to convert {kind} to {dst} to add back owned fields: {e}"),
+                format!("failed to convert {kind} to {dst} to prune managed fields: {e}"),
             )),
         };
+    let Some(at_last) = convert(merged, req.api_version, &previous.api_version)? else {
+        return Ok(PathSet::new());
+    };
+    let mut pruned = at_last.clone();
+    let mut last: Vec<Path> = previous.set.iter().cloned().collect();
+    sort_for_removal(&mut last);
+    for p in &last {
+        remove_member(&mut pruned, p);
+    }
     let mut at_version: BTreeMap<&str, PathSet> = BTreeMap::new();
     for (i, m) in managers.iter().enumerate() {
-        if Some(i) != me && m.api_version != req.api_version {
+        if i != me {
             at_version
                 .entry(&m.api_version)
                 .or_default()
                 .extend(m.set.iter().cloned());
         }
     }
-    let mut pruned = merged.clone();
-    for p in removals {
-        remove_member(&mut pruned, p);
+    at_version
+        .entry(req.api_version)
+        .or_default()
+        .extend(ext.set.iter().cloned());
+    // The previous version first, so a field the conversion needs is back before it runs.
+    let mut order: Vec<(&str, PathSet)> = Vec::new();
+    if let Some(managed) = at_version.remove(previous.api_version.as_str()) {
+        order.push((&previous.api_version, managed));
     }
-    let (mut merged, mut from) = (merged.clone(), req.api_version.to_string());
-    for (version, managed) in at_version {
+    order.extend(at_version);
+    let (mut current, mut from) = (at_last, previous.api_version.as_str());
+    for (version, managed) in order {
         let (Some(m), Some(p)) = (
-            convert(&merged, &from, version)?,
-            convert(&pruned, &from, version)?,
+            convert(&current, from, version)?,
+            convert(&pruned, from, version)?,
         ) else {
             continue;
         };
@@ -930,59 +947,19 @@ fn owned_at_other_versions(
         for q in &lost {
             remove_member(&mut next, q);
         }
-        (merged, pruned, from) = (m, next, version.to_string());
+        (current, pruned, from) = (m, next, version);
     }
-    let Some(pruned) = convert(&pruned, &from, req.api_version)? else {
-        return Ok(PathSet::new());
-    };
-    let kept = extract(&pruned, req.schema).set;
-    Ok(removals
-        .iter()
-        .filter(|p| kept.contains(*p))
-        .cloned()
-        .collect())
-}
-
-/// Fields (at the request's version) the applier owned in `previous` and no longer sends.
-/// When `previous` was recorded at another version, the dropped fields are removed from the
-/// live object at that version and the result converted back, as structured-merge-diff's
-/// prune does with the applier's last set.
-fn dropped_fields(
-    live: &Value,
-    applied: &Value,
-    ext: &Extracted,
-    previous: &Manager,
-    req: &Request<'_>,
-) -> Result<PathSet, crate::status::StatusError> {
-    if previous.api_version == req.api_version {
-        return Ok(previous.set.difference(&ext.set).cloned().collect());
-    }
-    let kind = applied["kind"].as_str().unwrap_or("");
-    let convert =
-        |obj: &Value, from: &str, dst: &str| match crate::convert::between(kind, from, dst, obj) {
-            Ok(v) => Ok(Some(v.unwrap_or_else(|| obj.clone()))),
-            Err(crate::convert::BetweenError::MissingVersion) => Ok(None),
-            Err(crate::convert::BetweenError::Convert(e)) => Err(crate::status::Status::unknown(
-                format!("failed to convert {kind} to {dst} to prune managed fields: {e}"),
-            )),
+    // Converting through the hub even at the same version would re-add the hub's defaults.
+    let pruned = if from == req.api_version {
+        pruned
+    } else {
+        let Some(pruned) = convert(&pruned, from, req.api_version)? else {
+            return Ok(PathSet::new());
         };
-    let (Some(applied_there), Some(mut pruned)) = (
-        convert(applied, req.api_version, &previous.api_version)?,
-        convert(live, req.api_version, &previous.api_version)?,
-    ) else {
-        return Ok(PathSet::new());
-    };
-    let kept = extract(&applied_there, req.schema).set;
-    let mut there: Vec<Path> = previous.set.difference(&kept).cloned().collect();
-    sort_for_removal(&mut there);
-    for p in &there {
-        remove_member(&mut pruned, p);
-    }
-    let Some(pruned) = convert(&pruned, &previous.api_version, req.api_version)? else {
-        return Ok(PathSet::new());
+        pruned
     };
     let remaining = extract(&pruned, req.schema).set;
-    Ok(extract(live, req.schema)
+    Ok(extract(merged, req.schema)
         .set
         .difference(&remaining)
         .filter(|p| !ext.set.contains(*p))
@@ -1915,6 +1892,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A v2 applier that re-applies at v1 without the CPU target must see the field reset to its
+    /// default, as upstream prunes at v2 and the default is re-added on the way back; keeping the
+    /// old 50 would leave a value nobody configures any more.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50));
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// Every real cluster has another v2 manager (the HPA controller owns status), so the
+    /// prune must also reset the default when one exists; converting the pruned object to that
+    /// manager's version re-adds the default metric, which must not count as the field surviving.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back_beside_another_v2_manager() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        let mut other = hpa_without_cpu("autoscaling/v2");
+        other["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
+        let live = apply_hpa(&live, &other, "team-b", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// A v1 applier dropping the CPU target at v2 keeps the metric: f:spec/f:metrics is atomic
+    /// and still in the pruned set at v1, so upstream judges nothing lost.
+    #[test]
+    fn v1_applier_dropping_the_cpu_target_at_v2_keeps_the_metric() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v2"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    /// The lost-field check compares paths, not values, as upstream does: f:spec/f:metrics is
+    /// atomic, so an extra metric a v1 annotation carries changes its value but not its path,
+    /// and the CPU target must stay at 50 instead of being pruned for a changed value.
+    #[test]
+    fn v1_applier_dropping_the_cpu_target_keeps_it_when_an_annotation_metric_changes_the_value() {
+        let mut v1 = hpa_v1(50);
+        v1["metadata"]["annotations"] = json!({
+            "autoscaling.alpha.kubernetes.io/metrics":
+                r#"[{"type":"Pods","pods":{"metricName":"qps","targetAverageValue":"10"}}]"#
+        });
+        let live = apply_hpa(&Value::Null, &v1, "team-a", false).unwrap();
+        let mut other = hpa_without_cpu("autoscaling/v2");
+        other["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
+        let live = apply_hpa(&live, &other, "team-b", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v2"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
     }
 
     /// A v1 and a v2 view of the same write conflict with the other manager only; the
