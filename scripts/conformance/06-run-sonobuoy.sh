@@ -43,9 +43,10 @@ PROCS=""
 # to several cores; 16 of them at once exceed an 8-vCPU node's allocatable CPU,
 # so consumer pods sit Pending (NodeResourcesFit) and every spec fails with
 # "only 0 pods started". Allocatable is 8000m minus ~740m of system pods, i.e.
-# 14 consumer pods of 500m; the largest specs peak at 5 pods, so 3 procs
-# (15 pods only if all three peak together) is the highest count that nearly
-# always fits, and 4 procs (20 pods) did not. The "verify decision stability" specs assert a 10 min
+# 14 consumer pods of 500m; the largest specs peak at 5 pods, so a single
+# 3-proc pass (15 pods only if all three peak together) nearly always fits and
+# a single 4-proc pass (20 pods) did not; see HPA_HEAVY_SPECS for the split
+# pass layout. The "verify decision stability" specs assert a 10 min
 # stasis between two scale stages (upstream: "~20 minutes each"); measured
 # worst case 1491 s, so the namespace watchdog is 1800/2100 s. The generic
 # 3600 s suite cap already covers the measured 2966 s focus run.
@@ -58,8 +59,30 @@ is_hpa_focus() {
   return 0
 }
 
+# The specs that start at 5 or 7 pods hold the most consumer pods for the
+# longest (5->3->1 specs run 700-1600 s). Alongside other peaking specs they
+# overcommit the node (NodeResourcesFit, "only N pods started"), so an HPA
+# focus runs them in their own "heavy" pass at 2 procs (at most 5+7 = 12 of the
+# 14 slots) and everything else at 3 (4 procs left three 1->3->5 specs with
+# "only N pods started" even without the heavy specs). --unsafe-focus cannot
+# skip, so it runs a single 3-proc pass.
+HPA_HEAVY_SPECS='\[Feature:HPA\].*(Should scale from 5 pods to 3 pods|scale down no more than given percentage of current Pods per minute)'
+
+hpa_split() {
+  is_hpa_focus "$1" && [ "${2:-0}" != 1 ]
+}
+
+# pass_list <focus> <unsafe-focus-flag> prints the child passes in run order.
+pass_list() {
+  if hpa_split "$1" "${2:-0}"; then echo "disruptive heavy parallel"; else echo "disruptive parallel"; fi
+}
+
+# default_procs <focus> [<pass> [<unsafe-focus-flag>]]
 default_procs() {
-  if is_hpa_focus "$1"; then echo 3; else echo 16; fi
+  if [ "${2:-}" = "heavy" ] && hpa_split "$1" "${3:-0}"; then echo 2
+  elif is_hpa_focus "$1"; then echo 3
+  else echo 16
+  fi
 }
 
 # watchdog_thresholds <focus> prints "<active-seconds> <any-phase-seconds>".
@@ -105,8 +128,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PASS" in
-  all|parallel|disruptive) ;;
-  *) echo "error: --pass must be all, parallel or disruptive (got '$PASS')" >&2; exit 1 ;;
+  all|parallel|heavy|disruptive) ;;
+  *) echo "error: --pass must be all, parallel, heavy or disruptive (got '$PASS')" >&2; exit 1 ;;
 esac
 
 if [ -n "${U7S_SUITE_TIMEOUT_S:-}" ]; then
@@ -122,7 +145,7 @@ if [ "$PASS" = "all" ]; then
   PASS_LOG_DIR=$(mktemp -d)
   trap 'rm -rf "$PASS_LOG_DIR"' EXIT
   INFRA_EXIT=0
-  for P in disruptive parallel; do
+  for P in $(pass_list "$FOCUS" "$UNSAFE_FOCUS"); do
     echo "=== [06] pass: $P ==="
     P_EXIT=0
     bash "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} --pass "$P" 2>&1 | tee "$PASS_LOG_DIR/$P.log" || P_EXIT=$?
@@ -134,7 +157,7 @@ if [ "$PASS" = "all" ]; then
   echo "=== Combined results (both passes) ==="
   TOTAL_FAILED=0
   SPEC_FAILED=0
-  for P in disruptive parallel; do
+  for P in $(pass_list "$FOCUS" "$UNSAFE_FOCUS"); do
     echo "  [$P] $(grep -E '^  (Ran|Passed|Failed):' "$PASS_LOG_DIR/$P.log" | sed 's/^ *//' | tr -s ' ' | tr '\n' ' ')"
     F=$(sed -n 's/^  Failed: *//p' "$PASS_LOG_DIR/$P.log" | head -1)
     SPEC_FAILED=$(( SPEC_FAILED + ${F:-0} ))
@@ -157,7 +180,7 @@ if [ "$PASS" = "all" ]; then
   exit "$OVERALL_EXIT"
 fi
 
-[ -n "$PROCS" ] || PROCS=$(default_procs "$FOCUS")
+[ -n "$PROCS" ] || PROCS=$(default_procs "$FOCUS" "$PASS" "$UNSAFE_FOCUS")
 read -r WATCHDOG_ACTIVE_S WATCHDOG_ANY_S <<< "$(watchdog_thresholds "$FOCUS")"
 if [ "$PASS" = "disruptive" ]; then PROCS=1; fi
 
@@ -498,6 +521,7 @@ build_filter_args() {
       label="(${FEATUREGATE_LABEL_FILTER}) && Disruptive"
     else
       skip='\[Flaky\]|\[Disruptive\]'
+      [ "$PASS" = "parallel" ] && [ -n "${HEAVY_SKIP:-}" ] && skip="${skip}|${HEAVY_SKIP}"
     fi
     FILTER_ARGS=(
       "--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=--procs=${PROCS}|--label-filter=${label}|--json-report=${JSON_REPORT_PATH}${gt_pipe}"
@@ -575,9 +599,14 @@ if [ -n "$FOCUS" ]; then
   [ "$UNSAFE_FOCUS" -eq 1 ] && APPLY_FILTERS=0
   SUITE_TIMEOUT=$(suite_timeout_seconds "$FOCUS")
   GINKGO_SUITE_TIMEOUT="${SUITE_TIMEOUT}s"
+  E2E_FOCUS="$FOCUS"
+  HEAVY_SKIP=""
+  if hpa_split "$FOCUS" "$UNSAFE_FOCUS"; then
+    if [ "$PASS" = "heavy" ]; then E2E_FOCUS="$HPA_HEAVY_SPECS"; else HEAVY_SKIP="$HPA_HEAVY_SPECS"; fi
+  fi
   build_filter_args "$APPLY_FILTERS"
   # shellcheck disable=SC2086
-  limactl shell "$VM_NAME" sudo sonobuoy $SONOBUOY_BASE_ARGS "${FILTER_ARGS[@]}" "--e2e-focus=$FOCUS" \
+  limactl shell "$VM_NAME" sudo sonobuoy $SONOBUOY_BASE_ARGS "${FILTER_ARGS[@]}" "--e2e-focus=$E2E_FOCUS" \
     --timeout "$(( SUITE_TIMEOUT + SONOBUOY_TIMEOUT_MARGIN_SECONDS ))" || SONOBUOY_EXIT=$?
 elif [ "$ALL_E2E" -eq 1 ]; then
   # Full ginkgo set (~7500 specs) instead of just the [Conformance]-tagged
@@ -692,6 +721,7 @@ FOCUS_SLUG=$(echo "$SLUG_INPUT" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '
 # 255-byte filename limit and limactl copy fails.
 FOCUS_SLUG="${FOCUS_SLUG:0:100}"
 if [ "$PASS" = "disruptive" ]; then FOCUS_SLUG="${FOCUS_SLUG}-disruptive"; fi
+if [ "$PASS" = "heavy" ]; then FOCUS_SLUG="${FOCUS_SLUG}-heavy"; fi
 OUTFILE="$WORKDIR/../e2e/${TIMESTAMP}-${FOCUS_SLUG}.tar.gz"
 mkdir -p "$WORKDIR/../e2e"
 if ! limactl copy "${VM_NAME}:/tmp/sonobuoy-results.tar.gz" "$OUTFILE"; then
