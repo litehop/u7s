@@ -127,6 +127,7 @@ pub struct HpaScalingRules {
     pub stabilization_window_seconds: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub select_policy: Option<String>,
+    #[serde(deserialize_with = "super::clients::null_as_empty")]
     pub policies: Vec<HpaScalingPolicy>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Quantity>,
@@ -148,6 +149,7 @@ pub struct HpaSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min_replicas: Option<i32>,
     pub max_replicas: i32,
+    #[serde(deserialize_with = "super::clients::null_as_empty")]
     pub metrics: Vec<MetricSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub behavior: Option<HpaBehavior>,
@@ -239,7 +241,9 @@ pub struct HpaStatus {
     pub last_scale_time: Option<String>,
     pub current_replicas: i32,
     pub desired_replicas: i32,
+    #[serde(deserialize_with = "super::clients::null_as_empty")]
     pub current_metrics: Vec<MetricStatus>,
+    #[serde(deserialize_with = "super::clients::null_as_empty")]
     pub conditions: Vec<Condition>,
 }
 

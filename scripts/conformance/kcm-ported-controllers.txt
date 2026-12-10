@@ -29,3 +29,4 @@ bootstrap-signer-controller
 token-cleaner-controller
 certificatesigningrequest-approving-controller
 certificatesigningrequest-signing-controller
+horizontal-pod-autoscaler-controller

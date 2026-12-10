@@ -9,6 +9,7 @@ pub mod scale;
 
 use crate::client::ApiClient;
 use hyper::{Method, StatusCode};
+use serde::Deserialize;
 use std::future::Future;
 use std::time::Duration;
 
@@ -42,6 +43,16 @@ impl Http for ApiClient {
 
 pub(crate) const JSON: &str = "application/json";
 
+/// A list that the apiserver may serve as an explicit `null`, which Go decodes as an empty
+/// slice; serde's `default` alone rejects it.
+pub(crate) fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
 /// The apiserver's explanation of a failed response: the Status message when the body has one.
 pub(crate) fn failure(method: &str, path: &str, status: StatusCode, body: &str) -> String {
     let message = serde_json::from_str::<serde_json::Value>(body)
@@ -53,27 +64,34 @@ pub(crate) fn failure(method: &str, path: &str, status: StatusCode, body: &str) 
     }
 }
 
-/// `Quantity.MilliValue()`: the value in thousandths, rounded up. metrics-server reports CPU in
-/// nanocores (`12345678n`), a suffix the shared quantity parser does not know.
-pub(crate) fn milli_value(s: &str) -> Option<i64> {
-    let sub_milli = |rest: &str, per_milli: f64| {
-        let v: f64 = rest.parse().ok()?;
-        let milli = (v / per_milli).ceil();
-        (milli.is_finite() && milli.abs() < i64::MAX as f64).then_some(milli as i64)
-    };
-    match s.as_bytes().last()? {
-        b'n' => sub_milli(&s[..s.len() - 1], 1e6),
-        b'u' => sub_milli(&s[..s.len() - 1], 1e3),
-        _ => u7s_quota::quantity::parse_quantity_milli(s),
+/// Go's zero `time.Time` (year 1) in epoch milliseconds: what upstream reads from a missing
+/// metric or condition time, so it sorts before any real transition.
+pub(crate) const ZERO_TIME_MS: i64 = -62_135_596_800_000;
+
+/// A timestamp in epoch milliseconds. Null (or absent) is Go's zero time, so a pod whose metric
+/// carries no time counts as unready as upstream does; an empty string is an error, as
+/// `metav1.Time` rejects it.
+pub(crate) fn timestamp_ms(s: Option<&str>) -> Result<i64, String> {
+    match s {
+        None => Ok(ZERO_TIME_MS),
+        Some(s) => crate::time::parse_time(s)
+            .map(|secs| secs * 1000)
+            .ok_or_else(|| format!("invalid timestamp {s:?}")),
     }
 }
 
-/// Seconds since the epoch of the RFC 3339 `Z` timestamps the apiserver writes.
-pub(crate) fn timestamp(s: &str) -> Result<i64, String> {
-    crate::time::parse_time(s).ok_or_else(|| format!("invalid timestamp {s:?}"))
+/// A pod time in epoch milliseconds: null is `None`, an empty string an error.
+pub(crate) fn optional_timestamp_ms(s: Option<&str>) -> Result<Option<i64>, String> {
+    s.map(|s| timestamp_ms(Some(s))).transpose()
 }
 
-/// A `metav1.Duration` as Go formats it (`30s`, `1m0s`, `1h2m3.5s`).
+/// A metric window in milliseconds.
+pub(crate) fn window_ms(s: &str) -> Result<i64, String> {
+    Ok(go_duration(s)?.as_millis() as i64)
+}
+
+/// A `metav1.Duration` as Go formats it (`30s`, `1m0s`, `1h2m3.5s`). Like `time.ParseDuration`,
+/// a value beyond an int64 of nanoseconds is an error.
 pub(crate) fn go_duration(s: &str) -> Result<Duration, String> {
     let bad = || format!("invalid duration {s:?}");
     if s == "0" {
@@ -101,6 +119,9 @@ pub(crate) fn go_duration(s: &str) -> Result<Duration, String> {
         };
         total += value * secs;
         rest = &rest[unit_end..];
+    }
+    if total.is_nan() || total > i64::MAX as f64 / 1e9 {
+        return Err(format!("invalid duration {s:?}: out of range"));
     }
     Ok(Duration::from_secs_f64(total))
 }

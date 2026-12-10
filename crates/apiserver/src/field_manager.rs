@@ -82,6 +82,9 @@ pub(crate) struct Request<'a> {
 pub(crate) struct ApplyPlan {
     /// Fields the manager applied before, no longer applies, and nobody else owns.
     removals: Vec<Path>,
+    /// Removals whose emptied parent stays as a null: the CRD schema does not describe it, so
+    /// the apiserver's structural null pruning never reaches it.
+    keep_null: PathSet,
     managers: Vec<Manager>,
     mine: Option<usize>,
 }
@@ -107,6 +110,28 @@ fn extract(obj: &Value, schema: Option<&Value>) -> Extracted {
         walk_children(m, "", &mut Vec::new(), schema, &mut out);
     }
     out
+}
+
+/// `ToFieldSet` of a pruned object: a null the removal left behind is still a member.
+fn member_set(obj: &Value, schema: Option<&Value>) -> PathSet {
+    fn nulls(m: &Map<String, Value>, path: &mut Path, out: &mut PathSet) {
+        for (k, v) in m {
+            path.push(format!("f:{k}"));
+            match v {
+                Value::Null => {
+                    out.insert(path.clone());
+                }
+                Value::Object(c) => nulls(c, path, out),
+                _ => {}
+            }
+            path.pop();
+        }
+    }
+    let mut set = extract(obj, schema).set;
+    if let Some(m) = obj.as_object() {
+        nulls(m, &mut Vec::new(), &mut set);
+    }
+    set
 }
 
 fn walk_children(
@@ -137,7 +162,7 @@ fn walk_field(
     match v {
         Value::Null => {}
         Value::Object(m) if !m.is_empty() => {
-            if MAP_FIELDS.contains(&dotted) {
+            if MAP_FIELDS.contains(&dotted) || !is_named(path, schema) {
                 out.set.insert(path.clone());
             }
             walk_children(m, dotted, path, schema, out);
@@ -145,7 +170,9 @@ fn walk_field(
         Value::Array(items) => walk_list(items, v, dotted, path, schema, out),
         _ => {
             out.set.insert(path.clone());
-            out.values.insert(path.clone(), v.clone());
+            if !v.as_object().is_some_and(Map::is_empty) {
+                out.values.insert(path.clone(), v.clone());
+            }
         }
     }
 }
@@ -745,17 +772,15 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
-    let cross_version = managers.iter().any(|m| m.api_version != req.api_version);
     let mut merged = Value::Null;
-    if cross_version {
+    if me.is_some() || managers.iter().any(|m| m.api_version != req.api_version) {
         merged = live.clone();
         crate::patch::strategic_merge_patch_ssa(&mut merged, applied).map_err(|e| {
             crate::status::Status::internal(format!("failed to merge the applied config: {e:?}"))
         })?;
     }
     let dropped = match me {
-        Some(i) if cross_version => prune(&merged, &managers, i, &ext, req)?,
-        Some(i) => managers[i].set.difference(&ext.set).cloned().collect(),
+        Some(i) => prune(&merged, &managers, i, &ext, req)?,
         None => PathSet::new(),
     };
 
@@ -802,7 +827,11 @@ pub(crate) fn plan_apply(
         .filter(|p| {
             // Still applied, just with a different shape (atomic list <-> keyed items): the
             // field is not dropped, so neither it nor its items may be deleted.
-            let covered_by_atomic = ext.values.keys().any(|q| p.starts_with(q));
+            // An explicit empty struct is a member but holds nothing: its old children go.
+            let covered_by_atomic = ext
+                .values
+                .iter()
+                .any(|(q, v)| p.starts_with(q) && v.as_object().is_none_or(|o| !o.is_empty()));
             let still_applied_below = ext
                 .set
                 .range((*p).clone()..)
@@ -858,8 +887,19 @@ pub(crate) fn plan_apply(
             req.api_version,
         )
     });
+    let keep_null = removals
+        .iter()
+        .filter(|p| {
+            req.schema.is_some_and(|s| {
+                p.split_last()
+                    .is_some_and(|(_, parent)| !parent.is_empty() && !described(parent, s))
+            })
+        })
+        .cloned()
+        .collect();
     Ok(ApplyPlan {
         removals,
+        keep_null,
         managers,
         mine,
     })
@@ -878,8 +918,9 @@ fn sort_for_removal(paths: &mut [Path]) {
 /// in its previous set and no longer sends, minus what another manager or the applier's new
 /// set still owns at any version. The previous set is removed from `merged` at the version it
 /// was recorded in, each manager's version then adds back what its managers own (path
-/// membership only), and the result is converted to the request's version, where conversion
-/// defaults come back.
+/// membership only), addBackDanglingItems puts back everything outside the previous set that
+/// the pruning dropped, and the result is converted to the request's version, where
+/// conversion defaults come back.
 fn prune(
     merged: &Value,
     managers: &[Manager],
@@ -904,10 +945,11 @@ fn prune(
         return Ok(PathSet::new());
     };
     let mut pruned = at_last.clone();
-    let mut last: Vec<Path> = previous.set.iter().cloned().collect();
+    let last_set = ensure_named_fields(&previous.set, req.schema);
+    let mut last: Vec<Path> = last_set.iter().cloned().collect();
     sort_for_removal(&mut last);
     for p in &last {
-        remove_member(&mut pruned, p);
+        remove_member(&mut pruned, p, true);
     }
     let mut at_version: BTreeMap<&str, PathSet> = BTreeMap::new();
     for (i, m) in managers.iter().enumerate() {
@@ -928,7 +970,7 @@ fn prune(
         order.push((&previous.api_version, managed));
     }
     order.extend(at_version);
-    let (mut current, mut from) = (at_last, previous.api_version.as_str());
+    let (mut current, mut from) = (at_last.clone(), previous.api_version.as_str());
     for (version, managed) in order {
         let (Some(m), Some(p)) = (
             convert(&current, from, version)?,
@@ -936,19 +978,36 @@ fn prune(
         ) else {
             continue;
         };
-        let pruned_set = extract(&p, req.schema).set;
-        let mut lost: Vec<Path> = extract(&m, req.schema)
-            .set
+        let pruned_set = ensure_named_fields(&member_set(&p, req.schema), req.schema);
+        let managed = ensure_named_fields(&managed, req.schema);
+        let mut lost: Vec<Path> = ensure_named_fields(&member_set(&m, req.schema), req.schema)
             .into_iter()
             .filter(|q| !pruned_set.contains(q) && !owns(&managed, q))
             .collect();
         sort_for_removal(&mut lost);
         let mut next = m.clone();
         for q in &lost {
-            remove_member(&mut next, q);
+            remove_member(&mut next, q, true);
         }
         (current, pruned, from) = (m, next, version);
     }
+    // addBackDanglingItems: start again from the unpruned object and remove only what the
+    // pruning dropped that the applier had in its previous set.
+    let Some(pruned) = convert(&pruned, from, &previous.api_version)? else {
+        return Ok(PathSet::new());
+    };
+    let pruned_set = ensure_named_fields(&member_set(&pruned, req.schema), req.schema);
+    let mut dangling: Vec<Path> =
+        ensure_named_fields(&member_set(&at_last, req.schema), req.schema)
+            .into_iter()
+            .filter(|q| !pruned_set.contains(q) && last_set.contains(q))
+            .collect();
+    sort_for_removal(&mut dangling);
+    let mut pruned = at_last;
+    for q in &dangling {
+        remove_member(&mut pruned, q, true);
+    }
+    let from = previous.api_version.as_str();
     // Converting through the hub even at the same version would re-add the hub's defaults.
     let pruned = if from == req.api_version {
         pruned
@@ -958,13 +1017,97 @@ fn prune(
         };
         pruned
     };
-    let remaining = extract(&pruned, req.schema).set;
-    Ok(extract(merged, req.schema)
-        .set
-        .difference(&remaining)
-        .filter(|p| !ext.set.contains(*p))
-        .cloned()
-        .collect())
+    let remaining = ensure_named_fields(&member_set(&pruned, req.schema), req.schema);
+    let applied = ensure_named_fields(&ext.set, req.schema);
+    Ok(
+        ensure_named_fields(&member_set(merged, req.schema), req.schema)
+            .difference(&remaining)
+            .filter(|p| !applied.contains(*p))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// `EnsureNamedFieldsAreMembers`: an object field with a member beneath it is itself a member,
+/// so removing it takes everything under it. Identity fields no manager owns are never
+/// ancestors of a member, or `metadata` would go with its labels.
+/// With a CRD schema only fields it declares under `properties` are named; a key of an
+/// `additionalProperties` map is not, and neither is anything the schema does not describe.
+fn ensure_named_fields(set: &PathSet, schema: Option<&Value>) -> PathSet {
+    let mut out = set.clone();
+    for p in set {
+        for n in 1..p.len() {
+            let q = &p[..n];
+            if q[n - 1].starts_with("f:") && !holds_unowned(q) && is_named(q, schema) {
+                out.insert(q.to_vec());
+            }
+        }
+    }
+    out
+}
+
+/// `atom.Map.FindField` along the path: the last element names a declared field. Identity
+/// and metadata fields are not in a CRD's schema, so they stay named.
+fn is_named(path: &[String], schema: Option<&Value>) -> bool {
+    let Some(mut node) = schema else {
+        return true;
+    };
+    if matches!(path[0].as_str(), "f:apiVersion" | "f:kind" | "f:metadata") {
+        return true;
+    }
+    for (i, e) in path.iter().enumerate() {
+        let last = i + 1 == path.len();
+        if let Some(name) = e.strip_prefix("f:") {
+            if let Some(field) = node.get("properties").and_then(|p| p.get(name)) {
+                node = field;
+            } else if let Some(value) = node.get("additionalProperties").filter(|v| v.is_object()) {
+                if last {
+                    return false;
+                }
+                node = value;
+            } else {
+                return false;
+            }
+        } else if let Some(items) = node.get("items").filter(|v| v.is_object()) {
+            node = items;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the CRD schema describes the field at `path` (declared under `properties`, or a key
+/// of an `additionalProperties` map): the apiserver prunes a null there. Beneath a subtree the
+/// schema leaves open (preserve-unknown, or no `properties`) a null is data and stays.
+fn described(path: &[String], schema: &Value) -> bool {
+    let mut node = schema;
+    for e in path {
+        let next = match e.strip_prefix("f:") {
+            Some(name) => node
+                .get("properties")
+                .and_then(|p| p.get(name))
+                .or_else(|| node.get("additionalProperties").filter(|v| v.is_object())),
+            None => node.get("items").filter(|v| v.is_object()),
+        };
+        match next {
+            Some(n) => node = n,
+            None => return false,
+        }
+    }
+    true
+}
+
+fn holds_unowned(path: &[String]) -> bool {
+    let Some(names) = path
+        .iter()
+        .map(|e| e.strip_prefix("f:"))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let dotted = format!("{}.", names.join("."));
+    UNOWNED.iter().any(|u| u.starts_with(&dotted))
 }
 
 impl ApplyPlan {
@@ -986,7 +1129,7 @@ impl ApplyPlan {
     /// Delete the fields this apply dropped, then record the new ownership on `obj`.
     pub(crate) fn remove_dropped_fields(&self, obj: &mut Value) {
         for path in &self.removals {
-            remove_member(obj, path);
+            remove_member(obj, path, self.keep_null.contains(path));
         }
     }
 
@@ -995,33 +1138,29 @@ impl ApplyPlan {
     }
 }
 
-fn remove_member(obj: &mut Value, path: &Path) {
+/// `RemoveItems` for one member: the field or list item goes with everything under it. A map
+/// or list the removal leaves empty becomes null (the typed walker's `w.out == nil`); only
+/// that one level. `keep_null` keeps that null as the pruned object does, where ToFieldSet
+/// still counts it a member; the applied object drops it.
+fn remove_member(obj: &mut Value, path: &Path, keep_null: bool) {
     let Some((last, parent_path)) = path.split_last() else {
         return;
     };
     let Some(parent) = get_at_mut(obj, parent_path) else {
         return;
     };
-    if let Some(f) = last.strip_prefix("f:") {
+    let emptied = if let Some(f) = last.strip_prefix("f:") {
         let Some(map) = parent.as_object_mut() else {
             return;
         };
-        let removable = match map.get(f) {
-            Some(Value::Object(o)) => o.is_empty(),
-            Some(_) => true,
-            None => false,
+        map.remove(f).is_some() && map.is_empty()
+    } else {
+        let Some(arr) = parent.as_array_mut() else {
+            return;
         };
-        if removable {
-            map.remove(f);
-        }
-        return;
-    }
-    let emptied = match parent.as_array_mut() {
-        Some(arr) => {
-            arr.retain(|i| !elem_matches(i, last));
-            arr.is_empty()
-        }
-        None => return,
+        let before = arr.len();
+        arr.retain(|i| !elem_matches(i, last));
+        arr.len() < before && arr.is_empty()
     };
     if emptied {
         if let Some((field, grandparent)) = parent_path.split_last() {
@@ -1029,7 +1168,11 @@ fn remove_member(obj: &mut Value, path: &Path) {
                 field.strip_prefix("f:"),
                 get_at_mut(obj, grandparent).and_then(|g| g.as_object_mut()),
             ) {
-                gp.remove(f);
+                if keep_null {
+                    gp.insert(f.to_string(), Value::Null);
+                } else {
+                    gp.remove(f);
+                }
             }
         }
     }
@@ -1592,14 +1735,11 @@ mod tests {
     }
 
     fn hpa_at(live: &Value, version: &str) -> Value {
-        crate::convert::between(
-            "HorizontalPodAutoscaler",
-            live["apiVersion"].as_str().unwrap(),
-            version,
-            live,
-        )
-        .unwrap()
-        .unwrap()
+        let (group, v) = version.split_once('/').unwrap_or(("", version));
+        let hub = crate::convert::decode_stored(live.clone())
+            .unwrap()
+            .unwrap();
+        crate::convert::encode(group, live["kind"].as_str().unwrap(), v, &hub).unwrap()
     }
 
     /// Applies `applied` onto `live` the way a request at `applied`'s version sees it, and
@@ -1894,28 +2034,309 @@ mod tests {
         }
     }
 
-    /// A v2 applier that re-applies at v1 without the CPU target must see the field reset to its
-    /// default, as upstream prunes at v2 and the default is re-added on the way back; keeping the
-    /// old 50 would leave a value nobody configures any more.
+    /// A v2 applier that re-applies at v1 without the CPU target keeps the previous 50. A real
+    /// kube-apiserver v1.37.3+k3s1 does: converting the pruned object back to v2 re-adds the
+    /// default CPU metric, so structured-merge-diff's addBackDanglingItems finds nothing lost.
+    /// Resetting to the default 80 would diverge from every real cluster.
     #[test]
-    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back() {
+    fn v2_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value_as_upstream_does() {
         let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
         assert_eq!(cpu_of(&live), Some(50));
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
-        assert_eq!(cpu_of(&live), Some(80), "{live}");
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
     }
 
-    /// Every real cluster has another v2 manager (the HPA controller owns status), so the
-    /// prune must also reset the default when one exists; converting the pruned object to that
-    /// manager's version re-adds the default metric, which must not count as the field surviving.
+    /// Same as above with another v2 manager present, as on every real cluster (the HPA
+    /// controller owns status). Observed 50 on a real kube-apiserver v1.37.3+k3s1.
     #[test]
-    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back_beside_another_v2_manager() {
+    fn v2_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value_beside_another_v2_manager()
+    {
         let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
         let mut other = hpa_without_cpu("autoscaling/v2");
         other["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
         let live = apply_hpa(&live, &other, "team-b", false).unwrap();
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    fn pod_spec(extra: Value) -> Value {
+        let mut spec = json!({"containers": [{"name": "c", "image": "busybox"}]});
+        for (k, v) in extra.as_object().unwrap() {
+            spec[k] = v.clone();
+        }
+        json!({
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "d", "namespace": "ns"},
+            "spec": {"selector": {"matchLabels": {"app": "d"}},
+                "template": {"metadata": {"labels": {"app": "d"}}, "spec": spec}}
+        })
+    }
+
+    fn with_strategy(mut d: Value, strategy: Value) -> Value {
+        d["spec"]["strategy"] = strategy;
+        d
+    }
+
+    fn preferred_affinity() -> Value {
+        json!({"affinity": {"nodeAffinity": {"preferredDuringSchedulingIgnoredDuringExecution": [
+            {"weight": 1, "preference": {"matchExpressions": [{"key": "k", "operator": "Exists"}]}}]}}})
+    }
+
+    fn first_apply(body: Value, manager: &str) -> Value {
+        let mut live = body.clone();
+        plan_apply(&Value::Null, &body, false, &req(manager))
+            .unwrap()
+            .record(&mut live);
+        live
+    }
+
+    fn owns_path(obj: &Value, manager: &str, parts: &[&str]) -> bool {
+        owner_paths(obj, manager).contains(&path(parts))
+    }
+
+    const POD: [&str; 3] = ["f:spec", "f:template", "f:spec"];
+
+    fn pod_path<'a>(tail: &[&'a str]) -> Vec<&'a str> {
+        POD.iter().chain(tail).copied().collect()
+    }
+
+    /// Oracle k3s v1.37.3+k3s1 (Deployment, no hub): `a` applies
+    /// `affinity.nodeAffinity.preferred...`, `b` applies `nodeAffinity: {}`, `a` re-applies
+    /// without it. Real result: `affinity: {}` with `nodeAffinity` absent (the emptied map is
+    /// nulled), `b` still owns `f:affinity` and `f:nodeAffinity`, `a` owns nothing under them.
+    /// An ownership-blind removal of every emptied ancestor would also delete `affinity`, which
+    /// `b` owns.
+    #[test]
+    fn emptied_struct_another_manager_owns_survives_a_drop_oracle_cell1() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        let empty_node_affinity = pod_spec(json!({"affinity": {"nodeAffinity": {}}}));
+        apply(&mut live, &empty_node_affinity, "b", false).unwrap();
+        apply(&mut live, &pod_spec(json!({})), "a", false).unwrap();
+        let spec = &live["spec"]["template"]["spec"];
+        assert_eq!(
+            spec["affinity"],
+            json!({}),
+            "affinity is owned by b and must survive: {live}"
+        );
+        assert!(
+            owns_path(&live, "b", &pod_path(&["f:affinity", "f:nodeAffinity"])),
+            "{:?}",
+            owner_paths(&live, "b")
+        );
+        assert!(
+            owner_paths(&live, "a")
+                .iter()
+                .all(|p| !p.iter().any(|e| e == "f:affinity")),
+            "a dropped affinity: {:?}",
+            owner_paths(&live, "a")
+        );
+    }
+
+    /// Oracle cell 1 on the Deployment strategy, as the review asked: `rollingUpdate` stays
+    /// owned by `b` and `maxSurge` leaves `a`.
+    #[test]
+    fn rolling_update_another_manager_owns_survives_a_drop_oracle_cell1_deployment() {
+        let rolling = |s: Value| with_strategy(pod_spec(json!({})), s);
+        let mut live = first_apply(
+            rolling(json!({"type": "RollingUpdate", "rollingUpdate": {"maxSurge": 2}})),
+            "a",
+        );
+        apply(
+            &mut live,
+            &rolling(json!({"type": "RollingUpdate", "rollingUpdate": {}})),
+            "b",
+            false,
+        )
+        .unwrap();
+        apply(
+            &mut live,
+            &rolling(json!({"type": "RollingUpdate"})),
+            "a",
+            false,
+        )
+        .unwrap();
+        assert!(
+            owns_path(&live, "b", &["f:spec", "f:strategy", "f:rollingUpdate"]),
+            "{live}"
+        );
+        assert!(
+            !owner_paths(&live, "a")
+                .iter()
+                .any(|p| p.last().is_some_and(|e| e == "f:maxSurge")),
+            "a dropped maxSurge: {live}"
+        );
+        assert!(
+            live["spec"]["strategy"]["rollingUpdate"]
+                .get("maxSurge")
+                .is_none(),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell 2 (k3s v1.37.3+k3s1): a single manager that drops an undefaulted nested
+    /// struct loses the whole parent (`affinity` absent, not `{}`).
+    #[test]
+    fn single_manager_dropping_an_undefaulted_struct_removes_the_whole_parent_oracle_cell2() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        apply(&mut live, &pod_spec(json!({})), "a", false).unwrap();
+        assert!(
+            live["spec"]["template"]["spec"].get("affinity").is_none(),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell 3 (k3s v1.37.3+k3s1): the same manager swapping
+    /// `nodeAffinity.preferred...` for `nodeAffinity: {}` ends with `affinity: {}`, the emptied
+    /// `nodeAffinity` nulled, and still owns both.
+    #[test]
+    fn same_manager_switching_to_an_explicit_empty_struct_keeps_ownership_oracle_cell3() {
+        let mut live = first_apply(pod_spec(preferred_affinity()), "a");
+        apply(
+            &mut live,
+            &pod_spec(json!({"affinity": {"nodeAffinity": {}}})),
+            "a",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            live["spec"]["template"]["spec"]["affinity"],
+            json!({}),
+            "{live}"
+        );
+        assert!(owns_path(
+            &live,
+            "a",
+            &pod_path(&["f:affinity", "f:nodeAffinity"])
+        ));
+    }
+
+    fn core_event(extra: Value) -> Value {
+        let mut e = json!({
+            "apiVersion": "v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "involvedObject": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "type": "Normal", "reason": "R",
+            "eventTime": "2026-01-01T00:00:00.000000Z", "action": "A",
+            "reportingComponent": "rc", "reportingInstance": "ri"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    }
+
+    /// Oracle cell 4a (k3s v1.37.3+k3s1): a core v1 Event applied twice by one manager at v1,
+    /// the second without `count`, `message`, `source` and the timestamps, loses them.
+    #[test]
+    fn core_event_reapplied_at_v1_drops_the_omitted_fields_oracle_cell4a() {
+        let full = core_event(json!({
+            "message": "M", "source": {"component": "c1"}, "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:00:00Z"
+        }));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let live = apply_hpa(&live, &core_event(json!({})), "a", false).unwrap();
+        for gone in ["count", "message", "firstTimestamp", "lastTimestamp"] {
+            assert!(live.get(gone).is_none(), "{gone} must be pruned: {live}");
+        }
+        assert!(live["source"].get("component").is_none(), "{live}");
+    }
+
+    /// Oracle cell 4b (k3s v1.37.3+k3s1): a core v1 Event applied, then re-applied by the same
+    /// manager at events.k8s.io/v1 without `count`/`message`/`source`: the real apiserver
+    /// keeps all of them (`deprecatedCount: 3`, `note: M`, `deprecatedSource`), and `a` ends
+    /// with one entry at events.k8s.io/v1.
+    #[test]
+    fn event_reapplied_at_the_other_group_keeps_what_conversion_maps_back_oracle_cell4b() {
+        let full = core_event(json!({
+            "message": "M", "source": {"component": "c1"}, "count": 3,
+            "firstTimestamp": "2026-01-01T00:00:00Z", "lastTimestamp": "2026-01-01T00:00:00Z"
+        }));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let evt = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "regarding": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "reportingController": "rc", "reportingInstance": "ri", "action": "A",
+            "type": "Normal", "reason": "R"
+        });
+        let live = apply_hpa(&live, &evt, "a", false).unwrap();
+        assert_eq!(live["deprecatedCount"], json!(3), "{live}");
+        assert_eq!(live["note"], json!("M"), "{live}");
+        assert_eq!(live["deprecatedSource"]["component"], json!("c1"), "{live}");
+        let versions: Vec<_> = read_managers(&live)
+            .into_iter()
+            .map(|m| (m.name, m.api_version))
+            .collect();
+        assert_eq!(versions, [("a".into(), "events.k8s.io/v1".into())]);
+    }
+
+    /// Oracle cell 4c (k3s v1.37.3+k3s1): a manager at core v1 vanishes from managedFields when
+    /// another applies at events.k8s.io/v1, because the converter treats the other group's
+    /// version as missing; reversed (events then core) the dropped `message` is likewise kept.
+    #[test]
+    fn cross_group_event_apply_drops_the_other_groups_manager_oracle_cell4c() {
+        let full = core_event(json!({"message": "M"}));
+        let live = apply_hpa(&Value::Null, &full, "a", false).unwrap();
+        let live = apply_hpa(&live, &core_event(json!({"message": "M"})), "b", false).unwrap();
+        let evt = json!({
+            "apiVersion": "events.k8s.io/v1", "kind": "Event",
+            "metadata": {"name": "e", "namespace": "ns"},
+            "eventTime": "2026-01-01T00:00:00.000000Z",
+            "regarding": {"kind": "ConfigMap", "name": "x", "namespace": "ns", "apiVersion": "v1"},
+            "reportingController": "rc", "reportingInstance": "ri", "action": "A",
+            "type": "Normal", "reason": "R"
+        });
+        let live = apply_hpa(&live, &evt, "a", false).unwrap();
+        let names: Vec<_> = read_managers(&live).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["a"], "b's core v1 entry must be dropped: {live}");
+
+        let back = core_event(json!({}));
+        let live = apply_hpa(&live, &back, "a", false).unwrap();
+        assert_eq!(live["message"], json!("M"), "{live}");
+    }
+
+    /// A v1 applier dropping the CPU target at v1 keeps it (observed 50 on a real
+    /// kube-apiserver v1.37.3+k3s1): v1 has no way to say "unset", the default re-added on
+    /// conversion keeps the metric path in the pruned set.
+    #[test]
+    fn v1_applier_dropping_the_cpu_target_at_v1_keeps_the_previous_value() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
+    }
+
+    /// A v2 applier dropping the CPU metric at v2 ends up on the default 80 (observed on a real
+    /// kube-apiserver v1.37.3+k3s1) once the request-version defaults are applied on write,
+    /// not on the old value.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v2_gets_the_default() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        let mut live =
+            apply_hpa(&live, &hpa_without_cpu("autoscaling/v2"), "team-a", false).unwrap();
+        crate::convert::default_for_request(
+            "autoscaling",
+            "v2",
+            "horizontalpodautoscalers",
+            &mut live,
+        );
         assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// The v1 behavior annotation with its policies, as accepted by a real kube-apiserver
+    /// v1.37.3+k3s1, is pruned when a v2 apply no longer sends it: behavior is gone and
+    /// minReplicas is back at its default of 1.
+    #[test]
+    fn v1_behavior_annotation_with_policies_is_pruned_by_a_v2_reapply() {
+        let mut v1 = hpa_v1(50);
+        v1["metadata"]["annotations"] = json!({
+            "autoscaling.alpha.kubernetes.io/behavior": r#"{"ScaleDown":{"StabilizationWindowSeconds":120,"Policies":[{"Type":"Percent","Value":100,"PeriodSeconds":15}]}}"#
+        });
+        v1["spec"]["minReplicas"] = json!(2);
+        let live = apply_hpa(&Value::Null, &v1, "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_v2(50), "team-a", false).unwrap();
+        assert!(live["spec"].get("behavior").is_none(), "{live}");
+        assert!(live["spec"].get("minReplicas").is_none(), "{live}");
     }
 
     /// A v1 applier dropping the CPU target at v2 keeps the metric: f:spec/f:metrics is atomic
@@ -3155,5 +3576,310 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), 422);
         }
+    }
+
+    /// CRD `spec.m` is `additionalProperties: {x: string, z: string default "dz"}`: `m`'s keys
+    /// are map keys, `x` and `z` are declared fields.
+    fn map_crd_schema() -> &'static Value {
+        Box::leak(Box::new(json!({"type": "object", "properties": {"spec": {
+            "type": "object",
+            "properties": {
+                "n": {"type": "string"},
+                "s": {"type": "object", "additionalProperties": {"type": "string"}},
+                "pu": {"type": "object", "x-kubernetes-preserve-unknown-fields": true},
+                "np": {"type": "object"},
+                "wrap": {"type": "object", "properties": {
+                    "inner": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}
+                }},
+                "m": {"type": "object", "additionalProperties": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "string"},
+                        "z": {"type": "string", "default": "dz"}
+                    }
+                }}
+            }
+        }}})))
+    }
+
+    fn widget(spec: Value) -> Value {
+        json!({"apiVersion": "o.test/v1", "kind": "Widget", "metadata": {"name": "w"}, "spec": spec})
+    }
+
+    /// Apply as the CR handler does (request schema = the CRD schema), then default `z` the way
+    /// the apiserver's post-merge defaulting does: unowned by any manager.
+    fn crd_apply(live: &mut Value, spec: Value, manager: &str) {
+        crd_try_apply(live, spec, manager).unwrap();
+    }
+
+    fn crd_try_apply(live: &mut Value, spec: Value, manager: &str) -> Result<(), Vec<Conflict>> {
+        let applied = widget(spec);
+        let r = Request {
+            api_version: "o.test/v1",
+            schema: Some(map_crd_schema()),
+            ..req(manager)
+        };
+        let plan = plan_apply(live, &applied, false, &r).map_err(conflicts_of)?;
+        let mut merged = if live.is_null() {
+            applied.clone()
+        } else {
+            let mut m = live.clone();
+            crate::patch::strategic_merge_patch_for_cr(&mut m, &applied, Some(map_crd_schema()))
+                .unwrap();
+            m
+        };
+        plan.remove_dropped_fields(&mut merged);
+        plan.record(&mut merged);
+        if let Some(m) = merged["spec"]["m"].as_object_mut() {
+            for entry in m.values_mut().filter_map(Value::as_object_mut) {
+                entry.entry("z").or_insert(json!("dz"));
+            }
+        }
+        *live = merged;
+        Ok(())
+    }
+
+    const M: [&str; 2] = ["f:spec", "f:m"];
+
+    fn m_path<'a>(tail: &[&'a str]) -> Vec<&'a str> {
+        M.iter().chain(tail).copied().collect()
+    }
+
+    /// Oracle k3s v1.37.3+k3s1, cell (a): `a` applies `m.k1.x`, `k1.z` is defaulted, `a`
+    /// re-applies `m.k1: {}`. Real result: `m.k1 = {z: dz}`, `a` owns `f:k1` alone. Treating
+    /// the map key `k1` as a named field would remove `k1` whole, taking the default with it.
+    #[test]
+    fn crd_map_entry_keeps_its_default_when_the_applier_drops_a_field_oracle_cell_a() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"m": {"k1": {"x": "1"}}}), "a");
+        crd_apply(&mut live, json!({"m": {"k1": {}}}), "a");
+        assert_eq!(live["spec"]["m"], json!({"k1": {"z": "dz"}}), "{live}");
+        assert!(owns_path(&live, "a", &m_path(&["f:k1"])), "{live}");
+        assert!(!owns_path(&live, "a", &m_path(&["f:k1", "f:x"])), "{live}");
+    }
+
+    /// `EnsureNamedFieldsAreMembers` consults the schema: an ancestor that is an
+    /// `additionalProperties` key is not a named field, so it is not removed with its child.
+    /// Ownership recorded without the key itself (`f:k1` as a bare ancestor of `f:x`, as an
+    /// older record has it) must lose only `x` when `a` stops applying it; `k1` and its
+    /// default stay. Mechanism test: not an oracle cell.
+    #[test]
+    fn crd_map_key_that_is_only_an_ancestor_is_not_a_named_field() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"m": {"k1": {"x": "1"}}}), "a");
+        let mut managers = read_managers(&live);
+        managers[0].set.remove(&path(&m_path(&["f:k1"])));
+        write_managers(&mut live, &managers);
+        crd_apply(&mut live, json!({"m": {"k2": {"x": "2"}}}), "a");
+        assert_eq!(
+            live["spec"]["m"],
+            json!({"k1": {"z": "dz"}, "k2": {"x": "2", "z": "dz"}}),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell (a, whole map dropped): `a` re-applies without `m`; the map and its defaulted
+    /// entry are removed because `a` owned `k1`.
+    #[test]
+    fn crd_map_dropped_whole_removes_its_entries_oracle_cell_a_whole() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"m": {"k1": {"x": "1"}}}), "a");
+        crd_apply(&mut live, json!({"n": "1"}), "a");
+        assert!(live["spec"]["m"].is_null(), "m removed: {live}");
+        assert_eq!(live["spec"]["n"], "1");
+    }
+
+    /// Oracle cell (b): `b` owns `m.k1.z` (set to `bz`); `a` drops `m` entirely. Real result:
+    /// `m.k1 = {z: bz}` stays and `b` keeps `z`; another manager's field is never removed.
+    #[test]
+    fn crd_map_entry_field_owned_by_another_manager_survives_oracle_cell_b() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"m": {"k1": {"x": "1"}}}), "a");
+        crd_apply(&mut live, json!({"m": {"k1": {"z": "bz"}}}), "b");
+        crd_apply(&mut live, json!({"n": "1"}), "a");
+        assert_eq!(live["spec"]["m"], json!({"k1": {"z": "bz"}}), "{live}");
+        assert!(owns_path(&live, "b", &m_path(&["f:k1", "f:z"])), "{live}");
+    }
+
+    /// Oracle cell (b2): as (b) but `a` re-applies `m.k1: {}`. Real result: `m.k1 = {z: bz}`,
+    /// `a` owns `f:k1`, `b` still owns `z`.
+    #[test]
+    fn crd_map_entry_kept_by_applier_beside_another_managers_field_oracle_cell_b2() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"m": {"k1": {"x": "1"}}}), "a");
+        crd_apply(&mut live, json!({"m": {"k1": {"z": "bz"}}}), "b");
+        crd_apply(&mut live, json!({"m": {"k1": {}}}), "a");
+        assert_eq!(live["spec"]["m"], json!({"k1": {"z": "bz"}}), "{live}");
+        assert!(owns_path(&live, "a", &m_path(&["f:k1"])), "{live}");
+        assert!(owns_path(&live, "b", &m_path(&["f:k1", "f:z"])), "{live}");
+    }
+
+    /// Oracle cell (c): `a` applies `k1.x` and `k2.x`, then only `k2.x`. Real result: `k1` is
+    /// gone whole (including its default), `k2 = {x: 2, z: dz}` stays.
+    #[test]
+    fn crd_map_key_dropped_by_its_applier_is_removed_whole_oracle_cell_c() {
+        let mut live = Value::Null;
+        crd_apply(
+            &mut live,
+            json!({"m": {"k1": {"x": "1"}, "k2": {"x": "2"}}}),
+            "a",
+        );
+        crd_apply(&mut live, json!({"m": {"k2": {"x": "2"}}}), "a");
+        assert_eq!(
+            live["spec"]["m"],
+            json!({"k2": {"x": "2", "z": "dz"}}),
+            "{live}"
+        );
+    }
+
+    /// Oracle cell (d), built-in control (no schema): a ConfigMap's labels, dropping one key.
+    /// Real result: `labels = {l2: 2}`, `a` owns `f:l2`.
+    #[test]
+    fn built_in_string_map_drops_only_the_removed_key_oracle_cell_d() {
+        let cm = |labels: Value| {
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "c", "labels": labels}})
+        };
+        let mut live = first_apply(cm(json!({"l1": "1", "l2": "2"})), "a");
+        let second = cm(json!({"l2": "2"}));
+        apply(&mut live, &second, "a", false).unwrap();
+        assert_eq!(live["metadata"]["labels"], json!({"l2": "2"}), "{live}");
+        assert!(owns_path(&live, "a", &["f:metadata", "f:labels", "f:l2"]));
+        assert!(!owns_path(&live, "a", &["f:metadata", "f:labels", "f:l1"]));
+    }
+
+    /// Oracle k3s v1.37.3+k3s1, cell (e): `b` applies ConfigMap `labels: {app: x}`, `a` applies
+    /// `labels: {}` without force. Real result: no conflict, `labels = {app: x}`, `a` owns
+    /// `f:labels`. An empty granular map changes nothing, so it cannot conflict.
+    #[test]
+    fn empty_labels_over_another_managers_labels_is_not_a_conflict_oracle_cell_e() {
+        let cm = |labels: Value| {
+            json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "c", "labels": labels}})
+        };
+        let mut live = first_apply(cm(json!({"app": "x"})), "b");
+        apply(&mut live, &cm(json!({})), "a", false).expect("no conflict");
+        assert_eq!(live["metadata"]["labels"], json!({"app": "x"}), "{live}");
+        assert!(owns_path(&live, "a", &["f:metadata", "f:labels"]), "{live}");
+    }
+
+    /// Oracle cell (f1): CRD `additionalProperties: string` map, `b` applies `s: {a: b}`, `a`
+    /// applies `s: {}` without force. Real result: no conflict, `s = {a: b}`, `a` owns `f:s`,
+    /// `b` owns `f:s.f:a` (no `.`).
+    #[test]
+    fn crd_string_map_applied_empty_over_another_managers_entries_is_not_a_conflict_oracle_cell_f1()
+    {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"s": {"a": "b"}}), "b");
+        crd_try_apply(&mut live, json!({"s": {}}), "a").expect("no conflict");
+        assert_eq!(live["spec"]["s"], json!({"a": "b"}), "{live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:s"]), "{live}");
+        assert!(owns_path(&live, "b", &["f:spec", "f:s", "f:a"]), "{live}");
+        assert!(!owns_path(&live, "b", &["f:spec", "f:s"]), "{live}");
+    }
+
+    /// Oracle cell (f2) control: `a` applies `s: {a: c}` over `b`'s `{a: b}`. Real result:
+    /// conflict with `b` on `.spec.s.a`.
+    #[test]
+    fn crd_string_map_value_change_conflicts_with_its_owner_oracle_cell_f2() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"s": {"a": "b"}}), "b");
+        let err = crd_try_apply(&mut live, json!({"s": {"a": "c"}}), "a").unwrap_err();
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(
+            (err[0].manager.as_str(), err[0].field.as_str()),
+            ("b", ".spec.s.a")
+        );
+    }
+
+    /// Oracle cell (g1): `pu` is `x-kubernetes-preserve-unknown-fields`. `a` applies
+    /// `pu: {a: {b: 1}}`, then `pu: {a: {}}`. Real managedFields after step 1: `f:a` carries `.`
+    /// and `f:b`; after step 2 `f:a` alone. Real object after step 2: `pu = {a: null}` (the
+    /// emptied map is nulled, not removed).
+    #[test]
+    fn preserve_unknown_subtree_marks_each_object_as_a_member_oracle_cell_g1() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        let a = ["f:spec", "f:pu", "f:a"];
+        assert!(owns_path(&live, "a", &a), "`.` marker on f:a: {live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu"]), "{live}");
+        crd_apply(&mut live, json!({"pu": {"a": {}}}), "a");
+        assert_eq!(live["spec"]["pu"], json!({"a": null}), "{live}");
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (g2): `a` applies `pu: {a: {b: 1}}`, then drops `pu`. Real result: `pu` gone.
+    #[test]
+    fn preserve_unknown_subtree_dropped_whole_is_removed_oracle_cell_g2() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        crd_apply(&mut live, json!({"n": "1"}), "a");
+        assert!(live["spec"]["pu"].is_null(), "{live}");
+    }
+
+    /// Oracle cell (g3): the same under a declared property (`wrap.inner`): `inner = {a: null}`
+    /// after `a` re-applies `inner: {a: {}}`, `a` owns `f:inner.f:a`.
+    #[test]
+    fn preserve_unknown_subtree_beneath_a_declared_field_behaves_alike_oracle_cell_g3() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"wrap": {"inner": {"a": {"b": 1}}}}), "a");
+        let a = ["f:spec", "f:wrap", "f:inner", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        crd_apply(&mut live, json!({"wrap": {"inner": {"a": {}}}}), "a");
+        assert_eq!(live["spec"]["wrap"]["inner"], json!({"a": null}), "{live}");
+        assert!(owns_path(&live, "a", &a), "{live}");
+    }
+
+    /// Oracle cell (g4): a `type: object` field with no `properties` and no preserve flag is
+    /// pruned to `{}`, yet managedFields still record `f:a` with `.` and `f:b`, and after
+    /// `a` re-applies `np: {a: {}}` only `f:a`.
+    #[test]
+    fn schemaless_object_records_ownership_though_pruned_oracle_cell_g4() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"np": {"a": {"b": 1}}}), "a");
+        let a = ["f:spec", "f:np", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(owns_path(&live, "a", &["f:spec", "f:np", "f:a", "f:b"]));
+        crd_apply(&mut live, json!({"np": {"a": {}}}), "a");
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(!owns_path(&live, "a", &["f:spec", "f:np", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (g5): `a` applies `pu.a.b`, `b` applies `pu.a.c`, `a` re-applies `pu.a: {}`.
+    /// Real result: `pu = {a: {c: 2}}`; `a` owns `f:a`; `b` keeps `f:a` (with `.`) and `f:c`.
+    #[test]
+    fn preserve_unknown_field_of_another_manager_survives_a_drop_oracle_cell_g5() {
+        let mut live = Value::Null;
+        crd_apply(&mut live, json!({"pu": {"a": {"b": 1}}}), "a");
+        crd_apply(&mut live, json!({"pu": {"a": {"c": 2}}}), "b");
+        crd_apply(&mut live, json!({"pu": {"a": {}}}), "a");
+        assert_eq!(live["spec"]["pu"], json!({"a": {"c": 2}}), "{live}");
+        let a = ["f:spec", "f:pu", "f:a"];
+        assert!(owns_path(&live, "a", &a), "{live}");
+        assert!(owns_path(&live, "b", &a), "{live}");
+        assert!(owns_path(&live, "b", &["f:spec", "f:pu", "f:a", "f:c"]));
+        assert!(!owns_path(&live, "a", &["f:spec", "f:pu", "f:a", "f:b"]));
+    }
+
+    /// Oracle cell (h): Deployment pod-template `nodeSelector` is an atomic map. `b` applies
+    /// `{a: b}`, `a` applies `{}` without force. Real result: conflict with `b` on
+    /// `.spec.template.spec.nodeSelector`, object unchanged. u7s models no atomic map (built-in
+    /// or CRD `x-kubernetes-map-type: atomic`): `b` owns `f:nodeSelector.f:a`, not the map, so
+    /// nothing conflicts. Same before and after the empty-map change.
+    #[test]
+    #[ignore = "atomic maps are not modelled; known divergence"]
+    fn empty_node_selector_conflicts_with_the_manager_that_owns_it_oracle_cell_h() {
+        let mut live = first_apply(pod_spec(json!({"nodeSelector": {"a": "b"}})), "b");
+        let err = apply(
+            &mut live,
+            &pod_spec(json!({"nodeSelector": {}})),
+            "a",
+            false,
+        )
+        .expect_err("atomic map replaced by {}");
+        assert_eq!(err.len(), 1, "{err:?}");
+        assert_eq!(err[0].field, ".spec.template.spec.nodeSelector");
     }
 }

@@ -1,6 +1,7 @@
 //! The replica calculator: from the metrics the metrics APIs returned and the pods the selector
 //! matched, the replica count each metric asks for. Pure: callers fetch pods and metrics.
 
+use crate::narrow::PackedLabels;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Per-metric ratio band around 1.0 inside which the replica count is left alone.
@@ -61,6 +62,7 @@ pub struct ContainerInfo {
 #[derive(Clone, Debug)]
 pub struct PodInfo {
     pub name: String,
+    pub labels: PackedLabels,
     pub deleting: bool,
     pub phase: Phase,
     pub start_time_ms: Option<i64>,
@@ -677,6 +679,7 @@ mod tests {
     fn pod(name: &str, cpu_request: i64) -> PodInfo {
         PodInfo {
             name: name.into(),
+            labels: PackedLabels::default(),
             deleting: false,
             phase: Phase::Running,
             start_time_ms: Some(NOW - 3_600_000),

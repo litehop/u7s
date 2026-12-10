@@ -10,6 +10,12 @@
 //!         [--cluster-signing-cert-file <path> --cluster-signing-key-file <path>
 //!          --cluster-signing-duration <d>]
 //!         [--resource-quota-sync-period <d> --namespace-sync-period <d>]
+//!         [--horizontal-pod-autoscaler-sync-period <d>
+//!          --horizontal-pod-autoscaler-downscale-stabilization <d>
+//!          --horizontal-pod-autoscaler-tolerance <f>
+//!          --horizontal-pod-autoscaler-cpu-initialization-period <d>
+//!          --horizontal-pod-autoscaler-initial-readiness-delay <d>
+//!          --concurrent-horizontal-pod-autoscaler-syncs <n>]
 //!         [--use-service-account-credentials[=<bool>]]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
@@ -19,7 +25,9 @@ use std::sync::Arc;
 use u7s_kcm::{
     client::ApiClient,
     clients::ClientFactory,
-    controllers::{self, csr_signing, namespace, node_ipam, node_lifecycle, resourcequota, Ctx},
+    controllers::{
+        self, csr_signing, hpa, namespace, node_ipam, node_lifecycle, resourcequota, Ctx,
+    },
     registry::Registry,
 };
 
@@ -33,6 +41,7 @@ struct Args {
     cluster_signing: csr_signing::Flags,
     resource_quota: resourcequota::Flags,
     namespace: namespace::Flags,
+    hpa: hpa::Flags,
     use_service_account_credentials: bool,
 }
 
@@ -48,6 +57,7 @@ fn flags() -> Result<Args, String> {
     let mut signing = csr_signing::Flags::default();
     let mut resource_quota = resourcequota::Flags::default();
     let mut namespace = namespace::Flags::default();
+    let mut hpa = hpa::Flags::default();
     let mut use_sa_credentials = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -105,6 +115,28 @@ fn flags() -> Result<Args, String> {
                 namespace.sync_period =
                     node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
             }
+            "--horizontal-pod-autoscaler-sync-period" => {
+                hpa.sync_period =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--horizontal-pod-autoscaler-downscale-stabilization" => {
+                hpa.downscale_stabilization =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--horizontal-pod-autoscaler-tolerance" => {
+                hpa.tolerance = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--horizontal-pod-autoscaler-cpu-initialization-period" => {
+                hpa.cpu_initialization_period =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--horizontal-pod-autoscaler-initial-readiness-delay" => {
+                hpa.initial_readiness_delay =
+                    node_lifecycle::parse_duration(&v).map_err(|e| format!("{k}: {e}"))?;
+            }
+            "--concurrent-horizontal-pod-autoscaler-syncs" => {
+                hpa.concurrent_syncs = v.parse().map_err(|e| format!("{k}: {e}"))?;
+            }
             "--use-service-account-credentials" => {
                 use_sa_credentials = v.parse().map_err(|e| format!("{k}: {e}"))?;
             }
@@ -139,6 +171,7 @@ fn flags() -> Result<Args, String> {
         cluster_signing: signing,
         resource_quota,
         namespace,
+        hpa,
         use_service_account_credentials: use_sa_credentials,
     })
 }
@@ -178,6 +211,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         cluster_signing,
         resource_quota,
         namespace,
+        hpa,
         use_service_account_credentials: use_sa_credentials,
     } = flags().unwrap_or_else(|e| {
         eprintln!("u7s-kcm: {e}");
@@ -212,6 +246,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         cluster_signing: Arc::new(cluster_signing),
         resource_quota: Arc::new(resource_quota),
         namespace: Arc::new(namespace),
+        hpa: Arc::new(hpa),
     };
     let mut set = tokio::task::JoinSet::new();
     for name in names {

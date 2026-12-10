@@ -1,30 +1,21 @@
 //! The HPA's metrics client (`podautoscaler/metrics`): resource metrics from
 //! `metrics.k8s.io`, per-pod and per-object metrics from `custom.metrics.k8s.io`, and
-//! `external.metrics.k8s.io`. Values are milli-units, timestamps seconds since the epoch.
+//! `external.metrics.k8s.io`. Values are milli-units and times epoch milliseconds, the units
+//! the replica calculator reads.
 
 use super::discovery::{Discovery, CUSTOM_METRICS_GROUP};
 use super::scale::GroupResource;
-use super::{failure, go_duration, milli_value, timestamp, Http, JSON};
+use super::{failure, timestamp_ms, window_ms, Http, JSON};
+use crate::controllers::hpa::quantity::milli_value;
+use crate::controllers::hpa::replica::{PodMetric, PodMetrics as PodMetricsInfo};
 use crate::informer::enc;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
 
 const RESOURCE_METRICS: &str = "/apis/metrics.k8s.io/v1beta1";
 const EXTERNAL_METRICS: &str = "/apis/external.metrics.k8s.io/v1beta1";
-/// `metricServerDefaultMetricWindow`.
-const DEFAULT_WINDOW: Duration = Duration::from_secs(60);
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PodMetric {
-    pub timestamp: i64,
-    pub window: Duration,
-    pub value: i64,
-}
-
-/// Pod name to its metric.
-pub type PodMetricsInfo = HashMap<String, PodMetric>;
+/// `metricServerDefaultMetricWindow`, in milliseconds.
+const DEFAULT_WINDOW_MS: i64 = 60_000;
 
 /// A `CrossVersionObjectReference`.
 #[derive(Clone, Debug)]
@@ -95,14 +86,14 @@ impl<H: Http> MetricsClient<H> {
                         .unwrap_or_default()
                         .to_owned(),
                     PodMetric {
-                        timestamp: timestamp(m["timestamp"].as_str().unwrap_or_default())?,
-                        window: go_duration(m["window"].as_str().unwrap_or("0"))?,
+                        timestamp_ms: timestamp_ms(m["timestamp"].as_str())?,
+                        window_ms: window_ms(m["window"].as_str().unwrap_or("0"))?,
                         value,
                     },
                 );
             }
         }
-        let first = timestamp(items[0]["timestamp"].as_str().unwrap_or_default())?;
+        let first = timestamp_ms(items[0]["timestamp"].as_str())?;
         Ok((res, first))
     }
 
@@ -136,10 +127,10 @@ impl<H: Http> MetricsClient<H> {
         metric_selector: &str,
     ) -> Result<(PodMetricsInfo, i64), String> {
         let wrap = |e: String| format!("unable to fetch metrics from custom metrics API: {e}");
+        let base = self.custom_base().await.map_err(wrap)?;
         let resource = self.qualified_resource("", "Pod").await.map_err(wrap)?;
         let path = format!(
-            "{}/namespaces/{}/{resource}/*/{}",
-            self.custom_base().await.map_err(wrap)?,
+            "{base}/namespaces/{}/{resource}/*/{}",
             enc(namespace),
             enc(metric)
         );
@@ -161,21 +152,20 @@ impl<H: Http> MetricsClient<H> {
         for m in items {
             let window = m["windowSeconds"]
                 .as_i64()
-                .or_else(|| m["window"].as_i64())
-                .map_or(DEFAULT_WINDOW, |s| Duration::from_secs(s.max(0) as u64));
+                .map_or(DEFAULT_WINDOW_MS, |s| s.saturating_mul(1000));
             res.insert(
                 m["describedObject"]["name"]
                     .as_str()
                     .unwrap_or_default()
                     .to_owned(),
                 PodMetric {
-                    timestamp: timestamp(m["timestamp"].as_str().unwrap_or_default())?,
-                    window,
+                    timestamp_ms: timestamp_ms(m["timestamp"].as_str())?,
+                    window_ms: window,
                     value: quantity(&m["value"])?,
                 },
             );
         }
-        let first = timestamp(items[0]["timestamp"].as_str().unwrap_or_default())?;
+        let first = timestamp_ms(items[0]["timestamp"].as_str())?;
         Ok((res, first))
     }
 
@@ -222,7 +212,7 @@ impl<H: Http> MetricsClient<H> {
         };
         Ok((
             quantity(&item["value"])?,
-            timestamp(item["timestamp"].as_str().unwrap_or_default())?,
+            timestamp_ms(item["timestamp"].as_str())?,
         ))
     }
 
@@ -252,7 +242,7 @@ impl<H: Http> MetricsClient<H> {
             .iter()
             .map(|m| quantity(&m["value"]))
             .collect::<Result<_, _>>()?;
-        let first = timestamp(items[0]["timestamp"].as_str().unwrap_or_default())?;
+        let first = timestamp_ms(items[0]["timestamp"].as_str())?;
         Ok((values, first))
     }
 }
