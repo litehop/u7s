@@ -4104,6 +4104,39 @@ mod tests {
         }
     }
 
+    /// Oracle (cells C1a/C1c): an applier at another apiVersion than an Update manager's
+    /// neither takes the manager's `.` from a map it created nor adds one to the applier's
+    /// own keys, so `kubectl get --show-managed-fields` agrees at every served version.
+    #[test]
+    fn cross_version_apply_leaves_an_update_managers_map_marker_alone_oracle_cell_c1() {
+        let with_labels = |version: &str, labels: Value| {
+            let mut h = if version == "v1" {
+                hpa_v1(50)
+            } else {
+                hpa_v2(50)
+            };
+            h["metadata"]["labels"] = labels;
+            h
+        };
+        let mut live = with_labels("v1", json!({"u": "1"}));
+        let r = Request {
+            api_version: "autoscaling/v1",
+            ..req("upd")
+        };
+        record_update(&Value::Null, &mut live, &r).unwrap();
+        let live = apply_hpa(&live, &with_labels("v2", json!({"b": "2"})), "app", false).unwrap();
+        assert_eq!(
+            update_fields(&live, "upd")["f:metadata"],
+            json!({"f:labels": {".": {}, "f:u": {}}}),
+            "{live}"
+        );
+        assert_eq!(
+            applied_fields(&live, "app")["f:metadata"],
+            json!({"f:labels": {"f:b": {}}}),
+            "{live}"
+        );
+    }
+
     /// Dropping a map entirely removes the owner's `.` with its keys.
     #[test]
     fn update_that_removes_a_string_map_releases_the_map_marker() {
