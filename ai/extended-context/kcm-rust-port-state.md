@@ -92,20 +92,18 @@ the controllers u7s uses, per audit mayor-x65t2.23 (operator 2026-12-04).
 - Blocking-pool DNS threads cost a 2 MiB arena each; `max_blocking_threads(1)`.
 - Restarting into a populated cluster is the worst case: parsing each LIST page
   into a full `serde_json::Value` left a glibc high-water mark. Always measure
-  the restart-with-100-pods cell, 2+ starts. Restart is
+  the restart-with-100-pods cell, 2+ starts (noise about 1.5 MiB). Restart is
   `run-all.sh --stack-only --keep-store`; 100 pods = 10 Deployments x 10 replicas.
 
 ## HPA (ported 2026-12-10, epic `mayor-x65t2.33`)
 
-In `u7s-kcm`, on by default in `kcm-ported-controllers.txt`. Gate: `[Feature:HPA]` 29/29 on
-the Rust controller with Go's disabled (`run-all.sh --rust-kcm --focus`), equal to the Go
-bar of 29/29: 4 heavy specs in their own pass plus 25 in the parallel pass. Sum both passes'
-`e2e.txt`; sonobuoy's own status line reads 0 passed. Prometheus metrics: `mayor-x65t2.33.5`.
+In `u7s-kcm`, on by default. Gate: `[Feature:HPA]` 29/29 (Go bar 29/29) at `2c1def26` with Go's
+HPA disabled (`run-all.sh --rust-kcm --focus`): 4 heavy + 25 parallel passes. Sum both
+`e2e.txt`; sonobuoy's status line reads 0 passed. Metrics: `mayor-x65t2.33.5`.
 
-Divergence (operator D1): the HPA lists its target's pods live by selector at each reconcile
-(`controllers/hpa/clients/pods.rs`), not from a pod lister. The shared pod projection omits
-requests, Ready times and `startTime`; extending it would charge every cluster. Same
-results; one LIST per HPA per sync.
+Divergence (operator D1): the HPA lists its target's pods live by selector each reconcile
+(`controllers/hpa/clients/pods.rs`), not from a pod lister; the shared pod projection omits
+requests, Ready times and `startTime`. One LIST per HPA per sync.
 
 ## Phase 2 decisions (operator, 2026-11-30)
 
@@ -129,6 +127,8 @@ results; one LIST per HPA per sync.
   marginal 0.05-0.07 MiB per watch; 70 informers 5.8-7.6 MiB, so per-kind GC
   informers do not fit. u7s serves 67 list/watch/delete resources plus one per CRD.
 - Node 1.9 kB (limit 2560), Namespace 0.9 kB (limit 1280).
+- Apiserver feed for GC: per-feed LIST projection CPU and broadcast lag at 200 ev/s
+  are unmeasured.
 
 ## Open
 
