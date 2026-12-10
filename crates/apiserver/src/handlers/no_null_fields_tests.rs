@@ -18,6 +18,10 @@ use super::test_support::{make_state_with_store, seed_namespace};
 /// `(kind, path)` pairs where upstream itself serializes `null`; `[]` stands for any array index.
 const UPSTREAM_NULLS: &[(&str, &str, &str)] = &[];
 
+/// `(plural, field)` that upstream validation requires (422) but this server still accepts, so an
+/// object without it is not a valid probe.
+const REQUIRED_UPSTREAM: &[(&str, &str)] = &[("pods", "spec"), ("replicationcontrollers", "spec")];
+
 fn admin() -> crate::auth::UserInfo {
     crate::auth::UserInfo {
         username: "admin".into(),
@@ -600,95 +604,116 @@ async fn minimal_object_of_every_builtin_kind_is_stored_and_served_without_null(
             ));
             continue;
         };
-        let mut obj = body.clone();
-        obj["apiVersion"] = json!(res.api_version());
-        obj["kind"] = json!(kind);
-        if obj["metadata"]["name"].is_null() {
-            obj["metadata"]["name"] = json!("nn");
-        }
-        let name = obj["metadata"]["name"].as_str().unwrap().to_owned();
-        let ns = res.namespaced.then_some("ns");
-        let base = match (group.is_empty(), ns) {
-            (true, Some(_)) => format!("/api/v1/namespaces/ns/{plural}"),
-            (true, None) => format!("/api/v1/{plural}"),
-            (false, Some(_)) => format!("/apis/{group}/{version}/namespaces/ns/{plural}"),
-            (false, None) => format!("/apis/{group}/{version}/{plural}"),
-        };
-        let label = format!("{kind} {version}");
-        let item = format!("{base}/{name}");
-        let (status, created) = call(&router, "POST", &base, Some(&obj)).await;
-        if status != StatusCode::CREATED {
-            problems.insert(format!(
-                "{label}: minimal object refused ({status}): {created}"
-            ));
-            continue;
-        }
-        let (_, got) = call(&router, "GET", &item, None).await;
-        let (_, list) = call(&router, "GET", &base, None).await;
-        report_nulls(&label, "create response", &created, &mut problems);
-        report_nulls(&label, "GET", &got, &mut problems);
-        report_nulls(&label, "LIST item", &list["items"][0], &mut problems);
-
-        let mut writes = vec![
-            (item.clone(), "PUT", got.clone()),
-            (item.clone(), "PATCH", json!({})),
-        ];
-        for sub in all.iter().filter(|s| {
-            s.group == *group
-                && s.version == *version
-                && s.name.split_once('/').is_some_and(|(p, _)| p == plural)
-                && s.writable()
-        }) {
-            let sub_uri = format!("{item}/{}", sub.name.split_once('/').unwrap().1);
-            for (m, b) in subresource_writes(group, &sub.name, &got, &name, ns).unwrap_or_default()
+        let mut variants = vec![(None, body.clone())];
+        for (k, v) in body.as_object().into_iter().flatten() {
+            if k != "metadata"
+                && v.is_object()
+                && !REQUIRED_UPSTREAM.contains(&(plural.as_str(), k.as_str()))
             {
-                writes.push((sub_uri.clone(), m, b));
+                let mut without = body.clone();
+                without.as_object_mut().unwrap().remove(k);
+                variants.push((Some(k.clone()), without));
             }
         }
-        // Eviction deletes the pod, so it goes last.
-        writes.sort_by_key(|(uri, ..)| uri.ends_with("/eviction"));
-        for (uri, method, mut body) in writes {
-            if method == "PUT" && body["kind"] == *kind {
-                let (_, current) = call(&router, "GET", &item, None).await;
-                body["metadata"]["resourceVersion"] =
-                    current["metadata"]["resourceVersion"].clone();
+        for (omitted, body) in variants {
+            let mut obj = body;
+            obj["apiVersion"] = json!(res.api_version());
+            obj["kind"] = json!(kind);
+            if obj["metadata"]["name"].is_null() {
+                obj["metadata"]["name"] = json!("nn");
             }
-            let what = format!("{method} {}", uri.strip_prefix(&base).unwrap_or(&uri));
-            let (status, resp) = call(&router, method, &uri, Some(&body)).await;
-            if !status.is_success() {
-                problems.insert(format!("{label}: {what} refused ({status}): {resp}"));
+            let name = obj["metadata"]["name"].as_str().unwrap().to_owned();
+            let ns = res.namespaced.then_some("ns");
+            let base = match (group.is_empty(), ns) {
+                (true, Some(_)) => format!("/api/v1/namespaces/ns/{plural}"),
+                (true, None) => format!("/api/v1/{plural}"),
+                (false, Some(_)) => format!("/apis/{group}/{version}/namespaces/ns/{plural}"),
+                (false, None) => format!("/apis/{group}/{version}/{plural}"),
+            };
+            let label = match &omitted {
+                None => format!("{kind} {version}"),
+                Some(k) => format!("{kind} {version} without {k}"),
+            };
+            let item = format!("{base}/{name}");
+            let (status, created) = call(&router, "POST", &base, Some(&obj)).await;
+            if omitted.is_some() && status == StatusCode::UNPROCESSABLE_ENTITY {
+                eprintln!("variant rejected by validation: {label}");
                 continue;
             }
-            report_nulls(&label, &format!("{what} response"), &resp, &mut problems);
-            let (_, after) = call(&router, "GET", &item, None).await;
-            report_nulls(&label, &format!("GET after {what}"), &after, &mut problems);
-        }
-
-        let stored = store
-            .list("/registry/", u7s_store::ListOptions::default())
-            .await
-            .unwrap();
-        for entry in stored.items {
-            let v: Value = serde_json::from_slice(&entry.value).unwrap();
-            if v["metadata"]["name"].as_str() != Some(name.as_str()) {
-                continue;
-            }
-            let mut found = Vec::new();
-            nulls(&v, v["kind"].as_str().unwrap_or(""), "", &mut found);
-            if !found.is_empty() {
+            if status != StatusCode::CREATED {
                 problems.insert(format!(
-                    "{} ({version}) is stored with explicit null at {found:?}: every reader, \
-                     including controllers deserializing into typed lists, inherits it",
-                    entry.key
+                    "{label}: minimal object refused ({status}): {created}"
                 ));
+                continue;
             }
-        }
-        // Probes must not influence each other (a LimitRange would default every later pod's
-        // resources) and the next version needs the name free. Roles stay: bindings reference them.
-        if !matches!(plural.as_str(), "roles" | "clusterroles") {
-            let (status, resp) = call(&router, "DELETE", &item, None).await;
-            if !status.is_success() && status != StatusCode::NOT_FOUND {
-                problems.insert(format!("{label}: cleanup DELETE {status}: {resp}"));
+            let (_, got) = call(&router, "GET", &item, None).await;
+            let (_, list) = call(&router, "GET", &base, None).await;
+            report_nulls(&label, "create response", &created, &mut problems);
+            report_nulls(&label, "GET", &got, &mut problems);
+            report_nulls(&label, "LIST item", &list["items"][0], &mut problems);
+
+            let mut writes = vec![
+                (item.clone(), "PUT", got.clone()),
+                (item.clone(), "PATCH", json!({})),
+            ];
+            for sub in all.iter().filter(|s| {
+                s.group == *group
+                    && s.version == *version
+                    && s.name.split_once('/').is_some_and(|(p, _)| p == plural)
+                    && s.writable()
+            }) {
+                let sub_uri = format!("{item}/{}", sub.name.split_once('/').unwrap().1);
+                for (m, b) in
+                    subresource_writes(group, &sub.name, &got, &name, ns).unwrap_or_default()
+                {
+                    writes.push((sub_uri.clone(), m, b));
+                }
+            }
+            // Eviction deletes the pod, so it goes last.
+            writes.sort_by_key(|(uri, ..)| uri.ends_with("/eviction"));
+            for (uri, method, mut body) in writes {
+                if method == "PUT" && body["kind"] == *kind {
+                    let (_, current) = call(&router, "GET", &item, None).await;
+                    body["metadata"]["resourceVersion"] =
+                        current["metadata"]["resourceVersion"].clone();
+                }
+                let what = format!("{method} {}", uri.strip_prefix(&base).unwrap_or(&uri));
+                let (status, resp) = call(&router, method, &uri, Some(&body)).await;
+                if !status.is_success() {
+                    problems.insert(format!("{label}: {what} refused ({status}): {resp}"));
+                    continue;
+                }
+                report_nulls(&label, &format!("{what} response"), &resp, &mut problems);
+                let (_, after) = call(&router, "GET", &item, None).await;
+                report_nulls(&label, &format!("GET after {what}"), &after, &mut problems);
+            }
+
+            let stored = store
+                .list("/registry/", u7s_store::ListOptions::default())
+                .await
+                .unwrap();
+            for entry in stored.items {
+                let v: Value = serde_json::from_slice(&entry.value).unwrap();
+                if v["metadata"]["name"].as_str() != Some(name.as_str()) {
+                    continue;
+                }
+                let mut found = Vec::new();
+                nulls(&v, v["kind"].as_str().unwrap_or(""), "", &mut found);
+                if !found.is_empty() {
+                    problems.insert(format!(
+                        "{} ({version}) is stored with explicit null at {found:?}: every reader, \
+                     including controllers deserializing into typed lists, inherits it",
+                        entry.key
+                    ));
+                }
+            }
+            // Probes must not influence each other (a LimitRange would default every later pod's
+            // resources) and the next version needs the name free. Roles stay: bindings reference them.
+            if !matches!(plural.as_str(), "roles" | "clusterroles") {
+                let (status, resp) = call(&router, "DELETE", &item, None).await;
+                if !status.is_success() && status != StatusCode::NOT_FOUND {
+                    problems.insert(format!("{label}: cleanup DELETE {status}: {resp}"));
+                }
             }
         }
     }
