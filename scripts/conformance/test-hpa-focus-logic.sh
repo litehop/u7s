@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# [Feature:HPA] specs need lower ginkgo parallelism and longer namespace/suite
-# caps than the generic defaults in 06-run-sonobuoy.sh. At --procs=16 the
+# [Feature:HPA] specs need lower ginkgo parallelism and a longer namespace
+# watchdog than the generic defaults in 06-run-sonobuoy.sh. At --procs=16 the
 # resource-consumer pods exceed an 8-vCPU node's CPU and never schedule; the
-# 10/15 min namespace watchdog kills [Slow] specs that legitimately wait up to
-# 15 min per scaling stage. Tests the REAL functions extracted from the script.
+# 10/15 min watchdog kills the decision-stability specs (10 min stasis plus two
+# scale stages). Tests the REAL functions extracted from the script.
 set -euo pipefail
 
 SCRIPT="$(dirname "${BASH_SOURCE[0]}")/06-run-sonobuoy.sh"
@@ -28,12 +28,12 @@ assert "HPA focus defaults to 4 procs so consumer pods fit the node's CPU" \
   "$(eq "$(default_procs "$HPA")" 4)"
 assert "non-HPA focus keeps the 16-proc default" \
   "$(eq "$(default_procs 'ConfigMap')/$(default_procs '')" "16/16")"
-assert "HPA focus raises the namespace watchdog above the 15 min scale-wait timeout" \
-  "$(eq "$(watchdog_thresholds "$HPA")" "2700 3600")"
+assert "HPA watchdog outlasts the 1491 s measured decision-stability spec but stays under 35 min" \
+  "$(eq "$(watchdog_thresholds "$HPA")" "1800 2100")"
 assert "non-HPA focus keeps the 10/15 min watchdog" \
   "$(eq "$(watchdog_thresholds 'ConfigMap')" "600 900")"
-assert "HPA focus gets a suite cap long enough for ~8 rounds of 15 min specs" \
-  "$(eq "$(suite_timeout_seconds "$HPA")" 10800)"
+assert "HPA focus keeps the generic 3600 s suite cap (measured run 2966 s)" \
+  "$(eq "$(suite_timeout_seconds "$HPA")" 3600)"
 assert "non-HPA suite cap is unchanged" \
   "$(eq "$(suite_timeout_seconds 'ConfigMap')" 3600)"
 

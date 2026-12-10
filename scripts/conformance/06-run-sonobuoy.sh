@@ -42,8 +42,10 @@ PROCS=""
 # [Feature:HPA] specs each run a resource-consumer fleet whose CPU requests sum
 # to several cores; 16 of them at once exceed an 8-vCPU node's allocatable CPU,
 # so consumer pods sit Pending (NodeResourcesFit) and every spec fails with
-# "only 0 pods started". They are also [Slow]: scale-up/-down waits run up to
-# 15 min each, past the generic namespace watchdog and suite caps.
+# "only 0 pods started". The "verify decision stability" specs assert a 10 min
+# stasis between two scale stages (upstream: "~20 minutes each"); measured
+# worst case 1491 s, so the namespace watchdog is 1800/2100 s. The generic
+# 3600 s suite cap already covers the measured 2966 s focus run.
 is_hpa_focus() {
   case "$1" in *'Feature:HPA'*) return 0 ;; esac
   return 1
@@ -55,7 +57,7 @@ default_procs() {
 
 # watchdog_thresholds <focus> prints "<active-seconds> <any-phase-seconds>".
 watchdog_thresholds() {
-  if is_hpa_focus "$1"; then echo "2700 3600"; else echo "600 900"; fi
+  if is_hpa_focus "$1"; then echo "1800 2100"; else echo "600 900"; fi
 }
 # --unsafe-focus only has an effect inside the --focus branch below (it wipes
 # that branch's FeatureGate/[Flaky] filters). Given with --all-e2e or bare
@@ -519,7 +521,6 @@ suite_timeout_seconds() {
     return
   fi
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-    *feature:hpa*) echo 10800 ;;
     ""|*storage*|*csi*|*volume*|*pvc*|*persistent*) echo 5400 ;;
     *) echo 3600 ;;
   esac
