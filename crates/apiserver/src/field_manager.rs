@@ -928,7 +928,7 @@ fn prune(
         order.push((&previous.api_version, managed));
     }
     order.extend(at_version);
-    let (mut current, mut from) = (at_last, previous.api_version.as_str());
+    let (mut current, mut from) = (at_last.clone(), previous.api_version.as_str());
     for (version, managed) in order {
         let (Some(m), Some(p)) = (
             convert(&current, from, version)?,
@@ -949,6 +949,23 @@ fn prune(
         }
         (current, pruned, from) = (m, next, version);
     }
+    // addBackDanglingItems: start again from the unpruned object and remove only what the
+    // pruning dropped that the applier had in its previous set.
+    let Some(pruned) = convert(&pruned, from, &previous.api_version)? else {
+        return Ok(PathSet::new());
+    };
+    let pruned_set = extract(&pruned, req.schema).set;
+    let mut dangling: Vec<Path> = extract(&at_last, req.schema)
+        .set
+        .into_iter()
+        .filter(|q| !pruned_set.contains(q) && previous.set.contains(q))
+        .collect();
+    sort_for_removal(&mut dangling);
+    let mut pruned = at_last;
+    for q in &dangling {
+        remove_member(&mut pruned, q);
+    }
+    let from = previous.api_version.as_str();
     // Converting through the hub even at the same version would re-add the hub's defaults.
     let pruned = if from == req.api_version {
         pruned
