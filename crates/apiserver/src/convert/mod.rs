@@ -138,6 +138,11 @@ pub(crate) fn between(
     if !is_hub_kind(from_group, kind) {
         return Ok(None);
     }
+    // The managed-fields converter never crosses an API group: a real apiserver reports the
+    // other group's version as missing, which drops its managers and skips pruning.
+    if from_group != to_group {
+        return Err(BetweenError::MissingVersion);
+    }
     let (Some(src), Some(dst)) = (
         spoke(from_group, kind, from_version),
         spoke(to_group, kind, to_version),
