@@ -5,6 +5,8 @@ use crate::client::ApiClient;
 use crate::{clients::ClientFactory, registry::Registry};
 use std::sync::Arc;
 
+mod hpa;
+
 #[derive(Clone)]
 pub struct Ctx {
     /// The root client, or under `--use-service-account-credentials` the running controller's own.
