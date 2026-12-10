@@ -73,6 +73,11 @@ fn every_builder_marks_the_name_column_with_format_name() {
         ("rbac.authorization.k8s.io", "rolebindings"),
         ("rbac.authorization.k8s.io", "clusterrolebindings"),
         ("storage.k8s.io", "storageclasses"),
+        ("storage.k8s.io", "volumeattributesclasses"),
+        ("storage.k8s.io", "volumeattachments"),
+        ("storage.k8s.io", "csinodes"),
+        ("storage.k8s.io", "csidrivers"),
+        ("storage.k8s.io", "csistoragecapacities"),
     ];
     for (group, plural) in cases {
         let t = build_table(group, plural, Vec::<Value>::new());
@@ -660,6 +665,458 @@ fn storageclass_marks_only_the_newest_default_in_a_list() {
             "Age"
         ]
     );
+}
+
+#[test]
+fn storage_driver_attachment_and_capacity_cells() {
+    let vac = obj("gold", json!({"driverName": "csi.example"}));
+    let (names, cells) = table("storage.k8s.io", "volumeattributesclasses", vac);
+    assert_eq!(names, ["Name", "DriverName", "Age"]);
+    assert_eq!(cells[1], "csi.example");
+
+    let va = obj(
+        "va",
+        json!({"spec": {"attacher": "csi.example", "nodeName": "n1",
+                        "source": {"persistentVolumeName": "pv1"}}, "status": {"attached": true}}),
+    );
+    let t = build_table("storage.k8s.io", "volumeattachments", vec![va]);
+    assert_eq!(
+        t["columnDefinitions"][1]["format"], "name",
+        "upstream marks Attacher format=name as well"
+    );
+    assert_eq!(
+        t["rows"][0]["cells"].as_array().unwrap()[..5],
+        [
+            json!("va"),
+            json!("csi.example"),
+            json!("pv1"),
+            json!("n1"),
+            json!(true)
+        ]
+    );
+
+    let node = obj("n1", json!({"spec": {"drivers": [{}, {}]}}));
+    let (names, cells) = table("storage.k8s.io", "csinodes", node);
+    assert_eq!(
+        (names.as_slice(), &cells[1]),
+        (
+            &["Name".to_string(), "Drivers".into(), "Age".into()][..],
+            &json!(2)
+        )
+    );
+
+    let cap = obj(
+        "cap",
+        json!({"storageClassName": "fast", "capacity": "1024Mi"}),
+    );
+    let (names, cells) = table("storage.k8s.io", "csistoragecapacities", cap);
+    assert_eq!(names, ["Name", "StorageClassName", "Capacity"]);
+    assert_eq!(cells[2], "1Gi");
+    let unset = obj("cap", json!({"storageClassName": "fast"}));
+    assert_eq!(
+        table("storage.k8s.io", "csistoragecapacities", unset).1[2],
+        "<unset>"
+    );
+}
+
+#[test]
+fn csidriver_prints_defaults_for_unset_flags() {
+    let (names, cells) = table(
+        "storage.k8s.io",
+        "csidrivers",
+        obj("d", json!({"spec": {}})),
+    );
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "AttachRequired",
+            "PodInfoOnMount",
+            "StorageCapacity",
+            "TokenRequests",
+            "RequiresRepublish",
+            "Modes",
+            "Age"
+        ]
+    );
+    assert_eq!(
+        cells[1..7],
+        [
+            json!(true),
+            json!(false),
+            json!(false),
+            json!("<unset>"),
+            json!(false),
+            json!("<none>")
+        ],
+        "attachRequired defaults true, everything else false/unset"
+    );
+    let full = obj(
+        "d",
+        json!({"spec": {"attachRequired": false, "podInfoOnMount": true,
+                        "tokenRequests": [{"audience": "a"}, {"audience": "b"}],
+                        "volumeLifecycleModes": ["Persistent", "Ephemeral"]}}),
+    );
+    let (_, cells) = table("storage.k8s.io", "csidrivers", full);
+    assert_eq!(cells[4], "a,b");
+    assert_eq!(cells[6], "Persistent,Ephemeral");
+}
+
+// ---- API groups: node, coordination, flowcontrol, admissionregistration, certificates,
+// ---- resource, storagemigration
+
+#[test]
+fn runtimeclass_and_lease_cells() {
+    let (names, cells) = table(
+        "node.k8s.io",
+        "runtimeclasses",
+        obj("gvisor", json!({"handler": "runsc"})),
+    );
+    assert_eq!(names, ["Name", "Handler", "Age"]);
+    assert_eq!(cells[1], "runsc");
+
+    let (names, cells) = table(
+        "coordination.k8s.io",
+        "leases",
+        obj(
+            "kube-scheduler",
+            json!({"spec": {"holderIdentity": "node-1_abc"}}),
+        ),
+    );
+    assert_eq!(names, ["Name", "Holder", "Age"]);
+    assert_eq!(cells[1], "node-1_abc");
+    assert_eq!(
+        table(
+            "coordination.k8s.io",
+            "leases",
+            obj("l", json!({"spec": {}}))
+        )
+        .1[1],
+        "",
+        "a released lease has an empty holder"
+    );
+
+    let lc = obj(
+        "lc",
+        json!({"spec": {"leaseName": "ctl", "binaryVersion": "1.37.0", "emulationVersion": "1.36.0"}}),
+    );
+    let (names, cells) = table("coordination.k8s.io", "leasecandidates", lc);
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "LeaseName",
+            "BinaryVersion",
+            "EmulationVersion",
+            "Age"
+        ]
+    );
+    assert_eq!(cells[2], "1.37.0");
+}
+
+#[test]
+fn flowschema_list_is_sorted_by_precedence_and_flags_dangling_priority_levels() {
+    let fs = |name: &str, precedence: i64| {
+        obj(
+            name,
+            json!({"spec": {"matchingPrecedence": precedence, "priorityLevelConfiguration": {"name": "global-default"},
+                            "distinguisherMethod": {"type": "ByUser"}},
+                   "status": {"conditions": [{"type": "Dangling", "status": "False"}]}}),
+        )
+    };
+    let t = build_table(
+        "flowcontrol.apiserver.k8s.io",
+        "flowschemas",
+        vec![fs("b", 100), fs("z", 1), fs("a", 100)],
+    );
+    let order: Vec<&str> = (0..3)
+        .map(|i| t["rows"][i]["cells"][0].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        ["z", "a", "b"],
+        "kubectl lists FlowSchemas by matching precedence then name"
+    );
+    let names: Vec<&str> = t["columnDefinitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "PriorityLevel",
+            "MatchingPrecedence",
+            "DistinguisherMethod",
+            "Age",
+            "MissingPL"
+        ]
+    );
+    let cells = &t["rows"][0]["cells"];
+    assert_eq!(cells[1], "global-default");
+    assert_eq!(cells[2], 1);
+    assert_eq!(cells[3], "ByUser");
+    assert_eq!(cells[5], "False");
+    let bare = obj("f", json!({"spec": {"matchingPrecedence": 5}}));
+    let (_, cells) = table("flowcontrol.apiserver.k8s.io", "flowschemas", bare);
+    assert_eq!((&cells[3], &cells[5]), (&json!("<none>"), &json!("?")));
+}
+
+#[test]
+fn prioritylevelconfiguration_prints_queuing_or_none_for_exempt() {
+    let limited = obj(
+        "workload-low",
+        json!({"spec": {"type": "Limited", "limited": {"nominalConcurrencyShares": 100,
+            "limitResponse": {"type": "Queue", "queuing": {"queues": 128, "handSize": 6, "queueLengthLimit": 50}}}}}),
+    );
+    let (names, cells) = table(
+        "flowcontrol.apiserver.k8s.io",
+        "prioritylevelconfigurations",
+        limited,
+    );
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "Type",
+            "NominalConcurrencyShares",
+            "Queues",
+            "HandSize",
+            "QueueLengthLimit",
+            "Age"
+        ]
+    );
+    assert_eq!(
+        cells[1..6],
+        [
+            json!("Limited"),
+            json!(100),
+            json!(128),
+            json!(6),
+            json!(50)
+        ]
+    );
+    let exempt = obj("exempt", json!({"spec": {"type": "Exempt"}}));
+    let (_, cells) = table(
+        "flowcontrol.apiserver.k8s.io",
+        "prioritylevelconfigurations",
+        exempt,
+    );
+    assert_eq!(
+        cells[2..6],
+        [
+            json!("<none>"),
+            json!("<none>"),
+            json!("<none>"),
+            json!("<none>")
+        ]
+    );
+}
+
+#[test]
+fn admission_registration_cells() {
+    let wh = obj("hooks", json!({"webhooks": [{}, {}, {}]}));
+    for plural in [
+        "mutatingwebhookconfigurations",
+        "validatingwebhookconfigurations",
+    ] {
+        let (names, cells) = table("admissionregistration.k8s.io", plural, wh.clone());
+        assert_eq!(names, ["Name", "Webhooks", "Age"]);
+        assert_eq!(cells[1], 3);
+    }
+
+    let vap = obj(
+        "p",
+        json!({"spec": {"validations": [{}, {}], "paramKind": {"apiVersion": "v1", "kind": "ConfigMap"}}}),
+    );
+    let (names, cells) = table(
+        "admissionregistration.k8s.io",
+        "validatingadmissionpolicies",
+        vap,
+    );
+    assert_eq!(names, ["Name", "Validations", "ParamKind", "Age"]);
+    assert_eq!((&cells[1], &cells[2]), (&json!(2), &json!("v1/ConfigMap")));
+    let map = obj("p", json!({"spec": {"mutations": [{}]}}));
+    let (names, cells) = table(
+        "admissionregistration.k8s.io",
+        "mutatingadmissionpolicies",
+        map,
+    );
+    assert_eq!(names[1], "Mutations");
+    assert_eq!((&cells[1], &cells[2]), (&json!(1), &json!("<unset>")));
+}
+
+#[test]
+fn admission_policy_binding_param_ref_forms() {
+    let param = |param_ref: Value| {
+        table(
+            "admissionregistration.k8s.io",
+            "validatingadmissionpolicybindings",
+            obj(
+                "b",
+                json!({"spec": {"policyName": "pol", "paramRef": param_ref}}),
+            ),
+        )
+        .1[2]
+            .clone()
+    };
+    assert_eq!(param(json!({"name": "cfg", "namespace": "ns"})), "ns/cfg");
+    assert_eq!(
+        param(json!({"name": "cfg"})),
+        "*/cfg",
+        "an unnamespaced param could be cluster-scoped, so upstream prints a wildcard namespace"
+    );
+    assert_eq!(
+        param(json!({"selector": {"matchLabels": {"a": "1"}}})),
+        "&LabelSelector{MatchLabels:map[string]string{a: 1,},MatchExpressions:[]LabelSelectorRequirement{},}"
+    );
+    assert_eq!(param(json!({})), "<unset>");
+    let (names, cells) = table(
+        "admissionregistration.k8s.io",
+        "mutatingadmissionpolicybindings",
+        obj("b", json!({"spec": {"policyName": "pol"}})),
+    );
+    assert_eq!(names, ["Name", "PolicyName", "ParamRef", "Age"]);
+    assert_eq!((&cells[1], &cells[2]), (&json!("pol"), &json!("<unset>")));
+}
+
+#[test]
+fn certificates_kinds_print_signer_and_request_state() {
+    let (names, cells) = table(
+        "certificates.k8s.io",
+        "clustertrustbundles",
+        obj("b", json!({"spec": {"signerName": "example.com/sig"}})),
+    );
+    assert_eq!(names, ["Name", "SignerName"]);
+    assert_eq!(cells[1], "example.com/sig");
+    assert_eq!(
+        table(
+            "certificates.k8s.io",
+            "clustertrustbundles",
+            obj("b", json!({"spec": {}}))
+        )
+        .1[1],
+        "<none>"
+    );
+
+    let pcr = |conds: Value| {
+        obj(
+            "r",
+            json!({"spec": {"podName": "p", "serviceAccountName": "sa", "nodeName": "n", "signerName": "s",
+                            "unverifiedUserAnnotations": {"k": "v"}},
+                   "status": {"conditions": conds}}),
+        )
+    };
+    let (names, cells) = table(
+        "certificates.k8s.io",
+        "podcertificaterequests",
+        pcr(json!([])),
+    );
+    assert_eq!(
+        names,
+        [
+            "Name",
+            "PodName",
+            "ServiceAccountName",
+            "NodeName",
+            "SignerName",
+            "State",
+            "UnverifiedUserAnnotations"
+        ]
+    );
+    assert_eq!((&cells[5], &cells[6]), (&json!("Pending"), &json!("k=v")));
+    let (_, cells) = table(
+        "certificates.k8s.io",
+        "podcertificaterequests",
+        pcr(json!([{"type": "Denied"}])),
+    );
+    assert_eq!(cells[5], "Denied");
+}
+
+#[test]
+fn dra_kinds_print_state_pool_and_taint() {
+    let (names, cells) = table("resource.k8s.io", "deviceclasses", obj("gpu", json!({})));
+    assert_eq!(names, ["Name", "Age"]);
+    assert_age(&cells[1], "deviceclass");
+    assert_eq!(
+        table(
+            "resource.k8s.io",
+            "resourceclaimtemplates",
+            obj("t", json!({}))
+        )
+        .0,
+        ["Name", "Age"]
+    );
+
+    let claim = |status: Value, deleting: bool| {
+        let mut o = obj("c", json!({"status": status}));
+        if deleting {
+            o["metadata"]["deletionTimestamp"] = json!(CREATED);
+        }
+        table("resource.k8s.io", "resourceclaims", o).1[1].clone()
+    };
+    assert_eq!(claim(json!({}), false), "pending");
+    assert_eq!(claim(json!({"allocation": {}}), false), "allocated");
+    assert_eq!(
+        claim(json!({"allocation": {}, "reservedFor": [{}]}), false),
+        "allocated,reserved"
+    );
+    assert_eq!(claim(json!({}), true), "deleted");
+
+    let slice = obj(
+        "s",
+        json!({"spec": {"nodeName": "n1", "driver": "gpu.example", "pool": {"name": "pool-a"}}}),
+    );
+    let (names, cells) = table("resource.k8s.io", "resourceslices", slice);
+    assert_eq!(names, ["Name", "Node", "Driver", "Pool", "Age"]);
+    assert_eq!(
+        cells[1..4],
+        [json!("n1"), json!("gpu.example"), json!("pool-a")]
+    );
+
+    let rule = obj(
+        "r",
+        json!({"spec": {"taint": {"key": "k", "value": "v", "effect": "NoSchedule", "timeAdded": CREATED}}}),
+    );
+    let (names, cells) = table("resource.k8s.io", "devicetaintrules", rule);
+    assert_eq!(
+        names,
+        ["Name", "Key", "Value", "Effect", "TimeAdded", "Age"]
+    );
+    assert_eq!(cells[1..4], [json!("k"), json!("v"), json!("NoSchedule")]);
+    assert_age(&cells[4], "taint timeAdded");
+}
+
+#[test]
+fn storageversionmigration_prints_resource_and_status_without_name_format() {
+    let svm = |conds: Value| {
+        obj(
+            "m",
+            json!({"spec": {"resource": {"group": "apps", "resource": "deployments"}},
+                   "status": {"conditions": conds}}),
+        )
+    };
+    let t = build_table(
+        "storagemigration.k8s.io",
+        "storageversionmigrations",
+        vec![svm(json!([]))],
+    );
+    assert!(
+        t["columnDefinitions"][0].get("format").is_none(),
+        "upstream declares this Name column without format"
+    );
+    assert_eq!(t["rows"][0]["cells"][1], "deployments.apps");
+    assert_eq!(t["rows"][0]["cells"][2], "Unknown");
+    let (_, cells) = table(
+        "storagemigration.k8s.io",
+        "storageversionmigrations",
+        svm(
+            json!([{"type": "Running", "status": "False"}, {"type": "Succeeded", "status": "True"}]),
+        ),
+    );
+    assert_eq!(cells[2], "Succeeded", "only True conditions count");
 }
 
 #[test]

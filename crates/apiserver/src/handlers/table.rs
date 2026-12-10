@@ -123,6 +123,12 @@ const NAME_DOC: &str = "Name must be unique within a namespace. Is required when
 const AGE_DOC: &str = "CreationTimestamp is a timestamp representing the server time when this object was created. It is not guaranteed to be set in happens-before order across separate operations. Clients may not set this value. It is represented in RFC3339 form and is in UTC.";
 const CONTAINERS_DOC: &str = "Names of each container in the template.";
 const IMAGES_DOC: &str = "Images referenced by each container in the template.";
+const PARAM_KIND_DOC: &str =
+    "ParamKind specifies the kind of resources used to parameterize this policy";
+const POLICY_NAME_DOC: &str =
+    "PolicyName indicates the policy definition which the policy binding binded to";
+const PARAM_REF_DOC: &str =
+    "ParamRef indicates the param resource which sets the configuration param";
 
 fn name_col() -> serde_json::Value {
     col("Name", NAME_DOC, "string")
@@ -372,6 +378,246 @@ fn build_remaining_table(
                 |obj| storageclass_row(obj, default.as_deref()),
             )
         }
+        ("storage.k8s.io", "volumeattributesclasses") => kind_table(
+            with_age(vec![col(
+                "DriverName",
+                "Name of the CSI driver. This field is immutable.",
+                s,
+            )]),
+            "VolumeAttributesClass",
+            objects,
+            volumeattributesclass_row,
+        ),
+        ("storage.k8s.io", "volumeattachments") => kind_table(
+            vec![
+                name_col(),
+                name_format_col(
+                    "Attacher",
+                    "attacher indicates the name of the volume driver that MUST handle this request.",
+                    s,
+                ),
+                col("PV", "persistentVolumeName represents the name of the persistent volume to attach.", s),
+                col("Node", "nodeName represents the node that the volume should be attached to.", s),
+                col("Attached", "attached indicates the volume is successfully attached.", "boolean"),
+                age_col(),
+            ],
+            "VolumeAttachment",
+            objects,
+            volumeattachment_row,
+        ),
+        ("storage.k8s.io", "csinodes") => kind_table(
+            with_age(vec![col(
+                "Drivers",
+                "Drivers indicates the number of CSI drivers registered on the node",
+                "integer",
+            )]),
+            "CSINode",
+            objects,
+            csinode_row,
+        ),
+        ("storage.k8s.io", "csidrivers") => kind_table(
+            with_age(vec![
+                col("AttachRequired", "attachRequired indicates this CSI volume driver requires an attach operation.", "boolean"),
+                col("PodInfoOnMount", "podInfoOnMount indicates this CSI volume driver requires additional pod information during mount operations.", "boolean"),
+                col("StorageCapacity", "storageCapacity indicates that the CSI volume driver wants pod scheduling to consider the storage capacity.", "boolean"),
+                col("TokenRequests", "tokenRequests indicates the CSI driver needs pods' service account tokens it is mounting volume for.", s),
+                col("RequiresRepublish", "requiresRepublish indicates the CSI driver wants NodePublishVolume being periodically called.", "boolean"),
+                col("Modes", "volumeLifecycleModes defines what kind of volumes this CSI volume driver supports.", s),
+            ]),
+            "CSIDriver",
+            objects,
+            csidriver_row,
+        ),
+        ("storage.k8s.io", "csistoragecapacities") => kind_table(
+            cols(vec![
+                col("StorageClassName", "storageClassName represents the name of the StorageClass that the reported capacity applies to.", s),
+                col("Capacity", "capacity is the value reported by the CSI driver in its GetCapacityResponse.", s),
+            ]),
+            "CSIStorageCapacity",
+            objects,
+            csistoragecapacity_row,
+        ),
+        ("node.k8s.io", "runtimeclasses") => kind_table(
+            with_age(vec![col(
+                "Handler",
+                "handler specifies the underlying runtime and configuration that the CRI implementation will use to handle pods of this class.",
+                s,
+            )]),
+            "RuntimeClass",
+            objects,
+            runtimeclass_row,
+        ),
+        ("coordination.k8s.io", "leases") => kind_table(
+            with_age(vec![col(
+                "Holder",
+                "holderIdentity contains the identity of the holder of a current lease.",
+                s,
+            )]),
+            "Lease",
+            objects,
+            lease_row,
+        ),
+        ("coordination.k8s.io", "leasecandidates") => kind_table(
+            with_age(vec![
+                col("LeaseName", "LeaseName is the name of the lease for which this candidate is contending.", s),
+                col("BinaryVersion", "BinaryVersion is the binary version of the candidate.", s),
+                col("EmulationVersion", "EmulationVersion is the emulation version of the candidate.", s),
+            ]),
+            "LeaseCandidate",
+            objects,
+            leasecandidate_row,
+        ),
+        ("flowcontrol.apiserver.k8s.io", "flowschemas") => {
+            let mut objects: Vec<serde_json::Value> = objects.into_iter().collect();
+            objects.sort_by(|a, b| {
+                let precedence = |o: &serde_json::Value| o["spec"]["matchingPrecedence"].as_i64();
+                precedence(a)
+                    .cmp(&precedence(b))
+                    .then_with(|| a["metadata"]["name"].as_str().cmp(&b["metadata"]["name"].as_str()))
+            });
+            kind_table(
+                cols(vec![
+                    col("PriorityLevel", "`name` is the name of the priority level configuration being referenced.", s),
+                    col("MatchingPrecedence", "`matchingPrecedence` is used to choose among the FlowSchemas that match a given request.", s),
+                    col("DistinguisherMethod", "`distinguisherMethod` defines how to compute the flow distinguisher for requests that match this schema.", s),
+                    age_col(),
+                    col("MissingPL", "references a broken or non-existent PriorityLevelConfiguration", s),
+                ]),
+                "FlowSchema",
+                objects,
+                flowschema_row,
+            )
+        }
+        ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") => kind_table(
+            with_age(vec![
+                col("Type", "`type` indicates whether this priority level is subject to limitation on request execution.", s),
+                col("NominalConcurrencyShares", "`nominalConcurrencyShares` (NCS) contributes to the computation of the NominalConcurrencyLimit (NominalCL) of this level.", s),
+                col("Queues", "`queues` is the number of queues for this priority level.", s),
+                col("HandSize", "`handSize` is a small positive number that configures the shuffle sharding of requests into queues.", s),
+                col("QueueLengthLimit", "`queueLengthLimit` is the maximum number of requests allowed to be waiting in a given queue of this priority level at a time.", s),
+            ]),
+            "PriorityLevelConfiguration",
+            objects,
+            prioritylevel_row,
+        ),
+        ("admissionregistration.k8s.io", "mutatingwebhookconfigurations" | "validatingwebhookconfigurations") => kind_table(
+            with_age(vec![col(
+                "Webhooks",
+                "Webhooks indicates the number of webhooks registered in this configuration",
+                "integer",
+            )]),
+            if plural == "mutatingwebhookconfigurations" {
+                "MutatingWebhookConfiguration"
+            } else {
+                "ValidatingWebhookConfiguration"
+            },
+            objects,
+            webhook_configuration_row,
+        ),
+        ("admissionregistration.k8s.io", "validatingadmissionpolicies" | "mutatingadmissionpolicies") => {
+            let validating = plural == "validatingadmissionpolicies";
+            kind_table(
+                with_age(vec![
+                    col(
+                        if validating { "Validations" } else { "Mutations" },
+                        if validating {
+                            "Validations indicates the number of validation rules defined in this configuration"
+                        } else {
+                            "Mutation indicates the number of mutations rules defined in this configuration"
+                        },
+                        "integer",
+                    ),
+                    col("ParamKind", PARAM_KIND_DOC, s),
+                ]),
+                if validating { "ValidatingAdmissionPolicy" } else { "MutatingAdmissionPolicy" },
+                objects,
+                move |obj| admissionpolicy_row(obj, if validating { "validations" } else { "mutations" }),
+            )
+        }
+        ("admissionregistration.k8s.io", "validatingadmissionpolicybindings" | "mutatingadmissionpolicybindings") => kind_table(
+            with_age(vec![
+                col("PolicyName", POLICY_NAME_DOC, s),
+                col("ParamRef", PARAM_REF_DOC, s),
+            ]),
+            if plural == "validatingadmissionpolicybindings" {
+                "ValidatingAdmissionPolicyBinding"
+            } else {
+                "MutatingAdmissionPolicyBinding"
+            },
+            objects,
+            admissionpolicybinding_row,
+        ),
+        ("certificates.k8s.io", "clustertrustbundles") => kind_table(
+            cols(vec![col(
+                "SignerName",
+                "signerName indicates the associated signer, if any.",
+                s,
+            )]),
+            "ClusterTrustBundle",
+            objects,
+            clustertrustbundle_row,
+        ),
+        ("certificates.k8s.io", "podcertificaterequests") => kind_table(
+            cols(vec![
+                col("PodName", "podName is the name of the pod into which the certificate will be mounted.", s),
+                col("ServiceAccountName", "serviceAccountName is the name of the service account the pod is running as.", s),
+                col("NodeName", "nodeName is the name of the node the pod is assigned to.", s),
+                col("SignerName", "signerName indicates the requested signer.", s),
+                col("State", "Is the request Pending, Issued, Denied, or Failed?", s),
+                col("UnverifiedUserAnnotations", "unverifiedUserAnnotations allows pod authors to pass additional information to the signer implementation.", s),
+            ]),
+            "PodCertificateRequest",
+            objects,
+            podcertificaterequest_row,
+        ),
+        ("resource.k8s.io", "deviceclasses" | "resourceclaimtemplates") => kind_table(
+            with_age(vec![]),
+            if plural == "deviceclasses" { "DeviceClass" } else { "ResourceClaimTemplate" },
+            objects,
+            name_age_row,
+        ),
+        ("resource.k8s.io", "resourceclaims") => kind_table(
+            with_age(vec![col(
+                "State",
+                "A summary of the current state (allocated, pending, reserved, etc.).",
+                s,
+            )]),
+            "ResourceClaim",
+            objects,
+            resourceclaim_row,
+        ),
+        ("resource.k8s.io", "resourceslices") => kind_table(
+            with_age(vec![
+                col("Node", "nodeName identifies the node which provides the resources in this pool.", s),
+                col("Driver", "driver identifies the DRA driver providing the capacity information.", s),
+                col("Pool", "Name is used as part of the pool name.", s),
+            ]),
+            "ResourceSlice",
+            objects,
+            resourceslice_row,
+        ),
+        ("resource.k8s.io", "devicetaintrules") => kind_table(
+            cols(vec![
+                col("Key", "The taint key to be applied to a device.", s),
+                col("Value", "The taint value corresponding to the taint key.", s),
+                col("Effect", "The effect of the taint on claims that do not tolerate the taint and through such claims on the pods using them.", s),
+                col("TimeAdded", "TimeAdded represents the time at which the taint was added.", s),
+                age_col(),
+            ]),
+            "DeviceTaintRule",
+            objects,
+            devicetaintrule_row,
+        ),
+        ("storagemigration.k8s.io", "storageversionmigrations") => kind_table(
+            vec![
+                plain_col("Name", NAME_DOC, s, 0),
+                col("Resource", "GroupResource to migrate", s),
+                col("Status", "Status of the migration", s),
+            ],
+            "StorageVersionMigration",
+            objects,
+            storageversionmigration_row,
+        ),
         _ => build_generic_table(objects),
     }
 }
@@ -400,6 +646,12 @@ fn col(name: &str, description: &str, typ: &str) -> serde_json::Value {
 
 fn wide_col(name: &str, description: &str, typ: &str) -> serde_json::Value {
     with_name_format(plain_col(name, description, typ, 1))
+}
+
+fn name_format_col(name: &str, description: &str, typ: &str) -> serde_json::Value {
+    let mut column = plain_col(name, description, typ, 0);
+    column["format"] = serde_json::Value::from("name");
+    column
 }
 
 // ── Pods ──────────────────────────────────────────────────────────────────────
@@ -2702,6 +2954,305 @@ fn storageclass_row(obj: &serde_json::Value, effective_default: Option<&str>) ->
     );
     cells[0] = shown.into();
     cells
+}
+
+fn volumeattributesclass_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![obj["driverName"].clone()])
+}
+
+fn volumeattachment_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(
+        obj,
+        vec![
+            obj["spec"]["attacher"].clone(),
+            text(&obj["spec"]["source"]["persistentVolumeName"]).into(),
+            obj["spec"]["nodeName"].clone(),
+            obj["status"]["attached"].as_bool().unwrap_or(false).into(),
+        ],
+    )
+}
+
+fn csinode_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![count(&obj["spec"]["drivers"]).into()])
+}
+
+fn csidriver_row(obj: &serde_json::Value) -> Cells {
+    let spec = &obj["spec"];
+    let flag = |key: &str, default: bool| spec[key].as_bool().unwrap_or(default);
+    let join = |v: &serde_json::Value, f: fn(&serde_json::Value) -> &str| {
+        v.as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(f)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let token_requests = if spec["tokenRequests"].is_array() {
+        join(&spec["tokenRequests"], |t| text(&t["audience"]))
+    } else {
+        "<unset>".to_string()
+    };
+    let modes = join(&spec["volumeLifecycleModes"], text);
+    name_and_age(
+        obj,
+        vec![
+            flag("attachRequired", true).into(),
+            flag("podInfoOnMount", false).into(),
+            flag("storageCapacity", false).into(),
+            token_requests.into(),
+            flag("requiresRepublish", false).into(),
+            if modes.is_empty() {
+                "<none>".to_string()
+            } else {
+                modes
+            }
+            .into(),
+        ],
+    )
+}
+
+fn csistoragecapacity_row(obj: &serde_json::Value) -> Cells {
+    let capacity = obj["capacity"]
+        .as_str()
+        .map_or_else(|| "<unset>".to_string(), canonical_quantity);
+    vec![
+        obj["metadata"]["name"].clone(),
+        obj["storageClassName"].clone(),
+        capacity.into(),
+    ]
+}
+
+fn runtimeclass_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![obj["handler"].clone()])
+}
+
+fn lease_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![text(&obj["spec"]["holderIdentity"]).into()])
+}
+
+fn leasecandidate_row(obj: &serde_json::Value) -> Cells {
+    let spec = &obj["spec"];
+    name_and_age(
+        obj,
+        vec![
+            spec["leaseName"].clone(),
+            spec["binaryVersion"].clone(),
+            spec["emulationVersion"].clone(),
+        ],
+    )
+}
+
+fn flowschema_row(obj: &serde_json::Value) -> Cells {
+    let spec = &obj["spec"];
+    let dangling = obj["status"]["conditions"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["type"] == "Dangling"))
+        .map_or("?", |c| text(&c["status"]));
+    vec![
+        obj["metadata"]["name"].clone(),
+        spec["priorityLevelConfiguration"]["name"].clone(),
+        spec["matchingPrecedence"].as_i64().unwrap_or(0).into(),
+        spec["distinguisherMethod"]["type"]
+            .as_str()
+            .unwrap_or("<none>")
+            .into(),
+        since(&obj["metadata"]["creationTimestamp"]).into(),
+        dangling.into(),
+    ]
+}
+
+fn prioritylevel_row(obj: &serde_json::Value) -> Cells {
+    let limited = &obj["spec"]["limited"];
+    let none = || serde_json::Value::from("<none>");
+    let (mut shares, mut queues, mut hand_size, mut length_limit) =
+        (none(), none(), none(), none());
+    if limited.is_object() {
+        shares = limited["nominalConcurrencyShares"]
+            .as_i64()
+            .unwrap_or(0)
+            .into();
+        let queuing = &limited["limitResponse"]["queuing"];
+        if queuing.is_object() {
+            queues = queuing["queues"].as_i64().unwrap_or(0).into();
+            hand_size = queuing["handSize"].as_i64().unwrap_or(0).into();
+            length_limit = queuing["queueLengthLimit"].as_i64().unwrap_or(0).into();
+        }
+    }
+    name_and_age(
+        obj,
+        vec![
+            obj["spec"]["type"].clone(),
+            shares,
+            queues,
+            hand_size,
+            length_limit,
+        ],
+    )
+}
+
+fn webhook_configuration_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![count(&obj["webhooks"]).into()])
+}
+
+fn admissionpolicy_row(obj: &serde_json::Value, rules: &str) -> Cells {
+    let kind = &obj["spec"]["paramKind"];
+    let param_kind = if kind.is_object() {
+        format!("{}/{}", text(&kind["apiVersion"]), text(&kind["kind"]))
+    } else {
+        "<unset>".to_string()
+    };
+    name_and_age(
+        obj,
+        vec![count(&obj["spec"][rules]).into(), param_kind.into()],
+    )
+}
+
+fn admissionpolicybinding_row(obj: &serde_json::Value) -> Cells {
+    let param_ref = &obj["spec"]["paramRef"];
+    let param = if !text(&param_ref["name"]).is_empty() {
+        match text(&param_ref["namespace"]) {
+            "" => format!("*/{}", text(&param_ref["name"])),
+            ns => format!("{ns}/{}", text(&param_ref["name"])),
+        }
+    } else if param_ref["selector"].is_object() {
+        label_selector_debug_string(&param_ref["selector"])
+    } else {
+        "<unset>".to_string()
+    };
+    name_and_age(obj, vec![obj["spec"]["policyName"].clone(), param.into()])
+}
+
+/// The generated protobuf `LabelSelector.String()` upstream prints for a selector-only ParamRef.
+fn label_selector_debug_string(selector: &serde_json::Value) -> String {
+    let labels: BTreeMap<&str, &str> = selector["matchLabels"]
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.as_str(), text(v))).collect())
+        .unwrap_or_default();
+    let labels: String = labels.iter().map(|(k, v)| format!("{k}: {v},")).collect();
+    let expressions: String = selector["matchExpressions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(|e| {
+            let values: Vec<&str> = e["values"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice)
+                .iter()
+                .map(text)
+                .collect();
+            format!(
+                "LabelSelectorRequirement{{Key:{},Operator:{},Values:[{}],}},",
+                text(&e["key"]),
+                text(&e["operator"]),
+                values.join(" ")
+            )
+        })
+        .collect();
+    format!(
+        "&LabelSelector{{MatchLabels:map[string]string{{{labels}}},MatchExpressions:[]LabelSelectorRequirement{{{expressions}}},}}"
+    )
+}
+
+fn clustertrustbundle_row(obj: &serde_json::Value) -> Cells {
+    let signer = match text(&obj["spec"]["signerName"]) {
+        "" => "<none>",
+        s => s,
+    };
+    vec![obj["metadata"]["name"].clone(), signer.into()]
+}
+
+fn podcertificaterequest_row(obj: &serde_json::Value) -> Cells {
+    let state = obj["status"]["conditions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .fold("Pending", |state, c| match text(&c["type"]) {
+            "Issued" => "Issued",
+            "Denied" => "Denied",
+            "Failed" => "Failed",
+            _ => state,
+        });
+    let spec = &obj["spec"];
+    vec![
+        obj["metadata"]["name"].clone(),
+        spec["podName"].clone(),
+        spec["serviceAccountName"].clone(),
+        spec["nodeName"].clone(),
+        spec["signerName"].clone(),
+        state.into(),
+        labels_cell(&spec["unverifiedUserAnnotations"]).into(),
+    ]
+}
+
+fn name_age_row(obj: &serde_json::Value) -> Cells {
+    name_and_age(obj, vec![])
+}
+
+fn resourceclaim_row(obj: &serde_json::Value) -> Cells {
+    let mut states = Vec::new();
+    let deleting = !obj["metadata"]["deletionTimestamp"].is_null();
+    if deleting {
+        states.push("deleted");
+    }
+    if obj["status"]["allocation"].is_null() {
+        if !deleting {
+            states.push("pending");
+        }
+    } else {
+        states.push("allocated");
+        if count(&obj["status"]["reservedFor"]) > 0 {
+            states.push("reserved");
+        }
+    }
+    name_and_age(obj, vec![states.join(",").into()])
+}
+
+fn resourceslice_row(obj: &serde_json::Value) -> Cells {
+    let spec = &obj["spec"];
+    name_and_age(
+        obj,
+        vec![
+            text(&spec["nodeName"]).into(),
+            spec["driver"].clone(),
+            spec["pool"]["name"].clone(),
+        ],
+    )
+}
+
+fn devicetaintrule_row(obj: &serde_json::Value) -> Cells {
+    let taint = &obj["spec"]["taint"];
+    let time_added = if taint["timeAdded"].is_null() {
+        String::new()
+    } else {
+        since(&taint["timeAdded"])
+    };
+    name_and_age(
+        obj,
+        vec![
+            taint["key"].clone(),
+            text(&taint["value"]).into(),
+            taint["effect"].clone(),
+            time_added.into(),
+        ],
+    )
+}
+
+fn storageversionmigration_row(obj: &serde_json::Value) -> Cells {
+    let resource = &obj["spec"]["resource"];
+    let status = obj["status"]["conditions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter(|c| c["status"] == "True")
+        .fold("Unknown", |status, c| match text(&c["type"]) {
+            t @ ("Running" | "Failed" | "Succeeded") => t,
+            _ => status,
+        });
+    vec![
+        obj["metadata"]["name"].clone(),
+        group_resource(&resource["group"], &resource["resource"]).into(),
+        status.into(),
+    ]
 }
 
 // ── Quantities ────────────────────────────────────────────────────────────────
