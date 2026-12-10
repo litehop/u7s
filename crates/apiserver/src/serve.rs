@@ -572,6 +572,7 @@ pub(crate) mod tests {
     async fn get_ok(tls: &TestTls, addr: std::net::SocketAddr) -> bool {
         let mut s = tls_connect(tls, addr).await;
         s.write_all(GET).await.unwrap();
+        s.flush().await.unwrap();
         let mut buf = [0u8; 512];
         let n = s.read(&mut buf).await.unwrap();
         std::str::from_utf8(&buf[..n])
@@ -581,6 +582,7 @@ pub(crate) mod tests {
 
     async fn get_ok_on<S: AsyncReadExt + AsyncWriteExt + Unpin>(s: &mut S) -> bool {
         s.write_all(GET).await.unwrap();
+        s.flush().await.unwrap();
         let mut buf = [0u8; 512];
         let n = s.read(&mut buf).await.unwrap();
         std::str::from_utf8(&buf[..n])
@@ -671,6 +673,7 @@ pub(crate) mod tests {
             req.push_str("\r\n");
             let mut s = tls_connect(&tls, addr).await;
             s.write_all(req.as_bytes()).await.unwrap();
+            s.flush().await.unwrap();
             let mut buf = [0u8; 512];
             let n = s.read(&mut buf).await.unwrap();
             let status_line = std::str::from_utf8(&buf[..n]).unwrap();
@@ -699,6 +702,7 @@ pub(crate) mod tests {
         req.push_str("\r\n");
         let mut s = tls_connect(&tls, addr).await;
         s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
         let mut buf = [0u8; 512];
         let n = s.read(&mut buf).await.unwrap();
         let status_line = std::str::from_utf8(&buf[..n]).unwrap();
@@ -757,10 +761,12 @@ pub(crate) mod tests {
 
         let mut s = tls_connect(&tls, addr).await;
         s.write_all(GET).await.unwrap();
+        s.flush().await.unwrap();
         let mut buf = [0u8; 512];
         assert!(s.read(&mut buf).await.unwrap() > 0);
         // Second request on the keep-alive connection: headers never complete.
         s.write_all(b"GET / HTTP/1.1\r\nHost: loc").await.unwrap();
+        s.flush().await.unwrap();
         assert!(
             closed_within(&mut s, SHORT * 10).await,
             "header_read_timeout must also bound headers of later requests on a kept-alive connection"
@@ -797,6 +803,7 @@ pub(crate) mod tests {
             .expect("freeing a slot must let the waiting connection through")
             .unwrap();
         second.write_all(GET).await.unwrap();
+        second.flush().await.unwrap();
         let mut buf = [0u8; 512];
         assert!(second.read(&mut buf).await.unwrap() > 0);
     }
@@ -828,6 +835,7 @@ pub(crate) mod tests {
         s.write_all(b"GET /watch HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             .await
             .unwrap();
+        s.flush().await.unwrap();
         let started = Instant::now();
         let mut body = Vec::new();
         s.read_to_end(&mut body).await.unwrap();
@@ -1359,6 +1367,7 @@ pub(crate) mod tests {
             out.extend_from_slice(&one);
         }
         w.write_all(&out).await.unwrap();
+        w.flush().await.unwrap();
 
         let code = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
