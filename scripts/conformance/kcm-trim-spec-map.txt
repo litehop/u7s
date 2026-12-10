@@ -23,7 +23,8 @@ storageversion-garbage-collector-controller
   not run
 horizontal-pod-autoscaler-controller
   autoscaling/horizontal_pod_autoscaling*.go, all feature.HPA, none Conformance
-  not run; kept enabled, README documents HPA
+  kept enabled, README documents HPA; ported to u7s-kcm: [Feature:HPA] 29/29 on the Rust
+  controller (4 heavy specs pass + 25 others pass, run-all.sh --rust-kcm --focus), = Go KCM bar
 ttl-controller, legacy-serviceaccount-token-cleaner-controller,
 kube-apiserver-serving-clustertrustbundle-publisher-controller, podgroup-protection-controller
   none in conformance.yaml
