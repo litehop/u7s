@@ -63,6 +63,7 @@ type Handler<T> = Box<dyn Fn(&Event<T>) + Send + Sync>;
 struct Shared<T> {
     store: Mutex<Store<T>>,
     subs: Mutex<Vec<Handler<T>>>,
+    last_rv: Mutex<String>,
 }
 
 impl<T: Object> Shared<T> {
@@ -70,6 +71,7 @@ impl<T: Object> Shared<T> {
         Shared {
             store: Mutex::new(Store::new()),
             subs: Mutex::default(),
+            last_rv: Mutex::default(),
         }
     }
 
@@ -336,6 +338,12 @@ impl<T: Object> Informer<T> {
         }
     }
 
+    /// The resourceVersion of the newest list, event or bookmark applied to the cache, empty
+    /// before the first list: client-go's `LastStoreSyncResourceVersion`.
+    pub fn last_sync_resource_version(&self) -> String {
+        self.shared.last_rv.lock().unwrap().clone()
+    }
+
     pub fn stats(&self) -> &Stats {
         &self.stats
     }
@@ -437,6 +445,7 @@ impl<T: Object> WatchState<'_, T> {
 
     fn advance(&mut self, rv: Option<String>) {
         if let Some(rv) = rv {
+            self.shared.last_rv.lock().unwrap().clone_from(&rv);
             self.rv = rv;
         }
         self.progressed = true;
@@ -531,6 +540,7 @@ async fn run<T: Object>(
                 match list::<T>(&client, &cfg).await {
                     Ok((new, r)) => {
                         shared.replace(new);
+                        shared.last_rv.lock().unwrap().clone_from(&r);
                         synced.send_replace(true);
                         r
                     }
@@ -768,6 +778,23 @@ mod tests {
             "bookmark must not notify controllers"
         );
         assert_eq!(stats.bookmarks.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn last_sync_rv_follows_events_and_bookmarks_so_a_quiet_cache_still_proves_freshness() {
+        let (shared, stats) = (Shared::new(), Stats::default());
+        assert_eq!(*shared.last_rv.lock().unwrap(), "");
+        let mut s = state(&shared, &stats);
+        s.handle(pod("ADDED", "a", "11"));
+        assert_eq!(*shared.last_rv.lock().unwrap(), "11");
+        s.handle(
+            serde_json::json!({"type":"BOOKMARK","object":{"metadata":{"resourceVersion":"99"}}}),
+        );
+        assert_eq!(
+            *shared.last_rv.lock().unwrap(),
+            "99",
+            "a bookmark proves the cache has seen everything up to it, as client-go's reflector records"
+        );
     }
 
     #[test]

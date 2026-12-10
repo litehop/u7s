@@ -20469,6 +20469,10 @@ mod tests {
                 .write_all(response.as_bytes())
                 .await
                 .expect("write ConversionReview response");
+            stream
+                .flush()
+                .await
+                .expect("flush ConversionReview response");
         });
 
         // Base64(PEM) — the exact shape of CustomResourceConversion.webhook.clientConfig.caBundle.
