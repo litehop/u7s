@@ -186,15 +186,15 @@ fn build_remaining_table(
         ),
         ("", "replicationcontrollers") => kind_table(
             with_age(vec![
-                col("Desired", "Number of desired pods.", "integer"),
-                col("Current", "Current number of replicas.", "integer"),
-                col("Ready", "Number of ready replicas.", "integer"),
+                col("Desired", "Replicas is the number of desired replicas. This is a pointer to distinguish between explicit zero and unspecified. Defaults to 1. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller", "integer"),
+                col("Current", "Replicas is the most recently observed number of replicas. More info: https://kubernetes.io/docs/concepts/workloads/controllers/replicationcontroller#what-is-a-replicationcontroller", "integer"),
+                col("Ready", "The number of ready replicas for this replication controller.", "integer"),
             ])
             .into_iter()
             .chain([
                 wide_col("Containers", CONTAINERS_DOC, s),
                 wide_col("Images", IMAGES_DOC, s),
-                wide_col("Selector", "Label selector for pods.", s),
+                wide_col("Selector", "Selector is a label query over pods that should match the Replicas count. If Selector is empty, it is defaulted to the labels present on the Pod template. Label keys and values that must match in order to be controlled by this replication controller, if empty defaulted to labels on Pod template. More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors", s),
             ])
             .collect(),
             "ReplicationController",
@@ -202,22 +202,22 @@ fn build_remaining_table(
             replicationcontroller_row,
         ),
         ("", "endpoints") => kind_table(
-            with_age(vec![col("Endpoints", "The set of all endpoints.", s)]),
+            with_age(vec![col("Endpoints", "The set of all endpoints is the union of all subsets. Addresses are placed into subsets according to the IPs they share. A single address with multiple ports, some of which are ready and some of which are not (because they come from different containers) will result in the address being displayed in different subsets for the different ports. No address will appear in both Addresses and NotReadyAddresses in the same subset. Sets of addresses and ports that comprise a service.", s)]),
             "Endpoints",
             objects,
             endpoints_row,
         ),
         ("", "events") | ("events.k8s.io", "events") => kind_table(
             vec![
-                col("Last Seen", "Time of the most recent occurrence.", s),
-                col("Type", "Type of this event (Normal, Warning).", s),
-                col("Reason", "Short reason for the transition into this state.", s),
-                col("Object", "The object this event is about.", s),
-                wide_col("Subobject", "Field of the involved object, if any.", s),
-                wide_col("Source", "The component reporting this event.", s),
-                col("Message", "A human-readable description of the status.", s),
-                wide_col("First Seen", "Time the event was first recorded.", s),
-                wide_col("Count", "Number of times this event has occurred.", s),
+                col("Last Seen", "The time at which the most recent occurrence of this event was recorded.", s),
+                col("Type", "Type of this event (Normal, Warning), new types could be added in the future", s),
+                col("Reason", "This should be a short, machine understandable string that gives the reason for the transition into the object's current status.", s),
+                col("Object", "The object that this event is about.", s),
+                wide_col("Subobject", "If referring to a piece of an object instead of an entire object, this string should contain a valid JSON/Go field access statement, such as desiredState.manifest.containers[2]. For example, if the object reference is to a container within a pod, this would take on a value like: \"spec.containers{name}\" (where \"name\" refers to the name of the container that triggered the event) or if no container name is specified \"spec.containers[2]\" (container with index 2 in this pod). This syntax is chosen only to have some well-defined way of referencing a part of an object.", s),
+                wide_col("Source", "The component reporting this event. Should be a short machine understandable string.", s),
+                col("Message", "A human-readable description of the status of this operation.", s),
+                wide_col("First Seen", "The time at which the event was first recorded. (Time of server receipt is in TypeMeta.)", s),
+                wide_col("Count", "The number of times this event has occurred.", s),
                 wide_col("Name", NAME_DOC, s),
             ],
             "Event",
@@ -244,7 +244,7 @@ fn build_remaining_table(
         ("apps", "controllerrevisions") => kind_table(
             with_age(vec![
                 col("Controller", "Controller of the object", s),
-                col("Revision", "Revision number of this state of the object.", s),
+                col("Revision", "Revision indicates the revision of the state represented by Data.", s),
             ]),
             "ControllerRevision",
             objects,
@@ -293,7 +293,7 @@ fn build_remaining_table(
         ("networking.k8s.io", "networkpolicies") => kind_table(
             with_age(vec![col(
                 "Pod-Selector",
-                "podSelector selects the pods to which this NetworkPolicy object applies.",
+                "podSelector selects the pods to which this NetworkPolicy object applies. The array of rules is applied to any pods selected by this field. An empty selector matches all pods in the policy's namespace. Multiple network policies can select the same set of pods. In this case, the ingress rules for each are combined additively. This field is optional. If it is not specified, it defaults to an empty selector.",
                 s,
             )]),
             "NetworkPolicy",
@@ -303,7 +303,7 @@ fn build_remaining_table(
         ("networking.k8s.io", "servicecidrs") => kind_table(
             with_age(vec![col(
                 "CIDRs",
-                "CIDRs defines the IP blocks in CIDR notation that this ServiceCIDR manages.",
+                "cidrs defines the IP blocks in CIDR notation (e.g. \"192.168.0.0/24\" or \"2001:db8::/64\") from which to assign service cluster IPs. Max of two CIDRs is allowed, one of each IP family. This field is immutable.",
                 s,
             )]),
             "ServiceCIDR",
@@ -313,7 +313,7 @@ fn build_remaining_table(
         ("networking.k8s.io", "ipaddresses") => kind_table(
             cols(vec![col(
                 "ParentRef",
-                "ParentRef references the resource that an IPAddress is attached to.",
+                "parentRef references the resource that an IPAddress is attached to. An IPAddress must reference a parent object.",
                 s,
             )]),
             "IPAddress",
@@ -324,29 +324,29 @@ fn build_remaining_table(
             with_age(vec![
                 col(
                     "AddressType",
-                    "addressType specifies the type of address carried by this EndpointSlice.",
+                    "addressType specifies the type of address carried by this EndpointSlice. All addresses in this slice must be the same type. This field is immutable after creation. The following address types are currently supported: * IPv4: Represents an IPv4 Address. * IPv6: Represents an IPv6 Address. * FQDN: Represents a Fully Qualified Domain Name. (Deprecated) The EndpointSlice controller only generates, and kube-proxy only processes, slices of addressType \"IPv4\" and \"IPv6\". No semantics are defined for the \"FQDN\" type.",
                     s,
                 ),
-                col("Ports", "ports specifies the list of network ports exposed by each endpoint in this slice.", s),
-                col("Endpoints", "endpoints is a list of unique endpoints in this slice.", s),
+                col("Ports", "ports specifies the list of network ports exposed by each endpoint in this slice. Each port must have a unique name. Each slice may include a maximum of 100 ports. Services always have at least 1 port, so EndpointSlices generated by the EndpointSlice controller will likewise always have at least 1 port. EndpointSlices used for other purposes may have an empty ports list.", s),
+                col("Endpoints", "endpoints is a list of unique endpoints in this slice. Each slice may include a maximum of 1000 endpoints.", s),
             ]),
             "EndpointSlice",
             objects,
             endpointslice_row,
         ),
         ("rbac.authorization.k8s.io", "rolebindings" | "clusterrolebindings") => {
-            let kind = if plural == "rolebindings" {
-                "RoleBinding"
+            let (kind, role_doc, noun) = if plural == "rolebindings" {
+                ("RoleBinding", "roleRef can reference a Role in the current namespace or a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.", "roleBinding")
             } else {
-                "ClusterRoleBinding"
+                ("ClusterRoleBinding", "roleRef can only reference a ClusterRole in the global namespace. If the RoleRef cannot be resolved, the Authorizer must return an error.", "clusterRoleBinding")
             };
             kind_table(
                 cols(vec![
-                    col("Role", "RoleRef can reference a Role in the current namespace or a ClusterRole in the global namespace.", s),
+                    col("Role", role_doc, s),
                     age_col(),
-                    wide_col("Users", "Users in the binding", s),
-                    wide_col("Groups", "Groups in the binding", s),
-                    wide_col("ServiceAccounts", "ServiceAccounts in the binding", s),
+                    wide_col("Users", &format!("Users in the {noun}"), s),
+                    wide_col("Groups", &format!("Groups in the {noun}"), s),
+                    wide_col("ServiceAccounts", &format!("ServiceAccounts in the {noun}"), s),
                 ]),
                 kind,
                 objects,
@@ -363,8 +363,8 @@ fn build_remaining_table(
             kind_table(
                 with_age(vec![
                     col("Provisioner", "provisioner indicates the type of the provisioner.", s),
-                    col("ReclaimPolicy", "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class.", s),
-                    col("VolumeBindingMode", "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.", s),
+                    col("ReclaimPolicy", "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class. Defaults to Delete.", s),
+                    col("VolumeBindingMode", "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.  When unset, VolumeBindingImmediate is used. This field is only honored by servers that enable the VolumeScheduling feature.", s),
                     col("AllowVolumeExpansion", "allowVolumeExpansion shows whether the storage class allow volume expand.", s),
                 ]),
                 "StorageClass",
@@ -2416,9 +2416,8 @@ fn resourcequota_row(obj: &serde_json::Value) -> Cells {
     let hard: BTreeMap<String, serde_json::Value> =
         serde_json::from_value(obj["status"]["hard"].clone()).unwrap_or_default();
     for (resource, hard_qty) in &hard {
-        let used = obj["status"]["used"][resource]
-            .as_str()
-            .map_or_else(|| "0".to_string(), canonical_quantity);
+        let used = int_or_string(&obj["status"]["used"][resource])
+            .map_or_else(|| "0".to_string(), |q| canonical_quantity(&q));
         let entry = format!(
             "{resource}: {used}/{}",
             int_or_string(hard_qty).map_or_else(String::new, |q| canonical_quantity(&q))
@@ -2567,10 +2566,10 @@ fn format_label_selector(selector: &serde_json::Value) -> String {
             .collect();
         values.sort_unstable();
         let rendered = match text(&expr["operator"]) {
-            "In" => format!("{key} in ({})", values.join(",")),
-            "NotIn" => format!("{key} notin ({})", values.join(",")),
-            "Exists" => key.to_string(),
-            "DoesNotExist" => format!("!{key}"),
+            "In" if !values.is_empty() => format!("{key} in ({})", values.join(",")),
+            "NotIn" if !values.is_empty() => format!("{key} notin ({})", values.join(",")),
+            "Exists" if values.is_empty() => key.to_string(),
+            "DoesNotExist" if values.is_empty() => format!("!{key}"),
             _ => return "<error>".to_string(),
         };
         requirements.push((key.to_string(), rendered));
@@ -2712,6 +2711,10 @@ fn canonical_quantity(raw: &str) -> String {
     parse_canonical_quantity(raw).unwrap_or_else(|| raw.to_string())
 }
 
+/// Bound on a quantity's decimal exponent so the arithmetic below cannot overflow on
+/// user-supplied input; larger exponents print as written.
+const MAX_QUANTITY_EXPONENT: u32 = 1_000_000;
+
 fn parse_canonical_quantity(raw: &str) -> Option<String> {
     #[derive(PartialEq)]
     enum Format {
@@ -2760,7 +2763,11 @@ fn parse_canonical_quantity(raw: &str) -> Option<String> {
         _ => {
             let digits = suffix.strip_prefix(['e', 'E'])?;
             let signed = digits.strip_prefix('+').unwrap_or(digits);
-            exponent += signed.parse::<i32>().ok()?;
+            let parsed = signed.parse::<i32>().ok()?;
+            if parsed.unsigned_abs() > MAX_QUANTITY_EXPONENT {
+                return None;
+            }
+            exponent += parsed;
             Format::DecimalExponent
         }
     };
