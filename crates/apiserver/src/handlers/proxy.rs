@@ -11132,11 +11132,24 @@ mod tests {
         HeadersThenStall(&'static str),
     }
 
+    /// `write_all` alone can return with the bytes still queued inside a TLS stream
+    /// (tokio-rustls reports a write done once rustls has accepted the plaintext, even if the
+    /// socket was not writable); a mock that then only reads never flushes them and the peer
+    /// waits forever.
+    async fn write_flushed<S>(stream: &mut S, bytes: &[u8])
+    where
+        S: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+        stream.write_all(bytes).await.unwrap();
+        stream.flush().await.unwrap();
+    }
+
     async fn serve_after_request<S>(mut stream: S, mode: Upstream)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
         let mut buf = vec![0u8; 64 * 1024];
         let (mut seen, mut answered) = (0usize, false);
         let mut head = Vec::new();
@@ -11192,10 +11205,11 @@ mod tests {
                 && expected.is_some_and(|e| seen >= e)
             {
                 answered = true;
-                stream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-                    .await
-                    .unwrap();
+                write_flushed(
+                    &mut stream,
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+                )
+                .await;
             }
             if let Upstream::HeadersThenStall(content_type) = mode {
                 if !answered && expected.is_some_and(|e| seen >= e) {
@@ -11203,10 +11217,88 @@ mod tests {
                     let head = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: 100000000\r\n\r\n"
                     );
-                    stream.write_all(head.as_bytes()).await.unwrap();
+                    write_flushed(&mut stream, head.as_bytes()).await;
                 }
             }
         }
+    }
+
+    /// Holds written bytes until `poll_flush`, like a TLS stream whose socket was not writable.
+    struct FlushGated {
+        inner: tokio::io::DuplexStream,
+        queued: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncRead for FlushGated {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl tokio::io::AsyncWrite for FlushGated {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.queued.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let this = &mut *self;
+            while !this.queued.is_empty() {
+                let n = std::task::ready!(
+                    std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.queued)
+                )?;
+                this.queued.drain(..n);
+            }
+            std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    async fn mock_upstream_response_reaches_peer_when_stream_defers_writes_until_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        static CONSUMED: AtomicU64 = AtomicU64::new(0);
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_after_request(
+            FlushGated {
+                inner: server,
+                queued: Vec::new(),
+            },
+            Upstream::Count(&CONSUMED),
+        ));
+        client
+            .write_all(b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = [0u8; 38];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            client.read_exact(&mut resp),
+        )
+        .await
+        .expect(
+            "the mock answered without flushing, so a TLS-backed mock leaves its 200 \
+                 queued and the proxy waits for a response that never leaves",
+        )
+        .unwrap();
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
     }
 
     async fn spawn_plain_upstream(ip: std::net::IpAddr, mode: Upstream) -> u16 {
@@ -11231,7 +11323,7 @@ mod tests {
     /// replies.
     async fn spawn_konnectivity_mock(mode: Upstream, answer_connect: bool) -> (String, Vec<u8>) {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
@@ -11263,10 +11355,8 @@ mod tests {
                         return;
                     }
                     if answer_connect {
-                        stream
-                            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                            .await
-                            .unwrap();
+                        write_flushed(&mut stream, b"HTTP/1.1 200 Connection established\r\n\r\n")
+                            .await;
                     }
                     serve_after_request(stream, mode).await;
                 });
