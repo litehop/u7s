@@ -325,7 +325,7 @@ pub async fn patch_approval<S: Store>(
             }
             None => {
                 // Make sure it wasn't introduced by the patch.
-                if let Some(s) = current.body["status"].as_object_mut() {
+                if let Some(s) = crate::util::object_mut(&mut current.body, "status") {
                     s.remove("certificate");
                 }
             }

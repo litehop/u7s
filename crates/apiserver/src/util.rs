@@ -17,6 +17,23 @@ pub(crate) fn array_mut<'a>(
     v.get_mut(key)?.as_array_mut()
 }
 
+/// Mutable view of `v[key]` when it is an object; same no-autovivify contract as [`array_mut`].
+pub(crate) fn object_mut<'a>(
+    v: &'a mut serde_json::Value,
+    key: &str,
+) -> Option<&'a mut serde_json::Map<String, serde_json::Value>> {
+    v.get_mut(key)?.as_object_mut()
+}
+
+/// Mutable view of the value at `path`, `None` as soon as a segment is absent. Chained
+/// `v["a"]["b"]` on a `&mut Value` inserts `null` for every missing segment.
+pub(crate) fn path_mut<'a>(
+    v: &'a mut serde_json::Value,
+    path: &[&str],
+) -> Option<&'a mut serde_json::Value> {
+    path.iter().try_fold(v, |v, key| v.get_mut(*key))
+}
+
 /// Validates a filesystem path supplied at the CLI boundary.
 /// Rejects paths containing `..` components to prevent traversal.
 /// Returns the path unchanged if valid.
@@ -754,6 +771,20 @@ mod tests {
         assert!(array_mut(&mut v, "n").is_none());
         array_mut(&mut v, "a").unwrap().push(2.into());
         assert_eq!(v, serde_json::json!({"a": [1, 2], "n": null}));
+    }
+
+    /// Same invariant as `array_mut`, for the object and nested-path look-ups.
+    #[test]
+    fn object_and_path_mut_do_not_insert_absent_keys() {
+        let mut v = serde_json::json!({"a": {"b": {}}, "n": null});
+        assert!(object_mut(&mut v, "missing").is_none());
+        assert!(object_mut(&mut v, "n").is_none());
+        assert!(path_mut(&mut v, &["a", "x", "y"]).is_none());
+        assert!(path_mut(&mut v, &["n", "y"]).is_none());
+        object_mut(path_mut(&mut v, &["a"]).unwrap(), "b")
+            .unwrap()
+            .insert("k".into(), 1.into());
+        assert_eq!(v, serde_json::json!({"a": {"b": {"k": 1}}, "n": null}));
     }
 
     // -- resolve_dhat_backtrace_depth --

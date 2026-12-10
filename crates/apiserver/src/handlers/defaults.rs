@@ -1939,7 +1939,9 @@ fn default_daemonset(obj: &mut serde_json::Value) {
 /// Only strips keys whose value is `null`; non-null fields are left untouched.
 /// Only operates on `spec.template.metadata`; no other part of the object is changed.
 fn strip_null_template_metadata(obj: &mut serde_json::Value) {
-    if let Some(meta) = obj["spec"]["template"]["metadata"].as_object_mut() {
+    if let Some(meta) = crate::util::path_mut(obj, &["spec", "template", "metadata"])
+        .and_then(|m| m.as_object_mut())
+    {
         meta.retain(|_, v| !v.is_null());
     }
 }
@@ -2085,7 +2087,12 @@ fn default_cronjob(obj: &mut serde_json::Value) {
 }
 
 fn strip_null_cronjob_template_metadata(obj: &mut serde_json::Value) {
-    if let Some(meta) = obj["spec"]["jobTemplate"]["spec"]["template"]["metadata"].as_object_mut() {
+    if let Some(meta) = crate::util::path_mut(
+        obj,
+        &["spec", "jobTemplate", "spec", "template", "metadata"],
+    )
+    .and_then(|m| m.as_object_mut())
+    {
         meta.retain(|_, v| !v.is_null());
     }
 }
@@ -2147,7 +2154,7 @@ fn default_deployment(obj: &mut serde_json::Value) {
 ///
 /// Idempotent: an explicit non-zero count is never overwritten.
 fn default_resourceclaim(obj: &mut serde_json::Value) {
-    default_exact_device_request_counts(&mut obj["spec"]["devices"]["requests"]);
+    default_exact_device_request_counts(obj, &["spec", "devices"]);
 }
 
 /// Same defaulting as `default_resourceclaim`, applied to a ResourceClaimTemplate's embedded
@@ -2156,7 +2163,7 @@ fn default_resourceclaim(obj: &mut serde_json::Value) {
 /// template's nested spec, since the ResourceClaim created from a template inherits its
 /// `spec.devices.requests` verbatim.
 fn default_resourceclaimtemplate(obj: &mut serde_json::Value) {
-    default_exact_device_request_counts(&mut obj["spec"]["spec"]["devices"]["requests"]);
+    default_exact_device_request_counts(obj, &["spec", "spec", "devices"]);
 }
 
 /// Walk `requests[]` and default each `exactly.count` to 1 when it is absent, null, or 0 —
@@ -2168,8 +2175,10 @@ fn default_resourceclaimtemplate(obj: &mut serde_json::Value) {
 ///
 /// A `DeviceRequest` entry without an `exactly` object (e.g. `firstAvailable` subrequests) is
 /// left untouched — this defaulting is specific to `ExactDeviceRequest`.
-fn default_exact_device_request_counts(requests: &mut serde_json::Value) {
-    let Some(requests) = requests.as_array_mut() else {
+fn default_exact_device_request_counts(obj: &mut serde_json::Value, devices_path: &[&str]) {
+    let Some(requests) = crate::util::path_mut(obj, devices_path)
+        .and_then(|devices| crate::util::array_mut(devices, "requests"))
+    else {
         return;
     };
     for request in requests {
@@ -2226,6 +2235,40 @@ mod tests {
         let mut lr = serde_json::json!({"spec": {}});
         default_limitrange(&mut lr);
         assert_eq!(lr, serde_json::json!({"spec": {}}));
+    }
+
+    /// Stripping null template metadata must not create a `metadata: null` on a template that
+    /// has none, or the workload is stored with a null a strict client rejects.
+    #[test]
+    fn strip_null_template_metadata_does_not_insert_absent_metadata() {
+        let mut job = serde_json::json!({"spec": {"template": {"spec": {}}}});
+        strip_null_template_metadata(&mut job);
+        assert_eq!(job, serde_json::json!({"spec": {"template": {"spec": {}}}}));
+
+        let mut cron = serde_json::json!({"spec": {"jobTemplate": {"spec": {"template": {}}}}});
+        strip_null_cronjob_template_metadata(&mut cron);
+        assert_eq!(
+            cron,
+            serde_json::json!({"spec": {"jobTemplate": {"spec": {"template": {}}}}})
+        );
+
+        let mut empty = serde_json::json!({});
+        strip_null_template_metadata(&mut empty);
+        strip_null_cronjob_template_metadata(&mut empty);
+        assert_eq!(empty, serde_json::json!({}));
+    }
+
+    /// A claim or template without `devices` must stay without it; a stored
+    /// `devices.requests: null` is served to every DRA reader.
+    #[test]
+    fn resourceclaim_defaulting_does_not_insert_absent_devices() {
+        let mut claim = serde_json::json!({"spec": {}});
+        default_resourceclaim(&mut claim);
+        assert_eq!(claim, serde_json::json!({"spec": {}}));
+
+        let mut template = serde_json::json!({"spec": {"spec": {}}});
+        default_resourceclaimtemplate(&mut template);
+        assert_eq!(template, serde_json::json!({"spec": {"spec": {}}}));
     }
 
     /// A tenant who could mint `system-*` or >1e9 classes could outrank kube-system pods and

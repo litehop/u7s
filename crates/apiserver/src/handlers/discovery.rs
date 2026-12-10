@@ -709,7 +709,7 @@ fn storage_version_hash(group: &str, version: &str, kind: &str) -> String {
 /// Stamp `storageVersionHash` on every top-level built-in resource of a legacy discovery list.
 /// Subresources never carry one.
 fn with_storage_version_hashes(group: &str, mut list: serde_json::Value) -> serde_json::Value {
-    let Some(resources) = list["resources"].as_array_mut() else {
+    let Some(resources) = crate::util::array_mut(&mut list, "resources") else {
         return list;
     };
     for r in resources {
@@ -948,7 +948,7 @@ fn builtin_categories(group: &str, resource: &str) -> &'static [&'static str] {
 
 /// Stamp `categories` on every top-level built-in resource of a legacy discovery list.
 fn with_categories(group: &str, mut list: serde_json::Value) -> serde_json::Value {
-    let Some(resources) = list["resources"].as_array_mut() else {
+    let Some(resources) = crate::util::array_mut(&mut list, "resources") else {
         return list;
     };
     for r in resources {
