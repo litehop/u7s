@@ -919,11 +919,18 @@ fn owned_at_other_versions(
         ) else {
             continue;
         };
-        let pruned_set = extract(&p, req.schema).set;
-        let mut lost: Vec<Path> = extract(&m, req.schema)
+        // A pruned field that converts back with another value is a default the conversion
+        // re-added, not the field surviving.
+        let (pruned_ext, merged_ext) = (extract(&p, req.schema), extract(&m, req.schema));
+        let mut lost: Vec<Path> = merged_ext
             .set
-            .into_iter()
-            .filter(|q| !pruned_set.contains(q) && !owns(&managed, q))
+            .iter()
+            .filter(|q| {
+                (!pruned_ext.set.contains(*q)
+                    || pruned_ext.values.get(*q) != merged_ext.values.get(*q))
+                    && !owns(&managed, q)
+            })
+            .cloned()
             .collect();
         sort_for_removal(&mut lost);
         let mut next = m.clone();
@@ -1926,6 +1933,19 @@ mod tests {
     fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back() {
         let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
         assert_eq!(cpu_of(&live), Some(50));
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// Every real cluster has another v2 manager (the HPA controller owns status), so the
+    /// prune must also reset the default when one exists; converting the pruned object to that
+    /// manager's version re-adds the default metric, which must not count as the field surviving.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back_beside_another_v2_manager() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        let mut other = hpa_without_cpu("autoscaling/v2");
+        other["spec"]["behavior"] = json!({"scaleDown": {"stabilizationWindowSeconds": 120}});
+        let live = apply_hpa(&live, &other, "team-b", false).unwrap();
         let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
         assert_eq!(cpu_of(&live), Some(80), "{live}");
     }
