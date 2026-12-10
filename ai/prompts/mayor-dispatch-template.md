@@ -255,7 +255,7 @@ dispatch brief.** Kept below as reference only.
   `find` via Bash for search and file I/O.
 - For code navigation (callers, usage paths, rename impact, a symbol's type),
   use the `mcp__mcpls__*` LSP tools — they give the compiler's semantic view,
-  not a text match. The Rust LSP (rust-analyzer) IS live and warm in this repo —
+  not a text match. The Rust LSP (rust-analyzer) is live when mcpls was started after `mcpls.toml` landed in the mayor checkout; if a call returns "no LSP server configured", fetch crate source with `gh api` into `temp/research/` (never grep `~/.cargo`) —
   verified working for hover/definition/references at a position. Workflow is
   **grep-then-LSP**: grep to find the symbol string + its line, then
   `get_references` / `get_definition` / `get_hover` at that `file_path` + 1-based
