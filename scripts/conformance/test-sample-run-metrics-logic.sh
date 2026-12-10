@@ -221,7 +221,8 @@ WORKDIR1="$(cd "$WORKDIR1" && pwd)"
 ( exec -a "u7s-apiserver --kubeconfig $WORKDIR1/kubeconfig" nc -l "$PORT1" < "$NC_STDIN_FIFO" ) &
 STANDIN_PID=$!
 LEFTOVER_PIDS+=("$STANDIN_PID")
-wait_until 30 pgrep -f "u7s-apiserver --kubeconfig $WORKDIR1/kubeconfig" >/dev/null || true
+standin_argv_set() { [[ "$(ps -o command= -p "$STANDIN_PID" 2>/dev/null)" == u7s-apiserver* ]]; }
+wait_until 30 standin_argv_set || true
 
 bash "$SCRIPT" start --workdir "$WORKDIR1" --interval 1 --port "$PORT1" --vm no-such-vm-1
 wait_until 30 grep -q ",host,${STANDIN_PID},apiserver," "$WORKDIR1/rss.csv" || true
