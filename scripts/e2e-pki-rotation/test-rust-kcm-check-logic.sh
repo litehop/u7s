@@ -96,6 +96,14 @@ check "new unexpected EOF ERROR lines fail" \
   run_scenario "new TLS/connection errors" 1 "100" "100" "INFO up" "INFO up
 $RELOAD
 ERROR request: unexpected EOF"
+check "new ': EOF' ERROR lines fail, the bare form a dropped connection logs" \
+  run_scenario "new TLS/connection errors" 1 "100" "100" "INFO up" "INFO up
+$RELOAD
+ERROR request failed: EOF"
+check "an ERROR line merely containing 'thereof' is not a connection error, so unrelated text cannot fail a healthy rotation" \
+  run_scenario - 1 "100" "100" "INFO up" "INFO up
+$RELOAD
+ERROR reconcile: invalid spec or part thereof"
 check "pre-existing TLS errors in the log are not blamed on the rotation" \
   run_scenario - 1 "100" "100" "ERROR old tls failure" "ERROR old tls failure
 $RELOAD"
