@@ -932,8 +932,14 @@ fn owned_at_other_versions(
         }
         (merged, pruned, from) = (m, next, version.to_string());
     }
-    let Some(pruned) = convert(&pruned, &from, req.api_version)? else {
-        return Ok(PathSet::new());
+    // Converting through the hub even at the same version would re-add the hub's defaults.
+    let pruned = if from == req.api_version {
+        pruned
+    } else {
+        let Some(pruned) = convert(&pruned, &from, req.api_version)? else {
+            return Ok(PathSet::new());
+        };
+        pruned
     };
     let kept = extract(&pruned, req.schema).set;
     Ok(removals
@@ -966,14 +972,10 @@ fn dropped_fields(
                 format!("failed to convert {kind} to {dst} to prune managed fields: {e}"),
             )),
         };
-    let (Some(applied_there), Some(mut pruned)) = (
-        convert(applied, req.api_version, &previous.api_version)?,
-        convert(live, req.api_version, &previous.api_version)?,
-    ) else {
+    let Some(mut pruned) = convert(live, req.api_version, &previous.api_version)? else {
         return Ok(PathSet::new());
     };
-    let kept = extract(&applied_there, req.schema).set;
-    let mut there: Vec<Path> = previous.set.difference(&kept).cloned().collect();
+    let mut there: Vec<Path> = previous.set.iter().cloned().collect();
     sort_for_removal(&mut there);
     for p in &there {
         remove_member(&mut pruned, p);
@@ -1915,6 +1917,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A v2 applier that re-applies at v1 without the CPU target must see the field reset to its
+    /// default, as upstream prunes at v2 and the default is re-added on the way back; keeping the
+    /// old 50 would leave a value nobody configures any more.
+    #[test]
+    fn v2_applier_dropping_the_cpu_target_at_v1_gets_the_default_back() {
+        let live = apply_hpa(&Value::Null, &hpa_v2(50), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50));
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v1"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(80), "{live}");
+    }
+
+    /// A v1 applier dropping the CPU target at v2 keeps the metric: f:spec/f:metrics is atomic
+    /// and still in the pruned set at v1, so upstream judges nothing lost.
+    #[test]
+    fn v1_applier_dropping_the_cpu_target_at_v2_keeps_the_metric() {
+        let live = apply_hpa(&Value::Null, &hpa_v1(50), "team-a", false).unwrap();
+        let live = apply_hpa(&live, &hpa_without_cpu("autoscaling/v2"), "team-a", false).unwrap();
+        assert_eq!(cpu_of(&live), Some(50), "{live}");
     }
 
     /// A v1 and a v2 view of the same write conflict with the other manager only; the
