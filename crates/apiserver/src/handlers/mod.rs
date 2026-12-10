@@ -45,6 +45,8 @@ mod list_pagination_tests;
 pub mod metrics;
 pub mod namespaces;
 #[cfg(test)]
+mod no_null_fields_tests;
+#[cfg(test)]
 mod object_meta_write_tests;
 pub mod oidc;
 pub mod pods;

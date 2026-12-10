@@ -3546,7 +3546,9 @@ pub(crate) fn apply_resize_patch(
                     match merged {
                         Some(v) => stored_container["resources"][section] = v,
                         None => {
-                            if let Some(obj) = stored_container["resources"].as_object_mut() {
+                            if let Some(obj) =
+                                crate::util::object_mut(stored_container, "resources")
+                            {
                                 obj.remove(section);
                             }
                         }
@@ -22582,6 +22584,27 @@ mod resize_tests {
         assert_eq!(
             result["status"]["phase"], "Running",
             "status.phase must be preserved after resize patch"
+        );
+    }
+
+    /// Clearing a resource section on a container that has no `resources` must not leave
+    /// `resources: null` behind: the stored pod would serve a null object to the kubelet.
+    #[test]
+    fn apply_resize_patch_clearing_section_does_not_insert_null_resources() {
+        let stored = serde_json::json!({
+            "spec": {"containers": [{"name": "app", "image": "nginx"}]},
+            "status": {"phase": "Running"}
+        });
+        let incoming = serde_json::json!({
+            "spec": {"containers": [{"name": "app", "resources": {"limits": {}}}]}
+        });
+        let result = apply_resize_patch(&stored, &incoming);
+        assert!(
+            result["spec"]["containers"][0]
+                .get("resources")
+                .is_none_or(|r| !r.is_null()),
+            "resources must not become null: {}",
+            result["spec"]["containers"][0]
         );
     }
 
