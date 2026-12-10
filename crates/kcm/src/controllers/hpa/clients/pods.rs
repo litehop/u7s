@@ -49,9 +49,9 @@ struct RawMeta {
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct RawSpec {
-    #[serde(default, deserialize_with = "super::null_as_empty")]
+    #[serde(default)]
     containers: Vec<RawContainer>,
-    #[serde(default, deserialize_with = "super::null_as_empty")]
+    #[serde(default)]
     init_containers: Vec<RawContainer>,
     resources: Option<RawResources>,
     overhead: Option<BTreeMap<String, String>>,
@@ -77,7 +77,7 @@ struct RawStatus {
     #[serde(default)]
     phase: String,
     start_time: Option<String>,
-    #[serde(default, deserialize_with = "super::null_as_empty")]
+    #[serde(default)]
     conditions: Vec<RawCondition>,
 }
 
