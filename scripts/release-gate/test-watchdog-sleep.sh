@@ -35,5 +35,18 @@ assert "watchdog still runs its body after the sleep elapses" "$(grep -q done "$
 raw="$(grep -nE '\( *sleep ' "$HERE/burst-gate.sh" "$HERE/upgrade-gate.sh" || true)"
 assert "gates use rg_watchdog_sleep, not a bare sleep in a killable subshell: $raw" "$([ -z "$raw" ] && echo 1 || echo 0)"
 
+# bash -> bash -> sleep: three levels with no exec shortcut, and a trailing space on the input
+# like `jobs -p | tr '\n' ' '` gives. A tree walk that mis-splits its pid list stops at the
+# second level and orphans the sleep (stock macOS bash 3.2 does not exec the last command of a
+# subshell, so the gates have this shape there; bash 5 on Linux CI collapses a level).
+DEEP="$(mktemp)"
+bash -c 'bash -c "sleep '"$SECS"' & echo \$! > '"$DEEP"'; wait; :"; :' & tree=$!
+for _ in $(seq 1 40); do [ -s "$DEEP" ] && break; sleep 0.1; done
+rg_kill_tree "$tree "; wait "$tree" 2>/dev/null
+sleep 0.5
+assert "rg_kill_tree reaches a grandchild two levels below the pid (else a limactl start survives a TERMed gate and holds the VM)" \
+  "$([ "$(count_sleeps)" = 0 ] && echo 1 || echo 0)"
+rm -f "$DEEP"
+
 echo "pass=$PASS fail=$FAIL"
 [ "$FAIL" = 0 ]

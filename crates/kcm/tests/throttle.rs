@@ -11,6 +11,7 @@ use u7s_kcm::client::ApiClient;
 
 struct Stub {
     arrivals: Arc<Mutex<Vec<Instant>>>,
+    heads: Arc<Mutex<Vec<String>>>,
     inner: Option<politeia::HyperApiClient>,
     _dir: std::path::PathBuf,
 }
@@ -33,12 +34,19 @@ async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let heads = Arc::new(Mutex::new(Vec::new()));
     let answer = Arc::new(answer);
     let seen = arrivals.clone();
+    let seen_heads = heads.clone();
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
-            let (acceptor, answer, seen) = (acceptor.clone(), answer.clone(), seen.clone());
+            let (acceptor, answer, seen, seen_heads) = (
+                acceptor.clone(),
+                answer.clone(),
+                seen.clone(),
+                seen_heads.clone(),
+            );
             tokio::spawn(async move {
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
@@ -51,6 +59,10 @@ async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                     while let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        seen_heads
+                            .lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&buf[..end]).into_owned());
                         buf.drain(..end + 4);
                         let n = {
                             let mut s = seen.lock().unwrap();
@@ -89,6 +101,7 @@ async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -
     let inner = politeia::kubeconfig_client(dir.join("kubeconfig").to_str().unwrap()).unwrap();
     Stub {
         arrivals,
+        heads,
         inner: Some(inner),
         _dir: dir,
     }
@@ -175,5 +188,43 @@ async fn a_429_without_a_delay_is_final() {
         s.requests(),
         1,
         "an eviction refused by a PodDisruptionBudget must reach the caller"
+    );
+}
+
+#[tokio::test]
+async fn the_initial_list_sets_the_last_synced_resource_version_so_a_quiet_cache_is_not_read_as_stale(
+) {
+    use u7s_kcm::informer::{Config, Informer, WatchClient};
+    use u7s_kcm::narrow::NarrowPod;
+    let mut s = stub(|_| {
+        (
+            200,
+            r#"{"metadata":{"resourceVersion":"42"},"items":[]}"#.into(),
+        )
+    })
+    .await;
+    let client = s.limited(-1.0, 0);
+    let inf = Informer::<NarrowPod>::spawn(WatchClient::new(client), Config::new("/api/v1/pods"));
+    inf.wait_synced().await.unwrap();
+    assert_eq!(
+        inf.last_sync_resource_version(),
+        "42",
+        "with no events yet the list's own version is the only proof of how fresh the cache is"
+    );
+}
+
+#[tokio::test]
+async fn the_hpa_scale_put_declares_json_so_the_apiserver_does_not_reject_it_as_415() {
+    use u7s_kcm::controllers::hpa::clients::Http;
+    let mut s = stub(|_| (200, "{}".into())).await;
+    let client = s.limited(-1.0, 0);
+    let path = "/apis/apps/v1/namespaces/ns/deployments/web/scale";
+    let (st, _) = Http::put(&*client, path, "{}".into()).await.unwrap();
+    assert_eq!(st, 200);
+    let head = s.heads.lock().unwrap()[0].to_ascii_lowercase();
+    assert!(head.starts_with(&format!("put {path}")), "{head}");
+    assert!(
+        head.contains("content-type: application/json"),
+        "the scale body is JSON; got head {head}"
     );
 }

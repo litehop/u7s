@@ -3,6 +3,8 @@ use super::metrics::{MetricsClient, ObjectRef};
 use super::pods::list_pods;
 use super::scale::{GroupResource, Scale, ScaleClient, ScaleError};
 use super::*;
+use crate::controllers::hpa::quantity::milli_value;
+use crate::controllers::hpa::replica::{CondStatus, Phase};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -393,8 +395,8 @@ async fn resource_metric_sums_containers_and_skips_pods_missing_the_resource() {
         "pods without the resource must be dropped, not read as zero usage"
     );
     assert_eq!(got["a"].value, 150);
-    assert_eq!(got["a"].window, Duration::from_secs(30));
-    assert_eq!(ts, 1767323045);
+    assert_eq!(got["a"].window_ms, 30_000);
+    assert_eq!(ts, 1767323045000);
 }
 
 #[tokio::test]
@@ -450,7 +452,7 @@ async fn raw_metric_lists_pods_through_the_preferred_custom_version() {
         .unwrap();
     assert_eq!(got["a"].value, 1500);
     assert_eq!(got["b"].value, 2000);
-    assert_eq!(got["a"].window, Duration::from_secs(20));
+    assert_eq!(got["a"].window_ms, 20_000);
 }
 
 #[tokio::test]
@@ -535,7 +537,7 @@ async fn external_metric_returns_every_matching_value() {
         .await
         .unwrap();
     assert_eq!(vals, [10_000, 500]);
-    assert_eq!(ts, 1767323045);
+    assert_eq!(ts, 1767323045000);
 }
 
 #[tokio::test]
@@ -560,8 +562,8 @@ fn pod_page(names: &[&str], cont: &str) -> Value {
     let items: Vec<Value> = names
         .iter()
         .map(|n| {
-            json!({"metadata": {"name": n},
-                "spec": {"containers": [{"name": "app", "resources": {"requests": {"cpu": "250m", "memory": "64Mi"}}}],
+            json!({"metadata": {"name": n, "labels": {"app": "web", "tier": "fe"}},
+                "spec": {"overhead": {"cpu": "10m"}, "containers": [{"name": "app", "resources": {"requests": {"cpu": "250m", "memory": "64Mi"}}}],
                          "initContainers": [{"name": "side", "restartPolicy": "Always", "resources": {"requests": {"cpu": "100m"}}},
                                             {"name": "init"}]},
                 "status": {"phase": "Running", "startTime": "2026-01-02T03:04:00Z",
@@ -591,14 +593,23 @@ async fn pod_list_follows_pages_and_projects_what_the_calculator_reads() {
         ["a", "b"]
     );
     let p = &pods[0];
-    assert_eq!(p.phase, "Running");
-    assert_eq!(p.start_time, Some(1767323040));
-    assert_eq!(p.deletion_timestamp, None);
-    let ready = p.ready.as_ref().unwrap();
+    assert_eq!(p.phase, Phase::Running);
+    assert_eq!(p.start_time_ms, Some(1767323040000));
+    assert!(!p.deleting);
+    let ready = p.ready.unwrap();
     assert_eq!(
-        (ready.status.as_str(), ready.last_transition_time),
-        ("False", Some(1767323045)),
+        (ready.status, ready.last_transition_ms),
+        (CondStatus::False, 1767323045000),
         "readiness decides whether a pod's metrics count, and the transition time how long it has been settling"
+    );
+    assert_eq!(
+        p.labels.get("tier"),
+        Some("fe"),
+        "the ambiguous-selector check matches HPA selectors against these labels"
+    );
+    assert_eq!(
+        p.overhead["cpu"], 10,
+        "RuntimeClass overhead is part of a pod's request, so dropping it skews utilization"
     );
     assert_eq!(p.containers[0].requests["cpu"], 250);
     assert_eq!(p.containers[0].requests["memory"], 64 * 1024 * 1024 * 1000);
@@ -607,7 +618,148 @@ async fn pod_list_follows_pages_and_projects_what_the_calculator_reads() {
         "sidecars count toward a pod's requests"
     );
     assert!(!p.init_containers[1].restartable);
-    assert_eq!(p.pod_requests, None);
+    assert!(p.pod_requests.is_empty());
+}
+
+#[tokio::test]
+async fn pod_times_that_are_null_stay_unset_and_a_null_ready_transition_is_the_zero_time() {
+    let s = Arc::new(Script::default());
+    s.on(
+        "GET /api/v1/namespaces/ns/pods?limit=500&labelSelector=",
+        200,
+        json!({"items": [{"metadata": {"name": "p", "deletionTimestamp": null},
+            "status": {"phase": "Pending", "startTime": null,
+                "conditions": [{"type": "Ready", "status": "Unknown"}]}}]}),
+    );
+    let p = list_pods(&*s, "ns", "").await.unwrap().remove(0);
+    assert_eq!(
+        p.start_time_ms, None,
+        "a pod that has not started has no start time"
+    );
+    assert!(!p.deleting);
+    assert_eq!(p.phase, Phase::Pending);
+    assert_eq!(
+        p.ready.unwrap().last_transition_ms,
+        ZERO_TIME_MS,
+        "a missing transition time is upstream's zero time, not an error that hides the pod"
+    );
+}
+
+#[test]
+fn a_null_or_empty_metric_time_is_the_zero_time_so_the_pod_counts_as_unready() {
+    assert_eq!(timestamp_ms(None), Ok(ZERO_TIME_MS));
+    assert_eq!(timestamp_ms(Some("")), Ok(ZERO_TIME_MS));
+    assert_eq!(timestamp_ms(Some("1970-01-01T00:00:01Z")), Ok(1000));
+    assert!(timestamp_ms(Some("yesterday")).is_err());
+    assert_eq!(optional_timestamp_ms(Some("")), Ok(None));
+    assert_eq!(optional_timestamp_ms(None), Ok(None));
+}
+
+#[tokio::test]
+async fn a_metric_without_a_timestamp_still_reads_with_the_zero_time() {
+    let s = cluster();
+    s.on(
+        "GET /apis/metrics.k8s.io/v1beta1/namespaces/ns/pods",
+        200,
+        pod_metrics(json!([{"metadata": {"name": "a"}, "timestamp": null,
+            "containers": [{"name": "x", "usage": {"cpu": "1"}}]}])),
+    );
+    let (got, ts) = metrics(&s)
+        .get_resource_metric("cpu", "ns", "", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        (got["a"].timestamp_ms, ts),
+        (ZERO_TIME_MS, ZERO_TIME_MS),
+        "failing the whole read would stop scaling for one metrics-server glitch"
+    );
+}
+
+#[tokio::test]
+async fn raw_metric_window_is_windowseconds_or_the_default_minute() {
+    let s = cluster();
+    let mut item = mv("a", "1");
+    item.as_object_mut().unwrap().remove("windowSeconds");
+    item["window"] = json!(5);
+    s.on(
+        "GET /apis/custom.metrics.k8s.io/v1beta2/namespaces/ns/pods/*/qps",
+        200,
+        json!({"items": [item]}),
+    );
+    let (got, _) = metrics(&s)
+        .get_raw_metric("qps", "ns", "", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        got["a"].window_ms, 60_000,
+        "the custom metrics API has no `window` field; only windowSeconds counts"
+    );
+}
+
+#[tokio::test]
+async fn raw_metric_reports_the_missing_custom_api_before_the_unmappable_pod_kind() {
+    let s = Arc::new(Script::default());
+    s.on("GET /api", 200, list(vec![]));
+    s.on("GET /apis", 200, list(vec![]));
+    let err = metrics(&s)
+        .get_raw_metric("qps", "ns", "", "")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        "unable to fetch metrics from custom metrics API: no custom metrics API (custom.metrics.k8s.io) registered",
+        "upstream resolves the custom API version first, so that is the error an operator sees"
+    );
+}
+
+#[test]
+fn an_overflowing_window_is_an_error_not_a_panic_in_the_controller() {
+    assert!(go_duration("999999999999999999999h").is_err());
+    assert!(
+        go_duration("9223372037s").is_err(),
+        "beyond an int64 of nanoseconds, as Go rejects"
+    );
+    assert_eq!(window_ms("1.5s"), Ok(1500));
+}
+
+#[tokio::test]
+async fn a_scale_kind_other_than_autoscaling_v1_is_put_as_advertised() {
+    let s = Arc::new(Script::default());
+    s.on("GET /api", 200, list(vec![]));
+    s.on(
+        "GET /apis",
+        200,
+        list(vec![group(
+            "example.io",
+            vec![version(
+                "v1",
+                vec![res("widgets", "Widget", Some(("example.io", "v2")))],
+            )],
+        )]),
+    );
+    s.on(
+        "PUT /apis/example.io/v1/namespaces/ns/widgets/w/scale",
+        200,
+        scale_json(2),
+    );
+    let c = ScaleClient::new(s.clone(), Arc::new(Discovery::new(s.clone())));
+    let gr = GroupResource {
+        group: "example.io".into(),
+        resource: "widgets".into(),
+    };
+    let scale = Scale {
+        name: "w".into(),
+        replicas: 2,
+        ..Scale::default()
+    };
+    c.update("ns", &gr, &scale).await.unwrap();
+    let log = s.log.lock().unwrap();
+    let put: Value = serde_json::from_str(log.last().unwrap().1.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        (put["apiVersion"].as_str(), put["kind"].as_str()),
+        (Some("example.io/v2"), Some("Scale")),
+        "a CRD may serve its own scale kind; sending autoscaling/v1 would be rejected"
+    );
 }
 
 #[tokio::test]

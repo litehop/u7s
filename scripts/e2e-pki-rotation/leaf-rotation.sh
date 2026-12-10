@@ -21,6 +21,10 @@
 # reload interval). A scheduler that misses that window fails the "new work" check, not this
 # arithmetic: raise --lifetime on a slow host.
 #
+# --rust-kcm (needs --vm) also checks u7s-kcm; the stack must then be up with
+# `run-all.sh --rust-kcm --embedded-scheduler false`, and the run fails if u7s-kcm is missing,
+# duplicated, never reloaded its TLS material, or logged new TLS/connection errors.
+#
 # Each iteration waits for the currently served serving cert to expire, so it takes about
 # --lifetime seconds; a whole run is ~(iterations x lifetime) plus the pod image pull.
 # Asserts, with polling and deadlines (never fixed sleeps):
@@ -100,15 +104,17 @@ while [[ $# -gt 0 ]]; do
     --vm) VM="$2"; shift 2 ;;
     --kubelet-port) KUBELET_PORT="$2"; shift 2 ;;
     --scheduler) WITH_SCHED=1; shift ;;
+    --rust-kcm) RUST_KCM=1; shift ;;
     --lifetime) LIFETIME="$2"; shift 2 ;;
     --iterations) ITERATIONS="$2"; shift 2 ;;
     *) echo "unknown argument: $1" >&2; exit 1 ;;
   esac
 done
 [ -n "$KC" ] && [ -n "$WORKDIR" ] && [ -n "$PORT" ] || {
-  echo "usage: $0 --kubeconfig <path> --workdir <path> --port <N> [--vm <name> --kubelet-port <N>] [--scheduler] [--lifetime <s>] [--iterations <n>]" >&2
+  echo "usage: $0 --kubeconfig <path> --workdir <path> --port <N> [--vm <name> --kubelet-port <N>] [--scheduler] [--rust-kcm] [--lifetime <s>] [--iterations <n>]" >&2
   exit 1
 }
+[ -z "${RUST_KCM:-}" ] || [ -n "$VM" ] || { echo "error: --rust-kcm needs --vm (u7s-kcm runs in the VM)" >&2; exit 1; }
 
 [ -z "$VM" ] || [ -n "$KUBELET_PORT" ] || {
   echo "error: --vm needs --kubelet-port (the kubelet serving cert is read through it)" >&2
@@ -230,7 +236,7 @@ file_serial_differs() { [ "$(pem_file_serial "$1")" != "$2" ]; }
 
 if [ "$WITH_SCHED" = 1 ]; then
   SCHED_PID="$(sched_pid)"
-  [ -n "$SCHED_PID" ] || fail "no standalone u7s-scheduler process for $ABS_WORKDIR (rotation of its client cert cannot be observed with --embedded-scheduler)"
+  [ -n "$SCHED_PID" ] || fail "no standalone u7s-scheduler process for $ABS_WORKDIR (rotation of its client cert cannot be observed with --embedded-scheduler; bring the stack up with --embedded-scheduler false, which --rust-kcm also requires)"
   SCHED_START="$(sched_start "$SCHED_PID")"
   RELOADS_PREV="$(sched_reloads)"
   echo "scheduler pid $SCHED_PID started $SCHED_START"
