@@ -13,7 +13,7 @@
 # politeia logs when it ends a watch so the reconnect uses rotated material is the mechanism
 # working, not a failure.
 count_tls_errors() {
-  { grep -iE "(ERROR|WARN).*(tls|certificate|handshake|x509|unknown ?ca|connection closed|broken pipe|eof)" || true; } |
+  { grep -iE "(ERROR|WARN).*(tls|certificate|handshake|x509|unknown ?ca|connection closed|broken pipe|(^|[^[:alpha:]])eof($|[^[:alpha:]]))" || true; } |
     { grep -v "TLS material was replaced" || true; } | wc -l | tr -d ' '
 }
 
