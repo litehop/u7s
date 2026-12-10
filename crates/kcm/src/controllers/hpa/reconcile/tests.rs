@@ -1,7 +1,8 @@
 use super::*;
+use crate::controllers::hpa::quantity::Quantity;
 use crate::controllers::hpa::types::{
-    CrossVersionObjectReference, HpaBehavior, HpaScalingPolicy, HpaScalingRules, HpaSpec,
-    MetricTarget, ResourceMetricSource,
+    Condition, CrossVersionObjectReference, ExternalMetricSource, HpaBehavior, HpaScalingPolicy,
+    HpaScalingRules, HpaSpec, MetricIdentifier, MetricTarget, ResourceMetricSource,
 };
 use hyper::StatusCode;
 use serde_json::{json, Value};
@@ -858,4 +859,295 @@ fn group_of_an_api_version_follows_parse_group_version() {
     assert_eq!(parse_group("v1"), Ok(""));
     assert_eq!(parse_group(""), Ok(""));
     assert!(parse_group("a/b/c").is_err());
+}
+
+fn external_hpa(min_replicas: i32) -> Hpa {
+    let mut h = cpu_hpa(50);
+    h.spec.min_replicas = Some(min_replicas);
+    h.spec.metrics = vec![MetricSpec {
+        type_: EXTERNAL.into(),
+        external: Some(ExternalMetricSource {
+            metric: MetricIdentifier {
+                name: "queue_len".into(),
+                selector: None,
+            },
+            target: MetricTarget {
+                type_: "AverageValue".into(),
+                average_value: Some(Quantity("5".into())),
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    }];
+    h
+}
+
+fn queue_len_path() -> String {
+    "GET /apis/external.metrics.k8s.io/v1beta1/namespaces/ns/queue_len".into()
+}
+
+fn queue_len(api: &Api, value: &str) {
+    api.on(
+        &queue_len_path(),
+        200,
+        json!({"items": [{"metricName": "queue_len", "timestamp": NOW, "value": value}]}),
+    );
+}
+
+fn scaled_to_zero_status() -> HpaStatus {
+    HpaStatus {
+        conditions: vec![Condition {
+            type_: SCALED_TO_ZERO.into(),
+            status: "True".into(),
+            reason: "ScaledToZero".into(),
+            message: "the HPA controller scaled the workload to zero".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
+fn immediate_scale_down() -> Option<HpaBehavior> {
+    Some(HpaBehavior {
+        scale_down: Some(HpaScalingRules {
+            stabilization_window_seconds: Some(0),
+            policies: vec![HpaScalingPolicy {
+                type_: "Percent".into(),
+                value: 100,
+                period_seconds: 15,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn an_external_metric_at_zero_scales_to_zero_and_records_scaled_to_zero() {
+    let api = cluster(2, "1");
+    queue_len(&api, "0");
+    let (r, events) = reconciler(&api);
+    let mut hpa = external_hpa(0);
+    hpa.spec.behavior = immediate_scale_down();
+    r.register(&hpa);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    assert_eq!(api.body(&put_scale())["spec"]["replicas"], 0);
+    assert_eq!(
+        events.message("SuccessfulRescale"),
+        "New size: 0; reason: All metrics below target"
+    );
+    let s = written_status(&api);
+    let c = condition(&s, "ScaledToZero");
+    assert_eq!(
+        (c["status"].clone(), c["reason"].clone(), c["message"].clone()),
+        (
+            json!("True"),
+            json!("ScaledToZero"),
+            json!("the HPA controller scaled the workload to zero")
+        ),
+        "without this condition the HPA could never tell its own scale-to-zero from a user's, and would not scale back up"
+    );
+    assert_eq!(s["desiredReplicas"], 0);
+}
+
+#[tokio::test]
+async fn a_scale_to_zero_without_object_or_external_metrics_is_not_marked_scaled_to_zero() {
+    let api = cluster(2, "0");
+    let (r, _) = reconciler(&api);
+    let mut hpa = cpu_hpa(50);
+    hpa.spec.min_replicas = Some(0);
+    hpa.spec.behavior = immediate_scale_down();
+    r.register(&hpa);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    assert_eq!(api.body(&put_scale())["spec"]["replicas"], 0);
+    let c = condition(&written_status(&api), "ScaledToZero");
+    assert_eq!(
+        status_and_reason(&c),
+        (json!("False"), json!("NotScaledToZero")),
+        "a CPU-only HPA cannot measure demand at zero pods, so it must never claim to own the zero"
+    );
+}
+
+#[tokio::test]
+async fn a_target_at_zero_that_the_hpa_did_not_scale_stays_at_zero_without_asking_for_metrics() {
+    let api = cluster(0, "1");
+    queue_len(&api, "20");
+    let (r, events) = reconciler(&api);
+    let hpa = external_hpa(0);
+    r.register(&hpa);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    assert_eq!(api.count(&put_scale()), 0);
+    assert_eq!(
+        api.count(&queue_len_path()),
+        0,
+        "a deployment parked at zero by its owner must not be woken by queue depth"
+    );
+    let c = condition(&written_status(&api), "ScalingActive");
+    assert_eq!(
+        (c["status"].clone(), c["reason"].clone(), c["message"].clone()),
+        (
+            json!("False"),
+            json!("ScalingDisabled"),
+            json!("scaling is disabled since the replica count of the target is zero")
+        )
+    );
+    assert!(!events.has("SuccessfulRescale"));
+}
+
+#[tokio::test]
+async fn an_hpa_that_scaled_to_zero_scales_from_zero_when_the_external_metric_returns() {
+    let api = cluster(0, "1");
+    queue_len(&api, "20");
+    let (r, events) = reconciler(&api);
+    let mut hpa = external_hpa(0);
+    hpa.status = scaled_to_zero_status();
+    r.register(&hpa);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api.body(&put_scale())["spec"]["replicas"],
+        4,
+        "20 queued items at 5 per pod is 4 pods, within the 0-to-4 rate cap"
+    );
+    assert_eq!(
+        events.message("SuccessfulRescale"),
+        "New size: 4; reason: external metric queue_len(nil) above target"
+    );
+    let s = written_status(&api);
+    assert_eq!(
+        status_and_reason(&condition(&s, "ScalingActive")),
+        (json!("True"), json!("ValidMetricFound"))
+    );
+    assert_eq!(
+        status_and_reason(&condition(&s, "ScaledToZero")),
+        (json!("False"), json!("NotScaledToZero")),
+        "once the workload is running again the marker must clear"
+    );
+}
+
+#[tokio::test]
+async fn scaling_from_zero_never_lands_below_a_raised_min_replicas() {
+    let api = cluster(0, "1");
+    queue_len(&api, "0");
+    let (r, events) = reconciler(&api);
+    let mut hpa = external_hpa(3);
+    hpa.status = scaled_to_zero_status();
+    hpa.spec.behavior = Some(HpaBehavior::default());
+    r.register(&hpa);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        api.body(&put_scale())["spec"]["replicas"],
+        3,
+        "with behavior set a zero recommendation at zero replicas is not clamped, so an HPA whose minReplicas was raised would stay at zero"
+    );
+    assert_eq!(
+        events.message("SuccessfulRescale"),
+        "New size: 3; reason: Current number of replicas below Spec.MinReplicas"
+    );
+}
+
+fn memory_metric() -> MetricSpec {
+    MetricSpec {
+        type_: RESOURCE.into(),
+        resource: Some(ResourceMetricSource {
+            name: "memory".into(),
+            target: MetricTarget {
+                type_: "Utilization".into(),
+                average_utilization: Some(50),
+                ..Default::default()
+            },
+        }),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn one_failing_metric_keeps_the_working_ones_and_scales_up_on_them() {
+    let api = cluster(2, "1500m");
+    let (r, events) = reconciler(&api);
+    let mut hpa = cpu_hpa(50);
+    hpa.spec.metrics.push(memory_metric());
+    r.register(&hpa);
+
+    let err = r
+        .reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.starts_with("invalid metrics (1 invalid out of 2), first error is: failed to get memory resource metric value: "),
+        "{err}"
+    );
+    assert_eq!(
+        api.body(&put_scale())["spec"]["replicas"],
+        4,
+        "a broken metric may be hiding load, so the healthy one may still scale up"
+    );
+    assert!(events.has("FailedGetResourceMetric"));
+    let s = written_status(&api);
+    assert_eq!(
+        status_and_reason(&condition(&s, "ScalingActive")),
+        (json!("True"), json!("ValidMetricFound"))
+    );
+    assert_eq!(
+        s["currentMetrics"],
+        json!([
+            {"type": "Resource", "resource": {"name": "cpu",
+                "current": {"averageUtilization": 150, "averageValue": "1500m"}}},
+            {"type": ""}
+        ]),
+        "currentMetrics keeps one slot per spec metric; a failed one is left zero-valued"
+    );
+}
+
+#[tokio::test]
+async fn one_failing_metric_blocks_a_scale_down_the_working_ones_ask_for() {
+    let api = cluster(2, "100m");
+    let (r, events) = reconciler(&api);
+    let mut hpa = cpu_hpa(50);
+    hpa.spec.metrics.insert(0, memory_metric());
+    hpa.spec.behavior = immediate_scale_down();
+    r.register(&hpa);
+
+    let err = r
+        .reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.contains("failed to compute desired number of replicas based on listed metrics for Deployment/ns/web: invalid metrics (1 invalid out of 2), first error is: failed to get memory resource metric value: "),
+        "{err}"
+    );
+    assert_eq!(
+        api.count(&put_scale()),
+        0,
+        "scaling down while a metric is unreadable could drop capacity the blind metric needs"
+    );
+    assert!(events.has("FailedComputeMetricsReplicas"));
+    let s = written_status(&api);
+    assert_eq!(
+        status_and_reason(&condition(&s, "ScalingActive")),
+        (json!("False"), json!("FailedGetResourceMetric"))
+    );
+    assert_eq!(s["currentMetrics"][0], json!({"type": ""}));
+    assert_eq!(s["currentMetrics"][1]["resource"]["name"], "cpu");
 }
