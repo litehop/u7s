@@ -94,11 +94,25 @@ case "$*" in
       # The DF ping loop really runs, against a fake ping that passes up to the stub's path limit.
       *"for s in "*"ping -"*)
         all="$*"; PATH="$STUB_PINGBIN:$PATH" bash -c "${all#* -- }" ;;
-      *"ssh u7s-e2e-t-cp "*"wg genkey"*) echo "${STUB_WG_PUB_CP-ccccccccccccccccccccccccccccccccccccccccccc=}" ;;
-      *"ssh u7s-e2e-t-w1 "*"wg genkey"*) echo "${STUB_WG_PUB_W1-wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=}" ;;
+      # The pipeline prints only the public key; a pipeline that lost "| wg pubkey" (or a read-back of
+      # the key file) prints the node's fake private key, which no artefact may ever hold.
+      *"ssh u7s-e2e-t-"*"wg genkey"*)
+        case "$*" in *"| wg pubkey"*) ;; *) echo "PRIVKEYPRIVKEYPRIVKEYPRIVKEYPRIVKEYPRIVKE="; exit 0 ;; esac
+        case "$*" in
+          *"ssh u7s-e2e-t-cp "*) echo "${STUB_WG_PUB_CP-ccccccccccccccccccccccccccccccccccccccccccc=}" ;;
+          *"ssh u7s-e2e-t-w1 "*) echo "${STUB_WG_PUB_W1-wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=}" ;;
+          *) echo "${STUB_WG_PUB_CLIENT-lllllllllllllllllllllllllllllllllllllllllll=}" ;;
+        esac ;;
+      *"cat /etc/wireguard/wg0.key"*) case "$*" in *"PrivateKey = "*) ;; *) echo "PRIVKEYPRIVKEYPRIVKEYPRIVKEYPRIVKEYPRIVKE=" ;; esac ;;
       *"wg show wg0 transfer"*)
         n=$(( $(cat "$STUB_LOG.wg" 2>/dev/null || echo 0) + ${STUB_WG_STEP-50000} )); echo "$n" >"$STUB_LOG.wg"
-        printf 'KEY\t%s\t%s\n' "$n" "$n" ;;
+        c=$n; [ -z "${STUB_WG_DEAD_CLIENT:-}" ] || c=0
+        # Each node lists its two peers by public key, like wg show.
+        case "$*" in
+          *"ssh u7s-e2e-t-cp "*) printf 'wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=\t%s\t%s\nlllllllllllllllllllllllllllllllllllllllllll=\t%s\t%s\n' "$n" "$n" "$c" "$c" ;;
+          *"ssh u7s-e2e-t-w1 "*) printf 'ccccccccccccccccccccccccccccccccccccccccccc=\t%s\t%s\nlllllllllllllllllllllllllllllllllllllllllll=\t%s\t%s\n' "$n" "$n" "$c" "$c" ;;
+          *) printf 'ccccccccccccccccccccccccccccccccccccccccccc=\t%s\t%s\nwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=\t%s\t%s\n' "$c" "$c" "$n" "$n" ;;
+        esac ;;
       *"ssh u7s-e2e-t-probe "*"curl-rc="*) [ "$admitted" = 1 ] && echo curl-rc=0 || echo "curl-rc=${STUB_PROBE_RC-28}" ;;
       # Beep with only the v4 --pod-cidr drops v6 to the pod.
       *"ssh u7s-e2e-t-client "*"curl-rc="*) { [ -e "$STUB_LOG.v4only" ] && [ -z "${STUB_V6_LEAK:-}" ]; } && echo curl-rc=28 || echo curl-rc=0 ;;
@@ -638,50 +652,74 @@ unset STUB_BEEP STUB_INGRESS STUB_INGRESS_LOCAL STUB_EVIDENCE
 # --- --wireguard
 CPK=ccccccccccccccccccccccccccccccccccccccccccc=
 W1K=wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww=
-for bad in --dual-stack "--beep-evidence $0" "--external-traffic-policy Local"; do
+LK=lllllllllllllllllllllllllllllllllllllllllll=
+export STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_BEEP=1 STUB_SEEN=10.200.0.3 \
+  STUB_INGRESS="10.200.0.1 10.200.0.2" STUB_INGRESS_LOCAL=10.200.0.2
+for bad in --dual-stack "--beep-evidence $0"; do
   # shellcheck disable=SC2086
   run --release v0.4.7 --wireguard $bad
   assert "--wireguard with $bad is rejected before any VPS exists (an unsupported combination must not bill)" \
     "$(rc_is 2)$(hasnt 'instances create' "$LOG")"
 done
-STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_BEEP=1 run --release v0.4.7 --wireguard
-assert "--wireguard passes and skips the LoadBalancer check (the client VPS is not on wg0)" \
-  "$(rc_is 0)$(has 'SKIPPED: loadbalancer (--wireguard' "$OUT")$(hasnt 'instances create u7s-e2e-t-client' "$LOG")"
+assert "the --beep-evidence rejection says the wg0 evidence leg is not built (not a silent gap)" \
+  "$(has 'wg0 evidence leg' "$OUT")"
+run --release v0.4.7 --wireguard
+assert "--wireguard runs the LoadBalancer check: the client VPS is created and curls both nodes' tunnel addresses (a skipped LB leg would leave beep untested over wg0)" \
+  "$(rc_is 0)$(hasnt 'SKIPPED' "$OUT")$(has 'instances create u7s-e2e-t-client' "$LOG")$(has 'http://10.200.0.1/clientip' "$LOG")$(has 'http://10.200.0.2/clientip' "$LOG")"
+assert "the LB probes never use the VPC addresses (they would bypass the tunnel the run is about)" \
+  "$(hasnt 'http://10.80.0.2/clientip' "$LOG")$(hasnt 'http://10.80.0.3/clientip' "$LOG")"
+assert "the backend must see the client's tunnel address, 10.200.0.3 (client IP preserved over wg0)" \
+  "$(has 'saw client 10.200.0.3 (Cluster)' "$OUT")"
 assert "install.sh runs with --iface wg0 on cp (without it install.sh picks the VPC NIC and the join bypasses the tunnel)" \
   "$(has 'sudo bash /tmp/install.sh --iface wg0' "$LOG")"
 assert "w1 joins the cp's tunnel address with --iface wg0, not the VPC address" \
   "$(has '--join https://10.200.0.1:6443' "$LOG")$(hasnt '--join https://10.80.0.2' "$LOG")$(has '--node-name u7s-e2e-t-w1 --iface wg0' "$LOG")"
-assert "keys are generated on each node, so no private key crosses the wire" \
-  "$([ "$(grep -c 'wg genkey | tee /etc/wireguard/wg0.key | wg pubkey' <<<"$LOG")" = 2 ] && echo 1 || echo 0)"
-assert "no PrivateKey value reaches argv, stdin, the run log or the results (only the node-local file is read, on the node)" \
-  "$(grep -qE 'PrivateKey = [A-Za-z0-9+/]{20}' <<<"$LOG$STDIN$OUT$RES" && echo 0 || echo 1)$(has 'cat /etc/wireguard/wg0.key' "$LOG")"
-assert "each peer lists the other's public key, its /32 tunnel IP and its VPC endpoint (swapped keys would never handshake)" \
-  "$(grep -A1 "PublicKey = $W1K" <<<"$STDIN" | grep -qF 'AllowedIPs = 10.200.0.2/32' && echo 1 || echo 0)$(grep -A2 "PublicKey = $W1K" <<<"$STDIN" | grep -qF 'Endpoint = 10.80.0.3:51820' && echo 1 || echo 0)$(grep -A1 "PublicKey = $CPK" <<<"$STDIN" | grep -qF 'AllowedIPs = 10.200.0.1/32' && echo 1 || echo 0)$(grep -A2 "PublicKey = $CPK" <<<"$STDIN" | grep -qF 'Endpoint = 10.80.0.2:51820' && echo 1 || echo 0)"
-assert "wg0 gets the tunnel addresses and MTU 1380 (the VPC's 1460 minus WireGuard's 80)" \
-  "$(has 'Address = 10.200.0.1/24' "$STDIN")$(has 'Address = 10.200.0.2/24' "$STDIN")$([ "$(grep -c 'MTU = 1380' <<<"$STDIN")" = 2 ] && echo 1 || echo 0)$(has 'PersistentKeepalive = 25' "$STDIN")"
-assert "unattended-upgrades is stopped on both nodes before apt runs (it held the dpkg lock for 5+ min on an e2-micro and failed install.sh's apt-get)" \
-  "$([ "$(grep -c 'disable --now unattended-upgrades.service' <<<"$LOG")" = 2 ] && echo 1 || echo 0)"
-assert "the tunnel is proven with a full-MTU DF ping before install (1380 - 28 = 1352)" \
-  "$(has 'ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")"
+assert "keys are generated on each of the three VPSes, so no private key crosses the wire" \
+  "$([ "$(grep -c 'wg genkey | tee /etc/wireguard/wg0.key | wg pubkey' <<<"$LOG")" = 3 ] && echo 1 || echo 0)"
+assert "no private key value reaches argv, stdin, the run log or the results (the stubs hold a fake one node-side; only the node-local file is read, on the node)" \
+  "$(hasnt PRIVKEYPRIVKEY "$LOG$STDIN$OUT$RES")$(has 'cat /etc/wireguard/wg0.key' "$LOG")"
+assert "each node lists the other two public keys with a /32 tunnel IP and a VPC endpoint (swapped keys would never handshake)" \
+  "$(for want in "$W1K 10.200.0.2/32 10.80.0.3" "$LK 10.200.0.3/32 10.80.0.4" "$CPK 10.200.0.1/32 10.80.0.2"; do set -- $want; a1="$(grep -A1 "PublicKey = $1" <<<"$STDIN")"; a2="$(grep -A2 "PublicKey = $1" <<<"$STDIN")"; has "AllowedIPs = $2" "$a1"; has "Endpoint = $3:51820" "$a2"; done | tr -d '\n')"
+assert "the mesh has six peer entries (cp, w1 and the client each peer the other two) and each key appears in exactly two configs" \
+  "$([ "$(grep -c '^\[Peer\]' <<<"$STDIN")" = 6 ] && echo 1 || echo 0)$(for k in $CPK $W1K $LK; do [ "$(grep -c "PublicKey = $k" <<<"$STDIN")" = 2 ] && echo 1 || echo 0; done | tr -d '\n')"
+assert "wg0 gets the three tunnel addresses and MTU 1380 on every VPS (the VPC's 1460 minus WireGuard's 80)" \
+  "$(has 'Address = 10.200.0.1/24' "$STDIN")$(has 'Address = 10.200.0.2/24' "$STDIN")$(has 'Address = 10.200.0.3/24' "$STDIN")$([ "$(grep -c 'MTU = 1380' <<<"$STDIN")" = 3 ] && echo 1 || echo 0)$([ "$(grep -c 'PersistentKeepalive = 25' <<<"$STDIN")" = 6 ] && echo 1 || echo 0)"
+assert "unattended-upgrades is stopped on all three VPSes before apt runs (it held the dpkg lock for 5+ min on an e2-micro and failed install.sh's apt-get)" \
+  "$([ "$(grep -c 'disable --now unattended-upgrades.service' <<<"$LOG")" = 3 ] && echo 1 || echo 0)"
+assert "the tunnel is proven with a full-MTU DF ping cp->w1 and client->cp, client->w1 before install (1380 - 28 = 1352)" \
+  "$(has 'u7s-e2e-t-cp --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")$(has 'u7s-e2e-t-client --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.1' "$LOG")$(has 'u7s-e2e-t-client --tunnel-through-iap -- ping -c 3 -W 2 -M do -s 1352 10.200.0.2' "$LOG")"
 assert "the cp node is found by its wg0 InternalIP" "$(has 'node/u7s-e2e-t-cp.zone.internal' "$LOG")"
 assert "pod traffic over wg0 is reported with counters" "$(has 'PASS: cross-node pod traffic crossed wg0' "$OUT")"
-assert "cleanup still deletes both VPSes after a wireguard run" \
-  "$(has 'instances delete u7s-e2e-t-cp ' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")"
-STUB_NODEIP_CP=10.80.0.2 STUB_NODEIP_W1=10.200.0.2 run --release v0.4.7 --wireguard
+assert "all three peers' wg counters are reported and asserted" "$(has 'PASS: all three wg0 peers moved bytes both ways' "$OUT")$(has 'wg show wg0 transfer on cp:' "$OUT")$(has 'wg show wg0 transfer on w1:' "$OUT")$(has 'wg show wg0 transfer on client:' "$OUT")"
+assert "cleanup deletes all three VPSes after a wireguard run" \
+  "$(has 'instances delete u7s-e2e-t-cp ' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")$(has 'instances delete u7s-e2e-t-client ' "$LOG")"
+run --release v0.4.7 --wireguard --external-traffic-policy Cluster,Local
+assert "both policies run over the tunnel: Cluster publishes both nodes, Local only w1, and the Local leg curls only w1's tunnel address" \
+  "$(rc_is 0)$(has 'ingress IPs (Cluster): 10.200.0.1 10.200.0.2' "$OUT")$(has 'ingress IPs (Local): 10.200.0.2' "$OUT")$(has 'PASS: lb 10.200.0.1 answered over IPv4 as lb-backend and saw client 10.200.0.3 (Cluster)' "$OUT")$(has 'PASS: lb 10.200.0.2 answered over IPv4 as lb-backend and saw client 10.200.0.3 (Local)' "$OUT")$(hasnt 'PASS: lb 10.200.0.1 answered over IPv4 as lb-backend and saw client 10.200.0.3 (Local)' "$OUT")"
+run --release v0.4.7 --wireguard --external-traffic-policy Local
+assert "Local alone is accepted with --wireguard" "$(rc_is 0)$(has 'ingress IPs (Local): 10.200.0.2' "$OUT")"
+STUB_SEEN=10.80.0.4 run --release v0.4.7 --wireguard
+assert "an LB probe the backend sees from the VPC address instead of the tunnel address fails: the traffic did not cross wg0" \
+  "$(rc_is 1)$(has 'backend saw client as 10.80.0.4' "$OUT")"
+STUB_WG_DEAD_CLIENT=1 run --release v0.4.7 --wireguard
+assert "a client peer with no traffic fails the final counters: a half-built mesh must not pass" \
+  "$(rc_is 1)$(has 'never moved bytes both ways' "$OUT")"
+STUB_NODEIP_CP=10.80.0.2 run --release v0.4.7 --wireguard
 assert "a cp whose InternalIP is the VPC address fails: wg0 would be bypassed" \
   "$(rc_is 1)$(has 'no node with InternalIP 10.200.0.1' "$OUT")"
-STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.80.0.3 run --release v0.4.7 --wireguard
+STUB_NODEIP_W1=10.80.0.3 run --release v0.4.7 --wireguard
 assert "a w1 that joined on its VPC address fails the InternalIP assert" \
   "$(rc_is 1)$(has 'not its wg0 address 10.200.0.2' "$OUT")"
-STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_WG_STEP=0 run --release v0.4.7 --wireguard
+STUB_WG_STEP=0 run --release v0.4.7 --wireguard
 assert "flat wg0 counters fail: pod traffic that bypasses the tunnel must not pass" \
   "$(rc_is 1)$(has 'the pod traffic does not use the tunnel' "$OUT")$(has 'RESULT: FAIL' "$OUT")"
-STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_WG_PUB_W1=notakey run --release v0.4.7 --wireguard
-assert "a bogus public key fails before any config is written" \
-  "$(rc_is 1)$(has 'no WireGuard public key' "$OUT")$(hasnt 'wg-quick@wg0' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")"
-STUB_NODEIP_CP=10.200.0.1 STUB_NODEIP_W1=10.200.0.2 STUB_FAIL_MATCH="-M do -s 1352" run --release v0.4.7 --wireguard
+STUB_WG_PUB_CLIENT=notakey run --release v0.4.7 --wireguard
+assert "a bogus client public key fails before any config is written and still deletes the VPSes" \
+  "$(rc_is 1)$(has 'no WireGuard public key' "$OUT")$(hasnt 'wg-quick@wg0' "$LOG")$(has 'instances delete u7s-e2e-t-client ' "$LOG")$(has 'instances delete u7s-e2e-t-w1 ' "$LOG")"
+STUB_FAIL_MATCH="-M do -s 1352" run --release v0.4.7 --wireguard
 assert "a tunnel that never passes a ping fails before install and still deletes the VPSes" \
   "$(rc_is 1)$(has 'wg-ping' "$OUT")$(hasnt 'sudo bash /tmp/install.sh --iface' "$LOG")$(has 'instances delete u7s-e2e-t-cp ' "$LOG")"
+unset STUB_NODEIP_CP STUB_NODEIP_W1 STUB_BEEP STUB_SEEN STUB_INGRESS STUB_INGRESS_LOCAL
 run --release v0.4.0-snapshot.1
 assert "without --wireguard nothing touches wg0 (the default path is unchanged)" \
   "$(rc_is 0)$(hasnt 'wg-quick' "$LOG")$(hasnt '--iface' "$LOG")"

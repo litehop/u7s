@@ -31,17 +31,22 @@ Verified on GCP with two nodes in separate VPCs (public IPs only) on
 ## Automated check
 
 `scripts/e2e-install/cloud-two-node.sh --release <tag> --wireguard` builds this
-mesh on two Spot e2-micro VPSes in the `u7s-test` VPC and runs the two-node
-assertions over it. Each node generates its own key (the private key stays in
-`/etc/wireguard/wg0.key`); the nodes get 10.200.0.1 and 10.200.0.2 with MTU
-1380, peer each other's VPC address on UDP 51820 (the VPC's internal rule
-admits it), and install with `--iface wg0`. The join URL is the tunnel
-address. The run asserts that both InternalIPs are the wg0 addresses and that
-20 cross-node pod connects raise cp's `wg show wg0 transfer` counters in both
-directions. It skips the LoadBalancer check (the client VPS is not on wg0) and
-rejects `--dual-stack`, `--beep-evidence` and `--external-traffic-policy`.
-On `v0.4.7` it took 13.6 minutes and under $0.01 (estimated from list prices);
-the counters moved rx +206252 B, tx +304020 B. The harness disables
+mesh on three Spot e2-micro VPSes in the `u7s-test` VPC (cp, w1 and the LB
+client) and runs the two-node assertions over it. Each VPS generates its own
+key (the private key stays in `/etc/wireguard/wg0.key`; only public keys are
+exchanged) and gets 10.200.0.1, .2 and .3 with MTU 1380. Every VPS peers the
+other two at their VPC address on UDP 51820 (the VPC's internal rule admits
+it) with `AllowedIPs` of the peer's tunnel `/32`. The nodes install with
+`--iface wg0`; the join URL is the tunnel address. The run asserts that both
+InternalIPs are the wg0 addresses, that 20 cross-node pod connects raise cp's
+`wg show wg0 transfer` counters for w1 in both directions, and, with a beep
+release, that the client curls each published node's tunnel address and the
+backend sees 10.200.0.3, per `--external-traffic-policy` (Cluster and/or
+Local). It ends by requiring both-way bytes between every pair of peers. It
+rejects `--dual-stack` and `--beep-evidence` (beep's wg0 evidence leg needs
+wg0 captures, a second uplink on wg0 and wg0-sized MTU checks, not built yet). On `v0.4.7` with `Cluster,Local` it took 20.4 minutes
+and cost under $0.01 (estimated from list prices): Cluster answered on
+10.200.0.1 and .2, Local on 10.200.0.2 only. The harness disables
 unattended-upgrades first: on an e2-micro it held the dpkg lock for over 5
 minutes and failed `install.sh --join`.
 

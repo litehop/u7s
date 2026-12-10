@@ -21,13 +21,13 @@
 #                   the request's TCP 5-tuple in the ingress node's FLOW_TABLE, then runs the MTU step
 #                   (e-mtu-*); with --dual-stack it first runs the v4-only --pod-cidr negative control
 #   --skip-sonobuoy skip the --dual-stack sonobuoy focus
-#   --wireguard     join cp and w1 over a wg0 WireGuard mesh (keys generated on each node, never leaving it;
-#                   10.200.0.1 and .2, MTU 1380, endpoints the VPC addresses): install.sh gets --iface wg0 on both,
-#                   the join URL is the tunnel address, the nodes' InternalIPs must be the wg0 addresses and
-#                   cross-node pod traffic must raise the wg0 transfer counters. Stops after webhook-smoke (the
-#                   client VPS is not on wg0, so the LoadBalancer check is skipped); rejects --dual-stack,
-#                   --beep-evidence and --external-traffic-policy. Measured on v0.4.7, two e2-micro Spot VPSes:
-#                   13.6 min wall clock, under $0.01 of compute and disk (estimate from list prices)
+#   --wireguard     join cp and w1 over a wg0 WireGuard mesh of cp, w1 and the client (keys generated on each
+#                   VPS, never leaving it; 10.200.0.1, .2 and .3, /32 AllowedIPs per peer, MTU 1380, endpoints
+#                   the VPC addresses): install.sh gets --iface wg0 on both nodes, the join URL is the tunnel
+#                   address, the nodes' InternalIPs must be the wg0 addresses, cross-node pod traffic must
+#                   raise the wg0 transfer counters, and the LoadBalancer checks (also per
+#                   --external-traffic-policy) curl the nodes' tunnel addresses from the client over wg0.
+#                   Rejects --dual-stack and --beep-evidence (the wg0 evidence leg is a separate bead)
 # Creates VPSes cp and w1 (plus client when the release bundles beep), installs on cp, mints a
 # join token there and passes it to w1 on stdin, then asserts in order: both nodes Ready; a pod
 # pinned to w1 Running; logs/exec on it (apiserver -> InternalIP:10250); cross-node pod-to-pod;
@@ -81,8 +81,7 @@ if [ -n "$EVIDENCE" ]; then
 fi
 if [ "$WG" = 1 ]; then
   [ "$DUAL" = 0 ] || { echo "--wireguard is IPv4 only (dual-stack over the tunnel is untested)" >&2; exit 2; }
-  [ -z "$EVIDENCE" ] || { echo "--wireguard cannot combine with --beep-evidence (its MTU asserts expect the VPC NIC, and the collector clients are not on wg0)" >&2; exit 2; }
-  [ -z "$POLICIES" ] || { echo "--wireguard skips the LoadBalancer checks, so --external-traffic-policy would do nothing" >&2; exit 2; }
+  [ -z "$EVIDENCE" ] || { echo "--wireguard cannot combine with --beep-evidence: beep's wg0 evidence leg (wg0 captures, a second uplink on wg0, wg0-sized MTU checks) is not built yet" >&2; exit 2; }
 fi
 [ -n "$MACHINE_TYPE" ] || { [ "$DUAL" = 1 ] && MACHINE_TYPE=e2-standard-2; } || true
 [ -z "$MACHINE_TYPE" ] || export U7S_GCP_MACHINE_TYPE="$MACHINE_TYPE"
@@ -122,6 +121,7 @@ WG_IFACE=wg0
 WG_PORT=51820
 WG_CP_IP=10.200.0.1
 WG_W1_IP=10.200.0.2
+WG_CLIENT_IP=10.200.0.3
 # The VPC NIC's 1460 minus WireGuard's 80 (docs/networking-vpn.md).
 WG_MTU=1380
 WG_PROBES=20
@@ -432,12 +432,16 @@ wg_keygen() {
   vps ssh "$1" -- 'sudo systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; sudo apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null && sudo DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y -qq wireguard-tools >/dev/null && sudo sh -c "umask 077; mkdir -p /etc/wireguard; wg genkey | tee /etc/wireguard/wg0.key | wg pubkey"'
 }
 
-# wg_conf MY_TUNNEL_IP PEER_TUNNEL_IP PEER_PUBKEY PEER_ENDPOINT_IP: wg0.conf without its [Interface]
-# header and PrivateKey; wg_apply puts those on the node. Only the peer's tunnel /32 is routed:
-# flannel carries pod traffic between node addresses.
+# wg_conf MY_TUNNEL_IP [PEER_TUNNEL_IP PEER_PUBKEY PEER_ENDPOINT_IP]...: wg0.conf without its
+# [Interface] header and PrivateKey; wg_apply puts those on the node. Only each peer's tunnel /32 is
+# routed: flannel carries pod traffic between node addresses.
 wg_conf() {
-  printf 'Address = %s/24\nListenPort = %s\nMTU = %s\n\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%s\nPersistentKeepalive = 25\n' \
-    "$1" "$WG_PORT" "$WG_MTU" "$3" "$2" "$4" "$WG_PORT"
+  printf 'Address = %s/24\nListenPort = %s\nMTU = %s\n' "$1" "$WG_PORT" "$WG_MTU"
+  shift
+  while [ $# -ge 3 ]; do
+    printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = %s/32\nEndpoint = %s:%s\nPersistentKeepalive = 25\n' "$2" "$1" "$3" "$WG_PORT"
+    shift 3
+  done
 }
 
 # wg_apply NODE: reads wg_conf output on stdin, adds the node-local private key and brings wg0 up.
@@ -445,29 +449,51 @@ wg_apply() {
   vps ssh "$1" -- "sudo sh -c 'umask 077; { echo \"[Interface]\"; echo \"PrivateKey = \$(cat /etc/wireguard/wg0.key)\"; cat; } >/etc/wireguard/wg0.conf' && sudo systemctl enable --now wg-quick@$WG_IFACE"
 }
 
-# The tunnel must pass a full-MTU DF packet cp -> w1 before install.sh trusts wg0.
-wg_ping() {
+# wg_ping_one VM IP: a full-MTU DF packet from VM to IP over the tunnel.
+wg_ping_one() {
   local _
   for _ in $(seq 1 30); do
-    on_cp "ping -c 3 -W 2 -M do -s $((WG_MTU - 28)) $WG_W1_IP" && return 0
+    vps ssh "$1" -- "ping -c 3 -W 2 -M do -s $((WG_MTU - 28)) $2" && return 0
     sleep "$SLEEP"
   done
   return 1
 }
 
-# wg_up: leaves wg0 up on both nodes with WG_CP_IP / WG_W1_IP.
+# Every pair of the mesh must pass a full-MTU DF packet before install.sh trusts wg0.
+wg_ping() {
+  wg_ping_one "$CP" "$WG_W1_IP" && wg_ping_one "$CLIENT" "$WG_CP_IP" && wg_ping_one "$CLIENT" "$WG_W1_IP"
+}
+
+# wg_up: leaves wg0 up on cp, w1 and the client (a third mesh peer, so it can reach the nodes' tunnel
+# addresses) with WG_CP_IP / WG_W1_IP / WG_CLIENT_IP. Sets WG_CP_KEY, WG_W1_KEY and WG_CLIENT_KEY.
 wg_up() {
-  local cpk w1k pat='^[A-Za-z0-9+/]{43}=$'
-  cpk="$(wg_keygen "$CP")" || fail "generating the WireGuard key on $CP"
-  w1k="$(wg_keygen "$W1")" || fail "generating the WireGuard key on $W1"
-  [[ "$cpk" =~ $pat ]] && [[ "$w1k" =~ $pat ]] || fail "no WireGuard public key from the nodes (cp '$cpk', w1 '$w1k')"
-  step wg-configure-cp wg_apply "$CP" < <(wg_conf "$WG_CP_IP" "$WG_W1_IP" "$w1k" "$W1_VPC_IP")
-  step wg-configure-w1 wg_apply "$W1" < <(wg_conf "$WG_W1_IP" "$WG_CP_IP" "$cpk" "$CP_VPC_IP")
+  local pat='^[A-Za-z0-9+/]{43}=$'
+  WG_CP_KEY="$(wg_keygen "$CP")" || fail "generating the WireGuard key on $CP"
+  WG_W1_KEY="$(wg_keygen "$W1")" || fail "generating the WireGuard key on $W1"
+  WG_CLIENT_KEY="$(wg_keygen "$CLIENT")" || fail "generating the WireGuard key on $CLIENT"
+  [[ "$WG_CP_KEY" =~ $pat ]] && [[ "$WG_W1_KEY" =~ $pat ]] && [[ "$WG_CLIENT_KEY" =~ $pat ]] \
+    || fail "no WireGuard public key from the nodes (cp '$WG_CP_KEY', w1 '$WG_W1_KEY', client '$WG_CLIENT_KEY')"
+  step wg-configure-cp wg_apply "$CP" < <(wg_conf "$WG_CP_IP" "$WG_W1_IP" "$WG_W1_KEY" "$W1_VPC_IP" "$WG_CLIENT_IP" "$WG_CLIENT_KEY" "$CLIENT_VPC_IP")
+  step wg-configure-w1 wg_apply "$W1" < <(wg_conf "$WG_W1_IP" "$WG_CP_IP" "$WG_CP_KEY" "$CP_VPC_IP" "$WG_CLIENT_IP" "$WG_CLIENT_KEY" "$CLIENT_VPC_IP")
+  step wg-configure-client wg_apply "$CLIENT" < <(wg_conf "$WG_CLIENT_IP" "$WG_CP_IP" "$WG_CP_KEY" "$CP_VPC_IP" "$WG_W1_IP" "$WG_W1_KEY" "$W1_VPC_IP")
   step wg-ping wg_ping
 }
 
-# wg_bytes: "<rx> <tx>" summed over cp's peers.
-wg_bytes() { on_cp "sudo wg show $WG_IFACE transfer" | awk '{rx += $2; tx += $3} END {print rx + 0, tx + 0}'; }
+# wg_bytes: "<rx> <tx>" cp's wg0 has exchanged with w1.
+wg_bytes() { on_cp "sudo wg show $WG_IFACE transfer" | awk -v k="$WG_W1_KEY" '$1 == k {rx += $2; tx += $3} END {print rx + 0, tx + 0}'; }
+
+# wg_final: every node's wg0 must have moved bytes both ways with each of its two peers.
+wg_final() {
+  local n out
+  for n in "$CP" "$W1" "$CLIENT"; do
+    out="$(vps ssh "$n" -- "sudo wg show $WG_IFACE transfer")" || fail "reading wg show transfer on $n"
+    echo "wg show $WG_IFACE transfer on ${n##*-}:"
+    sed 's/^/  /' <<<"$out"
+    [ "$(wc -l <<<"$out")" -eq 2 ] || fail "$n lists $(wc -l <<<"$out") wg0 peers, expected 2 (a full mesh)"
+    awk '$2 > 0 && $3 > 0 {ok++} END {exit ok != 2}' <<<"$out" || fail "a wg0 peer of $n never moved bytes both ways: the mesh is not complete"
+  done
+  echo "PASS: all three wg0 peers moved bytes both ways with both of their peers"
+}
 
 assert_wg_nodes() {
   local n want ips
@@ -810,6 +836,8 @@ IFACE_ARGS=
 CP_VPC_IP="$CP_IP"
 W1_VPC_IP="$W1_IP"
 if [ "$WG" = 1 ]; then
+  up "$CLIENT"
+  CLIENT_VPC_IP="$(internal_ip "$CLIENT")"
   wg_up
   CP_IP="$WG_CP_IP"
   W1_IP="$WG_W1_IP"
@@ -852,19 +880,22 @@ fi
 if [ "$WG" = 1 ]; then
   assert_wg_nodes
   assert_wg_traffic
-  echo "SKIPPED: loadbalancer (--wireguard: the client VPS is not on $WG_IFACE and cannot reach a node address)"
-  exit 0
 fi
 
 daemonsets="$(on_cp "$KC -n kube-system get ds -o name" 2>/dev/null)" || fail "listing kube-system DaemonSets on $CP"
 if ! grep -qx 'daemonset.apps/servicelb-controller' <<<"$daemonsets"; then
   [ "$DUAL" = 0 ] || fail "--dual-stack needs a release that bundles beep (no servicelb-controller DaemonSet)"
+  [ "$WG" = 0 ] || wg_final
   echo "SKIPPED: loadbalancer (release $RELEASE does not bundle beep)"
   exit 0
 fi
 
-up "$CLIENT"
-CLIENT_IP="$(internal_ip "$CLIENT")"
+if [ "$WG" = 1 ]; then
+  CLIENT_IP="$WG_CLIENT_IP"
+else
+  up "$CLIENT"
+  CLIENT_IP="$(internal_ip "$CLIENT")"
+fi
 CP_IPS="$CP_IP"
 W1_IPS="$W1_IP"
 CLIENT_SEEN_IPS="$CLIENT_IP"
@@ -998,6 +1029,8 @@ if [ -n "$EVIDENCE" ]; then
   done
   step d-beep-state on_cp "$KC get svc,endpointslices -o wide && $KC -n kube-system get ds servicelb-controller -o jsonpath='{.spec.template.spec.containers[0].args}' && echo && $KC -n kube-system logs -l app.kubernetes.io/name=servicelb-controller -c servicelb-controller --prefix --tail=500"
 fi
+
+[ "$WG" = 0 ] || wg_final
 
 if [ "$DUAL" = 1 ]; then
   if [ "$SKIP_SONOBUOY" = 1 ]; then
