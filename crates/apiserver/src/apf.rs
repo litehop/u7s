@@ -135,10 +135,13 @@ pub struct RequestDigest<'a> {
     pub path: &'a str,
 }
 
-/// The two UIDs surfaced as response headers once a request has been classified.
+/// The two UIDs surfaced as response headers once a request has been classified, plus the
+/// matched priority level's name.
+#[derive(Debug, Clone)]
 pub struct Classification {
     pub flow_schema_uid: String,
     pub priority_level_uid: String,
+    pub priority_level_name: String,
 }
 
 const WILDCARD: &str = "*";
@@ -275,7 +278,42 @@ pub fn classify(
     Some(Classification {
         flow_schema_uid: matched.metadata.uid.clone(),
         priority_level_uid: pl.metadata.uid.clone(),
+        priority_level_name: pl.metadata.name.clone(),
     })
+}
+
+/// Priority levels whose watches skip the ordinary watch pool: upstream's levels for the
+/// control plane and its system clients, where `workload-high` holds every kube-system
+/// ServiceAccount (kube-proxy, CoreDNS). `workload-low`, `global-default` and `catch-all`
+/// are where tenants land.
+pub fn is_reserved_priority_level(name: &str) -> bool {
+    matches!(
+        name,
+        "exempt" | "system" | "leader-election" | "node-high" | "workload-high"
+    )
+}
+
+tokio::task_local! {
+    static REQUEST_PRIORITY_LEVEL: String;
+}
+
+/// Run `fut` (the rest of one request's handling) with the request's matched priority level
+/// readable through `request_priority_level`. A scope rather than a parameter because the
+/// level is known only to the auth layer while the watch admission sits many handler
+/// signatures below it. Absent when the FlowSchema cache is cold or nothing matched, which
+/// leaves the identity in the class its username gives it.
+pub async fn with_priority_level<F: std::future::Future>(
+    level: Option<String>,
+    fut: F,
+) -> F::Output {
+    match level {
+        Some(level) => REQUEST_PRIORITY_LEVEL.scope(level, fut).await,
+        None => fut.await,
+    }
+}
+
+pub fn request_priority_level() -> Option<String> {
+    REQUEST_PRIORITY_LEVEL.try_with(Clone::clone).ok()
 }
 
 #[cfg(test)]

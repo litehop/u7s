@@ -1959,7 +1959,13 @@ where
             // 3. Attach UserInfo to request extensions and pass through.
             let metric_user = user_label(&user.username);
             req.extensions_mut().insert(user);
-            let mut resp = inner.call(req).await;
+            let mut resp = apf::with_priority_level(
+                classification
+                    .as_ref()
+                    .map(|c| c.priority_level_name.clone()),
+                inner.call(req),
+            )
+            .await;
             // Set the same two response headers real kube-apiserver always sets once a
             // request has been classified — see `k8s.io/api/flowcontrol/v1/types.go`'s
             // `ResponseHeaderMatchedFlowSchemaUID` / `ResponseHeaderMatchedPriorityLevelConfigurationUID`.
@@ -7397,6 +7403,51 @@ mod tests {
             "the response must carry the matched FlowSchema's own PriorityLevelConfiguration \
              UID, not the catch-all's"
         );
+    }
+
+    /// The watch admission path sits below the auth layer and can only see the matched
+    /// priority level if the layer scopes it around the handler; without it every identity
+    /// is judged by username alone and kube-proxy/CoreDNS lose their reserved watch pool.
+    #[tokio::test]
+    async fn handlers_see_the_matched_priority_level_name() {
+        use axum::{body::Body, http::Request, routing::get, Router};
+        use tower::ServiceExt;
+
+        let idx = allow_all_rbac("noxu");
+        let mut token_map = HashMap::new();
+        token_map.insert(
+            "noxu-token".to_owned(),
+            UserInfo {
+                username: "noxu".to_owned(),
+                uid: "1".to_owned(),
+                groups: vec!["system:authenticated".to_owned()],
+                extra: Default::default(),
+            },
+        );
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces",
+                get(|| async { apf::request_priority_level().unwrap_or_default() }),
+            )
+            .layer(AuthLayer::new(
+                idx,
+                token_map,
+                None,
+                Arc::new(make_test_store()),
+                Arc::new(make_test_sig_cache()),
+                make_warm_flowcontrol_cache("noxu"),
+                Arc::new(NodeGraph::new()),
+                Arc::new(HashMap::new()),
+                Arc::new(DiscoveryCache::new()),
+            ));
+        let req = Request::builder()
+            .uri("/api/v1/namespaces")
+            .header("authorization", "Bearer noxu-token")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"custom-pl");
     }
 
     /// A user not named by any specific FlowSchema must still fall back to the catch-all —

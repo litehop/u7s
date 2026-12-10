@@ -292,13 +292,30 @@ pub const MAX_CONTROL_PLANE_WATCHES_GLOBAL: usize = MAX_KCM_WATCHES
 /// 128-watch cap, against u7s's small-cluster target.
 pub const MAX_NODE_WATCHES_GLOBAL: usize = 512;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Pool for identities outside the username classes whose request APF classifies into a
+/// reserved priority level (kube-proxy, CoreDNS and other kube-system addons under the
+/// bootstrap FlowSchemas). Separate from the ordinary pool so tenants cannot starve them,
+/// and from the control-plane pool so a compromised addon cannot eat the controller-manager's
+/// budget. Addons hold single-digit watches each (kube-proxy ~5).
+pub const MAX_PRIORITY_LEVEL_WATCHES_GLOBAL: usize = 256;
+
+/// Per-identity cap inside the reserved pool. Addons hold single-digit watches (kube-proxy
+/// ~5, CoreDNS ~3), so 16 is ~3x the largest and leaves room for an addon with a few more
+/// informers. A runaway identity then holds 16 x ~16 KiB = 256 KiB and takes 1/16 of the
+/// pool, so kube-proxy and CoreDNS keep their watches however it behaves.
+pub const MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT: usize = 16;
+const _: () =
+    assert!(MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT * 8 <= MAX_PRIORITY_LEVEL_WATCHES_GLOBAL);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum WatchClass {
     Exempt,
     Kcm,
     Scheduler,
     ControllerSa,
     Node,
+    /// Ordinary identity whose request APF classified into a system-critical priority level.
+    PriorityLevel,
     Ordinary,
 }
 
@@ -313,15 +330,41 @@ pub fn watch_class(username: &str) -> WatchClass {
     }
 }
 
-/// `(per-client, server-wide)` watch caps that apply to `username`; the second is the size
-/// of the pool its class draws from.
-pub fn watch_caps(username: &str) -> (usize, usize) {
+/// The watch class of a request: the username classes above, plus any other identity whose
+/// request APF classified into a reserved priority level (`apf::is_reserved_priority_level`),
+/// as upstream protects system clients by level rather than by name.
+pub fn watch_class_for(username: &str, priority_level: Option<&str>) -> WatchClass {
     match watch_class(username) {
-        WatchClass::Exempt | WatchClass::Ordinary => (MAX_WATCHES_PER_CLIENT, MAX_WATCHES_GLOBAL),
-        WatchClass::Kcm => (MAX_KCM_WATCHES, MAX_CONTROL_PLANE_WATCHES_GLOBAL),
-        WatchClass::Scheduler => (MAX_SCHEDULER_WATCHES, MAX_CONTROL_PLANE_WATCHES_GLOBAL),
-        WatchClass::ControllerSa => (MAX_CONTROLLER_SA_WATCHES, MAX_CONTROL_PLANE_WATCHES_GLOBAL),
-        WatchClass::Node => (MAX_NODE_WATCHES, MAX_NODE_WATCHES_GLOBAL),
+        WatchClass::Ordinary
+            if priority_level.is_some_and(crate::apf::is_reserved_priority_level) =>
+        {
+            WatchClass::PriorityLevel
+        }
+        class => class,
+    }
+}
+
+/// Per-client cap of `class`.
+pub fn client_cap(class: WatchClass) -> usize {
+    match class {
+        WatchClass::Exempt | WatchClass::Ordinary => MAX_WATCHES_PER_CLIENT,
+        WatchClass::PriorityLevel => MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT,
+        WatchClass::Kcm => MAX_KCM_WATCHES,
+        WatchClass::Scheduler => MAX_SCHEDULER_WATCHES,
+        WatchClass::ControllerSa => MAX_CONTROLLER_SA_WATCHES,
+        WatchClass::Node => MAX_NODE_WATCHES,
+    }
+}
+
+/// Size of the server-wide pool `class` draws from.
+pub fn pool_capacity(class: WatchClass) -> usize {
+    match class {
+        WatchClass::Exempt | WatchClass::Ordinary => MAX_WATCHES_GLOBAL,
+        WatchClass::PriorityLevel => MAX_PRIORITY_LEVEL_WATCHES_GLOBAL,
+        WatchClass::Kcm | WatchClass::Scheduler | WatchClass::ControllerSa => {
+            MAX_CONTROL_PLANE_WATCHES_GLOBAL
+        }
+        WatchClass::Node => MAX_NODE_WATCHES_GLOBAL,
     }
 }
 
@@ -334,7 +377,7 @@ pub fn is_exempt_username(username: &str) -> bool {
 
 /// Identities with reserved capacity: they draw from the reserved watch pool and the
 /// reserved in-flight seats, so a tenant exhausting the ordinary pools cannot lock out the
-/// control plane, but each is still capped (per-class watch caps from `watch_caps`:
+/// control plane, but each is still capped (per-class watch caps from `client_cap`:
 /// `MAX_KCM_WATCHES`, `MAX_SCHEDULER_WATCHES`, `MAX_CONTROLLER_SA_WATCHES`,
 /// `MAX_NODE_WATCHES`; per-identity in-flight share). Kubelets (`system:node:<name>`, O=system:nodes), the controller-manager,
 /// the scheduler and the kube-system ServiceAccounts the controller-manager runs its
@@ -356,16 +399,19 @@ pub fn is_system_priority_username(username: &str) -> bool {
             .is_some_and(|sa| KCM_CONTROLLER_SERVICE_ACCOUNTS.contains(&sa))
 }
 
+type ClientSemaphores = HashMap<(String, WatchClass), Arc<Semaphore>>;
+
 /// Watch stream concurrency limiter: a semaphore per authenticated username plus one
 /// server-wide semaphore. Each watch stream acquires permits for its lifetime and releases
 /// them when the stream ends (RAII). Attempts beyond MAX_WATCHES_PER_CLIENT, or beyond the
 /// global cap for ordinary identities, are rejected with HTTP 429.
 #[derive(Clone)]
 pub struct WatchLimitState {
-    inner: Arc<Mutex<HashMap<String, Arc<Semaphore>>>>,
+    inner: Arc<Mutex<ClientSemaphores>>,
     global: Arc<Semaphore>,
     control_plane: Arc<Semaphore>,
     node: Arc<Semaphore>,
+    priority_level: Arc<Semaphore>,
 }
 
 impl Default for WatchLimitState {
@@ -393,31 +439,42 @@ impl WatchLimitState {
             global: Arc::new(Semaphore::new(global)),
             control_plane: Arc::new(Semaphore::new(control_plane)),
             node: Arc::new(Semaphore::new(node)),
+            priority_level: Arc::new(Semaphore::new(MAX_PRIORITY_LEVEL_WATCHES_GLOBAL)),
         }
     }
 
-    /// Take one slot from the server-wide pool of `client_key`'s class (the control plane and
-    /// kubelets each draw from their own pool), or `None` when it is exhausted.
+    /// Take one slot from the server-wide pool of `class` (the control plane, kubelets and
+    /// priority-level-reserved identities each draw from their own pool), or `None` when
+    /// it is exhausted.
     pub fn try_acquire_global(
         &self,
-        client_key: &str,
+        class: WatchClass,
     ) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let pool = match watch_class(client_key) {
+        let pool = match class {
             WatchClass::Kcm | WatchClass::Scheduler | WatchClass::ControllerSa => {
                 &self.control_plane
             }
             WatchClass::Node => &self.node,
+            WatchClass::PriorityLevel => &self.priority_level,
             WatchClass::Exempt | WatchClass::Ordinary => &self.global,
         };
         pool.clone().try_acquire_owned().ok()
     }
 
     /// Return the Semaphore for the given client key, creating one if absent, sized by the
-    /// key's class (`watch_caps`).
+    /// key's class (`client_cap`).
     pub fn semaphore_for(&self, client_key: &str) -> Arc<Semaphore> {
-        let cap = watch_caps(client_key).0;
+        self.semaphore_for_class(client_key, watch_class(client_key))
+    }
+
+    /// Like `semaphore_for` with an explicit class, so identities classified into a reserved
+    /// priority level get that class's per-client cap. The class is part of the map key: an
+    /// identity that is `Ordinary` on a cold APF cache and `PriorityLevel` later does not
+    /// keep the larger cap.
+    pub fn semaphore_for_class(&self, client_key: &str, class: WatchClass) -> Arc<Semaphore> {
+        let cap = client_cap(class);
         let mut map = self.inner.lock().unwrap();
-        map.entry(client_key.to_string())
+        map.entry((client_key.to_string(), class))
             .or_insert_with(|| Arc::new(Semaphore::new(cap)))
             .clone()
     }
@@ -2371,11 +2428,14 @@ mod tests {
     #[test]
     fn watch_caps_follow_the_operator_class_table() {
         let sa = "system:serviceaccount:kube-system:deployment-controller";
-        assert_eq!(watch_caps("system:kube-controller-manager").0, 1024);
-        assert_eq!(watch_caps("system:kube-scheduler").0, 64);
-        assert_eq!(watch_caps(sa).0, 8);
-        assert_eq!(watch_caps("system:node:n1").0, MAX_NODE_WATCHES);
-        assert_eq!(watch_caps("alice").0, MAX_WATCHES_PER_CLIENT);
+        assert_eq!(
+            client_cap(watch_class("system:kube-controller-manager")),
+            1024
+        );
+        assert_eq!(client_cap(watch_class("system:kube-scheduler")), 64);
+        assert_eq!(client_cap(watch_class(sa)), 8);
+        assert_eq!(client_cap(watch_class("system:node:n1")), MAX_NODE_WATCHES);
+        assert_eq!(client_cap(watch_class("alice")), MAX_WATCHES_PER_CLIENT);
     }
 
     #[test]
@@ -2406,7 +2466,7 @@ mod tests {
             let sem = limits.semaphore_for(&name);
             for _ in 0..MAX_NODE_WATCHES {
                 let global = limits
-                    .try_acquire_global(&name)
+                    .try_acquire_global(watch_class(&name))
                     .expect("node pool exhausted early");
                 held.push((
                     sem.clone().try_acquire_owned().expect("below node cap"),
@@ -2422,7 +2482,7 @@ mod tests {
         let sem = limits.semaphore_for(name);
         for _ in 0..KUBELET_IDLE_WATCHES {
             let global = limits
-                .try_acquire_global(name)
+                .try_acquire_global(watch_class(name))
                 .expect("busy nodes starved a fresh node's baseline watches");
             held.push((sem.clone().try_acquire_owned().unwrap(), global));
         }
@@ -2438,6 +2498,106 @@ mod tests {
         assert!(MAX_CONTROL_PLANE_WATCHES_GLOBAL >= sum);
     }
 
+    const RESERVED_LEVELS: [&str; 5] = [
+        "exempt",
+        "system",
+        "leader-election",
+        "node-high",
+        "workload-high",
+    ];
+
+    #[test]
+    fn reserved_priority_levels_never_consume_ordinary_pool_permits() {
+        let limits = WatchLimitState::with_capacities(1, 1, 1);
+        let _tenant = limits.try_acquire_global(WatchClass::Ordinary).unwrap();
+        let mut held = Vec::new();
+        for level in RESERVED_LEVELS {
+            let class =
+                watch_class_for("system:serviceaccount:kube-system:kube-proxy", Some(level));
+            assert_eq!(class, WatchClass::PriorityLevel, "level {level}");
+            held.push(
+                limits
+                    .try_acquire_global(class)
+                    .unwrap_or_else(|| panic!("level {level} starved by a full ordinary pool")),
+            );
+        }
+        assert_eq!(
+            limits.global.available_permits(),
+            0,
+            "only the tenant's own permit may be taken from the ordinary pool"
+        );
+        assert!(
+            limits.try_acquire_global(WatchClass::Ordinary).is_none(),
+            "the ordinary pool must stay full"
+        );
+    }
+
+    #[test]
+    fn one_reserved_level_identity_cannot_starve_kube_proxy_and_coredns() {
+        let limits = WatchLimitState::default();
+        let open = |user: &str| {
+            let class = watch_class_for(user, Some("workload-high"));
+            let client = limits
+                .semaphore_for_class(user, class)
+                .try_acquire_owned()
+                .ok()?;
+            let pool = limits.try_acquire_global(class)?;
+            Some((client, pool))
+        };
+        let runaway = "system:serviceaccount:kube-system:compromised-addon";
+        let mut held = Vec::new();
+        while let Some(permits) = open(runaway) {
+            held.push(permits);
+        }
+        assert_eq!(
+            held.len(),
+            MAX_PRIORITY_LEVEL_WATCHES_PER_CLIENT,
+            "a reserved-level identity must stop at its own cap, not the pool size"
+        );
+        for addon in [
+            "system:serviceaccount:kube-system:kube-proxy",
+            "system:serviceaccount:kube-system:coredns",
+        ] {
+            for _ in 0..8 {
+                held.push(open(addon).unwrap_or_else(|| {
+                    panic!("{addon} starved by one runaway reserved-level identity")
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn tenant_levels_share_the_ordinary_pool() {
+        for level in ["workload-low", "global-default", "catch-all"] {
+            assert_eq!(
+                watch_class_for("system:serviceaccount:tenant:sa", Some(level)),
+                WatchClass::Ordinary,
+                "level {level}"
+            );
+        }
+        assert_eq!(
+            watch_class_for("system:serviceaccount:kube-system:kube-proxy", None),
+            WatchClass::Ordinary,
+            "a cold FlowSchema cache must not grant reservations"
+        );
+    }
+
+    #[test]
+    fn username_classes_win_over_the_priority_level() {
+        assert_eq!(
+            watch_class_for("system:kube-controller-manager", Some("workload-low")),
+            WatchClass::Kcm
+        );
+        assert_eq!(
+            watch_class_for("admin", Some("workload-low")),
+            WatchClass::Exempt
+        );
+        assert_eq!(
+            watch_class_for("system:node:n1", Some("workload-high")),
+            WatchClass::Node
+        );
+    }
+
     #[test]
     fn ordinary_watch_pool_is_unchanged() {
         assert_eq!(MAX_WATCHES_GLOBAL, 512);
@@ -2448,15 +2608,19 @@ mod tests {
     #[test]
     fn exhausting_the_node_pool_leaves_control_plane_and_ordinary_pools_untouched() {
         let limits = WatchLimitState::with_capacities(1, 1, 1);
-        let _node = limits.try_acquire_global("system:node:n1").unwrap();
-        assert!(limits.try_acquire_global("system:node:n2").is_none());
+        let _node = limits
+            .try_acquire_global(watch_class("system:node:n1"))
+            .unwrap();
+        assert!(limits
+            .try_acquire_global(watch_class("system:node:n2"))
+            .is_none());
         assert!(
             limits
-                .try_acquire_global("system:kube-controller-manager")
+                .try_acquire_global(watch_class("system:kube-controller-manager"))
                 .is_some(),
             "kubelets filling the node pool must not starve the controller-manager"
         );
-        assert!(limits.try_acquire_global("alice").is_some());
+        assert!(limits.try_acquire_global(watch_class("alice")).is_some());
     }
 
     // Regression test for the other half of the CrConversionCache memory-growth bug (the
