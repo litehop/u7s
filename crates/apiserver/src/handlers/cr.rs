@@ -6475,20 +6475,13 @@ pub async fn patch_cr_status<S: Store>(
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
                 if let Some(status_patch) = patch.get("status") {
-                    let entry = current.as_object_mut().map(|m| {
-                        m.entry("status")
-                            .or_insert(serde_json::Value::Object(Default::default()))
-                    });
-                    if let Some(entry) = entry {
-                        match patch_type {
-                            PatchType::Merge => crate::patch::merge_patch(entry, status_patch),
-                            PatchType::StrategicMerge => {
-                                crate::patch::strategic_merge_patch(entry, status_patch)
-                                    .map_err(Status::patch_error)?;
-                            }
-                            PatchType::Json => unreachable!(),
-                        }
-                    }
+                    crate::patch::patch_field(
+                        &mut current,
+                        "status",
+                        status_patch,
+                        matches!(patch_type, PatchType::StrategicMerge),
+                    )
+                    .map_err(Status::patch_error)?;
                 }
                 crate::handlers::status::merge_incoming_metadata(
                     &mut current,
@@ -18891,6 +18884,128 @@ mod tests {
             obj["spec"]["color"], "blue",
             "patch_cr_status must not alter .spec — status is a separate subresource"
         );
+    }
+
+    /// `spec.<key>: null` on a custom resource's main resource deletes the key rather than
+    /// storing null (custom resources take merge-patch only; strategic is 415).
+    #[tokio::test]
+    async fn patch_cr_main_null_deletes_key() {
+        let state = make_state();
+        install_cluster_crd_with_status_subresource(&state).await;
+        let gvp = || {
+            (
+                "example.io".to_string(),
+                "v1".to_string(),
+                "widgets".to_string(),
+            )
+        };
+        create_cr(
+            State(state.clone()),
+            Path(gvp()),
+            test_user(),
+            axum::http::HeaderMap::new(),
+            widget_body("null-main"),
+        )
+        .await
+        .expect("create must succeed");
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/merge-patch+json".parse().unwrap(),
+        );
+        let (g, v, p) = gvp();
+        let resp = patch_cr(
+            State(state.clone()),
+            Path((g, v, p, "null-main".to_string())),
+            test_user(),
+            headers,
+            Bytes::from(serde_json::json!({"spec": {"color": null}}).to_string()),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .into_response();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let obj: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            obj["spec"].get("color").is_none(),
+            "spec.color: null must delete the key, got {obj}"
+        );
+    }
+
+    /// `status.<key>: null` and `status: null` on a custom resource's /status delete rather
+    /// than store null (custom resources take merge-patch only; strategic is 415).
+    #[tokio::test]
+    async fn patch_cr_status_null_deletes_key_and_status() {
+        for ct in ["application/merge-patch+json"] {
+            for (patch, expect_status_gone) in [
+                (serde_json::json!({"status": {"readyToUse": null}}), false),
+                (serde_json::json!({"status": null}), true),
+            ] {
+                let state = make_state();
+                install_cluster_crd_with_status_subresource(&state).await;
+                create_cr(
+                    State(state.clone()),
+                    Path((
+                        "example.io".to_string(),
+                        "v1".to_string(),
+                        "widgets".to_string(),
+                    )),
+                    test_user(),
+                    axum::http::HeaderMap::new(),
+                    widget_body("null-widget"),
+                )
+                .await
+                .expect("create must succeed");
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+                patch_cr_status(
+                    State(state.clone()),
+                    axum::Extension(crate::auth::UserInfo::default()),
+                    Path((
+                        "example.io".to_string(),
+                        "v1".to_string(),
+                        "widgets".to_string(),
+                        "null-widget".to_string(),
+                    )),
+                    headers.clone(),
+                    Bytes::from(serde_json::json!({"status": {"readyToUse": true}}).to_string()),
+                )
+                .await
+                .expect("seeding status must succeed");
+                let resp = patch_cr_status(
+                    State(state.clone()),
+                    axum::Extension(crate::auth::UserInfo::default()),
+                    Path((
+                        "example.io".to_string(),
+                        "v1".to_string(),
+                        "widgets".to_string(),
+                        "null-widget".to_string(),
+                    )),
+                    headers,
+                    Bytes::from(patch.to_string()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{ct} {patch}: {e:?}"))
+                .into_response();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let obj: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if expect_status_gone {
+                    assert!(
+                        obj.get("status").is_none(),
+                        "{ct}: status: null stored as {obj}"
+                    );
+                } else {
+                    assert!(
+                        obj["status"].get("readyToUse").is_none(),
+                        "{ct}: status.readyToUse: null must delete the key, got {obj}"
+                    );
+                }
+            }
+        }
     }
 
     /// `PATCH .../status?dryRun=All` must return the would-be patched status but leave the

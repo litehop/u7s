@@ -978,20 +978,13 @@ pub(crate) async fn patch_namespace_status<S: Store>(
         }
         _ => {
             if let Some(status_patch) = patch.get("status") {
-                let entry = current.body.as_object_mut().map(|m| {
-                    m.entry("status")
-                        .or_insert(serde_json::Value::Object(Default::default()))
-                });
-                if let Some(entry) = entry {
-                    match patch_type {
-                        PatchType::Merge => crate::patch::merge_patch(entry, status_patch),
-                        PatchType::StrategicMerge => {
-                            crate::patch::strategic_merge_patch(entry, status_patch)
-                                .map_err(Status::patch_error)?;
-                        }
-                        PatchType::Json => unreachable!(),
-                    }
-                }
+                crate::patch::patch_field(
+                    &mut current.body,
+                    "status",
+                    status_patch,
+                    matches!(patch_type, PatchType::StrategicMerge),
+                )
+                .map_err(Status::patch_error)?;
             }
             crate::handlers::status::merge_incoming_metadata(
                 &mut current.body,
@@ -5020,6 +5013,57 @@ mod tests {
             axum::http::StatusCode::NOT_FOUND,
             "PUT /status on non-existent namespace must return 404"
         );
+    }
+
+    // `status.<key>: null` deletes the key rather than storing null, for both patch flavours;
+    // a stored null is indistinguishable to clients from an unset field. (`status: null` is
+    // rejected for a Namespace because a deleted phase is invalid, as upstream.)
+    #[tokio::test]
+    async fn patch_namespace_status_null_deletes_key() {
+        for ct in [
+            "application/merge-patch+json",
+            "application/strategic-merge-patch+json",
+        ] {
+            let state = make_state();
+            create_namespace(
+                State(state.clone()),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                namespace_body("null-status-ns"),
+            )
+            .await
+            .expect("create must succeed");
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+            for patch in [
+                serde_json::json!({"status": {"conditions": [{"type": "NamespaceDeletionContentFailure", "status": "False"}]}}),
+                serde_json::json!({"status": {"conditions": null}}),
+            ] {
+                patch_namespace_status(
+                    State(state.clone()),
+                    Path("null-status-ns".to_string()),
+                    None,
+                    headers.clone(),
+                    Bytes::from(patch.to_string()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{ct} {patch}: {e:?}"));
+            }
+            let stored = state
+                .store
+                .get(&crate::keys::cluster_object_key(
+                    "namespaces",
+                    "null-status-ns",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+            assert!(
+                body["status"].get("conditions").is_none(),
+                "{ct}: status.conditions: null must delete the key, got {body}"
+            );
+        }
     }
 
     // patch_namespace_status must update status via merge-patch without touching spec/metadata.

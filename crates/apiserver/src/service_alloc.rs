@@ -374,8 +374,9 @@ async fn reserve_all<S: Store>(
 ) -> Result<Vec<String>, StatusError> {
     let null = Value::Null;
     let old_spec = old_spec.unwrap_or(&null);
-    drop_type_dependent_fields(&mut body["spec"]);
-    let spec = &mut body["spec"];
+    let mut absent = Value::Null;
+    let spec = body.get_mut("spec").unwrap_or(&mut absent);
+    drop_type_dependent_fields(spec);
     let mut stale = Vec::new();
 
     if let Some(primary) = r.state.service_ip_allocator.clone() {

@@ -719,6 +719,13 @@ async fn scale_patch_impl<S: Store>(
                 .map_err(|e| Status::bad_request(format!("invalid Scale after patch: {e}")))?
                 .replicas
                 .map(i64::from)
+        } else if !is_ssa
+            && patch_body["spec"]
+                .get("replicas")
+                .is_some_and(|r| r.is_null())
+        {
+            // `replicas: null` deletes the key from the Scale; the omitted int32 reads back as 0.
+            Some(0)
         } else {
             patch_scale_spec.replicas.map(i64::from)
         };
@@ -2021,6 +2028,41 @@ mod handler_tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&resp_body).unwrap();
         assert_eq!(json["spec"]["replicas"], 7);
+    }
+
+    /// `spec.replicas: null` deletes the key (RFC 7396 / strategic merge), and a Scale without
+    /// replicas is 0; kubectl users rely on this to scale a workload down with a null patch.
+    #[tokio::test]
+    async fn patch_scale_null_replicas_deletes_the_key_so_scale_reads_zero() {
+        for ct in [
+            "application/merge-patch+json",
+            "application/strategic-merge-patch+json",
+        ] {
+            let (state, store) = make_state();
+            seed_workload(&store, "deployments", "default", "my-deploy", 3).await;
+            let app = Router::new()
+                .route(
+                    "/apis/apps/v1/namespaces/{ns}/{resource}/{name}/scale",
+                    patch(patch_scale),
+                )
+                .with_state(state);
+            let req = Request::builder()
+                .method("PATCH")
+                .uri("/apis/apps/v1/namespaces/default/deployments/my-deploy/scale")
+                .header("content-type", ct)
+                .body(json_body(&serde_json::json!({"spec": {"replicas": null}})))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{ct}");
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                json["spec"]["replicas"], 0,
+                "{ct}: null replicas must delete the key and read back as 0, not be ignored"
+            );
+        }
     }
 
     /// PATCH scale without spec.replicas in the patch body must keep the

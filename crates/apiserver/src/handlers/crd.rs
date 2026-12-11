@@ -2346,20 +2346,13 @@ pub async fn patch_crd_status<S: Store>(
         }
         _ => {
             if let Some(status_patch) = patch.get("status") {
-                let entry = current.body.as_object_mut().map(|m| {
-                    m.entry("status")
-                        .or_insert(serde_json::Value::Object(Default::default()))
-                });
-                if let Some(entry) = entry {
-                    match patch_type {
-                        PatchType::Merge => crate::patch::merge_patch(entry, status_patch),
-                        PatchType::StrategicMerge => {
-                            crate::patch::strategic_merge_patch(entry, status_patch)
-                                .map_err(Status::patch_error)?;
-                        }
-                        PatchType::Json => unreachable!(),
-                    }
-                }
+                crate::patch::patch_field(
+                    &mut current.body,
+                    "status",
+                    status_patch,
+                    matches!(patch_type, PatchType::StrategicMerge),
+                )
+                .map_err(Status::patch_error)?;
             }
             crate::handlers::status::merge_incoming_metadata(
                 &mut current.body,
@@ -5004,6 +4997,62 @@ mod tests {
              creation-time Established+NamesAccepted conditions must be unchanged"
         );
         assert_eq!(stored_conditions[0]["type"], "Established");
+    }
+
+    /// `status.<key>: null` and `status: null` on a CRD's /status delete rather than store
+    /// null, for both patch flavours.
+    #[tokio::test]
+    async fn patch_crd_status_null_deletes_key_and_status() {
+        for ct in [
+            "application/merge-patch+json",
+            "application/strategic-merge-patch+json",
+        ] {
+            for (patch, expect_status_gone) in [
+                (serde_json::json!({"status": {"conditions": null}}), false),
+                (serde_json::json!({"status": null}), true),
+            ] {
+                let state = make_state();
+                let name = "nullstatuses.example.io";
+                create_crd(
+                    State(state.clone()),
+                    test_user(),
+                    HeaderMap::new(),
+                    minimal_crd_bytes_with_group(name, "example.io", "nullstatuses"),
+                )
+                .await
+                .expect("create must succeed");
+                let mut headers = HeaderMap::new();
+                headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+                patch_crd_status(
+                    State(state.clone()),
+                    Path(name.to_string()),
+                    None,
+                    headers,
+                    Bytes::from(patch.to_string()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{ct} {patch}: {e:?}"));
+                let resp = get_crd_status(State(state), Path(name.to_string()), Default::default())
+                    .await
+                    .expect("get_crd_status must succeed")
+                    .into_response();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if expect_status_gone {
+                    assert!(
+                        v.get("status").is_none(),
+                        "{ct}: status: null stored as {v}"
+                    );
+                } else {
+                    assert!(
+                        v["status"].get("conditions").is_none(),
+                        "{ct}: status.conditions: null must delete the key, got {v}"
+                    );
+                }
+            }
+        }
     }
 
     /// PATCH .../{name}/status with a merge-patch body `{"status":"x"}` must be rejected
