@@ -12,6 +12,9 @@ release ends with a `### Benchmark` line linking its stamped
 - `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
   `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
   CertificateSigningRequests and stale PodCertificateRequests are deleted.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
 
 ### Breaking
 
@@ -40,6 +43,9 @@ release ends with a `### Benchmark` line linking its stamped
   `services/status` writes change it, as upstream.
 - Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
   upstream does; previously a `status.loadBalancer` was persisted.
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
 - Server-side apply drops a manager whose fieldset becomes empty (an applier that
   omits its last field, or an Update that empties a map), and a non-apply write
   that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores

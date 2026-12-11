@@ -48,6 +48,7 @@ macro_rules! controllers {
 
 controllers![
     bootstrap_signer,
+    clustertrustbundle_publisher,
     cronjob,
     csr_cleaner,
     csr_approving,
