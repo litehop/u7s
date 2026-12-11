@@ -13,6 +13,10 @@ release ends with a `### Benchmark` line linking its stamped
   `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
   `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
   that is not externally accessible. v0.5.0 stripped these; upstream rejects them.
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
 
 ### Fixed
 
