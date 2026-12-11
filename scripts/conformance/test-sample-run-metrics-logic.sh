@@ -94,6 +94,19 @@ wait_until() {
   done
 }
 
+
+# must_wait <label> <secs> <cmd...>: wait_until that records its own FAIL on timeout, so a
+# stalled sampler is named at the wait instead of surfacing as a confusing later assertion.
+must_wait() {
+  local label="$1" secs="$2"
+  shift 2
+  if ! wait_until "$secs" "$@"; then
+    echo "FAIL: timed out after ${secs}s waiting for: $label"
+    FAIL=$(( FAIL + 1 ))
+    return 1
+  fi
+}
+
 find_free_port() {
   local port
   for _ in $(seq 1 30); do
@@ -168,7 +181,9 @@ chmod +x "$STUBDIR/kubectl"
 # which every real caller (sample_vm_rss/sample_vm_free) already tolerates.
 REAL_LIMACTL="$(command -v limactl || true)"
 LIMACTL_STUB_STATE="$TMPDIR_TEST/limactl-state"
-export LIMACTL_STUB_STATE
+LIMACTL_PS_DELAY="$TMPDIR_TEST/limactl-ps-delay"
+export LIMACTL_STUB_STATE LIMACTL_PS_DELAY
+echo 3 > "$LIMACTL_PS_DELAY"
 cat > "$STUBDIR/limactl" <<STUB
 #!/usr/bin/env bash
 if [ "\$1" = "shell" ] && [[ "\$*" == *"curl"*"10257/metrics"* ]]; then
@@ -190,6 +205,12 @@ EOF
   fi
   echo "stub limactl: connection refused (simulated kcm down)" >&2
   exit 1
+fi
+if [ "\$1" = "shell" ] && [ "\$2" = "stub-vm-slow" ]; then
+  # A VM that answers its first ps only after \$LIMACTL_PS_DELAY seconds, like a sampler
+  # tick on a loaded host: the tick's row cannot exist before then.
+  [[ "\$*" == *" ps "* ]] && { sleep "\$(cat "\$LIMACTL_PS_DELAY")"; echo "1 1024 00:00:01 stubproc"; }
+  exit 0
 fi
 exec "$REAL_LIMACTL" "\$@"
 STUB
@@ -222,11 +243,11 @@ WORKDIR1="$(cd "$WORKDIR1" && pwd)"
 STANDIN_PID=$!
 LEFTOVER_PIDS+=("$STANDIN_PID")
 standin_argv_set() { [[ "$(ps -o command= -p "$STANDIN_PID" 2>/dev/null)" == u7s-apiserver* ]]; }
-wait_until 30 standin_argv_set || true
+must_wait "apiserver stand-in argv to be set" 30 standin_argv_set || true
 
 bash "$SCRIPT" start --workdir "$WORKDIR1" --interval 1 --port "$PORT1" --vm no-such-vm-1
-wait_until 30 grep -q ",host,${STANDIN_PID},apiserver," "$WORKDIR1/rss.csv" || true
-wait_until 30 grep -q "^[^,]*,/registry/pods/,7,4$" "$WORKDIR1/ring-age.csv" || true
+must_wait "apiserver row in rss.csv" 30 grep -q ",host,${STANDIN_PID},apiserver," "$WORKDIR1/rss.csv" || true
+must_wait "joined row in ring-age.csv" 30 grep -q "^[^,]*,/registry/pods/,7,4$" "$WORKDIR1/ring-age.csv" || true
 
 SAMPLER_PID1="$(cat "$WORKDIR1/sample-run-metrics.pid" 2>/dev/null || true)"
 if [ -n "$SAMPLER_PID1" ]; then
@@ -278,8 +299,14 @@ kill -9 "$STANDIN_PID" 2>/dev/null || true
 echo "down" > "$KUBECTL_STUB_STATE"
 PORT2="$(find_free_port)"
 WORKDIR2="$TMPDIR_TEST/work2"
-bash "$SCRIPT" start --workdir "$WORKDIR2" --interval 1 --port "$PORT2" --vm no-such-vm-2
-sleep 2.2
+bash "$SCRIPT" start --workdir "$WORKDIR2" --interval 1 --port "$PORT2" --vm stub-vm-slow
+# The VM's ps answers after a 3s stub delay (longer than the fixed 2.2s sleep this section
+# used to rely on), so a data row proves a full tick ran; a header-only file proves nothing.
+if grep -q ",stub-vm-slow," "$WORKDIR2/rss.csv"; then
+  echo "FAIL: slow-sampler stub produced a tick row before its delay elapsed — the case is not slow"
+  FAIL=$(( FAIL + 1 ))
+fi
+must_wait "the slow tick's VM row in rss.csv" 30 grep -q ",stub-vm-slow," "$WORKDIR2/rss.csv" || true
 
 SAMPLER_PID2="$(cat "$WORKDIR2/sample-run-metrics.pid" 2>/dev/null || true)"
 if [ -n "$SAMPLER_PID2" ]; then
@@ -290,12 +317,12 @@ else
   FAIL=$(( FAIL + 1 ))
 fi
 
-RSS_LINES="$(wc -l < "$WORKDIR2/rss.csv" 2>/dev/null | tr -d ' ')"
-if [ "$RSS_LINES" = "1" ]; then
-  echo "PASS: rss.csv holds only its header when nothing exists to sample (no crash artifacts, no phantom rows)"
+HOST_ROWS="$(grep -c ",host," "$WORKDIR2/rss.csv" 2>/dev/null || true)"
+if [ "$HOST_ROWS" = "0" ] && grep -q ",stub-vm-slow," "$WORKDIR2/rss.csv" 2>/dev/null; then
+  echo "PASS: after a completed tick rss.csv has the VM's row and no host rows when no host process exists (no crash artifacts, no phantom rows)"
   PASS=$(( PASS + 1 ))
 else
-  echo "FAIL: rss.csv expected exactly 1 line (header only), got $RSS_LINES:"
+  echo "FAIL: rss.csv expected a VM data row and 0 host rows, got $HOST_ROWS host rows:"
   cat "$WORKDIR2/rss.csv" 2>/dev/null
   FAIL=$(( FAIL + 1 ))
 fi
@@ -309,7 +336,8 @@ WORKDIR3="$TMPDIR_TEST/work3"
 bash "$SCRIPT" start --workdir "$WORKDIR3" --interval 5 --port "$(find_free_port)" --vm no-such-vm-3
 SAMPLER_PID3="$(cat "$WORKDIR3/sample-run-metrics.pid")"
 kill -9 "$SAMPLER_PID3" 2>/dev/null || true
-sleep 0.3
+sampler3_dead() { ! kill -0 "$SAMPLER_PID3" 2>/dev/null; }
+must_wait "killed sampler 3 to be gone" 10 sampler3_dead || true
 set +e
 STOP_OUT3="$(bash "$SCRIPT" stop --workdir "$WORKDIR3" 2>&1)"
 STOP_EXIT3=$?

@@ -40,6 +40,11 @@ pub(crate) struct ScaleMetadata {
     pub(crate) resource_version: Option<String>,
 }
 
+/// `spec: null` is a removed spec: an empty ScaleSpec, as upstream's non-pointer struct.
+fn null_as_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ScaleSpec, D::Error> {
+    Ok(Option::<ScaleSpec>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(crate) struct ScaleSpec {
     pub(crate) replicas: Option<i32>,
@@ -60,7 +65,7 @@ pub(crate) struct Scale {
     kind: String,
     #[serde(default)]
     pub(crate) metadata: ScaleMetadata,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub(crate) spec: ScaleSpec,
     #[serde(default)]
     status: ScaleStatus,
@@ -275,6 +280,29 @@ pub fn build_scale(
         "spec": { "replicas": spec_replicas },
         "status": { "replicas": status_replicas, "selector": selector }
     })
+}
+
+/// Whether a merge/strategic-merge patch body removes `spec` or `spec.replicas`. Upstream's
+/// Scale carries a non-pointer int32, so a removed value reads back as 0 and `ValidateScale`
+/// accepts it.
+pub(crate) fn merge_patch_removes_replicas(patch_body: &serde_json::Value) -> bool {
+    match patch_body.get("spec") {
+        Some(spec) => spec.is_null() || spec.get("replicas").is_some_and(|r| r.is_null()),
+        None => false,
+    }
+}
+
+/// `spec.replicas` of a Scale after a JSON Patch: absent or null (a removed `spec` or
+/// `spec.replicas`) is 0, as for upstream's non-pointer int32.
+pub(crate) fn json_patched_replicas(
+    scale: &serde_json::Value,
+) -> Result<Option<i64>, crate::status::StatusError> {
+    let spec = match &scale["spec"] {
+        serde_json::Value::Null => ScaleSpec::default(),
+        spec => ScaleSpec::deserialize(spec)
+            .map_err(|e| Status::bad_request(format!("invalid Scale after patch: {e}")))?,
+    };
+    Ok(Some(spec.replicas.map_or(0, i64::from)))
 }
 
 /// Run the admission chain for an UPDATE of `<resource>/scale`: webhooks and policies see the
@@ -715,16 +743,8 @@ async fn scale_patch_impl<S: Store>(
             );
             super::json_patch::apply_json_patch(&mut scale, &patch_body)?;
             gu.check_patched_pin(old_rv.as_deref(), &scale)?;
-            ScaleSpec::deserialize(&scale["spec"])
-                .map_err(|e| Status::bad_request(format!("invalid Scale after patch: {e}")))?
-                .replicas
-                .map(i64::from)
-        } else if !is_ssa
-            && patch_body["spec"]
-                .get("replicas")
-                .is_some_and(|r| r.is_null())
-        {
-            // `replicas: null` deletes the key from the Scale; the omitted int32 reads back as 0.
+            json_patched_replicas(&scale)?
+        } else if !is_ssa && merge_patch_removes_replicas(&patch_body) {
             Some(0)
         } else {
             patch_scale_spec.replicas.map(i64::from)
@@ -2030,37 +2050,133 @@ mod handler_tests {
         assert_eq!(json["spec"]["replicas"], 7);
     }
 
-    /// `spec.replicas: null` deletes the key (RFC 7396 / strategic merge), and a Scale without
-    /// replicas is 0; kubectl users rely on this to scale a workload down with a null patch.
-    #[tokio::test]
-    async fn patch_scale_null_replicas_deletes_the_key_so_scale_reads_zero() {
-        for ct in [
-            "application/merge-patch+json",
-            "application/strategic-merge-patch+json",
+    /// PATCH `body` (`content_type`) to the `/scale` of each of deployments, replicasets,
+    /// statefulsets and replicationcontrollers seeded at 3 replicas; returns (target, status,
+    /// spec.replicas read back from the response and the store).
+    async fn patch_every_scale_target(
+        content_type: &str,
+        body: &serde_json::Value,
+    ) -> Vec<(
+        &'static str,
+        StatusCode,
+        serde_json::Value,
+        serde_json::Value,
+    )> {
+        let mut out = Vec::new();
+        for target in [
+            "deployments",
+            "replicasets",
+            "statefulsets",
+            "replicationcontrollers",
         ] {
             let (state, store) = make_state();
-            seed_workload(&store, "deployments", "default", "my-deploy", 3).await;
+            let (uri, key) = if target == "replicationcontrollers" {
+                seed_rc(&store, "default", "x", 3).await;
+                (
+                    "/api/v1/namespaces/default/replicationcontrollers/x/scale".to_string(),
+                    "/registry/replicationcontrollers/default/x".to_string(),
+                )
+            } else {
+                seed_workload(&store, target, "default", "x", 3).await;
+                (
+                    format!("/apis/apps/v1/namespaces/default/{target}/x/scale"),
+                    format!("/registry/apps/{target}/default/x"),
+                )
+            };
             let app = Router::new()
                 .route(
                     "/apis/apps/v1/namespaces/{ns}/{resource}/{name}/scale",
                     patch(patch_scale),
                 )
+                .route(
+                    "/api/v1/namespaces/{ns}/replicationcontrollers/{name}/scale",
+                    patch(patch_rc_scale),
+                )
                 .with_state(state);
             let req = Request::builder()
                 .method("PATCH")
-                .uri("/apis/apps/v1/namespaces/default/deployments/my-deploy/scale")
-                .header("content-type", ct)
-                .body(json_body(&serde_json::json!({"spec": {"replicas": null}})))
+                .uri(uri)
+                .header("content-type", content_type)
+                .body(json_body(body))
                 .unwrap();
             let resp = app.oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{ct}");
+            let status = resp.status();
             let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
                 .await
                 .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                json["spec"]["replicas"], 0,
-                "{ct}: null replicas must delete the key and read back as 0, not be ignored"
+            let stored = store.get(&key).await.unwrap().unwrap();
+            let stored: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+            out.push((
+                target,
+                status,
+                json["spec"]["replicas"].clone(),
+                stored["spec"]["replicas"].clone(),
+            ));
+        }
+        out
+    }
+
+    /// Upstream's Scale.spec.replicas is a non-pointer int32, so a patch that removes it (or
+    /// `spec`) reads back as 0 and ValidateScale accepts 0. Ignoring the removal leaves the
+    /// workload running at its old count while kubectl reports success.
+    async fn assert_removal_scales_every_target_to_zero(
+        content_type: &str,
+        body: serde_json::Value,
+    ) {
+        for (target, status, resp, stored) in patch_every_scale_target(content_type, &body).await {
+            assert_eq!(status, StatusCode::OK, "{target} {content_type} {body}");
+            assert_eq!(resp, 0, "{target} {content_type} {body}: response replicas");
+            assert_eq!(stored, 0, "{target} {content_type} {body}: stored replicas");
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_scale_merge_patch_null_replicas_reads_zero_on_every_target() {
+        assert_removal_scales_every_target_to_zero(
+            "application/merge-patch+json",
+            serde_json::json!({"spec": {"replicas": null}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn patch_scale_merge_patch_null_spec_reads_zero_on_every_target() {
+        assert_removal_scales_every_target_to_zero(
+            "application/merge-patch+json",
+            serde_json::json!({"spec": null}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn patch_scale_strategic_merge_null_replicas_reads_zero_on_every_target() {
+        assert_removal_scales_every_target_to_zero(
+            "application/strategic-merge-patch+json",
+            serde_json::json!({"spec": {"replicas": null}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn patch_scale_json_patch_remove_replicas_reads_zero_on_every_target() {
+        assert_removal_scales_every_target_to_zero(
+            "application/json-patch+json",
+            serde_json::json!([{"op": "remove", "path": "/spec/replicas"}]),
+        )
+        .await;
+    }
+
+    #[test]
+    fn merge_patch_without_spec_removal_keeps_replicas() {
+        for body in [
+            serde_json::json!({"metadata": {"annotations": {"a": "b"}}}),
+            serde_json::json!({"spec": {}}),
+            serde_json::json!({"spec": {"replicas": 5}}),
+        ] {
+            assert!(
+                !merge_patch_removes_replicas(&body),
+                "{body}: a patch that does not delete spec/replicas must stay a no-op or a set"
             );
         }
     }

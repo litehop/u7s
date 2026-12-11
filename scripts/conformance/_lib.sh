@@ -197,6 +197,19 @@ junit_spec_totals() {
   echo "$(( tests - ${skipped:-0} - suite_nodes )) ${failures:-0}"
 }
 
+# Prints the "Ran/Passed/Failed" summary block for a ginkgo junit file ($2: the pass name); the counts equal
+# the "Ran N of M" and "N Passed | M Failed" lines of e2e.txt (see junit_spec_totals).
+print_results_summary() {
+  local ran failures
+  read -r ran failures < <(junit_spec_totals "$1")
+  if [ "${2:-}" = "disruptive" ] && [ "$ran" -eq 0 ]; then
+    echo "  note: this focus selects no [Disruptive] spec, so the counts below are an empty pass, not a result"
+  fi
+  echo "  Ran:    $ran"
+  echo "  Passed: $(( ran - ${failures:-0} ))"
+  echo "  Failed: ${failures:-0}"
+}
+
 _ipv4_to_int() {
   local IFS=. a b c d
   read -r a b c d <<<"$1"

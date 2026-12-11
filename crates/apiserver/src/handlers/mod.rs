@@ -49,6 +49,9 @@ mod no_null_fields_tests;
 #[cfg(test)]
 mod object_meta_write_tests;
 pub mod oidc;
+pub mod pod_validation;
+#[cfg(test)]
+mod pod_validation_tests;
 pub mod pods;
 #[cfg(test)]
 mod pods_list_tests;

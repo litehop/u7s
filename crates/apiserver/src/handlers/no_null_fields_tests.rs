@@ -18,10 +18,6 @@ use super::test_support::{make_state_with_store, seed_namespace};
 /// `(kind, path)` pairs where upstream itself serializes `null`; `[]` stands for any array index.
 const UPSTREAM_NULLS: &[(&str, &str, &str)] = &[];
 
-/// `(plural, field)` that upstream validation requires (422) but this server still accepts, so an
-/// object without it is not a valid probe.
-const REQUIRED_UPSTREAM: &[(&str, &str)] = &[("pods", "spec"), ("replicationcontrollers", "spec")];
-
 fn admin() -> crate::auth::UserInfo {
     crate::auth::UserInfo {
         username: "admin".into(),
@@ -606,10 +602,7 @@ async fn minimal_object_of_every_builtin_kind_is_stored_and_served_without_null(
         };
         let mut variants = vec![(None, body.clone())];
         for (k, v) in body.as_object().into_iter().flatten() {
-            if k != "metadata"
-                && v.is_object()
-                && !REQUIRED_UPSTREAM.contains(&(plural.as_str(), k.as_str()))
-            {
+            if k != "metadata" && v.is_object() {
                 let mut without = body.clone();
                 without.as_object_mut().unwrap().remove(k);
                 variants.push((Some(k.clone()), without));
