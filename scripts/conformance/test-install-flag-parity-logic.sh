@@ -93,21 +93,24 @@ rig_api=$({
 } | flags_of)
 assert_install_flags_passed "apiserver" "$install_api" "$rig_api"
 
+# install.sh runs u7s-kcm, so the rig's Rust mode (--rust-kcm-binary) is the one that mirrors it.
 install_kcm=$({
-  grep -E '^ExecStart=\$BIN_DIR/kube-controller-manager ' "$INSTALL_SH"
+  grep -E '^ExecStart=\$BIN_DIR/u7s-kcm ' "$INSTALL_SH"
   sed -n '/^kcm_node_cidr_mask_flags()/,/^}/p' "$INSTALL_SH"
 } | flags_of)
-[ -n "$install_kcm" ] || { echo "FAIL: no kube-controller-manager ExecStart found in install.sh"; exit 1; }
-rig_kcm=$({ printf '%s\n' "$kcm" "$kcm_dual"; } | awk '/setsid bash \/tmp\/kcm-supervisor.sh/ { on = 1 } on { print } on && /&$/ { on = 0 }' | flags_of)
-assert_install_flags_passed "kube-controller-manager" "$install_kcm" "$rig_kcm"
+[ -n "$install_kcm" ] || { echo "FAIL: no u7s-kcm ExecStart found in install.sh"; exit 1; }
+: > "$TMP/fake-u7s-kcm"; chmod +x "$TMP/fake-u7s-kcm"
+kcm_rust=$({ render_kcm --rust-kcm-binary "$TMP/fake-u7s-kcm"; render_kcm --rust-kcm-binary "$TMP/fake-u7s-kcm" --dual-stack; })
+rig_kcm=$(printf '%s\n' "$kcm_rust" | awk '/setsid bash \/tmp\/kcm-supervisor.sh \/tmp\/u7s-kcm-rust/ { on = 1 } on { print } on && /&$/ { on = 0 }' | flags_of)
+[ -n "$rig_kcm" ] || { echo "FAIL: 04-start-kcm.sh --rust-kcm-binary rendered no u7s-kcm launch"; exit 1; }
+assert_install_flags_passed "u7s-kcm" "$install_kcm" "$rig_kcm"
 
 controllers() { grep -oE -- '--controllers=[^ ]+' | head -1 | tr -d "'\\\\"; }
-install_controllers=$(grep -E '^ExecStart=\$BIN_DIR/kube-controller-manager ' "$INSTALL_SH" | controllers)
-# The rig applies install.sh's default exclusions separately (kcm-mode.sh T), so compare the base set.
-install_controllers=${install_controllers%\$KCM_CONTROLLER_EXCLUDES}
+install_controllers="--controllers=$(sed -n 's/^KCM_CONTROLLERS="\(.*\)"$/\1/p' "$INSTALL_SH")"
 assert_eq() { [ "$2" = "$3" ] && ok "$1" || bad "$1 — expected '$3', got '$2'"; }
-assert_eq "rig KCM runs the controller set install.sh enables, so controller behaviour is what users get" \
-  "$(printf '%s\n' "$kcm" | controllers)" "$install_controllers"
+rig_controllers=$(printf '%s\n' "$kcm_rust" | awk '/setsid bash \/tmp\/kcm-supervisor.sh \/tmp\/u7s-kcm-rust/ { on = 1 } on { print } on && /&$/ { on = 0 }' | controllers)
+assert_eq "rig u7s-kcm runs the controller set install.sh enables, so controller behaviour is what users get" \
+  "$(tr ',' '\n' <<<"$rig_controllers" | sort)" "$(tr ',' '\n' <<<"$install_controllers" | sort)"
 
 # Kubelet feature gates: the rig's kubelet unit is install.sh's, rendered with its own
 # kubelet_round2_flags; a hand-written --feature-gates list in lima-start.sh would drift.

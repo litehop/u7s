@@ -246,7 +246,7 @@ jobs:
           PRERELEASE: ${{ needs.build.outputs.prerelease }}
         run: |
           if [ "$PRERELEASE" = "true" ]; then
-            notes=(--prerelease --notes "u7s $VERSION for linux/amd64: u7s-apiserver, u7s-scheduler, kubelet, and kube-controller-manager, plus the matching install.sh.")
+            notes=(--prerelease --notes "u7s $VERSION for linux/amd64: u7s-apiserver, u7s-scheduler, u7s-kcm, and kubelet, plus the matching install.sh.")
           else
             [ -s release-notes/notes.md ] || { echo "error: release-notes/notes.md missing or empty for non-snapshot $VERSION" >&2; exit 1; }
             notes=(--notes-file release-notes/notes.md)

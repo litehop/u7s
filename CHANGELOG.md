@@ -7,6 +7,25 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- `install.sh` runs `u7s-kcm`, the Rust controller manager, in place of the
+  upstream `kube-controller-manager`; the release tarball no longer ships
+  the upstream binary. The unit keeps the name `u7s-kcm.service`, so
+  re-running `install.sh` upgrades in place and removes the old binary. The
+  `:10257` metrics and health endpoint is gone, and `--enable-controller` and
+  `U7S_ENABLE_CONTROLLERS` are refused: `u7s-kcm` implements none of the 12
+  disabled controllers listed under 0.5.0, so none can be re-enabled. An
+  `ENABLE_CONTROLLERS` line in `/var/lib/u7s/config` is ignored with a
+  warning.
+
+### Changed
+
+- The control plane's controller manager is `u7s-kcm` (31 controllers,
+  including the horizontal pod autoscaler), signed and packaged with
+  `u7s-apiserver` and `u7s-scheduler`. A CA-bundle change restarts it, and a
+  re-run of `install.sh` rewrites its unit rather than editing it.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

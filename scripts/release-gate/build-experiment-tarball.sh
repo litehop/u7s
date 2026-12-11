@@ -41,18 +41,21 @@ K8S_VERSION="$(grep -m1 '^K8S_VERSION=' "$SRC/scripts/build-release-tarball.sh" 
 CACHE="$CACHE_ROOT/k8s-$K8S_VERSION-amd64"
 mkdir -p "$CACHE"
 
+# A ref from before install.sh shipped the Rust KCM still stages the upstream binary via the payload list.
+KCM_PKG=(); grep -qE "^ *stage_binaries .*u7s-kcm" "$SRC/scripts/install.sh" && KCM_PKG=(-p u7s-kcm)
 rustup target add "$TARGET" >&2
 echo "==> cargo zigbuild u7s-apiserver + u7s-scheduler ($TARGET, $REF @ $SHA12)" >&2
 U7S_RELEASE="experiment-$SHA12" U7S_GIT_COMMIT="$SHA" U7S_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
 CARGO_TARGET_DIR="${U7S_EXPERIMENT_TARGET_DIR:-$CACHE_ROOT/experiment-target}" \
   cargo zigbuild --locked --release --target "$TARGET.2.35" --manifest-path "$SRC/Cargo.toml" \
-    -p u7s-apiserver -p u7s-scheduler >&2
+    -p u7s-apiserver -p u7s-scheduler ${KCM_PKG[@]+"${KCM_PKG[@]}"} >&2
 
 STAGE_NAME="u7s-gate-experiment-$SHA12"
 STAGE="$WORK/$STAGE_NAME"
 mkdir -p "$STAGE/manifests"
 BIN_DIR="${U7S_EXPERIMENT_TARGET_DIR:-$CACHE_ROOT/experiment-target}/$TARGET/release"
 cp "$BIN_DIR/u7s-apiserver" "$BIN_DIR/u7s-scheduler" "$STAGE/"
+[ "${#KCM_PKG[@]}" -eq 0 ] || cp "$BIN_DIR/u7s-kcm" "$STAGE/"
 
 # shellcheck source=../lib/release-fetch.sh
 . "$SRC/scripts/lib/release-fetch.sh"
