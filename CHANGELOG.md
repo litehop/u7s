@@ -31,6 +31,10 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- Server-side apply drops a manager whose fieldset becomes empty (an applier that
+  omits its last field, or an Update that empties a map), and a non-apply write
+  that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
+  it absent, matching upstream.
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
   (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
   `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
