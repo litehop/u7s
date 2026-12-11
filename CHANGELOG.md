@@ -29,6 +29,12 @@ release ends with a `### Benchmark` line linking its stamped
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
 
+### Added
+
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
+
 ### Fixed
 
 - Server-side apply drops a manager whose fieldset becomes empty (an applier that
