@@ -34,17 +34,20 @@ fn bench_recompute_per_watcher(c: &mut Criterion) {
         group.bench_with_input(BenchmarkId::from_parameter(watchers), &watchers, |b, &n| {
             b.iter(|| {
                 for _ in 0..n {
-                    black_box(prepare_live_event(
-                        black_box(&raw),
-                        "ADDED",
-                        "",
-                        "configmaps",
-                        "v1",
-                        "ConfigMap",
-                        false,
-                        "",
-                        &FieldSelector::default(),
-                    ));
+                    black_box(
+                        prepare_live_event(
+                            black_box(&raw),
+                            "ADDED",
+                            "",
+                            "configmaps",
+                            "v1",
+                            "ConfigMap",
+                            false,
+                            "",
+                            &FieldSelector::default(),
+                        )
+                        .expect("prepare_live_event failed"),
+                    );
                 }
             });
         });
@@ -77,7 +80,8 @@ fn bench_prepare_once_share_bytes(c: &mut Criterion) {
                     "",
                     &FieldSelector::default(),
                 )
-                .unwrap();
+                .expect("prepare_live_event failed")
+                .expect("selectors are empty, so None means the bench no longer measures the serialize path");
                 for _ in 0..n {
                     black_box(prepared.clone());
                 }
