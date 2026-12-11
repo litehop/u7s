@@ -189,6 +189,7 @@ FAKEBIN="$TMP/bin"
 mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/bash" <<'EOF'
 #!/bin/sh
+case "$*" in *disruptive-spec-count.sh*) exec /bin/bash "$@" ;; esac
 echo "$*" >> "$FAKE_BASH_LOG"
 case "$*" in
   *"--pass disruptive"*) echo "  Ran:    11"; echo "  Passed: 11"; echo "  Failed: 0"; exit "${FAKE_DISRUPTIVE_EXIT:-0}" ;;
@@ -271,8 +272,70 @@ OUT="$(cat "$TMP/out.log")"
 assert "a --focus pass that legitimately selects 0 specs is not flagged" \
   "$(contains "$OUT" 'RAN 0 SPECS' | tr 01 10)"
 
-# sonobuoy refuses --mode together with --e2e-focus/--e2e-skip. The bare path
-# (apply=0) appends --mode=certified-conformance, so its filter args must never
+# A focus that selects no [Disruptive] spec must not boot a whole sonobuoy run for a 0-spec pass:
+# it costs minutes and prints a misleading "Passed: 0" beside the real counts. The decision is made
+# against the committed spec list for the pinned conformance image (real list, real matcher).
+RC=0
+run_wrapper env FAKE_PARALLEL_RAN=25 /bin/bash "$SCRIPT" --focus '\[sig-node\] Pods should get a host IP' || RC=$?
+OUT="$(cat "$TMP/out.log")"
+assert "focus with no [Disruptive] spec runs only the parallel pass" \
+  "$([ "$(wc -l < "$TMP/calls.log" | tr -d ' ')" = "1" ] && [ "$(contains "$(cat "$TMP/calls.log")" "--pass parallel")" = 1 ] && echo 1 || echo 0)"
+assert "the skip is announced" "$(contains "$OUT" 'disruptive skipped')"
+assert "no misleading disruptive summary line is printed" "$(contains "$OUT" '[disruptive]' | tr 01 10)"
+assert "the parallel pass's real counts are the printed summary" "$(contains "$OUT" '[parallel] Ran: 25 Passed: 25 Failed: 0')"
+assert "skipping the disruptive pass still exits 0 on a clean parallel pass" "$([ "$RC" = 0 ] && echo 1 || echo 0)"
+RC=0
+run_wrapper /bin/bash "$SCRIPT" --focus 'NoExecuteTaintManager' || RC=$?
+assert "focus selecting [Disruptive] specs still runs both passes, or their coverage is silently dropped" \
+  "$([ "$(wc -l < "$TMP/calls.log" | tr -d ' ')" = "2" ] && echo 1 || echo 0)"
+RC=0
+run_wrapper /bin/bash "$SCRIPT" || RC=$?
+assert "a bare run always runs both passes: certified-conformance has [Disruptive] specs" \
+  "$([ "$(wc -l < "$TMP/calls.log" | tr -d ' ')" = "2" ] && echo 1 || echo 0)"
+
+# Variants of the real scripts, to prove the check reads the pass's own filter and the pinned list.
+VARIANT="$TMP/variant"
+mkdir -p "$VARIANT/scripts"
+cp -R "$DIR" "$VARIANT/scripts/conformance"
+cp -R "$DIR/../lib" "$VARIANT/scripts/lib"
+VSCRIPT="$VARIANT/scripts/conformance/06-run-sonobuoy.sh"
+VLIST="$VARIANT/scripts/conformance/disruptive-specs.txt"
+printf 'Zed should restart [Disruptive]\tFeatureGate:Foo\n' >> "$VLIST"
+passes_run() { wc -l < "$TMP/calls.log" | tr -d ' '; }
+
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" --focus 'Zed' || RC=$?
+assert "a [Disruptive] spec behind a FeatureGate outside the allow-set is not selected by the pass, so its pass is skipped" \
+  "$([ "$(passes_run)" = 1 ] && echo 1 || echo 0)"
+perl -pi -e 's/(FEATUREGATE_LABEL_FILTER=.*SidecarContainers)/$1, Foo/' "$VSCRIPT"
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" --focus 'Zed' || RC=$?
+assert "widening FEATUREGATE_LABEL_FILTER (the pass's own allow-set) makes the same focus run the disruptive pass" \
+  "$([ "$(passes_run)" = 2 ] && echo 1 || echo 0)"
+cp "$DIR/06-run-sonobuoy.sh" "$VSCRIPT"
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" --focus 'Zed' --unsafe-focus || RC=$?
+assert "--unsafe-focus drops the allow-set in the pass, so the check selects the gated spec too" \
+  "$([ "$(passes_run)" = 2 ] && echo 1 || echo 0)"
+perl -pi -e "s/skip='\\\\\\[Flaky\\\\\\]'\$/skip='NoExecute'/ if /local label=/" "$VSCRIPT"
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" --focus 'NoExecuteTaintManager' || RC=$?
+assert "changing the pass's own skip regex changes the check: the skip is one definition, not a copy" \
+  "$([ "$(passes_run)" = 1 ] && echo 1 || echo 0)"
+
+perl -pi -e 's/^(# \[Disruptive\] specs of registry.k8s.io\/conformance:v)\S+:/${1}0.0.0:/' "$VLIST"
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" --focus 'NoExecuteTaintManager' || RC=$?
+assert "a conformance image bump without regenerating the list fails loud before any pass runs" \
+  "$([ "$RC" != 0 ] && [ ! -s "$TMP/calls.log" ] && [ "$(contains "$(cat "$TMP/out.log")" 'gen-disruptive-specs.sh')" = 1 ] && echo 1 || echo 0)"
+RC=0
+run_wrapper /bin/bash "$VSCRIPT" || RC=$?
+assert "the pin does not block a bare run, which never consults the list" \
+  "$([ "$(passes_run)" = 2 ] && echo 1 || echo 0)"
+
+DEFAULT_VERSION="$(sed -n 's/^K8S_VERSION="\(.*\)"$/\1/p' "$SCRIPT")"
+assert "committed list is for the image 06 defaults to, so a default bump forces regeneration" \
+  "$(grep -qF "# [Disruptive] specs of registry.k8s.io/conformance:v${DEFAULT_VERSION}:" "$DIR/disruptive-specs.txt" && echo 1 || echo 0)"
 # carry either flag, in any pass.
 assert "bare path appends --mode=certified-conformance after build_filter_args 0" \
   "$(grep -A3 'build_filter_args 0' "$SCRIPT" | drain_grep -q -- '--mode=certified-conformance' && echo 1 || echo 0)"
