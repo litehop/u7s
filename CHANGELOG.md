@@ -36,7 +36,16 @@ release ends with a `### Benchmark` line linking its stamped
   `default-scheduler`. (#2242)
 - Client-signer CSR certificates contain the leaf only; the signing
   intermediate is no longer appended. kubelet-serving certificates keep it.
-  (#2506)
+  Verifiers outside the apiserver that trust only the root must be given the
+  intermediate. (#2506)
+- The node authorizer denies by default: a client authenticating as a node can
+  read only resources tied to that node's own pods (plus the static set of
+  services, endpoints, events, CSRs and a few others). Grant anything else
+  through RBAC bound to a non-node identity. (#2498, #2495, #2492, #2328)
+- Pod, ReplicationController, PodTemplate and DaemonSet objects without a spec
+  are rejected with 422 on create, update and patch; previously they were
+  accepted. Stored spec-less objects now fail every update, including
+  finalizer removal. Delete them or add a spec before upgrading. (#2642)
 
 ### Added
 
@@ -76,8 +85,8 @@ release ends with a `### Benchmark` line linking its stamped
 - `kubectl get` Table output carries upstream's printer columns and AGE
   formatting for every built-in kind. (#2617, #2628, #2630, #2632)
 - Resource categories, error Statuses (AlreadyExists, Conflict, 410 Expired,
-  Accept-negotiated encoding), Event limits and discovery ETags match
-  upstream. (#2529, #2504, #2541, #2513, #2514, #2536)
+  Accept-negotiated encoding, 413 text), Event limits and discovery ETags match
+  upstream. (#2529, #2504, #2541, #2513, #2514, #2536, #2530)
 - HorizontalPodAutoscalers are stored once at `autoscaling/v2` and served
   at v1 and v2 through version conversion. Existing HPAs gain
   `minReplicas: 1` and the default CPU metric on read, and v1 reads carry
@@ -87,21 +96,28 @@ release ends with a `### Benchmark` line linking its stamped
 
 - Writes: PUT, PATCH, SSA, DELETE and eviction no longer resurrect deleted
   objects or overwrite concurrent writes, and honour preconditions,
-  `gracePeriodSeconds` and immutable metadata (422). (#2204, #2215, #2297,
-  #2298, #2322, #2302, #2440)
+  `gracePeriodSeconds` and immutable metadata (422). Pods with no node or in
+  phase Failed/Succeeded are deleted with grace 0 on every delete path. (#2404,
+  #2204, #2215, #2297, #2298,
+  #2322, #2302, #2440)
 - JSON patch works on `scale` and `pods/status`; merge-patch `null` deletes
-  the key; no field is served or stored as an autovivified `null`. (#2226,
-  #2229, #2329, #2638, #2629, #2619)
+  the key; no field is served or stored as an autovivified `null`.
+  `/scale` accepts null and removed `replicas` on every target and patch
+  shape, and a null `replicas` reads as 0. kube-controller-manager no longer
+  writes null fields, and ResourceQuota status omits empty `hard`/`used`.
+  (#2226, #2229, #2329, #2638, #2643, #2629, #2619, #2636, #2641)
 - Server-side apply prunes dropped fields and handles atomic structures and
   CRD map keys like upstream. (#2601, #2606, #2609, #2618, #2626)
 - Validation parity for labels, Jobs, CRDs (including `nullable`),
-  namespaces, status writes and webhook configs; every stored object gets a
-  `uid` and `creationTimestamp`. (#2197, #2415, #2424, #2392, #2551, #2533,
-  #2474)
+  namespaces, status writes, webhook configs and events.k8s.io Events;
+  every stored object gets a `uid` and `creationTimestamp`. (#2197, #2415, #2424, #2392, #2551, #2533,
+  #2474, #2524)
 - Watch and LIST: no lost objects on `rv=0` watches or selector-scoped
   replay, upstream Status bodies for malformed resourceVersions, and
-  consistent pagination and selectors for custom resources. (#2278, #2531,
-  #2350, #2367, #2382)
+  consistent pagination and selectors for custom resources. An empty
+  `resourceVersion=` is treated as unset. Custom-resource defaulting handles
+  explicit nulls like upstream: defaulted, pruned or kept when `nullable`.
+  (#2278, #2531, #2350, #2367, #2382, #2355, #2544)
 - ResourceQuota covers PVC storage on create and resize and
   VolumeAttributesClass. (#2584, #2589)
 - `install.sh`: a changed `--pod-mtu` rolls flannel, worker upgrade verifies
@@ -118,6 +134,7 @@ release ends with a `### Benchmark` line linking its stamped
 - `pods/resize` is subject to quota and LimitRange; APIService backends no
   longer follow redirects; a client certificate with an empty CN no longer
   authenticates; ClusterTrustBundle writes require `attest`. (#2385, #2393)
+- NodeRestriction mirror-pod API-reference checks match upstream. (#2538)
 - Join-token secrets are 16 characters over `[a-z0-9]`, about 83 bits (were
   64), as they key the cluster-info signature. (#2600)
 - install.sh writes kubelet config and systemd units mode 0600. (#2381)
