@@ -14,7 +14,7 @@ use super::storage_validation_sources::{
     range_error, text, validate_pv_source,
 };
 use crate::cel_runtime::format::{is_dns1123_label, is_dns1123_subdomain};
-use crate::cel_runtime::quantity::{go_syntax, Quantity};
+use crate::cel_runtime::quantity::Quantity;
 use crate::field_manager::go_quote;
 use crate::status::FieldError;
 use serde_json::Value;
@@ -90,30 +90,6 @@ fn nonpositive_errors(errs: &mut Vec<FieldError>, path: &str, raw: &str) {
     }
 }
 
-/// `%#v` of the `core.ResourceList` upstream reports for an unsupported capacity.
-fn resource_list_syntax(capacity: &Value) -> String {
-    let Some(map) = capacity.as_object() else {
-        return "core.ResourceList(nil)".into();
-    };
-    if map.is_empty() {
-        return "core.ResourceList{}".into();
-    }
-    let mut entries: Vec<_> = map.iter().collect();
-    entries.sort_by_key(|(k, _)| k.as_str());
-    let items: Vec<String> = entries
-        .iter()
-        .map(|(k, v)| {
-            let raw = quantity_text(v).unwrap_or_default();
-            format!(
-                "{}:{}",
-                go_quote(k),
-                go_syntax(&raw).unwrap_or_else(|| go_quote(&raw))
-            )
-        })
-        .collect();
-    format!("core.ResourceList{{{}}}", items.join(", "))
-}
-
 fn capacity_errors(errs: &mut Vec<FieldError>, capacity: &Value) {
     let entries: Vec<_> = capacity.as_object().into_iter().flatten().collect();
     if entries.is_empty() {
@@ -122,7 +98,7 @@ fn capacity_errors(errs: &mut Vec<FieldError>, capacity: &Value) {
     if !entries.iter().any(|(k, _)| k.as_str() == "storage") || entries.len() > 1 {
         errs.push(FieldError::not_supported(
             "spec.capacity",
-            resource_list_syntax(capacity),
+            capacity,
             "\"storage\"",
         ));
     }
@@ -464,7 +440,7 @@ fn validate_persistent_volume_claim(obj: &Value, old: Option<&Value>) -> Vec<Fie
         if !source.is_null() {
             errs.push(FieldError::invalid(
                 "spec",
-                "spec.dataSource",
+                "{}",
                 "may not be specified when dataSourceRef.namespace is specified",
             ));
         }
@@ -476,7 +452,7 @@ fn validate_persistent_volume_claim(obj: &Value, old: Option<&Value>) -> Vec<Fie
     {
         errs.push(FieldError::invalid(
             "spec",
-            "spec.dataSource",
+            "{}",
             "must match dataSourceRef",
         ));
     }

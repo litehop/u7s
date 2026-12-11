@@ -50,7 +50,7 @@ const PV_CAPACITY: [Expected; 2] = [
     (
         "spec.capacity",
         "FieldValueNotSupported",
-        "Unsupported value: core.ResourceList(nil): supported values: \"storage\"",
+        "Unsupported value: null: supported values: \"storage\"",
     ),
 ];
 const PVC_ACCESS_MODES: Expected = (
@@ -618,7 +618,7 @@ mod access_modes {
 mod capacity {
     use super::*;
 
-    const CPU_ONLY: &str = "Unsupported value: core.ResourceList{\"cpu\":resource.Quantity{i:resource.int64Amount{value:1, scale:0}, d:resource.infDecAmount{Dec:(*inf.Dec)(nil)}, s:\"1\", Format:\"DecimalSI\"}}: supported values: \"storage\"";
+    const CPU_ONLY: &str = "Unsupported value: {\"cpu\":\"1\"}: supported values: \"storage\"";
 
     /// A PV advertising only cpu would never satisfy any claim's storage request.
     #[test]
@@ -633,8 +633,19 @@ mod capacity {
         let errs = pv_errors(pv_spec(
             json!({"capacity": {"storage": "1Gi", "cpu": "100m"}}),
         ));
-        let want = "Unsupported value: core.ResourceList{\"cpu\":resource.Quantity{i:resource.int64Amount{value:100, scale:-3}, d:resource.infDecAmount{Dec:(*inf.Dec)(nil)}, s:\"100m\", Format:\"DecimalSI\"}, \"storage\":resource.Quantity{i:resource.int64Amount{value:1073741824, scale:0}, d:resource.infDecAmount{Dec:(*inf.Dec)(nil)}, s:\"1Gi\", Format:\"BinarySI\"}}: supported values: \"storage\"";
+        let want = "Unsupported value: {\"cpu\":\"100m\",\"storage\":\"1Gi\"}: supported values: \"storage\"";
         assert_reports(&errs, "spec.capacity", want);
+    }
+
+    /// Upstream marshals the offending list to JSON: an empty one is `{}`, not a Go type name.
+    #[test]
+    fn empty_capacity_is_reported_as_empty_json_object() {
+        let errs = pv_errors(pv_spec(json!({"capacity": {}})));
+        assert_reports(
+            &errs,
+            "spec.capacity",
+            "Unsupported value: {}: supported values: \"storage\"",
+        );
     }
 
     #[test]
@@ -1045,11 +1056,7 @@ mod claim {
         let errs = pvc_errors(pvc_spec(json!({
             "dataSource": {"name": "a", "kind": "PersistentVolumeClaim"},
             "dataSourceRef": {"name": "b", "kind": "PersistentVolumeClaim"}})));
-        assert_reports(
-            &errs,
-            "spec",
-            &invalid("spec.dataSource", "must match dataSourceRef"),
-        );
+        assert_reports(&errs, "spec", &invalid("{}", "must match dataSourceRef"));
     }
 
     #[test]
@@ -1061,7 +1068,7 @@ mod claim {
             &errs,
             "spec",
             &invalid(
-                "spec.dataSource",
+                "{}",
                 "may not be specified when dataSourceRef.namespace is specified",
             ),
         );

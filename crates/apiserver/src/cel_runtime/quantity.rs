@@ -460,42 +460,6 @@ impl Quantity {
     }
 }
 
-/// Go's `%#v` of the `resource.Quantity` that decoding `s` from JSON yields, as printed
-/// inside a `ResourceList` in a `field.NotSupported` message. `None` for values that do not
-/// fit the int64 fast path, whose dump carries a heap address.
-pub(crate) fn go_syntax(s: &str) -> Option<String> {
-    let q = Quantity::parse(s).ok()?;
-    let Amount::Small { value, scale } = q.amount else {
-        return None;
-    };
-    let rest = s.trim_start_matches(['-', '+']);
-    let split = rest
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(rest.len());
-    let (number, suffix) = rest.split_at(split);
-    let (_, exponent, binary) = interpret_suffix(suffix)?;
-    let format = if binary {
-        "BinarySI"
-    } else if suffix.starts_with(['e', 'E']) {
-        "DecimalExponent"
-    } else {
-        "DecimalSI"
-    };
-    let shifted = number.replace('.', "");
-    let canonical = if s == "0" {
-        true
-    } else if binary {
-        let digits: i64 = shifted.parse().ok()?;
-        exponent % 10 == 0 && digits & 7 != 0
-    } else {
-        scale % 3 == 0 && !shifted.ends_with("000") && !shifted.starts_with('0')
-    };
-    let cached = if canonical { s } else { "" };
-    Some(format!(
-        "resource.Quantity{{i:resource.int64Amount{{value:{value}, scale:{scale}}}, d:resource.infDecAmount{{Dec:(*inf.Dec)(nil)}}, s:\"{cached}\", Format:\"{format}\"}}"
-    ))
-}
-
 /// `(base, exponent, is_binary)` of a quantity suffix.
 fn interpret_suffix(s: &str) -> Option<(u32, i32, bool)> {
     Some(match s {
