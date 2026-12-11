@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12T04:25 JST
+updated: 2026-12-12T04:36 JST
 ---
 # Dashboard — 2026-12-12 (handoff snapshot)
 **Stance:** alpha; correctness > security > perf > features; match upstream unless a significant security/perf gain keeps API compat; timeouts minimal and measured; pre-existing is no mitigation; queue on green, never `--admin`; to operator: divergences, security, component-fit changes. HPA and the KCM port first.
@@ -13,7 +13,7 @@ updated: 2026-12-12T04:25 JST
 
 ## Next
 - **Rust KCM switch** (#2657 `rq5k7.13`, DRAFT on purpose). Remaining blockers: `rq5k7.20` VAP status (k3s oracle for typeChecking text first), `rq5k7.21` resourceclaim. Then #2657: merge main, add the #2665 flags (`--bind-address=127.0.0.1 --authentication-kubeconfig --authorization-kubeconfig`), add controller names for .18/.19/.22, re-review; then delta audits `rq5k7.14`/`.15`/`.16` + full 2-node conformance. Follow-ons: `jdxx6` metric gaps, `rq5k7.23` cleaner black-box test, `vdxcj` stale Go-KCM tooling.
-- **SSA** (oracle `ai/findings/2026-12-11-mayor-lzetu-ssa-oracle-wave.md`, serial in field_manager.rs): `409zz` omitempty-driven strip table first, then `4y3by`, `fe7pd`, re-scoped `onz07` and `a6611`.
+- **SSA** (oracle `git show 0686d672:ai/findings/2026-12-11-mayor-lzetu-ssa-oracle-wave.md`, serial in field_manager.rs): `409zz` omitempty-driven strip table first, then `4y3by`, `fe7pd`, re-scoped `onz07` and `a6611`.
 - **Validation:** `jabsp` remaining slices (HPA v1/v2, LeaseCandidate, MAP/MAPB, VAP/VAPB, ResourceSlice); `68e0j` persist flowcontrol/APIService defaults; `9l0xt`, `axpfd` storage immutability; `x2gsa` DaemonSet selector values; `mu9le` /scale edges (oracle first).
 - **Bugs:** `hk901` PV/PVC lifecycle conformance spec hangs on main; flakes `87f7g` (apiserver proxy wall-clock tests), `2jl3a` (kcm quota test).
 - Needs split first: `rxse8`. Held: `n6njd`.
