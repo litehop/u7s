@@ -39,7 +39,12 @@ operator first. Every release is gated, patch releases included. Whether
    also need the cited capacity artefact from step 3; its numbers are not a
    condition). On a failure,
    find the root cause; do not retry until it passes. INVALID and PREEMPTED runs are not verdicts.
-5. **Tag `vX.Y.Z`** on the exact commit whose snapshot passed the gate; the
+5. **Tag `vX.Y.Z`** on the exact commit whose snapshot passed the gate or,
+   for a minor release, on a later commit whose only changes since it are
+   step 3's benchmark docs: `docs/benchmarks/<date>-<sha>-gcp/`, the
+   [capacity.md](capacity.md) link and the CHANGELOG `### Benchmark` line.
+   Verify with `git diff --stat <gated-sha> <tag-sha>`, which must list only
+   those paths; any other change needs a new snapshot and gate. The
    release is rebuilt from the tag, not promoted from the snapshot. The
    workflow publishes the changelog section as the release notes and fails the
    build, before compiling, if the section is missing or empty
