@@ -361,7 +361,7 @@ pub async fn start(opts: Options, checks: Vec<String>) -> Result<(), String> {
         cert
     };
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| e.to_string())?
         .with_client_cert_verifier(cas)
         .with_cert_resolver(serving_cert);

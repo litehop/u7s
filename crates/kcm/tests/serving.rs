@@ -377,6 +377,8 @@ async fn metrics_requires_a_credential_the_apiserver_grants_get_on_metrics() {
         "# TYPE running_managed_controllers gauge",
         "# TYPE rest_client_requests_total counter",
         "# TYPE workqueue_depth gauge",
+        "# TYPE workqueue_unfinished_work_seconds gauge",
+        "# TYPE workqueue_longest_running_processor_seconds gauge",
     ] {
         assert!(ok.body.contains(want), "missing {want}");
     }
@@ -463,4 +465,26 @@ async fn hpa_metrics_follow_the_hpas_in_the_cluster() {
     ] {
         assert!(body.contains(want), "missing {want} in:\n{body}");
     }
+}
+
+#[tokio::test]
+async fn the_secure_port_speaks_tls_1_3_only_like_the_apiserver() {
+    let s = Serving::start("serving-tls", &[]).await;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS12])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AnyServer))
+        .with_no_client_auth();
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.port))
+        .await
+        .unwrap();
+    let r = tokio_rustls::TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await;
+    assert!(
+        r.is_err(),
+        "u7s drops TLS 1.2 on every port it serves; a 1.2 floor here would be the one weak listener"
+    );
 }

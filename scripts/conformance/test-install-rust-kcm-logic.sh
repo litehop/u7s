@@ -60,6 +60,9 @@ grep -q -- '--allocate-node-cidrs=true --cluster-cidr=10.244.0.0/16,fd00:244::/5
 grep -q -- '--use-service-account-credentials=true' <<<"$RUST_UNIT" \
   && ok "Rust unit runs per-controller ServiceAccounts, so no shared-identity RBAC grant is needed" || bad "Rust unit lacks --use-service-account-credentials=true"
 
+grep -q -- '--secure-port=0' <<<"$RUST_UNIT" \
+  && ok "Rust unit disables its secure port, so it cannot collide with the Go KCM on 10257" || bad "Rust unit lacks --secure-port=0"
+
 SIGN="$(cluster_signing_flags <<<"$GO_UNIT_IN --cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h --leader-elect=false")"
 [ "$SIGN" = "--cluster-signing-cert-file=/v/i.pem --cluster-signing-key-file=/v/i.key --cluster-signing-duration=8760h" ] \
   && ok "cluster-signing flags are lifted from the Go unit, so the Rust signer uses the same CA" || bad "cluster-signing flags not extracted: $SIGN"

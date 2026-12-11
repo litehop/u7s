@@ -123,7 +123,18 @@ impl Queue {
     /// Exports this queue's depth, adds, retries and wait and work durations as the workqueue
     /// `name`; a queue is instrumented at most once.
     pub fn instrument(&self, name: &str) {
-        let _ = self.0.metrics.set(metrics::Workqueue::new(name));
+        if self.0.metrics.set(metrics::Workqueue::new(name)).is_ok() {
+            in_progress::track(name, Arc::downgrade(&self.0));
+        }
+    }
+
+    /// Seconds each running key has been running, grouped by `instrument` name: (sum, longest).
+    fn in_progress(&self) -> (f64, f64) {
+        let s = self.0.state.lock().unwrap();
+        s.started
+            .values()
+            .map(|t| t.elapsed().as_secs_f64())
+            .fold((0.0, 0.0), |(sum, max), e| (sum + e, f64::max(max, e)))
     }
 
     pub fn add(&self, key: impl Into<String>) {
@@ -227,6 +238,74 @@ impl Queue {
     #[cfg(test)]
     fn pending_timers(&self) -> usize {
         self.0.timers.lock().unwrap().len()
+    }
+}
+
+/// `workqueue_unfinished_work_seconds` and `workqueue_longest_running_processor_seconds`, computed
+/// when scraped: a key that never finishes only shows up as time passing.
+mod in_progress {
+    use super::{Inner, Queue};
+    use prometheus::{
+        core::{Collector, Desc},
+        proto::MetricFamily,
+        GaugeVec, Opts,
+    };
+    use std::sync::{Mutex, OnceLock, Weak};
+
+    static QUEUES: Mutex<Vec<(String, Weak<Inner>)>> = Mutex::new(Vec::new());
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+
+    struct Gauges {
+        unfinished: GaugeVec,
+        longest: GaugeVec,
+    }
+
+    impl Collector for Gauges {
+        fn desc(&self) -> Vec<&Desc> {
+            let mut d = self.unfinished.desc();
+            d.extend(self.longest.desc());
+            d
+        }
+
+        fn collect(&self) -> Vec<MetricFamily> {
+            let mut by_name: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+            for (name, q) in QUEUES.lock().unwrap().iter() {
+                if let Some(inner) = q.upgrade() {
+                    let (sum, max) = Queue(inner).in_progress();
+                    let e = by_name.entry(name.clone()).or_default();
+                    *e = (e.0 + sum, f64::max(e.1, max));
+                }
+            }
+            for (name, (sum, max)) in by_name {
+                self.unfinished.with_label_values(&[&name]).set(sum);
+                self.longest.with_label_values(&[&name]).set(max);
+            }
+            let mut families = self.unfinished.collect();
+            families.extend(self.longest.collect());
+            families
+        }
+    }
+
+    pub fn track(name: &str, q: Weak<Inner>) {
+        REGISTERED.get_or_init(|| {
+            let gauge = |n: &str, help: &str| {
+                GaugeVec::new(Opts::new(n, help), &["name"]).expect("valid metric definition")
+            };
+            let g = Gauges {
+                unfinished: gauge(
+                    "workqueue_unfinished_work_seconds",
+                    "[BETA] How many seconds of work has done that is in progress and hasn't been observed by work_duration. Large values indicate stuck threads. One can deduce the number of stuck threads by observing the rate at which this increases.",
+                ),
+                longest: gauge(
+                    "workqueue_longest_running_processor_seconds",
+                    "[BETA] How many seconds has the longest running processor for workqueue been running.",
+                ),
+            };
+            prometheus::default_registry()
+                .register(Box::new(g))
+                .expect("registered once");
+        });
+        QUEUES.lock().unwrap().push((name.to_owned(), q));
     }
 }
 
@@ -829,6 +908,46 @@ mod tests {
         assert!(
             m.retries.get() >= 2,
             "retries_total is how an operator sees a controller hammering a failing key"
+        );
+    }
+    fn gauge(family: &str, name: &str) -> Option<f64> {
+        prometheus::gather()
+            .iter()
+            .find(|f| f.name() == family)?
+            .get_metric()
+            .iter()
+            .find(|m| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == "name" && l.value() == name)
+            })
+            .map(|m| m.get_gauge().get_value())
+    }
+
+    #[tokio::test]
+    async fn a_key_that_never_finishes_shows_as_growing_unfinished_and_longest_running_time() {
+        let q = queue();
+        q.instrument("wq-metrics-stuck");
+        q.add("a");
+        let key = q.get().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let unfinished = gauge("workqueue_unfinished_work_seconds", "wq-metrics-stuck").unwrap();
+        let longest = gauge(
+            "workqueue_longest_running_processor_seconds",
+            "wq-metrics-stuck",
+        )
+        .unwrap();
+        assert!(
+            unfinished >= 0.05 && longest >= 0.05,
+            "a wedged sync is only visible as these gauges rising: {unfinished} {longest}"
+        );
+
+        q.done(&key);
+        assert_eq!(
+            gauge("workqueue_unfinished_work_seconds", "wq-metrics-stuck"),
+            Some(0.0),
+            "a finished key must stop counting, or every alert on it never clears"
         );
     }
 }
