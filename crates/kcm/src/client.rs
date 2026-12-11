@@ -1,6 +1,7 @@
 //! The API client every controller request goes through: a client-side token bucket and
 //! `Retry-After` retry, as client-go's REST client applies to every request.
 
+use crate::metrics;
 use hyper::header::RETRY_AFTER;
 use hyper::{HeaderMap, Method, StatusCode};
 use politeia::{BearerSource, HyperApiClient, SwapConnector, ACCEPT_JSON};
@@ -113,6 +114,22 @@ impl ApiClient {
         self.inner.watch_stream_accept(url, accept, on_event).await
     }
 
+    /// `rest_client_requests_total` and `rest_client_request_duration_seconds`, per attempt.
+    fn observe(&self, method: &Method, status: Option<StatusCode>, started: Instant) {
+        let host = self
+            .inner
+            .server
+            .split_once("://")
+            .map_or(self.inner.server.as_str(), |(_, h)| h);
+        let code = status.map_or("<error>".to_owned(), |s| s.as_u16().to_string());
+        metrics::REST_CLIENT_REQUESTS
+            .with_label_values(&[&code, host, method.as_str()])
+            .inc();
+        metrics::REST_CLIENT_LATENCY
+            .with_label_values(&[host, method.as_str()])
+            .observe(started.elapsed().as_secs_f64());
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -126,7 +143,8 @@ impl ApiClient {
             if let Some(b) = &self.bucket {
                 tokio::time::sleep(b.reserve()).await;
             }
-            let r = self
+            let started = Instant::now();
+            let result = self
                 .inner
                 .request_response(
                     method.clone(),
@@ -136,7 +154,9 @@ impl ApiClient {
                     accept,
                     REQUEST_TIMEOUT,
                 )
-                .await?;
+                .await;
+            self.observe(&method, result.as_ref().ok().map(|r| r.status), started);
+            let r = result?;
             match retry_after(r.status, &r.headers) {
                 Some(wait) if retries < MAX_RETRIES => {
                     retries += 1;

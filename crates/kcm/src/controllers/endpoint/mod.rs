@@ -113,6 +113,7 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
         }
     };
     let (client, state) = (&ctx.client, &state);
+    q.instrument(NAME);
     let sync = workqueue::run(q, WORKERS, RETRY, |key| async move {
         sync_service(client, state, &key).await
     });

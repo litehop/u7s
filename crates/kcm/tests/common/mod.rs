@@ -322,6 +322,7 @@ impl Kcm {
                 .args(["--root-ca-file", &d("ca-bundle.pem")])
                 .args(["--controllers", &controllers.join(",")])
                 .arg("--use-service-account-credentials")
+                .args(["--secure-port", "0"])
                 .args(extra_args)
                 .stdout(Stdio::null())
                 .stderr(stderr)

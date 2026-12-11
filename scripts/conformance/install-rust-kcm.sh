@@ -55,7 +55,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
-ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2 --use-service-account-credentials=true ${3:-}
+ExecStart=$1 --kubeconfig=$STATE_DIR/kcm-kubeconfig --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$2 --use-service-account-credentials=true --secure-port=0 ${3:-}
 Restart=always
 RestartSec=2
 
