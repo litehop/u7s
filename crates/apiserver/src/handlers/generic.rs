@@ -1469,10 +1469,7 @@ pub(crate) fn clear_create_status(
     kind: &str,
     obj_body: &mut serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
-    // Service is registered without a status subresource flag, but upstream's
-    // `svcStrategy.PrepareForCreate` still zeroes `Status`.
-    let is_service = api_version == "v1" && kind == "Service";
-    if !has_status_subresource && !is_service {
+    if !has_status_subresource {
         return Ok(());
     }
     let incoming_status = &obj_body["status"];
@@ -6165,20 +6162,6 @@ mod set_based_selector_tests {
             result.is_empty(),
             "metadata.labels: null must degrade to \"no labels\", not panic or match \
              every selector"
-        );
-    }
-
-    #[test]
-    fn clear_create_status_drops_service_status_despite_no_status_subresource_flag() {
-        let mut body = serde_json::json!({
-            "kind": "Service",
-            "spec": {"type": "ClusterIP"},
-            "status": {"loadBalancer": {"ingress": [{"ip": "1.2.3.4"}]}}
-        });
-        clear_create_status(false, "v1", "Service", &mut body).unwrap();
-        assert!(
-            body.get("status").is_none(),
-            "a client-forged Service status.loadBalancer must not be persisted on create"
         );
     }
 

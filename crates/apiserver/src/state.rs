@@ -2103,7 +2103,7 @@ pub(crate) fn build_registry() -> HashMap<ResourceKey, ResourceMeta> {
     );
 
     // core/v1 — namespaced
-    m.insert(rk("", "v1", "services"), rm("Service", true, false));
+    m.insert(rk("", "v1", "services"), rm("Service", true, true));
     m.insert(
         rk("", "v1", "serviceaccounts"),
         rm("ServiceAccount", true, false),

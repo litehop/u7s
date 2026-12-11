@@ -75,6 +75,8 @@ pub mod scale;
 #[cfg(test)]
 mod server_owned_metadata_admission_tests;
 #[cfg(test)]
+mod service_status_tests;
+#[cfg(test)]
 mod stack_budget_tests;
 pub mod status;
 mod status_validation;

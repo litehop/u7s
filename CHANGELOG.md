@@ -28,6 +28,9 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- Service now has a `status` subresource: PUT, PATCH and server-side apply of a Service keep
+  the stored `status` (e.g. a load balancer's `status.loadBalancer.ingress`), and only
+  `services/status` writes change it, as upstream.
 - Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
   upstream does; previously a `status.loadBalancer` was persisted.
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
