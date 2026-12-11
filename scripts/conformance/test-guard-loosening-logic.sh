@@ -118,5 +118,13 @@ grep -q 'NOTICE.*06-run-sonobuoy.sh' "$TMP/out" && ok "reviewer notice printed f
   || bad "no reviewer notice for 06-run-sonobuoy.sh; a loosening there would pass unremarked"
 reset
 
+WF="$REPO/.github/workflows/guard-loosening.yaml"
+missing=""
+for f in $(sed -n '/^PINNED=(/,/^)/p' "$REPO/scripts/conformance/guard-check.sh" | grep -v 'PINNED=\|^)'); do
+  grep -qF "'$f'" "$WF" || missing="$missing $f"
+done
+[ -z "$missing" ] && ok "workflow paths cover every pinned file" \
+  || bad "workflow paths omit pinned file(s):$missing; a PR editing only those never runs the loosening check"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
