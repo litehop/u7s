@@ -2,8 +2,8 @@
 # Cross-builds an UNPUBLISHED x86_64 u7s tarball for any git ref, for burst-gate.sh --backend gcp
 # --tarball (experiments / A-B of branches). Nothing is published and the release workflow is not
 # involved. The layout mirrors scripts/build-release-tarball.sh at that ref (u7s-apiserver,
-# u7s-scheduler, kubelet, kube-controller-manager, THIRD_PARTY_LICENSES.md, manifests/*.yaml).
-# Unlike the release build, the upstream binaries are sha256-checked only (no cosign), and the
+# u7s-scheduler, every upstream binary + CNI plugin install.sh requires, THIRD_PARTY_LICENSES.md, manifests/*.yaml).
+# Upstream binaries are fetched via scripts/lib/release-fetch.sh (cosign-verified when installed), and the
 # result is an experiment artefact, never a release.
 #
 # Writes to <out-dir> (default: ./temp/experiment-tarball/<sha12>):
@@ -19,6 +19,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REF="${1:?usage: $0 <ref> [out-dir]}"
 SHA="$(git -C "$ROOT_DIR" rev-parse --verify "$REF^{commit}")"
 SHA12="${SHA:0:12}"
+FETCH_LIB="$(git -C "$ROOT_DIR" show "$SHA:scripts/lib/release-fetch.sh" 2>/dev/null || true)"
+grep -q "^stage_upstream_payload()" <<<"$FETCH_LIB" || {
+  echo "error: ref $REF predates the shared payload list (no stage_upstream_payload in scripts/lib/release-fetch.sh); rebase onto main" >&2
+  exit 1
+}
 OUT="${2:-$PWD/temp/experiment-tarball/$SHA12}"
 TARGET="x86_64-unknown-linux-gnu"
 TARBALL_NAME="u7s-gate-experiment-$SHA12-x86_64.tar.gz"
@@ -49,19 +54,9 @@ mkdir -p "$STAGE/manifests"
 BIN_DIR="${U7S_EXPERIMENT_TARGET_DIR:-$CACHE_ROOT/experiment-target}/$TARGET/release"
 cp "$BIN_DIR/u7s-apiserver" "$BIN_DIR/u7s-scheduler" "$STAGE/"
 
-for bin in kubelet kube-controller-manager; do
-  if [ ! -x "$CACHE/$bin" ]; then
-    url="https://dl.k8s.io/release/v${K8S_VERSION}/bin/linux/amd64/${bin}"
-    echo "==> fetching $url" >&2
-    curl --proto '=https' --tlsv1.2 -fL --retry 3 -o "$CACHE/$bin.tmp" "$url"
-    expected="$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "${url}.sha256")"
-    actual="$(shasum -a 256 "$CACHE/$bin.tmp" | cut -d' ' -f1)"
-    [ "$expected" = "$actual" ] || { echo "error: sha256 mismatch for $bin" >&2; exit 1; }
-    chmod +x "$CACHE/$bin.tmp"
-    mv "$CACHE/$bin.tmp" "$CACHE/$bin"
-  fi
-  cp "$CACHE/$bin" "$STAGE/"
-done
+# shellcheck source=../lib/release-fetch.sh
+. "$SRC/scripts/lib/release-fetch.sh"
+stage_upstream_payload "$STAGE" amd64 "$CACHE"
 
 install -m 0755 "$SRC/scripts/u7s-ca-refresh.sh" "$STAGE/u7s-ca-refresh"
 cp "$SRC/THIRD_PARTY_LICENSES.md" "$STAGE/"

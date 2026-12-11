@@ -73,9 +73,24 @@ fetch_k8s_binary() {
 CNI_PLUGINS_VERSION="1.9.1"
 CNI_PLUGINS_SHA256_AMD64="b98f74a0f8522f0a83867178729c1aa70f2158f90c45a2ca8fa791db1c76b303"
 CNI_PLUGINS_SHA256_ARM64="56171987d3947707c3563db2f4001bccaf50fd63468611b9f3cbecb1375ee7ec"
-# bridge + host-local + loopback: CRI-O's default conflists and flannel's
-# delegate; portmap: flannel's cni-conf chain.
-CNI_PLUGINS="bridge host-local loopback portmap"
+
+# install.sh is the single source of truth for what the tarball must ship:
+# K8S_COMPONENT_BINARIES, K8S_CLIENT_BINARIES and CNI_PLUGINS are read from it.
+# Bash builtins only: callers' tests run this under a PATH stripped to a few tools.
+INSTALL_SH="$(cd "${BASH_SOURCE[0]%/*}/.." && pwd)/install.sh"
+install_sh_list() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      "$1=\""*\") line="${line#"$1=\""}"; echo "${line%\"}"; return 0 ;;
+    esac
+  done < "$INSTALL_SH"
+  echo "error: no $1=\"...\" assignment in $INSTALL_SH" >&2
+  return 1
+}
+K8S_COMPONENT_BINARIES="$(install_sh_list K8S_COMPONENT_BINARIES)" || exit 1
+K8S_CLIENT_BINARIES="$(install_sh_list K8S_CLIENT_BINARIES)" || exit 1
+CNI_PLUGINS="$(install_sh_list CNI_PLUGINS)" || exit 1
 
 fetch_cni_plugins() {
   local dest="$1" url="$2" expected="$3" tgz actual
@@ -108,4 +123,22 @@ fetch_cni_plugins_for_arch() {
   fetch_cni_plugins "$dest" \
     "https://github.com/containernetworking/plugins/releases/download/v${CNI_PLUGINS_VERSION}/cni-plugins-linux-${arch}-v${CNI_PLUGINS_VERSION}.tgz" \
     "$pin"
+}
+
+# stage_upstream_payload <stage-dir> <amd64|arm64> <cache-dir>: stage every
+# upstream binary and CNI plugin install.sh requires (flat binaries plus
+# cni-plugins/), fetching into <cache-dir> only what is not cached yet.
+stage_upstream_payload() {
+  local stage="$1" arch="$2" cache="$3" bin
+  mkdir -p "$stage" "$cache"
+  for bin in $K8S_COMPONENT_BINARIES $K8S_CLIENT_BINARIES; do
+    [ -x "$cache/$bin" ] || fetch_k8s_binary "$cache" "$arch" "$bin"
+    cp "$cache/$bin" "$stage/"
+  done
+  [ -d "$cache/cni-plugins-v$CNI_PLUGINS_VERSION" ] || {
+    fetch_cni_plugins_for_arch "$cache/cni-plugins-v$CNI_PLUGINS_VERSION.tmp" "$arch"
+    mv "$cache/cni-plugins-v$CNI_PLUGINS_VERSION.tmp" "$cache/cni-plugins-v$CNI_PLUGINS_VERSION"
+  }
+  mkdir -p "$stage/cni-plugins"
+  cp "$cache/cni-plugins-v$CNI_PLUGINS_VERSION"/* "$stage/cni-plugins/"
 }
