@@ -396,6 +396,7 @@ async fn create_pod_from_object<S: Store>(
     // full apply_pod_create_defaults (not just apply_pod_spec_defaults) also
     // re-establishes status.phase/conditions the clear_create_status call just wiped.
     apply_pod_create_defaults(&mut obj.body);
+    super::pod_validation::validate_pod_or_invalid(&obj.body)?;
     validate_pod_sysctls(&obj.body).map_err(Status::unprocessable_entity)?;
     super::defaults::validate_pod_certificate_projections(&obj.body)
         .map_err(Status::unprocessable_entity)?;
@@ -741,6 +742,7 @@ pub(crate) async fn replace_pod<S: Store>(
             "",
             "Pod",
         )?;
+        super::pod_validation::validate_pod_or_invalid(&obj.body)?;
         validate_pod_spec_immutable(&spec_before, &obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(&state, &obj.body, Some(&stored_obj.body), &admission_ctx).await?;
@@ -1639,6 +1641,7 @@ pub(crate) async fn patch_pod<S: Store>(
         // without this, a caller holding only `patch pods` (not `pods/binding`) could set
         // spec.nodeName directly, bypassing the scheduler entirely, or rewrite containers/
         // resources/tolerations on an already-running pod a live kubelet is watching.
+        super::pod_validation::validate_pod_or_invalid(&current_obj.body)?;
         validate_pod_spec_immutable(&spec_before, &current_obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(
@@ -21100,7 +21103,7 @@ mod handler_tests {
                 "deletionTimestamp": "2025-01-01T00:00:00Z",
                 "finalizers": ["my.io/cleanup"]
             },
-            "spec": {}
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
         });
         store
             .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
@@ -21155,7 +21158,7 @@ mod handler_tests {
                 "deletionTimestamp": "2025-01-01T00:00:00Z",
                 "finalizers": ["my.io/cleanup"]
             },
-            "spec": {}
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
         });
         store
             .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
@@ -21208,7 +21211,7 @@ mod handler_tests {
                 "resourceVersion": "1",
                 "labels": {"env": "test"}
             },
-            "spec": {}
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
         });
         store
             .put(key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
@@ -22012,7 +22015,7 @@ mod handler_tests {
                 "deletionTimestamp": "2025-01-01T00:00:00Z",
                 "finalizers": ["batch.kubernetes.io/job-tracking"]
             },
-            "spec": {}
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]}
         });
         inner
             .put(
@@ -22237,7 +22240,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]},
             "status": {"phase": "Running"}
         });
         inner
@@ -22260,7 +22263,7 @@ mod handler_tests {
                 "namespace": "default",
                 "resourceVersion": "1"
             },
-            "spec": {},
+            "spec": {"containers": [{"name": "c", "image": "busybox"}]},
             "status": {"phase": "Succeeded"}
         });
         let racing_store = Arc::new(ConcurrentWriterStore::new(

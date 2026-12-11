@@ -11290,7 +11290,7 @@ mod tests {
                 "deletionTimestamp": "2026-07-22T00:00:00Z",
                 "finalizers": ["orphan"]
             },
-            "spec": { "replicas": 0, "selector": { "app": "draining-rc" } }
+            "spec": { "replicas": 0, "selector": { "app": "draining-rc" }, "template": { "metadata": { "labels": { "app": "draining-rc" } }, "spec": { "containers": [{ "name": "c", "image": "busybox" }] } } }
         });
         state
             .store
@@ -11511,7 +11511,7 @@ mod tests {
                 "deletionTimestamp": "2026-07-22T00:00:00Z",
                 "finalizers": ["orphan"]
             },
-            "spec": { "replicas": 0, "selector": { "app": "peek-rc" } }
+            "spec": { "replicas": 0, "selector": { "app": "peek-rc" }, "template": { "metadata": { "labels": { "app": "peek-rc" } }, "spec": { "containers": [{ "name": "c", "image": "busybox" }] } } }
         });
         inner
             .put(
@@ -11604,7 +11604,7 @@ mod tests {
                 "deletionTimestamp": "2026-07-22T00:00:00Z",
                 "finalizers": ["orphan"]
             },
-            "spec": { "replicas": 0, "selector": { "app": "draining-rc-dry-run" } }
+            "spec": { "replicas": 0, "selector": { "app": "draining-rc-dry-run" }, "template": { "metadata": { "labels": { "app": "draining-rc-dry-run" } }, "spec": { "containers": [{ "name": "c", "image": "busybox" }] } } }
         });
         state
             .store

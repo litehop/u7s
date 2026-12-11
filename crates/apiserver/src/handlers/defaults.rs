@@ -1382,12 +1382,21 @@ fn batch_invalid(
     obj: &serde_json::Value,
     errs: &[crate::status::FieldError],
 ) -> Result<(), crate::status::StatusError> {
+    batch_invalid_in("batch", kind, obj, errs)
+}
+
+fn batch_invalid_in(
+    group: &str,
+    kind: &str,
+    obj: &serde_json::Value,
+    errs: &[crate::status::FieldError],
+) -> Result<(), crate::status::StatusError> {
     if errs.is_empty() {
         return Ok(());
     }
     let name = obj["metadata"]["name"].as_str().unwrap_or_default();
     Err(crate::status::Status::invalid_fields(
-        "batch", kind, name, errs,
+        group, kind, name, errs,
     ))
 }
 
@@ -1409,6 +1418,11 @@ pub fn validate_resource_or_invalid(
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
     validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)?;
+    if let Some((kind, errs)) =
+        super::pod_validation::validate_embedded_pod_spec(group, plural, obj)
+    {
+        batch_invalid_in(group, kind, obj, &errs)?;
+    }
     event_invalid(group, plural, None, obj)?;
     if (group, plural) == ("batch", "cronjobs") {
         return batch_invalid(
