@@ -28,14 +28,16 @@ operator first. Every release is gated, patch releases included. Whether
    and on its own GCP VM, never concurrently with it:
    `scripts/release-gate/capacity-benchmark.sh --backend gcp --release <snapshot-tag>`.
    Commit the resulting `docs/benchmarks/<date>-<sha>-gcp/` on main and update
-   the "Latest stamped benchmark" link in [capacity.md](capacity.md); both land
-   after the tag, so the tagged CHANGELOG does not cite them. The release
-   workflow publishes on tag push, so after it finishes edit the GitHub
-   release notes (`gh release edit vX.Y.Z`) to add
-   `- Capacity benchmark (<date>, <sha>): [benchmark.md](docs/benchmarks/<date>-<sha>-gcp/benchmark.md)`.
-   A minor release is not finalised until the artefact exists and the release
-   notes link it. The numbers never gate; only the 20-pod burst gates. An INVALID or non-authoritative (Lima) artefact does not satisfy
-   this step.
+   the "Latest stamped benchmark" link in [capacity.md](capacity.md); the
+   tagged CHANGELOG omits them because the tag points at the gated commit,
+   which predates the artefact. The release workflow publishes on tag push,
+   so after it finishes edit the GitHub release notes
+   (`gh release edit vX.Y.Z`) to add
+   `- Capacity benchmark (<date>, <sha>): [benchmark.md](https://github.com/litehop/u7s/blob/main/docs/benchmarks/<date>-<sha>-gcp/benchmark.md)`.
+   A minor release cannot be tagged until its stamped artefact is committed on
+   main; after the release workflow publishes, add the link to the release
+   notes. The numbers never gate; only the 20-pod burst gates. An INVALID or
+   non-authoritative (Lima) artefact does not satisfy this step.
 4. **Release only on 3/3 PASS and an upgrade-check PASS** (minor releases
    also need the capacity artefact from step 3; its numbers are not a
    condition). On a failure,
