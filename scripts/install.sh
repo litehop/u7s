@@ -350,6 +350,11 @@ if ! kernel_supports_beep "$(uname -r)"; then
 fi
 
 BIN_DIR=/opt/u7s/bin
+# Upstream payload the tarball must ship. scripts/lib/release-fetch.sh reads these
+# three assignments (one-line, double-quoted) so the tarball builders cannot drift.
+K8S_COMPONENT_BINARIES="kubelet kube-controller-manager"
+K8S_CLIENT_BINARIES="kubectl"
+CNI_PLUGINS="bridge host-local loopback portmap"
 STATE_DIR=/var/lib/u7s
 # Flat sibling of state.db/ca.*/kubeconfig, not a subdirectory -- deleting it
 # (the mismatch-refusal escape hatch below) touches no cluster data.
@@ -2568,18 +2573,21 @@ install -d -m 0755 "$BIN_DIR"
 if [ "$WORKER_MODE" -eq 1 ]; then
   stage_binaries kubelet u7s-ca-refresh
 else
-  stage_binaries u7s-apiserver u7s-scheduler kubelet kube-controller-manager
+  # shellcheck disable=SC2086 # fixed word list
+  stage_binaries u7s-apiserver u7s-scheduler $K8S_COMPONENT_BINARIES
 fi
 
 # kubectl goes on PATH: the install and operators call it unqualified.
-BIN_DIR=/usr/local/bin stage_binaries kubectl
+# shellcheck disable=SC2086 # fixed word list
+BIN_DIR=/usr/local/bin stage_binaries $K8S_CLIENT_BINARIES
 
 # CNI plugins come from the tarball: CRI-O only Recommends a CNI-plugins
 # package and cloud-image apt disables recommends, so without them every node
 # sits NotReady forever with "failed to find plugin \"bridge\"". (flannel
 # installs its own /opt/cni/bin/flannel from its init container.)
 install -d -m 0755 /opt/cni/bin
-BIN_DIR=/opt/cni/bin stage_binaries bridge host-local loopback portmap
+# shellcheck disable=SC2086 # fixed word list
+BIN_DIR=/opt/cni/bin stage_binaries $CNI_PLUGINS
 
 KUBE_VERSION="$("$BIN_DIR/kubelet" --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sed -n 1p)"
 if [ -z "$KUBE_VERSION" ]; then
