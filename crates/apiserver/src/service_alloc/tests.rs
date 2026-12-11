@@ -2265,3 +2265,84 @@ async fn unchanged_external_traffic_policy_is_dropped_when_no_longer_externally_
     .await;
     assert_422(r, "may only be set for externally-accessible services");
 }
+
+async fn set_load_balancer_status(st: &AppState<SqliteStore>, name: &str) {
+    let key = crate::keys::object_key("services", "default", name);
+    let stored = st.store.get(&key).await.unwrap().unwrap();
+    let mut body: Value = serde_json::from_slice(&stored.value).unwrap();
+    body["status"] = json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.7"}]}});
+    st.store
+        .put(
+            key,
+            bytes::Bytes::from(body.to_string()),
+            Some(stored.revision),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn leaving_load_balancer_clears_its_status_on_patch_and_put_but_load_balancer_keeps_it() {
+    let st = state();
+    let lb = json!({"type": "LoadBalancer", "ports": [{"port": 80}]});
+    for name in ["patched", "put", "stays"] {
+        create(&st, name, lb.clone(), false).await.unwrap();
+        set_load_balancer_status(&st, name).await;
+    }
+    patch(
+        &st,
+        "patched",
+        "application/merge-patch+json",
+        json!({"spec": {"type": "ClusterIP"}}),
+    )
+    .await
+    .unwrap();
+    let mut put_body = get(&st, "put").await;
+    put_body["spec"]["type"] = json!("ClusterIP");
+    put(&st, put_body, false).await.unwrap();
+    patch(
+        &st,
+        "stays",
+        "application/merge-patch+json",
+        json!({"metadata": {"labels": {"x": "y"}}}),
+    )
+    .await
+    .unwrap();
+
+    for name in ["patched", "put"] {
+        assert!(
+            get(&st, name).await["status"]["loadBalancer"].is_null(),
+            "{name}: a ClusterIP Service must not advertise a load balancer ingress"
+        );
+    }
+    assert_eq!(
+        get(&st, "stays").await["status"]["loadBalancer"]["ingress"][0]["ip"],
+        "203.0.113.7",
+        "a Service that is still a LoadBalancer keeps its provisioned ingress"
+    );
+}
+
+#[tokio::test]
+async fn external_name_flip_frees_the_node_port_once_and_deleting_it_later_frees_nothing_else() {
+    let st = state();
+    create(&st, "a", np_spec(80, 30300), false).await.unwrap();
+    let mut a = get(&st, "a").await;
+    a["spec"]["type"] = json!("ExternalName");
+    a["spec"]["externalName"] = json!("example.com");
+    put(&st, a, false).await.unwrap();
+    assert!(
+        !held(&st, &port_key(30300)).await,
+        "the flip itself must release the nodePort"
+    );
+
+    create(&st, "b", np_spec(80, 30300), false)
+        .await
+        .expect("the released nodePort is reusable");
+    delete(&st, "a").await;
+    assert!(
+        held(&st, &port_key(30300)).await,
+        "deleting the ExternalName Service must not release the port its successor now owns"
+    );
+    delete(&st, "b").await;
+    assert!(!held(&st, &port_key(30300)).await);
+}

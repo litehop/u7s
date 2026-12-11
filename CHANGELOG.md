@@ -7,6 +7,13 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
+  `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
+  `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
+  that is not externally accessible. v0.5.0 stripped these; upstream rejects them.
+
 ### Fixed
 
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
