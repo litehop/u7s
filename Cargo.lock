@@ -2086,26 +2086,6 @@ dependencies = [
 
 [[package]]
 name = "politeia"
-version = "0.6.0"
-source = "git+https://github.com/litehop/politeia?tag=v0.6.0#13023cab3be2768965b365c238bc990f93628589"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "bytes",
- "h2",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rustls",
- "rustls-post-quantum",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tracing",
-]
-
-[[package]]
-name = "politeia"
 version = "0.7.0"
 source = "git+https://github.com/litehop/politeia?tag=v0.7.0#756e7e3bb9ebe88209dfd4d254ee05d05bd05fa6"
 dependencies = [
@@ -3700,7 +3680,7 @@ dependencies = [
  "hyper",
  "jiff",
  "libc",
- "politeia 0.7.0",
+ "politeia",
  "rcgen",
  "rustls",
  "serde",
@@ -3722,7 +3702,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hyper",
- "politeia 0.6.0",
+ "politeia",
  "rcgen",
  "rustls",
  "serde",
@@ -3762,7 +3742,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "politeia 0.6.0",
+ "politeia",
  "rcgen",
  "rustls",
  "serde",
