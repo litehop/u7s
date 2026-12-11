@@ -12,9 +12,17 @@ release ends with a `### Benchmark` line linking its stamped
 - `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
   `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
   CertificateSigningRequests and stale PodCertificateRequests are deleted.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
 
 ### Breaking
 
+- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects are
+  now validated like upstream: unknown access modes, reclaim policies and
+  volume modes, capacity keys other than `storage`, non-positive quantities,
+  malformed names, class names and selectors, and invalid volume source
+  fields are rejected with 422 instead of being stored.
 - FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
   with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
   rules and subjects, impossible queuing, edits to the mandatory `exempt` and
@@ -28,12 +36,6 @@ release ends with a `### Benchmark` line linking its stamped
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
-
-### Added
-
-- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
-  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
-  stale bundles of that signer.
 
 ### Fixed
 

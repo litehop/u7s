@@ -12,7 +12,7 @@ mod k8slib;
 mod listlib;
 mod net;
 mod parse;
-mod quantity;
+pub(crate) mod quantity;
 mod semver;
 mod stdlib;
 mod strlib;

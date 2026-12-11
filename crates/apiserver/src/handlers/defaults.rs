@@ -1437,7 +1437,7 @@ fn validate_resource_or_invalid_against(
     if let Some((kind, errs)) = super::networking_validation::validate(group, plural, old, obj) {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
-    if let Some((kind, errs)) = super::storage_validation::validate(group, plural, obj) {
+    if let Some((kind, errs)) = super::storage_validation::validate(group, plural, old, obj) {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
     if let Some((kind, errs)) = super::flowcontrol_validation::validate(group, plural, obj) {
@@ -1491,7 +1491,8 @@ fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
                 &errs,
             ))
         }),
-        ("", "services") | ("networking.k8s.io", "ingresses") => Some(|group, plural, old, new| {
+        ("", "services" | "persistentvolumes" | "persistentvolumeclaims")
+        | ("networking.k8s.io", "ingresses") => Some(|group, plural, old, new| {
             validate_resource_or_invalid_against(group, plural, Some(old), new)
         }),
         _ => None,
