@@ -1,5 +1,5 @@
 ---
-updated: 2026-12-12T03:26 JST
+updated: 2026-12-12T03:39 JST
 ---
 # Dashboard — 2026-12-12 (handoff snapshot)
 **Stance:** alpha; correctness > security > perf > features; match upstream unless a significant security/perf gain keeps API compat; timeouts minimal and measured; pre-existing is no mitigation; queue on green, never `--admin`; to operator: divergences, security, component-fit changes. HPA and the KCM port first.
@@ -7,9 +7,8 @@ updated: 2026-12-12T03:26 JST
 
 ## 🎯 Operator
 - Decide `5eqi2`: CHANGELOG `[Unreleased]` conflicts make every merge DIRTY the rest of the queue (fragments / union driver / write at release). Changes the release flow.
-- Decided: Rust KCM ships "properly, soon, not rushed": :10257 parity, port CSR cleaner, PCR cleaner, VAP status, resourceclaim, CTB publisher; delta audits not full re-runs; releases by tag push only (`--verify-tag`); `lei79` deferred; Breaking = "worked in v0.5.0, now fails or acts differently".
 
-## ▶ Queued at handoff (approved, auto-merge on green)
+## ▶ In the merge queue at handoff (approved)
 - #2660 `n7uz3` PV/PVC/VolumeAttachment validation. #2665 `rq5k7.17` KCM :10257 serving. #2666 `2jqrs`+`smnpk`+`x9q7l` Service status subresource (supersedes closed #2663).
 - If one goes DIRTY: worker merges main (keep every `[Unreleased]` entry, one heading per section), then haiku merge-only review on the new head, then the tick re-queues.
 
@@ -25,7 +24,6 @@ updated: 2026-12-12T03:26 JST
 - Validation: #2652 Service type-flip drops; #2653 workload templates/DaemonSet selector/pod container set; #2662 FlowSchema/PLC/APIService.
 - SSA: #2651 oracle wave findings; #2656 `lzetu`+`wmpve` empty-manager prune.
 - KCM: #2658 Retry-After (politeia v0.7.0); #2661 CSR + PCR cleaners; #2664 CTB publisher.
-- Earlier this session: #2632–#2649 (see git log).
 
 <!-- BEGIN AUTO: open-prs -->
 <!-- END AUTO: open-prs -->
