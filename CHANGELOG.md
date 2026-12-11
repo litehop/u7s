@@ -9,6 +9,10 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Breaking
 
+- Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
+  `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
+  `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
+  that is not externally accessible. v0.5.0 stripped these; upstream rejects them.
 - Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
@@ -20,6 +24,10 @@ release ends with a `### Benchmark` line linking its stamped
   omits its last field, or an Update that empties a map), and a non-apply write
   that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
   it absent, matching upstream.
+- A Service type change now drops every field upstream's `dropTypeDependentFields` drops
+  (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
+  `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
+  freed ports; a changed value is rejected (422) instead of silently wiped.
 
 ## [0.5.0] - 2026-12-11
 
