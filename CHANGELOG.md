@@ -7,6 +7,14 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects are
+  now validated like upstream: unknown access modes, reclaim policies and
+  volume modes, capacity keys other than `storage`, non-positive quantities,
+  malformed names, class names and selectors, and invalid volume source
+  fields are rejected with 422 instead of being stored.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

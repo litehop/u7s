@@ -788,52 +788,53 @@ mod sources {
                 #[test]
                 fn $name() {
                     let errs = with_source($key, $src);
-                    assert_reports(&errs, $field, &$msg);
+                    let msg: String = ($msg).into();
+                    assert_reports(&errs, $field, &msg);
                 }
             )*
         };
     }
 
     source_cases! {
-        host_path_requires_path: "hostPath", json!({}) => "spec.hostPath.path", "Required value".to_string();
+        host_path_requires_path: "hostPath", json!({}) => "spec.hostPath.path", "Required value";
         host_path_rejects_backsteps: "hostPath", json!({"path": "/a/../b"}) => "spec.hostPath.path", invalid("\"/a/../b\"", "must not contain '..'");
         host_path_type_enum: "hostPath", json!({"path": "/a", "type": "Dir"}) => "spec.hostPath.type",
-            "Unsupported value: \"Dir\": supported values: \"\", \"BlockDevice\", \"CharDevice\", \"Directory\", \"DirectoryOrCreate\", \"File\", \"FileOrCreate\", \"Socket\"".to_string();
-        gce_requires_pd_name_under_upstream_path: "gcePersistentDisk", json!({}) => "spec.persistentDisk.pdName", "Required value".to_string();
+            "Unsupported value: \"Dir\": supported values: \"\", \"BlockDevice\", \"CharDevice\", \"Directory\", \"DirectoryOrCreate\", \"File\", \"FileOrCreate\", \"Socket\"";
+        gce_requires_pd_name_under_upstream_path: "gcePersistentDisk", json!({}) => "spec.persistentDisk.pdName", "Required value";
         gce_partition_range: "gcePersistentDisk", json!({"pdName": "d", "partition": 256}) => "spec.persistentDisk.partition", invalid("256", "must be between 1 and 255, inclusive");
-        aws_requires_volume_id: "awsElasticBlockStore", json!({}) => "spec.awsElasticBlockStore.volumeID", "Required value".to_string();
+        aws_requires_volume_id: "awsElasticBlockStore", json!({}) => "spec.awsElasticBlockStore.volumeID", "Required value";
         aws_partition_range: "awsElasticBlockStore", json!({"volumeID": "v", "partition": -1}) => "spec.awsElasticBlockStore.partition", invalid("-1", "must be between 1 and 255, inclusive");
-        glusterfs_requires_endpoints: "glusterfs", json!({"path": "p"}) => "spec.glusterfs.endpoints", "Required value".to_string();
+        glusterfs_requires_endpoints: "glusterfs", json!({"path": "p"}) => "spec.glusterfs.endpoints", "Required value";
         glusterfs_endpoints_namespace_must_be_a_label: "glusterfs", json!({"endpoints": "e", "path": "p", "endpointsNamespace": "A.b"}) => "spec.glusterfs.endpointsNamespace", invalid("\"A.b\"", DNS_LABEL_FMT);
         glusterfs_empty_endpoints_namespace: "glusterfs", json!({"endpoints": "e", "path": "p", "endpointsNamespace": ""}) => "spec.glusterfs.endpointsNamespace", invalid("\"\"", "if the endpointnamespace is set, it must be a valid namespace name");
-        flocker_requires_a_dataset: "flocker", json!({}) => "spec.flocker", "Required value: one of datasetName and datasetUUID is required".to_string();
+        flocker_requires_a_dataset: "flocker", json!({}) => "spec.flocker", "Required value: one of datasetName and datasetUUID is required";
         flocker_dataset_name_without_slash: "flocker", json!({"datasetName": "a/b"}) => "spec.flocker.datasetName", invalid("\"a/b\"", "must not contain '/'");
         nfs_requires_absolute_path: "nfs", json!({"server": "s", "path": "rel"}) => "spec.nfs.path", invalid("\"rel\"", "must be an absolute path");
-        nfs_requires_server: "nfs", json!({"path": "/p"}) => "spec.nfs.server", "Required value".to_string();
-        rbd_requires_monitors: "rbd", json!({"image": "i"}) => "spec.rbd.monitors", "Required value".to_string();
+        nfs_requires_server: "nfs", json!({"path": "/p"}) => "spec.nfs.server", "Required value";
+        rbd_requires_monitors: "rbd", json!({"image": "i"}) => "spec.rbd.monitors", "Required value";
         quobyte_registry_host_port: "quobyte", json!({"registry": "nohost", "volume": "v"}) => "spec.quobyte.registry", invalid("\"nohost\"", "must be a host:port pair or multiple pairs separated by commas");
-        cephfs_requires_monitors: "cephfs", json!({}) => "spec.cephfs.monitors", "Required value".to_string();
+        cephfs_requires_monitors: "cephfs", json!({}) => "spec.cephfs.monitors", "Required value";
         iscsi_iqn_format: "iscsi", json!({"targetPortal": "p", "iqn": "bogus", "lun": 0}) => "spec.iscsi.iqn", invalid("\"bogus\"", "must be valid format");
         iscsi_lun_range: "iscsi", json!({"targetPortal": "p", "iqn": "iqn.2001-04.com.example:s", "lun": 256}) => "spec.iscsi.lun", invalid("256", "must be between 0 and 255, inclusive");
-        iscsi_chap_requires_secret_ref: "iscsi", json!({"targetPortal": "p", "iqn": "iqn.2001-04.com.example:s", "chapAuthSession": true}) => "spec.iscsi.secretRef", "Required value".to_string();
-        cinder_secret_ref_requires_namespace: "cinder", json!({"volumeID": "v", "secretRef": {"name": "n"}}) => "spec.cinder.secretRef.namespace", "Required value".to_string();
-        fc_requires_wwns_or_wwids: "fc", json!({}) => "spec.fc.targetWWNs", "Required value: must specify either targetWWNs or wwids, but not both".to_string();
+        iscsi_chap_requires_secret_ref: "iscsi", json!({"targetPortal": "p", "iqn": "iqn.2001-04.com.example:s", "chapAuthSession": true}) => "spec.iscsi.secretRef", "Required value";
+        cinder_secret_ref_requires_namespace: "cinder", json!({"volumeID": "v", "secretRef": {"name": "n"}}) => "spec.cinder.secretRef.namespace", "Required value";
+        fc_requires_wwns_or_wwids: "fc", json!({}) => "spec.fc.targetWWNs", "Required value: must specify either targetWWNs or wwids, but not both";
         fc_wwns_and_wwids_are_exclusive: "fc", json!({"targetWWNs": ["a"], "wwids": ["b"], "lun": 0}) => "spec.fc.targetWWNs", invalid("[]string{\"a\"}", "targetWWNs and wwids can not be specified simultaneously");
-        fc_wwns_require_lun: "fc", json!({"targetWWNs": ["a"]}) => "spec.fc.lun", "Required value: lun is required if targetWWNs is specified".to_string();
-        flex_volume_requires_driver: "flexVolume", json!({}) => "spec.flexVolume.driver", "Required value".to_string();
+        fc_wwns_require_lun: "fc", json!({"targetWWNs": ["a"]}) => "spec.fc.lun", "Required value: lun is required if targetWWNs is specified";
+        flex_volume_requires_driver: "flexVolume", json!({}) => "spec.flexVolume.driver", "Required value";
         flex_volume_reserves_kubernetes_option_namespaces: "flexVolume", json!({"driver": "d", "options": {"x.k8s.io/o": "v"}}) => "spec.flexVolume.options[x.k8s.io/o]", invalid("\"x.k8s.io/o\"", "kubernetes.io and k8s.io namespaces are reserved");
-        azure_file_requires_share_name: "azureFile", json!({"secretName": "s"}) => "spec.azureFile.shareName", "Required value".to_string();
-        vsphere_requires_volume_path: "vsphereVolume", json!({}) => "spec.vsphereVolume.volumePath", "Required value".to_string();
-        photon_requires_pd_id: "photonPersistentDisk", json!({}) => "spec.photonPersistentDisk.pdID", "Required value".to_string();
-        portworx_requires_volume_id: "portworxVolume", json!({}) => "spec.portworxVolume.volumeID", "Required value".to_string();
-        azure_disk_caching_mode_enum: "azureDisk", json!({"diskName": "d", "diskURI": "https://x", "cachingMode": "Fast"}) => "spec.azureDisk.cachingMode", "Unsupported value: \"Fast\": supported values: \"None\", \"ReadOnly\", \"ReadWrite\"".to_string();
-        azure_disk_managed_uri_prefix: "azureDisk", json!({"diskName": "d", "diskURI": "https://x", "kind": "Managed"}) => "spec.azureDisk.diskURI", "Unsupported value: \"https://x\": supported values: \"/subscriptions/{sub-id}/resourcegroups/{group-name}/providers/microsoft.compute/disks/{disk-id}\"".to_string();
-        azure_disk_defaulted_kind_requires_https_uri: "azureDisk", json!({"diskName": "d", "diskURI": "/subscriptions/x"}) => "spec.azureDisk.diskURI", "Unsupported value: \"/subscriptions/x\": supported values: \"https://{account-name}.blob.core.windows.net/{container-name}/{disk-name}.vhd\"".to_string();
-        scale_io_requires_gateway: "scaleIO", json!({"system": "s", "volumeName": "v"}) => "spec.scaleIO.gateway", "Required value".to_string();
-        local_requires_path: "local", json!({}) => "spec.local.path", "Required value".to_string();
+        azure_file_requires_share_name: "azureFile", json!({"secretName": "s"}) => "spec.azureFile.shareName", "Required value";
+        vsphere_requires_volume_path: "vsphereVolume", json!({}) => "spec.vsphereVolume.volumePath", "Required value";
+        photon_requires_pd_id: "photonPersistentDisk", json!({}) => "spec.photonPersistentDisk.pdID", "Required value";
+        portworx_requires_volume_id: "portworxVolume", json!({}) => "spec.portworxVolume.volumeID", "Required value";
+        azure_disk_caching_mode_enum: "azureDisk", json!({"diskName": "d", "diskURI": "https://x", "cachingMode": "Fast"}) => "spec.azureDisk.cachingMode", "Unsupported value: \"Fast\": supported values: \"None\", \"ReadOnly\", \"ReadWrite\"";
+        azure_disk_managed_uri_prefix: "azureDisk", json!({"diskName": "d", "diskURI": "https://x", "kind": "Managed"}) => "spec.azureDisk.diskURI", "Unsupported value: \"https://x\": supported values: \"/subscriptions/{sub-id}/resourcegroups/{group-name}/providers/microsoft.compute/disks/{disk-id}\"";
+        azure_disk_defaulted_kind_requires_https_uri: "azureDisk", json!({"diskName": "d", "diskURI": "/subscriptions/x"}) => "spec.azureDisk.diskURI", "Unsupported value: \"/subscriptions/x\": supported values: \"https://{account-name}.blob.core.windows.net/{container-name}/{disk-name}.vhd\"";
+        scale_io_requires_gateway: "scaleIO", json!({"system": "s", "volumeName": "v"}) => "spec.scaleIO.gateway", "Required value";
+        local_requires_path: "local", json!({}) => "spec.local.path", "Required value";
         storageos_volume_name_is_dns_label: "storageos", json!({"volumeName": "A_b"}) => "spec.storageos.volumeName", invalid("\"A_b\"", DNS_LABEL_FMT);
-        storageos_secret_ref_requires_namespace: "storageos", json!({"volumeName": "v", "secretRef": {"name": "n"}}) => "spec.storageos.secretRef.namespace", "Required value".to_string();
-        csi_requires_volume_handle: "csi", json!({"driver": "d.example.com"}) => "spec.csi.volumeHandle", "Required value".to_string();
+        storageos_secret_ref_requires_namespace: "storageos", json!({"volumeName": "v", "secretRef": {"name": "n"}}) => "spec.storageos.secretRef.namespace", "Required value";
+        csi_requires_volume_handle: "csi", json!({"driver": "d.example.com"}) => "spec.csi.volumeHandle", "Required value";
         csi_driver_name_is_dns_subdomain: "csi", json!({"driver": "bad_driver", "volumeHandle": "h"}) => "spec.csi.driver", invalid("\"bad_driver\"", SUBDOMAIN_FMT);
         csi_secret_ref_name_is_dns_subdomain: "csi", json!({"driver": "d.example.com", "volumeHandle": "h", "nodePublishSecretRef": {"name": "Bad_Name", "namespace": "ns"}}) => "spec.csi.nodePublishSecretRef.name", invalid("\"Bad_Name\"", SUBDOMAIN_FMT);
     }
