@@ -2827,7 +2827,11 @@ pub(crate) fn apply_status_patch(
 ) -> Result<serde_json::Value, crate::status::StatusError> {
     let mut result = stored.clone();
     if let Some(patch_status) = patch.get("status") {
-        if result["status"].is_object() && patch_status.is_object() {
+        if patch_status.is_null() {
+            if let Some(m) = result.as_object_mut() {
+                m.remove("status");
+            }
+        } else if result["status"].is_object() && patch_status.is_object() {
             // Merge fields individually so we can handle arrays with strategic merge keys.
             if let Some(patch_obj) = patch_status.as_object() {
                 for (key, val) in patch_obj {
@@ -2838,6 +2842,10 @@ pub(crate) fn apply_status_patch(
                         // kubelet to detect a phantom diff on every GET and continuously
                         // recreate the pod sandbox, preventing Job pods from ever completing.
                         continue;
+                    } else if val.is_null() {
+                        if let Some(m) = result["status"].as_object_mut() {
+                            m.remove(key);
+                        }
                     } else if key == "conditions" {
                         // Strategic merge by .type — patch conditions override stored ones by type,
                         // but stored conditions not present in the patch are preserved.
@@ -4547,6 +4555,48 @@ mod status_tests {
         assert!(
             containers_ready.is_some(),
             "ContainersReady condition must be added by the patch"
+        );
+    }
+
+    /// `status.<key>: null` in a merge patch deletes the key (RFC 7396). Storing the null made
+    /// `kubectl patch --subresource=status` leave a literal `null` that clients could not
+    /// distinguish from an unset field, and broke the "patch pod status" conformance flow.
+    #[test]
+    fn apply_status_patch_null_member_deletes_the_key() {
+        let stored = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "ns", "resourceVersion": "1"},
+            "spec": {},
+            "status": {"phase": "Running", "message": "m", "conditions": [{"type": "Ready", "status": "True"}]}
+        });
+        let patch =
+            serde_json::json!({"status": {"message": null, "conditions": null, "reason": null}});
+
+        let result = apply_status_patch(&stored, &patch).unwrap();
+
+        let status = result["status"].as_object().unwrap();
+        assert_eq!(status.get("phase"), Some(&serde_json::json!("Running")));
+        for key in ["message", "conditions", "reason"] {
+            assert!(
+                !status.contains_key(key),
+                "status.{key}: null must delete the key, got {status:?}"
+            );
+        }
+    }
+
+    /// `status: null` deletes the whole status instead of storing `status: null`.
+    #[test]
+    fn apply_status_patch_null_status_deletes_status() {
+        let stored = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "p", "namespace": "ns", "resourceVersion": "1"},
+            "spec": {},
+            "status": {"phase": "Running"}
+        });
+        let result = apply_status_patch(&stored, &serde_json::json!({"status": null})).unwrap();
+        assert!(
+            result.get("status").is_none(),
+            "status: null must delete the key, got {result}"
         );
     }
 

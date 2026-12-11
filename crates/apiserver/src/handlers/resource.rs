@@ -13484,6 +13484,50 @@ mod tests {
         .map(|_| ())
     }
 
+    /// `spec.<key>: null` on the main resource deletes the key for both patch flavours
+    /// (RFC 7396 / strategic merge); a stored null is indistinguishable from unset to clients.
+    #[tokio::test]
+    async fn main_resource_patch_null_deletes_key_for_both_patch_types() {
+        use axum::extract::{Path, State};
+        for ct in [
+            "application/merge-patch+json",
+            "application/strategic-merge-patch+json",
+        ] {
+            let (store, state) = deletion_guard_state().await;
+            let key = seed_lease(&store, "nulled", serde_json::json!({})).await;
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static(ct),
+            );
+            patch_namespaced_resource(
+                State(state),
+                Path((
+                    "coordination.k8s.io".into(),
+                    "v1".into(),
+                    "default".into(),
+                    "leases".into(),
+                    "nulled".into(),
+                )),
+                axum::extract::Query(PatchQuery::default()),
+                test_user(),
+                headers,
+                bytes::Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({"spec": {"holderIdentity": null}}))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{ct}: {e:?}"));
+            let v: serde_json::Value =
+                serde_json::from_slice(&store.get(&key).await.unwrap().unwrap().value).unwrap();
+            assert!(
+                v["spec"].get("holderIdentity").is_none(),
+                "{ct}: spec.holderIdentity: null must delete the key, got {v}"
+            );
+        }
+    }
+
     /// PUT of an existing object without a resourceVersion: 422 for a kind whose strategy
     /// forbids unconditional update (a blind overwrite would clobber concurrent writers, e.g.
     /// two leader-election candidates), 200 for one that allows it; a stated resourceVersion
