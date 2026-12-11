@@ -21,7 +21,7 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Changed
 
-- The control plane's controller manager is `u7s-kcm` (31 controllers,
+- The control plane's controller manager is `u7s-kcm` (32 controllers,
   including the horizontal pod autoscaler), signed and packaged with
   `u7s-apiserver` and `u7s-scheduler`. A CA-bundle change restarts it, and a
   re-run of `install.sh` rewrites its unit rather than editing it.
