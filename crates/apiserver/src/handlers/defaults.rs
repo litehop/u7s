@@ -1414,6 +1414,17 @@ pub fn validate_resource_or_invalid(
     plural: &str,
     obj: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
+    validate_resource_or_invalid_against(group, plural, None, obj)
+}
+
+/// `old` is the stored object on update; it lets the networking kinds keep accepting values
+/// upstream grandfathers.
+fn validate_resource_or_invalid_against(
+    group: &str,
+    plural: &str,
+    old: Option<&serde_json::Value>,
+    obj: &serde_json::Value,
+) -> Result<(), crate::status::StatusError> {
     if (group, plural) == ("batch", "jobs") {
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
@@ -1423,7 +1434,7 @@ pub fn validate_resource_or_invalid(
     {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
-    if let Some((kind, errs)) = super::networking_validation::validate(group, plural, obj) {
+    if let Some((kind, errs)) = super::networking_validation::validate(group, plural, old, obj) {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
     event_invalid(group, plural, None, obj)?;
@@ -1470,6 +1481,9 @@ fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
                 name,
                 &errs,
             ))
+        }),
+        ("", "services") | ("networking.k8s.io", "ingresses") => Some(|group, plural, old, new| {
+            validate_resource_or_invalid_against(group, plural, Some(old), new)
         }),
         _ => None,
     }

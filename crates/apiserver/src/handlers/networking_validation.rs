@@ -1,9 +1,9 @@
 //! Field validation for Service, Ingress, IngressClass and IPAddress, mirroring upstream
 //! release-1.37 `pkg/apis/core/validation` (`validateService`) and
 //! `pkg/apis/networking/validation` (`ValidateIngressSpec`, `validateIngressClassSpec`,
-//! `ValidateIPAddress`). Each returns every error, like a `field.ErrorList`. Rules that depend
-//! on the stored object (grandfathered values on update) are not ported: every value is
-//! validated as on create.
+//! `ValidateIPAddress`). Each returns every error, like a `field.ErrorList`. On update, values
+//! upstream grandfathers (Service externalIPs and source ranges, Ingress tls secretName and
+//! wildcard-host rule values) stay allowed when the stored object already held an invalid one.
 
 use super::networking_validation_format::{
     domain_prefixed_path_errors, endpoint_ip_errors, is_path_segment_name, is_valid_port_name,
@@ -18,7 +18,8 @@ use serde_json::Value;
 const MAX_INGRESS_CLASS_CONTROLLER: usize = 250;
 const INVALID_PATH_SEQUENCES: [&str; 5] = ["//", "/./", "/../", "%2f", "%2F"];
 const INVALID_PATH_SUFFIXES: [&str; 2] = ["/..", "/."];
-const LB_SOURCE_RANGES_ANNOTATION: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
+pub(super) const LB_SOURCE_RANGES_ANNOTATION: &str =
+    "service.beta.kubernetes.io/load-balancer-source-ranges";
 
 fn invalid_each(errs: &mut Vec<FieldError>, path: &str, value: &str, msgs: Vec<String>) {
     errs.extend(
@@ -37,7 +38,7 @@ fn len(v: &Value) -> usize {
 
 /// Runs before defaulting and ClusterIP allocation, so a missing `type` is ClusterIP and the
 /// headless marker may sit in either `clusterIP` or `clusterIPs`.
-fn validate_service(obj: &Value) -> Vec<FieldError> {
+fn validate_service(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
     let spec = &obj["spec"];
     let mut errs = Vec::new();
     let ty = spec["type"].as_str().filter(|t| !t.is_empty());
@@ -148,6 +149,16 @@ fn validate_service(obj: &Value) -> Vec<FieldError> {
             ));
         }
     }
+    let old_strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|s| s.as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let old_spec = old.map(|o| &o["spec"]);
+    let existing_ips = old_spec.map_or_else(Vec::new, |s| old_strings(&s["externalIPs"]));
+    let existing_ips: Vec<&str> = existing_ips.iter().map(String::as_str).collect();
     for (i, ip) in spec["externalIPs"]
         .as_array()
         .map_or(&[][..], Vec::as_slice)
@@ -156,7 +167,7 @@ fn validate_service(obj: &Value) -> Vec<FieldError> {
     {
         let at = format!("spec.externalIPs[{i}]");
         let ip = ip.as_str().unwrap_or_default();
-        let legacy = legacy_ip_errors(&at, ip, &[]);
+        let legacy = legacy_ip_errors(&at, ip, &existing_ips);
         errs.extend(if legacy.is_empty() {
             endpoint_ip_errors(&at, ip)
         } else {
@@ -174,12 +185,15 @@ fn validate_service(obj: &Value) -> Vec<FieldError> {
                 "may only be used when `type` is 'LoadBalancer'",
             ));
         }
+        let existing =
+            old_spec.map_or_else(Vec::new, |s| old_strings(&s["loadBalancerSourceRanges"]));
+        let existing: Vec<&str> = existing.iter().map(|s| s.trim()).collect();
         for (i, range) in ranges.iter().enumerate() {
             let range = range.as_str().unwrap_or_default().trim();
             errs.extend(legacy_cidr_errors(
                 &format!("spec.LoadBalancerSourceRanges[{i}]"),
                 range,
-                &[],
+                &existing,
             ));
         }
     } else if let Some(val) = annotation {
@@ -190,8 +204,11 @@ fn validate_service(obj: &Value) -> Vec<FieldError> {
                 "may only be used when `type` is 'LoadBalancer'",
             ));
         }
+        let unchanged = old.is_some_and(|o| {
+            o["metadata"]["annotations"][LB_SOURCE_RANGES_ANNOTATION].as_str() == Some(val)
+        });
         let val = val.trim();
-        if !val.is_empty() {
+        if !unchanged && !val.is_empty() {
             for cidr in val.split(',') {
                 errs.extend(legacy_cidr_errors(&at, cidr.trim(), &[]));
             }
@@ -308,10 +325,91 @@ fn path_segment_or_required(errs: &mut Vec<FieldError>, path: &str, v: &Value) {
     }
 }
 
+/// `validateIngressRuleValue`.
+fn ingress_rule_value_errors(rule: &Value, i: usize, errs: &mut Vec<FieldError>) {
+    let http = &rule["http"];
+    if http.is_null() {
+        return;
+    }
+    let http_path = format!("spec.rules[{i}].http");
+    let paths = http["paths"].as_array().map_or(&[][..], Vec::as_slice);
+    if paths.is_empty() {
+        errs.push(FieldError::required(&format!("{http_path}.paths"), ""));
+    }
+    for (j, p) in paths.iter().enumerate() {
+        let p_path = format!("{http_path}.paths[{j}]");
+        let path = p["path"].as_str().unwrap_or_default();
+        match p["pathType"].as_str() {
+            None => {
+                errs.push(FieldError::required(
+                    &format!("{p_path}.pathType"),
+                    "pathType must be specified",
+                ));
+                continue;
+            }
+            Some("Exact" | "Prefix") => {
+                let at = format!("{p_path}.path");
+                if !path.starts_with('/') {
+                    errs.push(FieldError::invalid(
+                        &at,
+                        go_quote(path),
+                        "must be an absolute path",
+                    ));
+                }
+                for seq in INVALID_PATH_SEQUENCES.iter().filter(|s| path.contains(**s)) {
+                    errs.push(FieldError::invalid(
+                        &at,
+                        go_quote(path),
+                        format!("must not contain '{seq}'"),
+                    ));
+                }
+                for suffix in INVALID_PATH_SUFFIXES.iter().filter(|s| path.ends_with(**s)) {
+                    errs.push(FieldError::invalid(
+                        &at,
+                        go_quote(path),
+                        format!("cannot end with '{suffix}'"),
+                    ));
+                }
+            }
+            Some("ImplementationSpecific") if !path.is_empty() && !path.starts_with('/') => {
+                errs.push(FieldError::invalid(
+                    &format!("{p_path}.path"),
+                    go_quote(path),
+                    "must be an absolute path",
+                ));
+            }
+            Some("ImplementationSpecific") => {}
+            Some(other) => errs.push(FieldError::not_supported(
+                &format!("{p_path}.pathType"),
+                go_quote(other),
+                "\"Exact\", \"ImplementationSpecific\", \"Prefix\"",
+            )),
+        }
+        ingress_backend_errors(&p["backend"], &format!("{p_path}.backend"), errs);
+    }
+}
+
 /// `ValidateIngressSpec`.
-fn validate_ingress(obj: &Value) -> Vec<FieldError> {
+fn validate_ingress(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
     let spec = &obj["spec"];
     let mut errs = Vec::new();
+    let old_spec = old.map(|o| &o["spec"]);
+    let allow_invalid_secret_name = old_spec.is_some_and(|s| {
+        s["tls"].as_array().into_iter().flatten().any(|t| {
+            t["secretName"]
+                .as_str()
+                .is_some_and(|n| !n.is_empty() && !is_dns1123_subdomain(n).is_empty())
+        })
+    });
+    let allow_invalid_wildcard_host_rule = old_spec.is_some_and(|s| {
+        s["rules"].as_array().into_iter().flatten().any(|r| {
+            r["host"].as_str().is_some_and(|h| h.contains('*')) && {
+                let mut e = Vec::new();
+                ingress_rule_value_errors(r, 0, &mut e);
+                !e.is_empty()
+            }
+        })
+    });
     let rules = spec["rules"].as_array().map_or(&[][..], Vec::as_slice);
     if rules.is_empty() && spec["defaultBackend"].is_null() {
         let shown = if spec["rules"].is_array() {
@@ -340,65 +438,9 @@ fn validate_ingress(obj: &Value) -> Vec<FieldError> {
             }
             invalid_each(&mut errs, &at, host, host_errors(host));
         }
-        let http = &rule["http"];
-        if http.is_null() {
-            continue;
-        }
-        let http_path = format!("spec.rules[{i}].http");
-        let paths = http["paths"].as_array().map_or(&[][..], Vec::as_slice);
-        if paths.is_empty() {
-            errs.push(FieldError::required(&format!("{http_path}.paths"), ""));
-        }
-        for (j, p) in paths.iter().enumerate() {
-            let p_path = format!("{http_path}.paths[{j}]");
-            let path = p["path"].as_str().unwrap_or_default();
-            match p["pathType"].as_str() {
-                None => {
-                    errs.push(FieldError::required(
-                        &format!("{p_path}.pathType"),
-                        "pathType must be specified",
-                    ));
-                    continue;
-                }
-                Some("Exact" | "Prefix") => {
-                    let at = format!("{p_path}.path");
-                    if !path.starts_with('/') {
-                        errs.push(FieldError::invalid(
-                            &at,
-                            go_quote(path),
-                            "must be an absolute path",
-                        ));
-                    }
-                    for seq in INVALID_PATH_SEQUENCES.iter().filter(|s| path.contains(**s)) {
-                        errs.push(FieldError::invalid(
-                            &at,
-                            go_quote(path),
-                            format!("must not contain '{seq}'"),
-                        ));
-                    }
-                    for suffix in INVALID_PATH_SUFFIXES.iter().filter(|s| path.ends_with(**s)) {
-                        errs.push(FieldError::invalid(
-                            &at,
-                            go_quote(path),
-                            format!("cannot end with '{suffix}'"),
-                        ));
-                    }
-                }
-                Some("ImplementationSpecific") if !path.is_empty() && !path.starts_with('/') => {
-                    errs.push(FieldError::invalid(
-                        &format!("{p_path}.path"),
-                        go_quote(path),
-                        "must be an absolute path",
-                    ));
-                }
-                Some("ImplementationSpecific") => {}
-                Some(other) => errs.push(FieldError::not_supported(
-                    &format!("{p_path}.pathType"),
-                    go_quote(other),
-                    "\"Exact\", \"ImplementationSpecific\", \"Prefix\"",
-                )),
-            }
-            ingress_backend_errors(&p["backend"], &format!("{p_path}.backend"), &mut errs);
+        let wildcard_host = rule["host"].as_str().is_some_and(|h| h.contains('*'));
+        if !(wildcard_host && allow_invalid_wildcard_host_rule) {
+            ingress_rule_value_errors(rule, i, &mut errs);
         }
     }
     for (i, tls) in spec["tls"]
@@ -421,7 +463,10 @@ fn validate_ingress(obj: &Value) -> Vec<FieldError> {
                 host_errors(host),
             );
         }
-        if let Some(secret) = tls["secretName"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(secret) = tls["secretName"]
+            .as_str()
+            .filter(|s| !allow_invalid_secret_name && !s.is_empty())
+        {
             invalid_each(
                 &mut errs,
                 &format!("spec.tls[{i}].secretName"),
@@ -539,11 +584,12 @@ fn validate_ip_address(obj: &Value) -> Vec<FieldError> {
 pub(crate) fn validate(
     group: &str,
     plural: &str,
+    old: Option<&Value>,
     obj: &Value,
 ) -> Option<(&'static str, Vec<FieldError>)> {
     Some(match (group, plural) {
-        ("", "services") => ("Service", validate_service(obj)),
-        ("networking.k8s.io", "ingresses") => ("Ingress", validate_ingress(obj)),
+        ("", "services") => ("Service", validate_service(obj, old)),
+        ("networking.k8s.io", "ingresses") => ("Ingress", validate_ingress(obj, old)),
         ("networking.k8s.io", "ingressclasses") => ("IngressClass", validate_ingress_class(obj)),
         ("networking.k8s.io", "ipaddresses") => ("IPAddress", validate_ip_address(obj)),
         _ => return None,

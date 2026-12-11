@@ -2171,8 +2171,8 @@ pub(crate) async fn do_patch<S: Store>(
         // Capture the Service spec before patch: maybe_allocate_cluster_ip (below, after the
         // patch is applied) needs the stored clusterIPs/ipFamilies/type to resolve the new
         // families and to reject a patch that repoints an allocated clusterIP.
-        let svc_spec_before_patch = if group.is_empty() && plural == "services" {
-            Some(current.body["spec"].clone())
+        let svc_before_patch = if group.is_empty() && plural == "services" {
+            Some(current.body.clone())
         } else {
             None
         };
@@ -2343,7 +2343,7 @@ pub(crate) async fn do_patch<S: Store>(
         if group.is_empty() && plural == "services" {
             if state.deny_service_external_ips {
                 super::defaults::deny_service_external_ips(
-                    svc_spec_before_patch.as_ref(),
+                    svc_before_patch.as_ref().map(|o| &o["spec"]),
                     &current.body["spec"],
                 )
                 .map_err(Status::forbidden)?;
@@ -2352,7 +2352,7 @@ pub(crate) async fn do_patch<S: Store>(
                 state,
                 ns.unwrap_or_default(),
                 name,
-                svc_spec_before_patch.as_ref(),
+                svc_before_patch.as_ref(),
                 &mut current.body,
                 dry_run,
             )
@@ -2552,7 +2552,7 @@ pub(crate) async fn do_patch<S: Store>(
                     state,
                     ns.unwrap_or_default(),
                     name,
-                    svc_spec_before_patch.as_ref(),
+                    svc_before_patch.as_ref().map(|o| &o["spec"]),
                     &mut current.body,
                     auto_cluster_ip,
                     dry_run,
@@ -3971,7 +3971,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         let (
             spec_before_replace,
             pvc_spec_before_replace,
-            svc_spec_before_replace,
+            svc_before_replace,
             stored_status,
             stored_generation,
             stored_uid,
@@ -4062,11 +4062,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             // Captured pre-`apply_defaults` for the same reason as pvc_spec_before_replace above:
             // maybe_allocate_cluster_ip needs the stored spec's already-defaulted
             // clusterIPs/ipFamilies/type to resolve and compare against.
-            let svc_spec_before_replace = if is_service {
-                parsed.as_ref().map(|v| v["spec"].clone())
-            } else {
-                None
-            };
+            let svc_before_replace = if is_service { parsed.clone() } else { None };
             let status = if meta.has_status_subresource {
                 parsed.as_ref().map(|v| v["status"].clone())
             } else {
@@ -4095,7 +4091,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
             (
                 spec,
                 pvc_spec_before_replace,
-                svc_spec_before_replace,
+                svc_before_replace,
                 status,
                 generation,
                 uid,
@@ -4186,7 +4182,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         if group.is_empty() && plural == "services" {
             if state.deny_service_external_ips {
                 super::defaults::deny_service_external_ips(
-                    svc_spec_before_replace.as_ref(),
+                    svc_before_replace.as_ref().map(|o| &o["spec"]),
                     &obj.body["spec"],
                 )
                 .map_err(Status::forbidden)?;
@@ -4195,7 +4191,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
                 &state,
                 &ns,
                 &name,
-                svc_spec_before_replace.as_ref(),
+                svc_before_replace.as_ref(),
                 &mut obj.body,
                 replace_query.is_dry_run(),
             )
@@ -4334,7 +4330,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
                     &state,
                     &ns,
                     &name,
-                    svc_spec_before_replace.as_ref(),
+                    svc_before_replace.as_ref().map(|o| &o["spec"]),
                     &mut obj.body,
                     auto_cluster_ip,
                     replace_query.is_dry_run(),
@@ -5237,15 +5233,16 @@ pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
     state: &AppState<S>,
     ns: &str,
     name: &str,
-    old_spec: Option<&serde_json::Value>,
+    old: Option<&serde_json::Value>,
     body: &mut serde_json::Value,
     dry_run: bool,
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
+    let old_spec = old.map(|o| &o["spec"]);
     if let Some(old) = old_spec {
         super::networking_validation::drop_external_name_ip_fields(old, &mut body["spec"]);
     }
     // Rejected before any address is taken from the pool; rejecting after would leak it.
-    super::defaults::validate_resource_or_invalid("", "services", body)?;
+    super::defaults::validate_resource_update_or_invalid("", "services", old, body)?;
     if body["spec"]["type"].as_str() == Some("ExternalName") {
         return Ok(None);
     }
@@ -25779,6 +25776,7 @@ mod tests {
 
         let state = make_state_with_cidr_for_resource_tests("10.96.0.0/12");
         let ns = "default";
+        let sentinel = format!("{}10.96.0.7", crate::state::SERVICE_IP_PREFIX);
         let svc = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Service",
@@ -25795,6 +25793,13 @@ mod tests {
         )
         .await
         .expect("Service create with static clusterIP must succeed");
+        {
+            use u7s_store::Store as _;
+            assert!(
+                state.store.get(&sentinel).await.unwrap().is_some(),
+                "precondition: the static clusterIP must be reserved before the flip"
+            );
+        }
 
         // The patch leaves clusterIP/clusterIPs/ipFamilies untouched, as a client flipping the
         // type does.
@@ -25810,7 +25815,7 @@ mod tests {
             axum::http::HeaderValue::from_static("application/strategic-merge-patch+json"),
         );
         let resp = patch_namespaced_resource(
-            State(state),
+            State(state.clone()),
             Path((
                 "".into(),
                 "v1".into(),
@@ -25842,6 +25847,30 @@ mod tests {
             "an ExternalName Service must end up with clusterIP cleared, matching \
              default_service_spec"
         );
+
+        {
+            use u7s_store::Store as _;
+            assert!(
+                state.store.get(&sentinel).await.unwrap().is_none(),
+                "the wiped clusterIP must be released, or the pool slot leaks forever"
+            );
+        }
+        let reuse = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "cip-reuse-svc", "namespace": ns },
+            "spec": { "type": "ClusterIP", "clusterIP": "10.96.0.7", "ports": [{ "port": 80 }] }
+        });
+        create_namespaced_resource(
+            State(state),
+            Path(("".into(), "v1".into(), ns.into(), "services".into())),
+            Query(CreateQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&reuse).unwrap()),
+        )
+        .await
+        .expect("the released clusterIP must be allocatable again");
     }
 
     // ---------------------------------------------------------------------------

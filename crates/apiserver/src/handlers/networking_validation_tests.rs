@@ -315,7 +315,7 @@ async fn rejected_service_never_takes_a_cluster_ip() {
 #[test]
 fn headless_and_external_name_services_need_no_ports() {
     let ok = |spec: Value| {
-        super::networking_validation::validate("", "services", &json!({"spec": spec}))
+        super::networking_validation::validate("", "services", None, &json!({"spec": spec}))
             .unwrap()
             .1
             .is_empty()
@@ -332,7 +332,7 @@ fn headless_and_external_name_services_need_no_ports() {
 }
 
 fn field_errors(group: &str, plural: &str, obj: Value) -> Vec<(String, &'static str, String)> {
-    super::networking_validation::validate(group, plural, &obj)
+    super::networking_validation::validate(group, plural, None, &obj)
         .unwrap()
         .1
         .into_iter()
@@ -1247,4 +1247,140 @@ fn ip_address_parent_reference_names_must_be_safe_path_segments() {
         &parent(json!({"resource": "services", "name": "s", "namespace": "ns"})),
         "core-group parent",
     );
+}
+
+mod ratchet {
+    use super::super::defaults::{
+        validate_resource_or_invalid as create, validate_resource_update_or_invalid as update,
+    };
+    use super::super::networking_validation::LB_SOURCE_RANGES_ANNOTATION;
+    use serde_json::{json, Value};
+
+    const NET: &str = "networking.k8s.io";
+
+    fn svc(spec: Value, annotations: Value) -> Value {
+        let mut s = json!({"ports": [{"port": 80, "targetPort": 80}]});
+        for (k, v) in spec.as_object().unwrap() {
+            s[k] = v.clone();
+        }
+        json!({"metadata": {"name": "s", "annotations": annotations}, "spec": s})
+    }
+
+    fn ing(spec: Value) -> Value {
+        json!({"metadata": {"name": "i"}, "spec": spec})
+    }
+
+    fn relabel(mut obj: Value) -> Value {
+        obj["metadata"]["labels"] = json!({"touched": "yes"});
+        obj
+    }
+
+    /// The three ratchet properties for one grandfathered value: create stays strict, a label
+    /// patch on a stored object holding it passes, and a write whose stored object did not
+    /// hold it (`clean_old`) still 422s when it introduces it.
+    fn check(group: &str, plural: &str, bad: &Value, clean_old: &Value, why: &str) {
+        assert!(
+            create(group, plural, bad).is_err(),
+            "{why}: create must stay strict"
+        );
+        assert!(
+            update(group, plural, Some(bad), &relabel(bad.clone())).is_ok(),
+            "{why}: a label patch on a stored object must not 422 on grandfathered data"
+        );
+        assert!(
+            update(group, plural, Some(clean_old), &relabel(bad.clone())).is_err(),
+            "{why}: introducing the invalid value on update must still be refused"
+        );
+    }
+
+    #[test]
+    fn service_external_ips_keeps_stored_invalid_ip() {
+        let bad = svc(json!({"externalIPs": ["1.2.3.04"]}), json!({}));
+        check(
+            "",
+            "services",
+            &bad,
+            &svc(json!({}), json!({})),
+            "externalIPs",
+        );
+        let other = svc(json!({"externalIPs": ["1.2.3.05"]}), json!({}));
+        assert!(
+            update("", "services", Some(&bad), &other).is_err(),
+            "a different invalid IP is not the grandfathered one"
+        );
+    }
+
+    #[test]
+    fn service_source_ranges_keeps_stored_invalid_cidr() {
+        let mk = |c: &str| {
+            svc(
+                json!({"type": "LoadBalancer", "loadBalancerSourceRanges": [c]}),
+                json!({}),
+            )
+        };
+        let clean = mk("10.0.0.0/24");
+        check("", "services", &mk("10.0.0.1/24"), &clean, "source ranges");
+        assert!(
+            update("", "services", Some(&mk("10.0.0.1/24")), &mk("10.0.0.2/24")).is_err(),
+            "a different invalid CIDR is not the grandfathered one"
+        );
+    }
+
+    #[test]
+    fn service_source_ranges_annotation_keeps_stored_invalid_value() {
+        let mk = |c: &str| {
+            svc(
+                json!({"type": "LoadBalancer"}),
+                json!({LB_SOURCE_RANGES_ANNOTATION: c}),
+            )
+        };
+        check(
+            "",
+            "services",
+            &mk("10.0.0.1/24"),
+            &mk("10.0.0.0/24"),
+            "annotation",
+        );
+    }
+
+    #[test]
+    fn ingress_tls_secret_name_keeps_stored_invalid_name() {
+        let mk = |n: &str| {
+            ing(json!({
+                "defaultBackend": {"service": {"name": "b", "port": {"number": 80}}},
+                "tls": [{"secretName": n}]
+            }))
+        };
+        check(
+            NET,
+            "ingresses",
+            &mk("Bad_Name"),
+            &mk("good-name"),
+            "tls secretName",
+        );
+    }
+
+    #[test]
+    fn ingress_wildcard_host_rule_keeps_stored_invalid_rule_value() {
+        let mk = |paths: Value| {
+            ing(json!({"rules": [{"host": "*.example.com", "http": {"paths": paths}}]}))
+        };
+        let good = json!([{"path": "/", "pathType": "Prefix",
+            "backend": {"service": {"name": "b", "port": {"number": 80}}}}]);
+        check(
+            NET,
+            "ingresses",
+            &mk(json!([])),
+            &mk(good),
+            "wildcard host rule",
+        );
+        let plain = ing(json!({"rules": [
+            {"host": "*.example.com", "http": {"paths": []}},
+            {"host": "plain.example.com", "http": {"paths": []}},
+        ]}));
+        assert!(
+            update(NET, "ingresses", Some(&mk(json!([]))), &plain).is_err(),
+            "only wildcard-host rules are grandfathered, not a new non-wildcard one"
+        );
+    }
 }
