@@ -11,6 +11,7 @@ on:
       - 'scripts/conformance/kcm-pod-bytes.txt'
       - 'scripts/conformance/kcm-baseline-specs.txt'
       - 'scripts/conformance/kcm-baseline-failures.txt'
+      - 'scripts/conformance/disruptive-specs.txt'
       - '.githooks/sensitive-conformance-focus.yaml'
       - 'scripts/conformance/guard-check.sh'
       - 'scripts/conformance/guard.sha256'

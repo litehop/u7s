@@ -20,6 +20,7 @@ W="$TMP/w"
 mkdir -p "$W/scripts/conformance" "$W/.githooks"
 for f in scripts/conformance/kcm-baseline-specs.txt scripts/conformance/kcm-baseline-failures.txt \
   scripts/conformance/kcm-pod-bytes.txt scripts/conformance/sonobuoy-plugin-e2e.yaml \
+  scripts/conformance/disruptive-specs.txt \
   scripts/conformance/06-run-sonobuoy.sh scripts/conformance/kcm-mode.sh \
   .githooks/sensitive-conformance-focus.yaml scripts/conformance/guard.sha256 \
   scripts/conformance/guard-check.sh scripts/conformance/guard-loosening-check.sh \
@@ -55,6 +56,12 @@ sed -i.bak '1d' "$SPECS"; rm -f "$SPECS.bak"
 verdict fail "removing a baseline spec fails: fewer specs means a smaller locked target"
 printf 'passed\t[It] new spec [Conformance]\n' >> "$SPECS"
 verdict pass "adding a baseline spec passes: a larger locked set tightens"
+
+DISR="$W/scripts/conformance/disruptive-specs.txt"
+sed -i.bak '3d' "$DISR"; rm -f "$DISR.bak"
+verdict fail "removing a disruptive spec row fails: focused runs would skip that spec's disruptive pass"
+printf '[sig-x] new spec [Disruptive]\t\n' >> "$DISR"
+verdict pass "adding a disruptive spec row passes: a larger disruptive set tightens"
 
 printf 'new flake B\n' >> "$FAILS"
 verdict fail "adding an expected failure fails: it lets a regression count as baseline"
@@ -110,6 +117,14 @@ echo '# change' >> "$W/scripts/conformance/06-run-sonobuoy.sh"
 grep -q 'NOTICE.*06-run-sonobuoy.sh' "$TMP/out" && ok "reviewer notice printed for 06-run-sonobuoy.sh" \
   || bad "no reviewer notice for 06-run-sonobuoy.sh; a loosening there would pass unremarked"
 reset
+
+WF="$REPO/.github/workflows/guard-loosening.yaml"
+missing=""
+for f in $(sed -n '/^PINNED=(/,/^)/p' "$REPO/scripts/conformance/guard-check.sh" | grep -v 'PINNED=\|^)'); do
+  grep -qF "'$f'" "$WF" || missing="$missing $f"
+done
+[ -z "$missing" ] && ok "workflow paths cover every pinned file" \
+  || bad "workflow paths omit pinned file(s):$missing; a PR editing only those never runs the loosening check"
 
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

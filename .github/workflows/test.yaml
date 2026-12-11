@@ -46,7 +46,7 @@ jobs:
       # under default features.
       - name: Clippy (test-knob features)
         run: >-
-          cargo clippy --locked -p u7s-apiserver --tests --no-deps
+          cargo clippy --locked -p u7s-apiserver --all-targets --no-deps
           --features rig-test-knobs,pki-test-knobs -- -D warnings
 
       # Untrusted-hook-bypass defense for .githooks/pre-commit's own bead-ID

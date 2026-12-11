@@ -41,6 +41,12 @@ if load_base "$f" && load_head "$f"; then
   [ "$removed" -eq 0 ] || loosened "$f" "$removed spec line(s) removed (first: $(comm -23 <(body "$TMP/base") <(body "$ROOT/$f") | head -1))"
 fi
 
+f=scripts/conformance/disruptive-specs.txt
+if load_base "$f" && load_head "$f"; then
+  removed="$(comm -23 <(body "$TMP/base") <(body "$ROOT/$f") | wc -l | tr -d ' ')"
+  [ "$removed" -eq 0 ] || loosened "$f" "$removed disruptive spec row(s) removed (first: $(comm -23 <(body "$TMP/base") <(body "$ROOT/$f") | head -1 | cut -c1-80))"
+fi
+
 f=scripts/conformance/kcm-baseline-failures.txt
 if load_base "$f" && load_head "$f"; then
   added="$(comm -13 <(body "$TMP/base") <(body "$ROOT/$f"))"

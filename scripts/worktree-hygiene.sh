@@ -115,6 +115,7 @@
 # STEP J: `bd gc --skip-decay --full --force` on the shared Dolt store, only
 #   under --no-live-workers and only when no bd process is running; verifies
 #   the `bd export` hash is unchanged (see STEP J below). Runs after STEP I.
+# STEP N: delete `.claude/review-queue/log/*.jsonl` older than 30 days; decisions.tsv is kept.
 # STEP H: read-only. Report loudly when the latest completed `audit.yaml`
 #   decisive run on main is red (`failure`/`timed_out`/`startup_failure`) (run URL plus any RUSTSEC-/GHSA- ids from
 #   its log). The audit is deliberately non-blocking for PRs, so this is
@@ -1503,6 +1504,21 @@ step_m_orphaned_worktree_sleeps() {
 }
 
 # ---------------------------------------------------------------------------
+# STEP N -- prune .claude/review-queue/log/*.jsonl (raw hook-input dumps nothing reads back;
+# only decisions.tsv and its rotations are consumed).
+# 30 days: the dumps are only for debugging a recent dispatch decision, and no script or agent reads them.
+LOG_RETENTION_DAYS=30
+step_n_prune_review_logs() {
+  local dir="$REPO_ROOT/.claude/review-queue/log"
+  [ -d "$dir" ] || return 0
+  local n
+  n=$(find "$dir" -maxdepth 1 -name '*.jsonl' -mtime +"$LOG_RETENTION_DAYS" | wc -l | tr -d ' ')
+  [ "$n" -gt 0 ] || return 0
+  echo "worktree-hygiene: STEP N: deleting $n review-queue log file(s) older than $LOG_RETENTION_DAYS days"
+  run_cmd find "$dir" -maxdepth 1 -name '*.jsonl' -mtime +"$LOG_RETENTION_DAYS" -delete
+}
+
+# ---------------------------------------------------------------------------
 # STEP J -- guarded bd Dolt GC.
 # The embedded Dolt store bloats (1.3G for 9M of data) and every bd read slows
 # with it; `bd gc --skip-decay --full --force` reclaims it in seconds. The store
@@ -1730,6 +1746,7 @@ main() {
   step_f_orphaned_origin_branches
   step_k_detached_verifier_worktrees || rc=1
   step_i_orphaned_wait_loops
+  step_n_prune_review_logs
   step_j_bd_gc || rc=1
   local audit_rc=0
   step_h_main_audit || audit_rc=$?
