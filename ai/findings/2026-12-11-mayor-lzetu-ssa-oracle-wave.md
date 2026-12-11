@@ -6,7 +6,7 @@ Five of the six premises are confirmed by a real upstream apiserver and onz07's 
 
 ## Method
 
-- Oracle: throwaway Lima VM `u7s-oracle` (stock `template:default`, Ubuntu 26.04 arm64, 2 CPU), k3s `INSTALL_K3S_VERSION=v1.37.3+k3s1`; `kubectl version` Server `v1.37.3+k3s1`. Run 2026-12-11T13:57Z to 14:04Z. VM deleted afterwards.
+- Oracle: throwaway Lima VM `u7s-oracle` (stock `template:default`, Ubuntu 26.04 arm64, 2 CPU), k3s `INSTALL_K3S_VERSION=v1.37.3+k3s1`; `kubectl version` Server `v1.37.3+k3s1`. Run 2026-12-11T13:57Z to 14:04Z. VM deleted afterwards. X9 was re-run on a second fresh VM of the same name and k3s version at 2026-12-11T14:28Z (also deleted).
 - Every cell: fresh namespace `c-<cell>`, `kubectl apply --server-side --field-manager=<m>` for Apply managers; `kubectl create|replace|patch --field-manager=<m>` for Update managers; read back with `kubectl get ... -o json --show-managed-fields`. The scripts and raw logs lived in the gitignored `temp/oracle/` of the worker worktree; the tables below quote what is needed.
 - managedFields excerpts are `[manager, operation, apiVersion, fieldsV1]`, k3s' own status-controller entries omitted.
 - Pitfall found while running: unquoted `y` in kubectl YAML is the boolean `true` (`{x: y}` fails typed-patch validation); all cells that matter used quoted values and were re-run.
@@ -65,7 +65,7 @@ Cells (all `kubectl create`, mgr `upd`, except f8):
 | f5 PVC | `f:resources.f:requests` (map) | `f:resources` (non-ptr struct on existing path), `f:dataSource:{}`, `f:selector:{}` (atomic) |
 | f6 HPA v2 | `f:behavior`, `f:behavior.f:scaleDown`, `f:scaleUp` | `f:metrics:{}`, `f:scaleTargetRef` |
 | f7a DaemonSet | `f:updateStrategy.f:rollingUpdate`, `metadata.f:annotations` | `f:updateStrategy` |
-| f7b Job | `f:podFailurePolicy`, `f:successPolicy` (ptrs), container item | `f:template`, `f:rules:{}` (atomic) |
+| f7b Job | `f:podFailurePolicy`, `f:successPolicy` (ptrs), container item | `f:template`, `f:podFailurePolicy.f:rules:{}` and `f:successPolicy.f:rules:{}` (atomic lists) |
 | f9 Pod | `f:spec.f:securityContext`, container item, `f:livenessProbe`, `f:httpGet`, container `f:securityContext` | `f:spec`, `f:containers`, `f:resources:{}` |
 | f10 CRD | `f:spec.f:conversion` (ptr) | `f:spec`, `f:names` (non-ptr), `f:versions:{}` |
 | f8 strategic-patch on existing Deployment (upd2 adds container securityContext+livenessProbe and pod affinity) | `f:affinity`, `f:affinity.f:nodeAffinity`, `f:livenessProbe`, `f:livenessProbe.f:httpGet`, container `f:securityContext` | the existing container item `k:{"name":"c"}` has no `.` (not added), `f:template`, `f:spec` |
