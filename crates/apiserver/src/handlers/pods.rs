@@ -6171,8 +6171,8 @@ pub(crate) fn validate_pod_spec_immutable(
         );
     }
 
-    // Container/init-container count changes are rejected up front: the by-index munge
-    // below assumes both arrays already have matching lengths.
+    // Callers validate the container set first, so both arrays have equal lengths for the
+    // by-index munge below.
     let old_containers = old_spec["containers"]
         .as_array()
         .cloned()
@@ -6181,11 +6181,6 @@ pub(crate) fn validate_pod_spec_immutable(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if old_containers.len() != new_containers.len() {
-        return Err(
-            "spec.containers: Forbidden: pod updates may not add or remove containers".into(),
-        );
-    }
     let old_init = old_spec["initContainers"]
         .as_array()
         .cloned()
@@ -6194,11 +6189,6 @@ pub(crate) fn validate_pod_spec_immutable(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if old_init.len() != new_init.len() {
-        return Err(
-            "spec.initContainers: Forbidden: pod updates may not add or remove containers".into(),
-        );
-    }
 
     // activeDeadlineSeconds: may be set from unset, decreased, or cleared back to unset
     // (a controller may clear it once it has already acted on the deadline); may never

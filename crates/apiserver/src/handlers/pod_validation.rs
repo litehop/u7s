@@ -61,26 +61,6 @@ fn validate_replication_controller(obj: &Value) -> Vec<FieldError> {
     errs
 }
 
-/// Go's `%#v` of a decoded `metav1.LabelSelector`, which `field.Invalid` prints for the
-/// empty-selector error.
-fn go_label_selector(sel: &Value) -> String {
-    let go_empty =
-        |key: &str, nil: &str, empty: &str| if sel[key].is_null() { nil } else { empty }.to_owned();
-    format!(
-        "v1.LabelSelector{{MatchLabels:{}, MatchExpressions:{}}}",
-        go_empty(
-            "matchLabels",
-            "map[string]string(nil)",
-            "map[string]string{}"
-        ),
-        go_empty(
-            "matchExpressions",
-            "[]v1.LabelSelectorRequirement(nil)",
-            "[]v1.LabelSelectorRequirement{}"
-        ),
-    )
-}
-
 /// `ValidateDaemonSetSpec`: with no selector `LabelSelectorAsSelector(nil)` matches nothing, so
 /// the template labels never satisfy it; a non-null selector must match the template labels and
 /// must not be empty.
@@ -107,7 +87,7 @@ fn validate_daemon_set(obj: &Value) -> Vec<FieldError> {
         let labels = if has_entries(template_labels) {
             template_labels.to_string()
         } else {
-            "map[string]string(nil)".to_owned()
+            "null".to_owned()
         };
         errs.push(FieldError::invalid(
             "spec.template.metadata.labels",
@@ -122,7 +102,7 @@ fn validate_daemon_set(obj: &Value) -> Vec<FieldError> {
     if selector.is_object() && !has_terms("matchLabels") && !has_terms("matchExpressions") {
         errs.push(FieldError::invalid(
             "spec.selector",
-            go_label_selector(selector),
+            "{}",
             "empty selector is invalid for daemonset",
         ));
     }

@@ -147,7 +147,7 @@ fn assert_required(status: StatusCode, resp: &Value, expected: &[&str], what: &s
         let (reason, message) = if field.ends_with("metadata.labels") {
             (
                 "FieldValueInvalid",
-                "Invalid value: map[string]string(nil): `selector` does not match template `labels`",
+                "Invalid value: null: `selector` does not match template `labels`",
             )
         } else {
             ("FieldValueRequired", "Required value")
@@ -463,11 +463,7 @@ async fn daemonset_empty_selector_is_422() {
         let body = daemonset(selector.clone(), json!({"a": "b"}));
         let (s, r) = call(&router, "POST", DS, "application/json", &body).await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{selector}: {r}");
-        let want = if selector == json!({}) {
-            "Invalid value: v1.LabelSelector{MatchLabels:map[string]string(nil), MatchExpressions:[]v1.LabelSelectorRequirement(nil)}: empty selector is invalid for daemonset"
-        } else {
-            "Invalid value: v1.LabelSelector{MatchLabels:map[string]string{}, MatchExpressions:[]v1.LabelSelectorRequirement(nil)}: empty selector is invalid for daemonset"
-        };
+        let want = "Invalid value: {}: empty selector is invalid for daemonset";
         assert_cause(
             &r,
             "spec.selector",
@@ -516,5 +512,44 @@ async fn pod_update_removing_container_is_forbidden_field_error() {
         "FieldValueForbidden",
         "Forbidden: pod updates may not add or remove containers",
         "pod merge-patch adding a container",
+    );
+}
+
+/// Upstream's `ValidatePodUpdate` runs `ValidatePodSpec` on the new pod before
+/// `ValidateContainerUpdates`, so an emptied `containers` list reports both `Required` and the
+/// `Forbidden` (the stop only skips the later init-container and field-update checks).
+#[tokio::test]
+async fn pod_update_emptying_containers_reports_required_and_forbidden() {
+    let router = workload_router().await;
+    let pods = "/api/v1/namespaces/ns/pods";
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+        "spec": {"containers": [{"name": "a", "image": "x"}]}});
+    let (s, created) = call(&router, "POST", pods, "application/json", &pod).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let mut put = created.clone();
+    put["spec"]["containers"] = json!([]);
+    let (s, r) = call(
+        &router,
+        "PUT",
+        &format!("{pods}/p"),
+        "application/json",
+        &put,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    let what = "pod PUT emptying containers";
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueRequired",
+        "Required value",
+        what,
+    );
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueForbidden",
+        "Forbidden: pod updates may not add or remove containers",
+        what,
     );
 }
