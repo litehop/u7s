@@ -4,6 +4,7 @@
 //! `ValidateReplicationControllerSpec` and `ValidatePodTemplateSpecForRC`, and the DaemonSet
 //! selector/template rules. Each returns every error, like a `field.ErrorList`.
 
+use crate::admission::{label_selector_matches, LabelSelector};
 use crate::status::FieldError;
 use serde_json::Value;
 
@@ -61,20 +62,48 @@ fn validate_replication_controller(obj: &Value) -> Vec<FieldError> {
 }
 
 /// `ValidateDaemonSetSpec`: with no selector `LabelSelectorAsSelector(nil)` matches nothing, so
-/// the template labels never satisfy it.
+/// the template labels never satisfy it; a non-null selector must match the template labels and
+/// must not be empty.
 fn validate_daemon_set(obj: &Value) -> Vec<FieldError> {
     let spec = &obj["spec"];
+    let selector = &spec["selector"];
     let mut errs = Vec::new();
-    if spec["selector"].is_null() {
-        let labels = if has_entries(&spec["template"]["metadata"]["labels"]) {
-            spec["template"]["metadata"]["labels"].to_string()
+    let template_labels = &spec["template"]["metadata"]["labels"];
+    let matches = if selector.is_null() {
+        false
+    } else {
+        let labels: std::collections::BTreeMap<String, String> = template_labels
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+            .collect();
+        match serde_json::from_value::<LabelSelector>(selector.clone()) {
+            Ok(parsed) => label_selector_matches(Some(&parsed), &labels),
+            Err(_) => true,
+        }
+    };
+    if !matches {
+        let labels = if has_entries(template_labels) {
+            template_labels.to_string()
         } else {
-            "map[string]string(nil)".to_owned()
+            "null".to_owned()
         };
         errs.push(FieldError::invalid(
             "spec.template.metadata.labels",
             labels,
             "`selector` does not match template `labels`",
+        ));
+    }
+    let has_terms = |k: &str| {
+        selector[k].as_array().is_some_and(|a| !a.is_empty())
+            || selector[k].as_object().is_some_and(|m| !m.is_empty())
+    };
+    if selector.is_object() && !has_terms("matchLabels") && !has_terms("matchExpressions") {
+        errs.push(FieldError::invalid(
+            "spec.selector",
+            "{}",
+            "empty selector is invalid for daemonset",
         ));
     }
     validate_pod_spec_required(&spec["template"]["spec"], "spec.template.spec", &mut errs);
@@ -98,13 +127,51 @@ pub(crate) fn validate_embedded_pod_spec(
             ("PodTemplate", errs)
         }
         ("apps", "daemonsets") => ("DaemonSet", validate_daemon_set(obj)),
+        ("apps", "deployments" | "replicasets" | "statefulsets") => {
+            let mut errs = Vec::new();
+            validate_pod_spec_required(
+                &obj["spec"]["template"]["spec"],
+                "spec.template.spec",
+                &mut errs,
+            );
+            (
+                match plural {
+                    "deployments" => "Deployment",
+                    "replicasets" => "ReplicaSet",
+                    _ => "StatefulSet",
+                },
+                errs,
+            )
+        }
         _ => return None,
     })
 }
 
-/// `ValidatePodCreate` / `ValidatePodUpdate`'s required-field errors as one 422.
-pub(crate) fn validate_pod_or_invalid(pod: &Value) -> Result<(), crate::status::StatusError> {
-    let errs = validate_pod(pod);
+/// `ValidateContainerUpdates`: an update may not change how many containers (or init
+/// containers) the pod has. Init containers are only compared once the containers match.
+fn container_set_errors(old_spec: &Value, new_spec: &Value) -> Vec<FieldError> {
+    for key in ["containers", "initContainers"] {
+        let len = |s: &Value| s[key].as_array().map_or(0, Vec::len);
+        if len(old_spec) != len(new_spec) {
+            return vec![FieldError::forbidden(
+                &format!("spec.{key}"),
+                "pod updates may not add or remove containers",
+            )];
+        }
+    }
+    Vec::new()
+}
+
+/// `ValidatePodCreate` / `ValidatePodUpdate`'s required-field errors as one 422. On update,
+/// `old_spec` is the stored spec, whose container set the new pod must keep.
+pub(crate) fn validate_pod_or_invalid(
+    old_spec: Option<&Value>,
+    pod: &Value,
+) -> Result<(), crate::status::StatusError> {
+    let mut errs = validate_pod(pod);
+    if let Some(old_spec) = old_spec {
+        errs.extend(container_set_errors(old_spec, &pod["spec"]));
+    }
     if errs.is_empty() {
         return Ok(());
     }
