@@ -17,6 +17,9 @@ release ends with a `### Benchmark` line linking its stamped
   (`--authentication-kubeconfig`, `--authorization-kubeconfig`, the
   `extension-apiserver-authentication` ConfigMap), with the HPA controller's seven
   `horizontal_pod_autoscaler_controller_*` metrics.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
 
 ### Breaking
 
@@ -33,12 +36,6 @@ release ends with a `### Benchmark` line linking its stamped
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
-
-### Added
-
-- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
-  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
-  stale bundles of that signer.
 
 ### Fixed
 
