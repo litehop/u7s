@@ -2386,6 +2386,30 @@ assert "STEP M exits non-zero and reports kill-FAILED when the sleep survives th
 kill -KILL "$M_FAIL_PID" 2>/dev/null || true
 
 # ---------------------------------------------------------------------------
+# STEP N -- review-queue log pruning. The log dir is never rotated otherwise
+# (thousands of files); decisions.tsv is what the dispatch hook and its test read.
+# ---------------------------------------------------------------------------
+N_ROOT="$SANDBOX_ROOT/step-n"
+N_LOG="$N_ROOT/.claude/review-queue/log"
+mkdir -p "$N_LOG"
+for f in old1.jsonl old2.jsonl new.jsonl decisions.tsv decisions.tsv.1 old.txt; do : > "$N_LOG/$f"; done
+touch -t 202001010000 "$N_LOG/old1.jsonl" "$N_LOG/old2.jsonl" "$N_LOG/decisions.tsv" "$N_LOG/decisions.tsv.1" "$N_LOG/old.txt"
+WORKTREE_HYGIENE_REPO_ROOT="$N_ROOT" DRY_RUN=1 call step_n_prune_review_logs >/dev/null 2>&1
+assert "STEP N: dry-run deletes nothing -- a hygiene dry run must stay read-only" \
+  "$([ -f "$N_LOG/old1.jsonl" ] && echo 1 || echo 0)"
+WORKTREE_HYGIENE_REPO_ROOT="$N_ROOT" call step_n_prune_review_logs >/dev/null 2>&1
+assert "STEP N: old jsonl dumps are deleted -- otherwise the log dir grows without bound" \
+  "$([ ! -e "$N_LOG/old1.jsonl" ] && [ ! -e "$N_LOG/old2.jsonl" ] && echo 1 || echo 0)"
+assert "STEP N: recent jsonl dumps survive -- they are the debugging window" \
+  "$([ -f "$N_LOG/new.jsonl" ] && echo 1 || echo 0)"
+assert "STEP N: decisions.tsv and its rotation survive however old -- the dispatch audit trail" \
+  "$([ -f "$N_LOG/decisions.tsv" ] && [ -f "$N_LOG/decisions.tsv.1" ] && [ -f "$N_LOG/old.txt" ] && echo 1 || echo 0)"
+N_RC=0
+WORKTREE_HYGIENE_REPO_ROOT="$SANDBOX_ROOT/step-n-absent" call step_n_prune_review_logs >/dev/null 2>&1 || N_RC=$?
+assert "STEP N: a missing log dir is a no-op, not an error -- fresh checkouts have none" \
+  "$([ "$N_RC" = 0 ] && echo 1 || echo 0)"
+
+# ---------------------------------------------------------------------------
 # Summary
 # ---------------------------------------------------------------------------
 echo ""
