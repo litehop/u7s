@@ -23,6 +23,7 @@ pub struct State {
 }
 
 const PLAIN: &str = "text/plain; charset=utf-8";
+const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8; escaping=underscores";
 
 fn respond(status: StatusCode, content_type: &str, nosniff: bool, body: impl Into<Bytes>) -> Resp {
     let mut r = Response::new(Full::new(body.into()));
@@ -54,7 +55,7 @@ struct Status<'a> {
     code: u16,
 }
 
-fn status_body(code: u16, reason: &str, message: &str) -> String {
+fn status_body(code: u16, reason: &str, message: &str, pretty: bool) -> String {
     let s = Status {
         kind: "Status",
         api_version: "v1",
@@ -65,10 +66,33 @@ fn status_body(code: u16, reason: &str, message: &str) -> String {
         details: (code == 403).then_some(Empty {}),
         code,
     };
-    format!(
-        "{}\n",
-        serde_json::to_string(&s).expect("a Status serializes")
-    )
+    let json = if pretty {
+        serde_json::to_string_pretty(&s)
+    } else {
+        serde_json::to_string(&s)
+    };
+    json.expect("a Status serializes")
+}
+
+/// `isPrettyPrint`: `?pretty=<bool>` decides when given, otherwise the user agent of a CLI or
+/// browser does.
+fn is_pretty(uri: &Uri, headers: &HeaderMap) -> bool {
+    let given = uri
+        .query()
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|kv| kv.strip_prefix("pretty="))
+        .filter(|v| !v.is_empty());
+    if let Some(v) = given {
+        return matches!(v, "1" | "t" | "T" | "TRUE" | "true" | "True");
+    }
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    ["curl", "Wget", "Mozilla/5.0"]
+        .iter()
+        .any(|p| ua.starts_with(p))
 }
 
 pub async fn handle(
@@ -79,12 +103,13 @@ pub async fn handle(
     certs: &[CertificateDer<'static>],
 ) -> Resp {
     let path = uri.path();
+    let pretty = is_pretty(uri, headers);
     let Ok(user) = state.authn.authenticate(headers, certs).await else {
         return respond(
             StatusCode::UNAUTHORIZED,
             "application/json",
             false,
-            status_body(401, "Unauthorized", "Unauthorized"),
+            status_body(401, "Unauthorized", "Unauthorized", pretty),
         );
     };
     let verb = method.as_str().to_ascii_lowercase();
@@ -96,7 +121,7 @@ pub async fn handle(
                 StatusCode::FORBIDDEN,
                 "application/json",
                 true,
-                status_body(403, "Forbidden", &format!("forbidden: {msg}")),
+                status_body(403, "Forbidden", &format!("forbidden: {msg}"), pretty),
             );
         }
         Err(e) => {
@@ -138,7 +163,7 @@ fn metrics() -> Resp {
     let mut buf = Vec::new();
     let enc = TextEncoder::new();
     match enc.encode(&prometheus::gather(), &mut buf) {
-        Ok(()) => respond(StatusCode::OK, enc.format_type(), false, buf),
+        Ok(()) => respond(StatusCode::OK, METRICS_CONTENT_TYPE, false, buf),
         Err(e) => respond(
             StatusCode::INTERNAL_SERVER_ERROR,
             PLAIN,
@@ -286,7 +311,7 @@ mod tests {
         assert_eq!(st, 403, "only the exact health paths are always allowed");
         assert_eq!(
             body,
-            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"system:anonymous\\\" cannot get path \\\"/healthz/a\\\"\",\"reason\":\"Forbidden\",\"details\":{},\"code\":403}\n"
+            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"system:anonymous\\\" cannot get path \\\"/healthz/a\\\"\",\"reason\":\"Forbidden\",\"details\":{},\"code\":403}"
         );
     }
 
@@ -296,9 +321,28 @@ mod tests {
         assert_eq!((st, ct.as_str()), (403, "application/json"));
         assert_eq!(
             body,
-            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"system:anonymous\\\" cannot get path \\\"/metrics\\\"\",\"reason\":\"Forbidden\",\"details\":{},\"code\":403}\n",
+            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"system:anonymous\\\" cannot get path \\\"/metrics\\\"\",\"reason\":\"Forbidden\",\"details\":{},\"code\":403}",
             "kubectl and scrapers parse this Status; scrape errors name the denied path"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_user_agents_and_pretty_true_get_the_indented_status_upstream_sends_them() {
+        let s = state(&["a"]);
+        let mut h = HeaderMap::new();
+        h.insert(header::USER_AGENT, "curl/8.5.0".parse().unwrap());
+        let r = handle(&s, &Method::GET, &"/metrics".parse().unwrap(), &h, &[]).await;
+        let body =
+            String::from_utf8(r.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+        assert_eq!(
+            body,
+            "{\n  \"kind\": \"Status\",\n  \"apiVersion\": \"v1\",\n  \"metadata\": {},\n  \"status\": \"Failure\",\n  \"message\": \"forbidden: User \\\"system:anonymous\\\" cannot get path \\\"/metrics\\\"\",\n  \"reason\": \"Forbidden\",\n  \"details\": {},\n  \"code\": 403\n}",
+            "kubectl get --raw and curl users read this indented, as from the Go binary"
+        );
+        let (_, _, compact) = get(&s, "/metrics?pretty=false").await;
+        assert!(compact.starts_with("{\"kind\""), "{compact}");
+        let (_, _, forced) = get(&s, "/metrics?pretty=true").await;
+        assert!(forced.starts_with("{\n  \"kind\""), "{forced}");
     }
 
     #[tokio::test]
@@ -325,7 +369,7 @@ mod tests {
         assert!(route(&s, "/metrics", "").status().is_success());
         assert_eq!(
             route(&s, "/metrics", "").headers()[header::CONTENT_TYPE],
-            "text/plain; version=0.0.4"
+            "text/plain; version=0.0.4; charset=utf-8; escaping=underscores"
         );
     }
 }

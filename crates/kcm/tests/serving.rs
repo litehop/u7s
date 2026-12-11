@@ -331,7 +331,7 @@ async fn metrics_requires_a_credential_the_apiserver_grants_get_on_metrics() {
     let s = Serving::start("serving-auth", &[]).await;
     let forbidden = |user: &str| {
         format!(
-            "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"{user}\\\" cannot get path \\\"/metrics\\\"\",\"reason\":\"Forbidden\",\"details\":{{}},\"code\":403}}\n"
+            "{{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{{}},\"status\":\"Failure\",\"message\":\"forbidden: User \\\"{user}\\\" cannot get path \\\"/metrics\\\"\",\"reason\":\"Forbidden\",\"details\":{{}},\"code\":403}}"
         )
     };
 
@@ -349,7 +349,7 @@ async fn metrics_requires_a_credential_the_apiserver_grants_get_on_metrics() {
         (bad.status, bad.body.as_str()),
         (
             401,
-            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Unauthorized\",\"reason\":\"Unauthorized\",\"code\":401}\n"
+            "{\"kind\":\"Status\",\"apiVersion\":\"v1\",\"metadata\":{},\"status\":\"Failure\",\"message\":\"Unauthorized\",\"reason\":\"Unauthorized\",\"code\":401}"
         ),
         "a token the apiserver rejects must not fall back to anonymous"
     );
