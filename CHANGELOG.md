@@ -7,6 +7,14 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

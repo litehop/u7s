@@ -3832,7 +3832,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
 
 /// Every upstream-bootstrap PriorityLevelConfiguration, then FlowSchema, as
 /// `(plural, name, object)`. Field values are copied from upstream's `default.go`.
-fn bootstrap_flowcontrol_objects() -> Vec<(&'static str, String, serde_json::Value)> {
+pub(crate) fn bootstrap_flowcontrol_objects() -> Vec<(&'static str, String, serde_json::Value)> {
     use serde_json::{json, Value};
 
     const TS: &str = "2024-01-01T00:00:00Z";
@@ -11209,9 +11209,14 @@ mod tests {
             out
         }
 
-        // Build: FlowSchema { metadata: ObjectMeta { name: "catch-all" } }
-        let meta_bytes = encode_ld(1, b"catch-all"); // ObjectMeta.name (field 1)
-        let flowschema_proto = encode_ld(1, &meta_bytes); // FlowSchema.metadata (field 1)
+        // Build: FlowSchema { metadata: { name }, spec: { priorityLevelConfiguration.name,
+        // matchingPrecedence } }; a spec-less FlowSchema is refused with a 422.
+        let meta_bytes = encode_ld(1, b"proto-fs"); // ObjectMeta.name (field 1)
+        let mut spec_bytes = encode_ld(1, &encode_ld(1, b"global-default"));
+        spec_bytes.extend_from_slice(&[0x10]); // FlowSchemaSpec.matchingPrecedence (field 2)
+        spec_bytes.extend_from_slice(&encode_varint(500));
+        let mut flowschema_proto = encode_ld(1, &meta_bytes); // FlowSchema.metadata (field 1)
+        flowschema_proto.extend_from_slice(&encode_ld(2, &spec_bytes)); // FlowSchema.spec
 
         // Build the k8s proto envelope: magic + Unknown{TypeMeta, raw, no contentType}
         const MAGIC: &[u8; 4] = &[0x6b, 0x38, 0x73, 0x00];

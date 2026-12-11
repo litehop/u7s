@@ -40,6 +40,7 @@ pub(crate) fn validate_status_update(
         ),
         ("policy", "PodDisruptionBudget") => pdb(ns),
         ("flowcontrol.apiserver.k8s.io", _) => flowcontrol_conditions(ns),
+        ("apiregistration.k8s.io", "APIService") => api_service_conditions(ns),
         ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => {
             let mut errs = Vec::new();
             for (i, w) in items(&ns["typeChecking"]["expressionWarnings"])
@@ -247,6 +248,21 @@ fn pdb(ns: &Value) -> Vec<FieldError> {
     errs
 }
 
+fn api_service_conditions(ns: &Value) -> Vec<FieldError> {
+    items(&ns["conditions"])
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !matches!(str_of(&c["status"]), "True" | "False" | "Unknown"))
+        .map(|(i, c)| {
+            FieldError::not_supported(
+                &format!("status.conditions[{i}].status"),
+                quoted(str_of(&c["status"])),
+                "\"True\", \"False\", \"Unknown\"",
+            )
+        })
+        .collect()
+}
+
 fn flowcontrol_conditions(ns: &Value) -> Vec<FieldError> {
     let mut errs = Vec::new();
     let mut seen: Vec<&str> = Vec::new();
@@ -255,7 +271,7 @@ fn flowcontrol_conditions(ns: &Value) -> Vec<FieldError> {
         if seen.contains(&ty) {
             errs.push(FieldError::duplicate(
                 &format!("status.conditions[{i}].type"),
-                ty,
+                quoted(ty),
             ));
         }
         seen.push(ty);
