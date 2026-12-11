@@ -18,11 +18,14 @@ impl<'de> Deserialize<'de> for Quota {
         let text = |k: &str| v["metadata"][k].as_str().unwrap_or("").to_owned();
         let (namespace, name, uid) = (text("namespace"), text("name"), text("uid"));
         let rv = text("resourceVersion");
-        let doc = json!({
+        let mut doc = json!({
             "metadata": {"namespace": namespace, "name": name, "uid": uid, "resourceVersion": rv},
-            "spec": v["spec"].take(),
-            "status": v["status"].take(),
         });
+        for k in ["spec", "status"] {
+            if let Some(section) = v.get_mut(k).map(Value::take) {
+                doc[k] = section;
+            }
+        }
         Ok(Quota {
             namespace,
             name,

@@ -38,8 +38,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # --all-targets (not --tests) so benches and examples compile too.
       - name: Clippy
-        run: cargo clippy --locked --workspace --tests --no-deps -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 
       # Test-only cfg paths (rig loopback allowance, shortened PKI lifetimes) never compile
       # under default features.

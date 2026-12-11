@@ -15,6 +15,7 @@ fn realistic_pending_pod() -> PendingPod {
     PendingPod {
         namespace: "default".to_owned(),
         pod_name: "bench-pod".to_owned(),
+        uid: "bench-pod-uid".to_owned(),
         node_selector: [("bench".to_owned(), "target".to_owned())].into(),
         priority: 0,
         tolerations: Vec::new(),
