@@ -45,6 +45,7 @@ mod list_pagination_tests;
 pub mod metrics;
 pub mod namespaces;
 pub mod networking_validation;
+mod networking_validation_format;
 #[cfg(test)]
 mod networking_validation_tests;
 #[cfg(test)]

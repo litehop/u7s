@@ -623,3 +623,628 @@ async fn service_moved_to_external_name_keeps_its_allocated_ip_fields_out_of_val
         "ClusterIP -> ExternalName is a supported conversion; the old IP fields are dropped, not rejected: {r}"
     );
 }
+
+// Upstream RegexError emits "', "' then " or ", so two spaces precede "or".
+const LABEL_MSG: &str = "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character (e.g. 'my-name',  or '123-abc', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?')";
+const SUBDOMAIN_MSG: &str = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character (e.g. 'example.com', regex used for validation is '[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')";
+const WILDCARD_MSG: &str = "a wildcard DNS-1123 subdomain must start with '*.', followed by a valid DNS subdomain, which must consist of lower case alphanumeric characters, '-' or '.' and end with an alphanumeric character (e.g. '*.example.com', regex used for validation is '\\*\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*')";
+
+fn inv(value: &str, msg: &str) -> String {
+    format!("Invalid value: \"{value}\": {msg}")
+}
+
+fn assert_clean(errs: &[(String, &'static str, String)], why: &str) {
+    assert!(errs.is_empty(), "{why}: unexpected errors {errs:#?}");
+}
+
+#[test]
+fn service_port_names_must_be_dns_labels_and_unique() {
+    let errs = svc(
+        json!({"ports": [{"port": 80, "name": "Bad_Name"}, {"port": 81, "name": "ok"}, {"port": 82, "name": "ok"}]}),
+    );
+    assert_reports(
+        &errs,
+        ("spec.ports[0].name", INVALID, &inv("Bad_Name", LABEL_MSG)),
+        "an invalid port name cannot be used as a DNS SRV label",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.ports[2].name",
+            "FieldValueDuplicate",
+            "Duplicate value: \"ok\"",
+        ),
+        "duplicate names make named targetPort lookups ambiguous",
+    );
+    assert_reports(
+        &svc(json!({"ports": [{"port": 80, "name": "a.b"}, {"port": 81, "name": "c"}]})),
+        (
+            "spec.ports[0].name",
+            INVALID,
+            &inv("a.b", "must not contain dots"),
+        ),
+        "a dotted name is a subdomain, not a label",
+    );
+}
+
+#[test]
+fn external_name_must_be_a_dns_subdomain_with_at_most_one_trailing_dot() {
+    let name = |n: &str| svc(json!({"type": "ExternalName", "externalName": n}));
+    assert_reports(
+        &name("Not_Valid"),
+        (
+            "spec.externalName",
+            INVALID,
+            &inv("Not_Valid", SUBDOMAIN_MSG),
+        ),
+        "a CNAME target must be resolvable DNS",
+    );
+    assert_clean(
+        &name("a.example.com."),
+        "one trailing dot marks a fully qualified name",
+    );
+    assert_reports(
+        &name("a.example.com.."),
+        (
+            "spec.externalName",
+            INVALID,
+            &inv("a.example.com.", SUBDOMAIN_MSG),
+        ),
+        "only one trailing dot is stripped",
+    );
+}
+
+#[test]
+fn service_port_protocol_and_target_port_follow_upstream_formats() {
+    let port = |p: Value| svc(json!({"ports": [p]}));
+    assert_reports(
+        &port(json!({"port": 80, "protocol": "ICMP"})),
+        (
+            "spec.ports[0].protocol",
+            "FieldValueNotSupported",
+            "Unsupported value: \"ICMP\": supported values: \"SCTP\", \"TCP\", \"UDP\"",
+        ),
+        "only TCP, UDP and SCTP are routable",
+    );
+    assert_clean(
+        &port(json!({"port": 80, "protocol": ""})),
+        "empty protocol defaults to TCP",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": 70000})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            "Invalid value: 70000: must be between 1 and 65535, inclusive",
+        ),
+        "numeric targetPort range",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": "Web_Port"})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            &inv(
+                "Web_Port",
+                "must contain only alpha-numeric characters (a-z, 0-9), and hyphens (-)",
+            ),
+        ),
+        "named targetPort must be an IANA service name",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": "a--b-"})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            &inv("a--b-", "must not contain consecutive hyphens"),
+        ),
+        "consecutive hyphens",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": "a--b-"})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            &inv("a--b-", "must not begin or end with a hyphen"),
+        ),
+        "trailing hyphen",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": "1234"})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            &inv("1234", "must contain at least one letter (a-z)"),
+        ),
+        "all-digit name",
+    );
+    assert_reports(
+        &port(json!({"port": 80, "targetPort": "abcdefghijklmnop"})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            &inv("abcdefghijklmnop", "must be no more than 15 characters"),
+        ),
+        "length",
+    );
+    assert_clean(
+        &port(json!({"port": 80, "targetPort": "http-alt"})),
+        "valid named targetPort",
+    );
+    assert_reports(
+        &port(json!({})),
+        (
+            "spec.ports[0].targetPort",
+            INVALID,
+            "Invalid value: 0: must be between 1 and 65535, inclusive",
+        ),
+        "an absent targetPort defaults to the (invalid) port",
+    );
+}
+
+#[test]
+fn service_session_affinity_must_be_a_known_value() {
+    assert_reports(
+        &svc(json!({"ports": [{"port": 80}], "sessionAffinity": "Sticky"})),
+        (
+            "spec.sessionAffinity",
+            "FieldValueNotSupported",
+            "Unsupported value: \"Sticky\": supported values: \"ClientIP\", \"None\"",
+        ),
+        "kube-proxy only implements ClientIP and None",
+    );
+    assert_clean(
+        &svc(json!({"ports": [{"port": 80}], "sessionAffinity": "ClientIP"})),
+        "ClientIP",
+    );
+}
+
+#[test]
+fn service_external_ips_reject_malformed_and_special_addresses() {
+    let ip = |v: &str| svc(json!({"ports": [{"port": 80}], "externalIPs": [v]}));
+    let at = "spec.externalIPs[0]";
+    let cases: [(&str, &str); 8] = [
+        (
+            "999.1.1.1",
+            "must be a valid IP address, (e.g. 10.9.8.7 or 2001:db8::ffff)",
+        ),
+        ("010.0.0.1", "must not have leading 0s"),
+        ("::ffff:1.2.3.4", "must not be an IPv4-mapped IPv6 address"),
+        ("0.0.0.0", "may not be unspecified (0.0.0.0)"),
+        (
+            "127.0.0.1",
+            "may not be in the loopback range (127.0.0.0/8, ::1/128)",
+        ),
+        (
+            "::1",
+            "may not be in the loopback range (127.0.0.0/8, ::1/128)",
+        ),
+        (
+            "169.254.1.1",
+            "may not be in the link-local range (169.254.0.0/16, fe80::/10)",
+        ),
+        (
+            "224.0.0.5",
+            "may not be in the link-local multicast range (224.0.0.0/24, ff02::/10)",
+        ),
+    ];
+    for (value, msg) in cases {
+        assert_reports(
+            &ip(value),
+            (at, INVALID, &inv(value, msg)),
+            "an external IP that cannot be routed to a node must be refused",
+        );
+    }
+    assert_clean(&ip("1.2.3.4"), "public IPv4");
+    assert_clean(&ip("2001:db8::1"), "public IPv6");
+}
+
+#[test]
+fn service_load_balancer_source_ranges_must_be_canonical_cidrs_on_load_balancers() {
+    let ranges = |ty: &str, r: Value| {
+        svc(json!({"type": ty, "ports": [{"port": 80}], "loadBalancerSourceRanges": r}))
+    };
+    let at = "spec.LoadBalancerSourceRanges[0]";
+    let cases: [(&str, &str); 4] = [
+        (
+            "foo",
+            "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)",
+        ),
+        (
+            "10.0.0.1/24",
+            "must not have bits set beyond the prefix length",
+        ),
+        (
+            "10.0.0.0/08",
+            "must not have leading 0s in IP or prefix length",
+        ),
+        (
+            "::ffff:10.0.0.0/104",
+            "must not have an IPv4-mapped IPv6 address",
+        ),
+    ];
+    for (value, msg) in cases {
+        assert_reports(
+            &ranges("LoadBalancer", json!([value])),
+            (at, INVALID, &inv(value, msg)),
+            "an ambiguous source range would silently widen or drop the allow-list",
+        );
+    }
+    assert_clean(
+        &ranges("LoadBalancer", json!([" 10.0.0.0/24 ", "2001:db8::/64"])),
+        "padded and v6 CIDRs",
+    );
+    assert_reports(
+        &ranges("NodePort", json!(["10.0.0.0/24"])),
+        (
+            "spec.LoadBalancerSourceRanges",
+            "FieldValueForbidden",
+            "Forbidden: may only be used when `type` is 'LoadBalancer'",
+        ),
+        "source ranges only apply to LoadBalancer",
+    );
+    let annotated = field_errors(
+        "",
+        "services",
+        json!({"metadata": {"annotations": {"service.beta.kubernetes.io/load-balancer-source-ranges": "10.0.0.0/24, bad"}},
+               "spec": {"type": "LoadBalancer", "ports": [{"port": 80}]}}),
+    );
+    assert_reports(
+        &annotated,
+        (
+            "metadata.annotations[service.beta.kubernetes.io/load-balancer-source-ranges]",
+            INVALID,
+            &inv(
+                "bad",
+                "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)",
+            ),
+        ),
+        "the legacy annotation carries the same list",
+    );
+}
+
+#[test]
+fn ingress_hosts_must_be_dns_names_not_ips() {
+    let host = |h: &str| ing(json!({"rules": [{"host": h}]}));
+    let at = "spec.rules[0].host";
+    assert_reports(
+        &host("10.0.0.1"),
+        (
+            at,
+            INVALID,
+            &inv("10.0.0.1", "must be a DNS name, not an IP address"),
+        ),
+        "routing is by Host header, an IP never matches",
+    );
+    assert_reports(
+        &host("Bad_Host"),
+        (at, INVALID, &inv("Bad_Host", SUBDOMAIN_MSG)),
+        "subdomain",
+    );
+    assert_reports(
+        &host("*foo.com"),
+        (at, INVALID, &inv("*foo.com", WILDCARD_MSG)),
+        "wildcard",
+    );
+    assert_clean(&host("*.example.com"), "a leading wildcard label is valid");
+    assert_clean(&host("example.com"), "plain host");
+}
+
+#[test]
+fn ingress_tls_hosts_secret_and_class_name_are_validated() {
+    let errs = ing(json!({
+        "defaultBackend": {"service": {"name": "s", "port": {"number": 80}}},
+        "ingressClassName": "Bad_Class",
+        "tls": [{"hosts": ["Bad_Host", "*foo.com", "*.ok.com"], "secretName": "Bad_Secret"}],
+    }));
+    assert_reports(
+        &errs,
+        (
+            "spec.tls[0].hosts[0]",
+            INVALID,
+            &inv("Bad_Host", SUBDOMAIN_MSG),
+        ),
+        "tls host",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.tls[0].hosts[1]",
+            INVALID,
+            &inv("*foo.com", WILDCARD_MSG),
+        ),
+        "tls wildcard",
+    );
+    assert!(
+        !errs.iter().any(|e| e.0 == "spec.tls[0].hosts[2]"),
+        "valid wildcard passes"
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.tls[0].secretName",
+            INVALID,
+            &inv("Bad_Secret", SUBDOMAIN_MSG),
+        ),
+        "secret",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.ingressClassName",
+            INVALID,
+            &inv("Bad_Class", SUBDOMAIN_MSG),
+        ),
+        "class name",
+    );
+}
+
+#[test]
+fn ingress_path_must_not_contain_traversal_sequences_or_end_in_dot_segments() {
+    let cases: [(&str, &str); 6] = [
+        ("/a//b", "must not contain '//'"),
+        ("/a/./b", "must not contain '/./'"),
+        ("/a/../b", "must not contain '/../'"),
+        ("/a%2fb", "must not contain '%2f'"),
+        ("/a%2Fb", "must not contain '%2F'"),
+        ("/a/..", "cannot end with '/..'"),
+    ];
+    for (path, msg) in cases {
+        for ty in ["Exact", "Prefix"] {
+            assert_reports(
+                &ing_path(json!({"pathType": ty, "path": path})),
+                ("spec.rules[0].http.paths[0].path", INVALID, &inv(path, msg)),
+                "path normalisation differences between controllers enable bypasses",
+            );
+        }
+    }
+    assert_reports(
+        &ing_path(json!({"pathType": "Prefix", "path": "/a/."})),
+        (
+            "spec.rules[0].http.paths[0].path",
+            INVALID,
+            &inv("/a/.", "cannot end with '/.'"),
+        ),
+        "dot suffix",
+    );
+    assert_clean(
+        &ing_path(json!({"pathType": "ImplementationSpecific", "path": "/a//b"})),
+        "ImplementationSpecific paths are controller-defined and skip the sequence rules",
+    );
+}
+
+#[test]
+fn ingress_backend_names_and_port_names_are_validated() {
+    let backend = |b: Value| ing(json!({"defaultBackend": b}));
+    let at = "spec.defaultBackend";
+    assert_reports(
+        &backend(json!({"service": {"name": "a.b", "port": {"number": 80}}})),
+        (
+            "spec.defaultBackend.service.name",
+            INVALID,
+            &inv("a.b", "must not contain dots"),
+        ),
+        "service names are DNS labels",
+    );
+    assert_reports(
+        &backend(json!({"service": {"name": "Bad", "port": {"number": 80}}})),
+        (
+            "spec.defaultBackend.service.name",
+            INVALID,
+            &inv("Bad", LABEL_MSG),
+        ),
+        "uppercase",
+    );
+    assert_reports(
+        &backend(json!({"service": {"name": "s", "port": {"name": "Bad_Port"}}})),
+        (
+            "spec.defaultBackend.service.port.name",
+            INVALID,
+            &inv(
+                "Bad_Port",
+                "must contain only alpha-numeric characters (a-z, 0-9), and hyphens (-)",
+            ),
+        ),
+        "port name",
+    );
+    assert_reports(
+        &backend(json!({"resource": {"apiGroup": "Bad_Group", "kind": "a/b", "name": ".."}})),
+        (
+            "spec.defaultBackend.resource.apiGroup",
+            INVALID,
+            &inv("Bad_Group", SUBDOMAIN_MSG),
+        ),
+        "resource group",
+    );
+    let errs = backend(json!({"resource": {"kind": "a/b", "name": ".."}}));
+    assert_reports(
+        &errs,
+        (
+            "spec.defaultBackend.resource.kind",
+            INVALID,
+            &inv("a/b", "may not contain '/'"),
+        ),
+        "kind",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.defaultBackend.resource.name",
+            INVALID,
+            &inv("..", "may not be '..'"),
+        ),
+        "name",
+    );
+    let _ = at;
+}
+
+#[test]
+fn ingress_class_controller_must_be_a_domain_prefixed_path_of_bounded_length() {
+    let controller = |c: &str| {
+        field_errors(
+            "networking.k8s.io",
+            "ingressclasses",
+            json!({"spec": {"controller": c}}),
+        )
+    };
+    let at = "spec.controller";
+    assert_reports(
+        &controller("noslash"),
+        (
+            at,
+            INVALID,
+            &inv(
+                "noslash",
+                "must be a domain-prefixed path (such as \"acme.io/foo\")",
+            ),
+        ),
+        "controllers are namespaced by domain",
+    );
+    assert_reports(
+        &controller("example.com/"),
+        (
+            at,
+            INVALID,
+            &inv(
+                "example.com/",
+                "must be a domain-prefixed path (such as \"acme.io/foo\")",
+            ),
+        ),
+        "empty path part",
+    );
+    assert_reports(
+        &controller("Bad_Host/x"),
+        (at, INVALID, &inv("Bad_Host", SUBDOMAIN_MSG)),
+        "host part",
+    );
+    assert_reports(
+        &controller("example.com/a b"),
+        (
+            at,
+            INVALID,
+            &inv(
+                "a b",
+                "Invalid path (regex used for validation is '[A-Za-z0-9/\\-._~%!$&'()*+,;=:]+')",
+            ),
+        ),
+        "path characters",
+    );
+    let long = format!("example.com/{}", "a".repeat(240));
+    assert_reports(
+        &controller(&long),
+        (
+            at,
+            "FieldValueTooLong",
+            "Too long: may not be more than 250 bytes",
+        ),
+        "controller length limit",
+    );
+    assert_clean(
+        &controller("example.com/ingress-controller"),
+        "valid controller",
+    );
+}
+
+#[test]
+fn ingress_class_parameters_names_and_namespace_are_validated() {
+    let params = |p: Value| {
+        field_errors(
+            "networking.k8s.io",
+            "ingressclasses",
+            json!({"spec": {"controller": "example.com/c", "parameters": p}}),
+        )
+    };
+    let errs = params(
+        json!({"apiGroup": "Bad_Group", "kind": "a/b", "name": "..", "scope": "Namespace", "namespace": "Bad_Ns"}),
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.parameters.apiGroup",
+            INVALID,
+            &inv("Bad_Group", SUBDOMAIN_MSG),
+        ),
+        "group",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.parameters.kind",
+            INVALID,
+            &inv("a/b", "may not contain '/'"),
+        ),
+        "kind",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.parameters.name",
+            INVALID,
+            &inv("..", "may not be '..'"),
+        ),
+        "name",
+    );
+    assert_reports(
+        &errs,
+        (
+            "spec.parameters.namespace",
+            INVALID,
+            &inv("Bad_Ns", LABEL_MSG),
+        ),
+        "namespace is a DNS label",
+    );
+}
+
+#[test]
+fn ip_address_parent_reference_names_must_be_safe_path_segments() {
+    let parent = |p: Value| {
+        field_errors(
+            "networking.k8s.io",
+            "ipaddresses",
+            json!({"spec": {"parentRef": p}}),
+        )
+    };
+    let errs =
+        parent(json!({"group": "Bad_Group", "resource": "..", "name": "a/b", "namespace": "n%s"}));
+    let at = "spec.parentRef";
+    assert_reports(
+        &errs,
+        (
+            &format!("{at}.group"),
+            INVALID,
+            &inv("Bad_Group", SUBDOMAIN_MSG),
+        ),
+        "group",
+    );
+    assert_reports(
+        &errs,
+        (
+            &format!("{at}.resource"),
+            INVALID,
+            &inv("..", "may not be '..'"),
+        ),
+        "resource",
+    );
+    assert_reports(
+        &errs,
+        (
+            &format!("{at}.name"),
+            INVALID,
+            &inv("a/b", "may not contain '/'"),
+        ),
+        "name",
+    );
+    assert_reports(
+        &errs,
+        (
+            &format!("{at}.namespace"),
+            INVALID,
+            &inv("n%s", "may not contain '%'"),
+        ),
+        "namespace",
+    );
+    assert_clean(
+        &parent(json!({"resource": "services", "name": "s", "namespace": "ns"})),
+        "core-group parent",
+    );
+}
