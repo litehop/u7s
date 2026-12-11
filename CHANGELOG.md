@@ -7,6 +7,12 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Added
+
+- `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
+  `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
+  CertificateSigningRequests and stale PodCertificateRequests are deleted.
+
 ### Breaking
 
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a

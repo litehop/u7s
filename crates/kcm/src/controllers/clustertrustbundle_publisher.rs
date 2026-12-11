@@ -19,6 +19,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::future::Future;
+use x509_cert::Certificate;
 
 pub const NAME: &str = "kube-apiserver-serving-clustertrustbundle-publisher-controller";
 /// Upstream runs one worker.
@@ -129,12 +130,20 @@ pub async fn sync(api: &impl Api, ca: &str, cached: &[CachedCtb]) -> Result<(), 
     failed.map_or(Ok(()), Err)
 }
 
+/// Upstream `readCA`: the file must parse as PEM certificates and hold at least one; the API
+/// server rejects a bundle that does not, so publishing it would only fail forever.
+fn check_ca(ca: &str) -> Result<(), String> {
+    match Certificate::load_pem_chain(ca.as_bytes()) {
+        Ok(certs) if !certs.is_empty() => Ok(()),
+        Ok(_) => Err("holds no certificate".into()),
+        Err(e) => Err(format!("not a certificate bundle: {e}")),
+    }
+}
+
 pub async fn run(ctx: Ctx) -> Result<(), String> {
     let ca = std::fs::read_to_string(&ctx.root_ca_file)
         .map_err(|e| format!("reading root CA {}: {e}", ctx.root_ca_file))?;
-    if !ca.contains("-----BEGIN CERTIFICATE-----") {
-        return Err(format!("root CA {} holds no certificate", ctx.root_ca_file));
-    }
+    check_ca(&ca).map_err(|e| format!("root CA {}: {e}", ctx.root_ca_file))?;
 
     let q = workqueue::queue();
     let mut cfg = Config::new(PATH);
@@ -205,6 +214,19 @@ mod tests {
     fn cached(name: &str, signer: &str, bundle: &str) -> CachedCtb {
         CachedCtb(json!({"metadata": {"name": name, "resourceVersion": "7", "labels": {"k": "v"}},
             "spec": {"signerName": signer, "trustBundle": bundle}}))
+    }
+
+    #[test]
+    fn ca_must_parse_as_certificates_like_upstream_read_ca() {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let real = rcgen::CertificateParams::new(vec![]).unwrap().self_signed(&key).unwrap().pem();
+        check_ca(&real).expect("a real certificate is accepted");
+        assert!(
+            check_ca(CA).is_err(),
+            "a CERTIFICATE block with garbage DER would be published and rejected by the apiserver forever"
+        );
+        assert!(check_ca("").is_err(), "an empty file holds no certificate");
+        assert!(check_ca("not pem").is_err(), "no PEM block holds no certificate");
     }
 
     fn path(name: &str) -> String {
