@@ -16,13 +16,30 @@ release ends with a `### Benchmark` line linking its stamped
   `install.sh` refuses them and such Nodes fail apiserver label validation.
   Re-join affected nodes with a `--node-name` of 63 characters or fewer
   before upgrading. (#2205, #2197)
+- 12 kube-controller-manager controllers are disabled by default:
+  `certificatesigningrequest-cleaner`, `persistentvolume-expander`,
+  `resourceclaim`, `device-taint-eviction`, `ttl`,
+  `legacy-serviceaccount-token-cleaner`, `validatingadmissionpolicy-status`,
+  `storage-version-migrator`, `storageversion-garbage-collector`,
+  `kube-apiserver-serving-clustertrustbundle-publisher`,
+  `podcertificaterequest-cleaner`, `podgroup-protection`. Re-enable one with
+  `install.sh --enable-controller <name>` (or `U7S_ENABLE_CONTROLLERS`); see
+  `docs/install.md`. (#2539, #2547)
+- The apiserver serves TLS 1.3 only; TLS 1.2 clients are rejected.
+  (#2469)
+- CEL expressions nested deeper than 96 levels are rejected, in CRD rules
+  (was 250) and admission policies (was 128). (#2260)
+- An empty or wildcard `--apiserver-cert-extra-sans` entry fails startup, and
+  the serving cert no longer includes `host.lima.internal`. Add the name with
+  `--apiserver-cert-extra-sans` if clients use it. (#2247, #2232)
+- The scheduler ignores pods whose `spec.schedulerName` is neither empty nor
+  `default-scheduler`. (#2242)
+- Client-signer CSR certificates contain the leaf only; the signing
+  intermediate is no longer appended. kubelet-serving certificates keep it.
+  (#2506)
 
 ### Added
 
-- `install.sh --enable-controller <name>` (or `U7S_ENABLE_CONTROLLERS`) turns
-  back on any of 12 kube-controller-manager controllers that are now off by
-  default because conformance does not need them; see `docs/install.md`.
-  (#2539, #2547)
 - Workers refresh their CA bundle hourly through `u7s-ca-refresh`. (#2405)
 - `--pki-key-algorithm ml-dsa-65` selects ML-DSA-65 certificates; ECDSA P-256
   stays the default. (#2467)
@@ -47,26 +64,24 @@ release ends with a `### Benchmark` line linking its stamped
     for external clients instead of leaking them with the pod's source
     address. Keep replies within the pod MTU.
 - Kubernetes target is 1.37.3 (was 1.37.1). (#2277)
-- The apiserver requires TLS 1.3 and prefers the hybrid X25519MLKEM768
-  group; classical key exchange is still accepted. (#2469, #2202)
+- The apiserver prefers the hybrid X25519MLKEM768 group; classical key
+  exchange is still accepted. (#2469, #2202)
 - Request bodies are capped at 3 MiB (was 4 MiB) with a 6 MiB in-flight
-  total, over-limit bodies get a 413 Status, and proxied requests time out
-  after 60 s waiting for upstream headers. (#2235, #2527, #2243)
-- Startup fails on an empty or wildcard `--apiserver-cert-extra-sans` entry;
-  the serving cert no longer carries `host.lima.internal`. (#2247, #2232)
-- CEL expressions nested deeper than 96 levels are rejected (was 250 for CRD
-  rules, 128 for policies). (#2260)
+  total, and over-limit bodies get a 413 Status. (#2235, #2527)
+- Proxied requests time out after 60 s waiting for upstream headers, which
+  upstream does not do. (#2243)
 - Per-kubelet watch cap is 128 (was 64); system and addon watches use a
   reserved pool so tenants cannot starve kube-proxy or CoreDNS. (#2372, #2611)
-- The scheduler ignores pods whose `spec.schedulerName` is not
-  `default-scheduler`, and binds and preempts by pod UID. (#2242, #2295, #2311)
+- The scheduler binds and preempts by pod UID. (#2295, #2311)
 - `kubectl get` Table output carries upstream's printer columns and AGE
   formatting for every built-in kind. (#2617, #2628, #2630, #2632)
 - Resource categories, error Statuses (AlreadyExists, Conflict, 410 Expired,
   Accept-negotiated encoding), Event limits and discovery ETags match
   upstream. (#2529, #2504, #2541, #2513, #2514, #2536)
 - HorizontalPodAutoscalers are stored once at `autoscaling/v2` and served
-  at v1 and v2 through version conversion. (#2563, #2566, #2567, #2576)
+  at v1 and v2 through version conversion. Existing HPAs gain
+  `minReplicas: 1` and the default CPU metric on read, and v1 reads carry
+  conversion annotations. (#2563, #2566, #2567, #2576)
 
 ### Fixed
 
@@ -92,7 +107,6 @@ release ends with a `### Benchmark` line linking its stamped
 - `install.sh`: a changed `--pod-mtu` rolls flannel, worker upgrade verifies
   the full certificate chain, a pre-keyring `sa.key` is detected with its
   remedy. (#2200, #2293, #2234)
-- Client-signer CSRs return the bare leaf certificate like upstream. (#2506)
 
 ### Security
 
