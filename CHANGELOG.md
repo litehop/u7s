@@ -7,6 +7,13 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Fixed
+
+- Server-side apply drops a manager whose fieldset becomes empty (an applier that
+  omits its last field, or an Update that empties a map), and a non-apply write
+  that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
+  it absent, matching upstream.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

@@ -11605,11 +11605,10 @@ mod tests {
              client-supplied system:masters spoof — otherwise a caller could forge \
              membership in a privileged group for KCM's SAR-based auto-approval"
         );
-        assert_eq!(
-            stored_v["spec"]["extra"],
-            serde_json::json!({}),
+        assert!(
+            stored_v["spec"]["extra"].is_null(),
             "POST must stamp spec.extra from the authenticated caller, discarding the \
-             client-supplied extra spoof"
+             client-supplied extra spoof; an empty omitempty map is stored absent"
         );
 
         let rv1 = stored_v["metadata"]["resourceVersion"]
