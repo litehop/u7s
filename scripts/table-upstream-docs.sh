@@ -7,7 +7,7 @@
 # usage: table-upstream-docs.sh [release-branch]   (default: release-1.37)
 # To bump the Kubernetes minor, run it with the new branch and commit the diff.
 #
-# Internal: `--from-swagger-json [--only "NAME NAME"]` reads a swagger.json on stdin and prints the
+# Internal: `--from-swagger-json [--only "NAME NAME"] [--branch B]` reads a swagger.json on stdin and prints the
 # generated file (used by scripts/test-table-upstream-docs-logic.sh).
 set -euo pipefail
 
@@ -64,6 +64,14 @@ render() {
        | . as [$name, $def, $prop]
        | ($s.definitions[$def].properties[$prop].description
           // error("no description for \($def).\($prop)")) as $desc
+       | (if ($def | test("^io\\.k8s\\.api\\.(certificates|resource)\\.v1\\.")) then
+            ($def | capture("^(?<g>io\\.k8s\\.api\\.[a-z]+)\\.v1\\.(?<n>.+)$")) as $c
+            | [$s.definitions | to_entries[]
+               | select(.key | test("^\($c.g | gsub("\\."; "\\."))\\.v1(alpha|beta)[0-9]+\\.\($c.n)$"))
+               | select(.value.properties[$prop].description != null and .value.properties[$prop].description != $desc)
+               | .key]
+            | if length > 0 then error("\($def).\($prop) differs in \(join(", "))") else . end
+          else null end) as $_
        | ($desc | @json) as $lit
        | "pub(super) const \($name): &str = \($lit);" as $one
        | "    \($lit);" as $two
@@ -73,10 +81,16 @@ render() {
 }
 
 if [ "${1:-}" = "--from-swagger-json" ]; then
-  if [ "${2:-}" = "--only" ]; then
-    MAP="$(grep -E "^($(tr " " "|" <<<"$3")) " <<<"$MAP")"
-  fi
-  render "release-1.37"
+  shift
+  BRANCH=release-1.37
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --only) MAP="$(grep -E "^($(tr " " "|" <<<"$2")) " <<<"$MAP")"; shift 2 ;;
+      --branch) BRANCH="$2"; shift 2 ;;
+      *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+  done
+  render "$BRANCH"
   exit 0
 fi
 
