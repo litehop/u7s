@@ -44,6 +44,9 @@ pub(crate) mod list_items;
 mod list_pagination_tests;
 pub mod metrics;
 pub mod namespaces;
+pub mod networking_validation;
+#[cfg(test)]
+mod networking_validation_tests;
 #[cfg(test)]
 mod no_null_fields_tests;
 #[cfg(test)]

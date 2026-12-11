@@ -5233,7 +5233,7 @@ pub(crate) async fn delete_collection_namespaced_resource<S: Store>(
 ///
 /// Runs before `apply_defaults` and before any allocation, so a rejected write never takes
 /// an address from the pool.
-async fn maybe_allocate_cluster_ip<S: Store>(
+pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
     state: &AppState<S>,
     ns: &str,
     name: &str,
@@ -5241,6 +5241,8 @@ async fn maybe_allocate_cluster_ip<S: Store>(
     body: &mut serde_json::Value,
     dry_run: bool,
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
+    // Rejected before any address is taken from the pool; rejecting after would leak it.
+    super::defaults::validate_resource_or_invalid("", "services", body)?;
     if body["spec"]["type"].as_str() == Some("ExternalName") {
         return Ok(None);
     }
@@ -8196,7 +8198,8 @@ mod tests {
         let cm = serde_json::json!({
             "apiVersion": "v1",
             "kind": "Service",
-            "metadata": { "name": "test-cm", "namespace": ns }
+            "metadata": { "name": "test-cm", "namespace": ns },
+            "spec": { "ports": [{ "port": 80 }] }
         });
 
         let result = replace_namespaced_resource(
@@ -16049,7 +16052,7 @@ mod tests {
                 "apiVersion": "v1",
                 "kind": "Service",
                 "metadata": { "name": name, "namespace": "default" },
-                "spec": {}
+                "spec": { "ports": [{ "port": 80 }] }
             });
             let _ = create_namespaced_resource(
                 State(state.clone()),

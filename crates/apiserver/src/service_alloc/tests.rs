@@ -610,7 +610,13 @@ async fn service_may_claim_its_own_pre_reserved_cluster_ip_but_nobody_else_can()
         .await
         .unwrap();
     assert_422(
-        create(&st, "thief", json!({"clusterIP": "10.96.0.50"}), false).await,
+        create(
+            &st,
+            "thief",
+            json!({"clusterIP": "10.96.0.50", "ports": [{"port": 80}]}),
+            false,
+        )
+        .await,
         "provided IP is already allocated",
     );
     let r = patch(
@@ -625,7 +631,13 @@ async fn service_may_claim_its_own_pre_reserved_cluster_ip_but_nobody_else_can()
     .await;
     assert!(r.is_ok(), "owner's SSA create must succeed: {r:?}");
     assert_422(
-        create(&st, "thief2", json!({"clusterIP": "10.96.0.50"}), false).await,
+        create(
+            &st,
+            "thief2",
+            json!({"clusterIP": "10.96.0.50", "ports": [{"port": 80}]}),
+            false,
+        )
+        .await,
         "provided IP is already allocated",
     );
     assert!(held(&st, &ip_key("10.96.0.50")).await);
@@ -646,7 +658,13 @@ async fn user_service_cannot_claim_the_kubernetes_service_vip() {
         .await
         .unwrap();
     assert_422(
-        create(&st, "thief", json!({"clusterIP": first}), false).await,
+        create(
+            &st,
+            "thief",
+            json!({"clusterIP": first, "ports": [{"port": 80}]}),
+            false,
+        )
+        .await,
         "provided IP is already allocated",
     );
     let sentinel = st.store.get(&ip_key(&first)).await.unwrap().unwrap();
