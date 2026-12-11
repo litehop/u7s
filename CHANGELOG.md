@@ -20,6 +20,11 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Breaking
 
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
   `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
   `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
@@ -29,8 +34,17 @@ release ends with a `### Benchmark` line linking its stamped
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
 
+### Added
+
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
+
 ### Fixed
 
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
 - Server-side apply drops a manager whose fieldset becomes empty (an applier that
   omits its last field, or an Update that empties a map), and a non-apply write
   that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores

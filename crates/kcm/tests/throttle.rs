@@ -18,6 +18,17 @@ struct Stub {
 
 /// Serves `answer(n)` (status, body) to the n-th request (0-based).
 async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -> Stub {
+    stub_with_headers(move |n| {
+        let (status, body) = answer(n);
+        (status, body, String::new())
+    })
+    .await
+}
+
+/// As [`stub`], with raw extra response header lines (each ending `\r\n`) as the third element.
+async fn stub_with_headers(
+    answer: impl Fn(usize) -> (u16, String, String) + Send + Sync + 'static,
+) -> Stub {
     let pair = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -69,9 +80,9 @@ async fn stub(answer: impl Fn(usize) -> (u16, String) + Send + Sync + 'static) -
                             s.push(Instant::now());
                             s.len() - 1
                         };
-                        let (status, body) = answer(n);
+                        let (status, body, extra) = answer(n);
                         let resp = format!(
-                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n{extra}\
                              Content-Length: {}\r\n\r\n{body}",
                             body.len()
                         );
@@ -144,13 +155,15 @@ async fn a_burst_of_requests_reaches_the_apiserver_no_faster_than_the_configured
     );
 }
 
+const RETRY_AFTER_0: &str = "Retry-After: 0\r\n";
+
 #[tokio::test]
-async fn a_429_naming_a_delay_is_replayed_until_it_succeeds() {
-    let mut s = stub(|n| {
+async fn a_429_with_retry_after_is_replayed_until_it_succeeds() {
+    let mut s = stub_with_headers(|n| {
         if n < 3 {
-            (429, r#"{"details":{"retryAfterSeconds":0}}"#.into())
+            (429, "{}".into(), RETRY_AFTER_0.into())
         } else {
-            (200, "{}".into())
+            (200, "{}".into(), String::new())
         }
     })
     .await;
@@ -164,8 +177,67 @@ async fn a_429_naming_a_delay_is_replayed_until_it_succeeds() {
 }
 
 #[tokio::test]
+async fn a_429_carrying_only_the_retry_after_header_waits_that_long() {
+    let mut s = stub_with_headers(|n| {
+        if n == 0 {
+            (429, "{}".into(), "Retry-After: 1\r\n".into())
+        } else {
+            (200, "{}".into(), String::new())
+        }
+    })
+    .await;
+    let client = s.limited(-1.0, 0);
+    let (st, _) = client.request(Method::GET, "/x", None).await.unwrap();
+    assert_eq!(st, 200);
+    let a = s.arrivals.lock().unwrap().clone();
+    assert_eq!(a.len(), 2, "the header alone must trigger the replay");
+    assert!(
+        a[1].duration_since(a[0]) >= Duration::from_secs(1),
+        "replaying sooner than the proxy or limiter asked defeats its backpressure: {:?}",
+        a[1].duration_since(a[0])
+    );
+}
+
+#[tokio::test]
+async fn a_429_naming_a_delay_only_in_the_status_body_is_not_replayed() {
+    let mut s = stub(|_| (429, r#"{"details":{"retryAfterSeconds":1}}"#.into())).await;
+    let client = s.limited(-1.0, 0);
+    let (st, _) = client.request(Method::GET, "/x", None).await.unwrap();
+    assert_eq!(st, 429);
+    assert_eq!(
+        s.requests(),
+        1,
+        "client-go waits on the header alone; replaying on body details would retry what client-go surfaces"
+    );
+}
+
+#[tokio::test]
+async fn a_5xx_with_retry_after_is_replayed_and_without_it_is_final() {
+    let mut s = stub_with_headers(|n| {
+        if n == 0 {
+            (503, "{}".into(), RETRY_AFTER_0.into())
+        } else {
+            (200, "{}".into(), String::new())
+        }
+    })
+    .await;
+    let client = s.limited(-1.0, 0);
+    let (st, _) = client.request(Method::GET, "/x", None).await.unwrap();
+    assert_eq!(
+        st, 200,
+        "client-go replays any 5xx that carries Retry-After"
+    );
+
+    let mut s = stub(|_| (503, "{}".into())).await;
+    let client = s.limited(-1.0, 0);
+    let (st, _) = client.request(Method::GET, "/x", None).await.unwrap();
+    assert_eq!(st, 503);
+    assert_eq!(s.requests(), 1, "a 5xx with no Retry-After is not replayed");
+}
+
+#[tokio::test]
 async fn a_429_is_replayed_ten_times_then_returned() {
-    let mut s = stub(|_| (429, r#"{"details":{"retryAfterSeconds":0}}"#.into())).await;
+    let mut s = stub_with_headers(|_| (429, "{}".into(), RETRY_AFTER_0.into())).await;
     let client = s.limited(-1.0, 0);
     let (st, _) = client.request(Method::GET, "/x", None).await.unwrap();
     assert_eq!(st, 429);

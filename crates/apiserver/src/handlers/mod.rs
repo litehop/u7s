@@ -1,4 +1,7 @@
 pub mod aggregation;
+pub mod apiregistration_validation;
+#[cfg(test)]
+mod apiregistration_validation_tests;
 pub mod approval;
 pub mod authorization;
 pub mod cel_cost;
@@ -25,6 +28,9 @@ mod exclude_resource_rules_tests;
 pub mod field_selector;
 #[cfg(test)]
 mod field_selector_tests;
+pub mod flowcontrol_validation;
+#[cfg(test)]
+mod flowcontrol_validation_tests;
 pub mod generic;
 #[cfg(test)]
 mod hub_admission_tests;
