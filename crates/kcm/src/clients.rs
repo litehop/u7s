@@ -35,6 +35,7 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
     Some(match controller {
         "bootstrap-signer-controller" => "bootstrap-signer",
         "certificatesigningrequest-approving-controller"
+        | "certificatesigningrequest-cleaner-controller"
         | "certificatesigningrequest-signing-controller" => "certificate-controller",
         "cronjob-controller" => "cronjob-controller",
         "daemonset-controller" => "daemon-set-controller",

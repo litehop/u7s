@@ -30,3 +30,4 @@ token-cleaner-controller
 certificatesigningrequest-approving-controller
 certificatesigningrequest-signing-controller
 horizontal-pod-autoscaler-controller
+certificatesigningrequest-cleaner-controller
