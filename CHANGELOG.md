@@ -7,9 +7,72 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+### Breaking
+
+- Node names longer than 63 characters, accepted by v0.4.5 through v0.4.7,
+  are no longer supported, matching upstream's hostname-label limit.
+  `install.sh` refuses them and such Nodes fail apiserver label validation.
+  Re-join affected nodes with a `--node-name` of 63 characters or fewer
+  before upgrading. (#2205, #2197)
+- 12 kube-controller-manager controllers are disabled by default:
+  `certificatesigningrequest-cleaner`, `persistentvolume-expander`,
+  `resourceclaim`, `device-taint-eviction`, `ttl`,
+  `legacy-serviceaccount-token-cleaner`, `validatingadmissionpolicy-status`,
+  `storage-version-migrator`, `storageversion-garbage-collector`,
+  `kube-apiserver-serving-clustertrustbundle-publisher`,
+  `podcertificaterequest-cleaner`, `podgroup-protection`. Re-enable one with
+  `install.sh --enable-controller <name>` (or `U7S_ENABLE_CONTROLLERS`); see
+  `docs/install.md`. (#2539, #2547)
+- The apiserver serves TLS 1.3 only; TLS 1.2 clients are rejected.
+  (#2469)
+- CEL expressions nested deeper than 96 levels are rejected, in CRD rules
+  (was 250) and admission policies (was 128). (#2260)
+- An empty or wildcard `--apiserver-cert-extra-sans` entry fails startup, and
+  the serving cert no longer includes `host.lima.internal`. Add the name with
+  `--apiserver-cert-extra-sans` if clients use it. (#2247, #2232)
+- The scheduler ignores pods whose `spec.schedulerName` is neither empty nor
+  `default-scheduler`. (#2242)
+- Client-signer CSR certificates contain the leaf only; the signing
+  intermediate is no longer appended. kubelet-serving certificates keep it.
+  Verifiers outside the apiserver that trust only the root must be given the
+  intermediate. (#2506)
+- The node authorizer denies by default: a client authenticating as a node can
+  read only resources tied to that node's own pods (plus the static set of
+  services, endpoints, events, CSRs and a few others). Grant anything else
+  through RBAC bound to a non-node identity. (#2498, #2495, #2492, #2328)
+- Pod, ReplicationController, PodTemplate and DaemonSet objects without a spec
+  are rejected with 422 on create, update and patch; previously they were
+  accepted. Stored spec-less objects now fail every update, including
+  finalizer removal. Delete them or add a spec before upgrading. (#2642)
+- `events.k8s.io/v1` Events are validated strictly: `eventTime` is required,
+  `count` and `source` are rejected, and `type` must be `Normal` or `Warning`.
+  Clients that omit `eventTime` or send the rejected fields now get 422.
+  (#2524)
+- Kubelet mirror pods whose volumes name only a volume without a type are
+  rejected with 403 "unknown volume type", and creating a mirror pod for a
+  missing Node returns 404 (was 403). (#2538)
+- DELETE, DeleteCollection and eviction of an unscheduled pod or one in phase
+  Failed/Succeeded hard-delete it with grace 0, overriding an explicit
+  `gracePeriodSeconds` above 0. Eviction of an unhealthy unscheduled pod no
+  longer gets a PDB 429. (#2404)
+
+### Added
+
+- Workers refresh their CA bundle hourly through `u7s-ca-refresh`. (#2405)
+- `--pki-key-algorithm ml-dsa-65` selects ML-DSA-65 certificates; ECDSA P-256
+  stays the default. (#2467)
+- The apiserver repairs leaked Service IPs and nodePorts every 3 minutes and
+  reports conflicts as Events. (#2543)
+- `apiserver_request_total` has a bounded `user` label, and per-identity and
+  per-IP open-connection gauges are exported. (#2301, #2468)
+- `docs/upgrading.md`: single upgrade guide plus a verified backup and
+  restore procedure. (#2193, #2199)
+
 ### Changed
 
-- The bundled beep LoadBalancer is now v0.9.0.
+- The bundled beep LoadBalancer is now v0.9.0. (#2610)
   - Its redirected-return packet mark is now `0x00003000` (was `0xbeeb0001`),
     clear of kube-proxy, Cilium, Calico and Tailscale marks. This is
     defensive: no released beep overlapped kube-proxy's `0x4000`/`0x8000`, so
@@ -20,12 +83,71 @@ release ends with a `### Benchmark` line linking its stamped
   - Egress now drops a backend's oversized TCP and UDP reply fragments bound
     for external clients instead of leaking them with the pod's source
     address. Keep replies within the pod MTU.
+- Kubernetes target is 1.37.3 (was 1.37.1). (#2277)
+- The apiserver prefers the hybrid X25519MLKEM768 group; classical key
+  exchange is still accepted. (#2469, #2202)
+- Request bodies are capped at 3 MiB (was 4 MiB) with a 6 MiB in-flight
+  total, and over-limit bodies get a 413 Status. (#2235, #2527)
+- Proxied requests time out after 60 s waiting for upstream headers, which
+  upstream does not do. (#2243)
+- Per-kubelet watch cap is 128 (was 64); system and addon watches use a
+  reserved pool so tenants cannot starve kube-proxy or CoreDNS. (#2372, #2611)
+- The scheduler binds and preempts by pod UID. (#2295, #2311)
+- `kubectl get` Table output carries upstream's printer columns and AGE
+  formatting for every built-in kind. (#2617, #2628, #2630, #2632)
+- Resource categories, error Statuses (AlreadyExists, Conflict, 410 Expired,
+  Accept-negotiated encoding, 413 text), Event limits and discovery ETags match
+  upstream. (#2529, #2504, #2541, #2513, #2514, #2536, #2530)
+- HorizontalPodAutoscalers are stored once at `autoscaling/v2` and served
+  at v1 and v2 through version conversion. Existing HPAs gain
+  `minReplicas: 1` and the default CPU metric on read, and v1 reads carry
+  conversion annotations. (#2563, #2566, #2567, #2576)
 
-- **Breaking:** node names longer than 63 characters, accepted by
-  v0.4.5 through v0.4.7, are no longer supported, matching upstream's
-  hostname-label limit. `install.sh` refuses them and such Nodes fail
-  apiserver label validation. Re-join affected nodes with a `--node-name` of
-  63 characters or fewer before upgrading.
+### Fixed
+
+- Writes: PUT, PATCH, SSA, DELETE and eviction no longer resurrect deleted
+  objects or overwrite concurrent writes, and honour preconditions,
+  `gracePeriodSeconds` and immutable metadata (422). (#2204, #2215, #2297,
+  #2298, #2322, #2302, #2440)
+- JSON patch works on `scale` and `pods/status`; merge-patch `null` deletes
+  the key; no field is served or stored as an autovivified `null`.
+  `/scale` accepts null and removed `replicas` on every target and patch
+  shape, and a null `replicas` reads as 0. kube-controller-manager no longer
+  writes null fields, and ResourceQuota status omits empty `hard`/`used`.
+  (#2226, #2229, #2329, #2638, #2643, #2629, #2619, #2636, #2641)
+- Server-side apply prunes dropped fields and handles atomic structures and
+  CRD map keys like upstream. (#2601, #2606, #2609, #2618, #2626)
+- Validation parity for labels, Jobs, CRDs (including `nullable`),
+  namespaces, status writes and webhook configs;
+  every stored object gets a `uid` and `creationTimestamp`. (#2197, #2415,
+  #2424, #2392, #2551, #2533, #2474)
+- Watch and LIST: no lost objects on `rv=0` watches or selector-scoped
+  replay, upstream Status bodies for malformed resourceVersions, and
+  consistent pagination and selectors for custom resources. An empty
+  `resourceVersion=` is treated as unset. Custom-resource defaulting handles
+  explicit nulls like upstream: defaulted, pruned or kept when `nullable`.
+  (#2278, #2531, #2350, #2367, #2382, #2355, #2544)
+- ResourceQuota covers PVC storage on create and resize and
+  VolumeAttributesClass. (#2584, #2589)
+- `install.sh`: a changed `--pod-mtu` rolls flannel, worker upgrade verifies
+  the full certificate chain, a pre-keyring `sa.key` is detected with its
+  remedy. (#2200, #2293, #2234)
+
+### Security
+
+- Node authorizer denies by default and scopes ServiceAccounts, PV-referenced
+  Secrets, VolumeAttachments, ResourceClaims and PodCertificateRequests to the
+  node's own pods; kubelets may use generic ephemeral-volume PVCs. (#2498,
+  #2495, #2492, #2328)
+- Tokens bound to a deleted Secret or Node are revoked. (#2522)
+- `pods/resize` is subject to quota and LimitRange; APIService backends no
+  longer follow redirects; a client certificate with an empty CN no longer
+  authenticates; ClusterTrustBundle writes require `attest`. (#2385, #2393)
+- Join-token secrets are 16 characters over `[a-z0-9]`, about 83 bits (were
+  64), as they key the cluster-info signature. (#2600)
+- install.sh writes kubelet config and systemd units mode 0600. (#2381)
+- Bounded memory for HTTP/2 pre-admission, request bodies, proxied uploads,
+  regex compilation and CRD patterns. (#2477, #2422, #2286, #2289, #2528)
 
 ## [0.4.7] - 2026-11-18
 
