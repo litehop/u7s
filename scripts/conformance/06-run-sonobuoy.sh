@@ -121,15 +121,79 @@ K8S_VERSION="1.37.3"
 # rationale as VolumeAttributesClass above.
 FEATUREGATE_LABEL_FILTER='FeatureGate: isSubsetOf {VolumeAttributesClass, SidecarContainers}'
 
-# Specs the disruptive pass would select for this focus, counted by an in-VM ginkgo dry-run with
-# the same label filter/skip build_filter_args gives that pass.
-disruptive_spec_count() {
-  local label="Disruptive" skip=()
-  if [ "$UNSAFE_FOCUS" -ne 1 ]; then
-    label="(${FEATUREGATE_LABEL_FILTER}) && Disruptive"
-    skip=(--skip '\[Flaky\]')
+# build_filter_args populates the FILTER_ARGS array with the sonobuoy argv
+# elements for this invocation. apply=1 wires in the FeatureGate allow-set
+# above plus the existing [Flaky] skip; apply=0 (the --unsafe-focus escape
+# hatch) omits both, carrying only --procs=16. --json-report is carried in
+# BOTH shapes -- it isn't a filter, so it always applies.
+#
+# The label-filter value needs an internal space ("FeatureGate: isSubsetOf
+# {...}" -- ginkgo's own tokenizer requires it), so it must survive as ONE
+# argv element end-to-end (this script -> limactl shell -> sonobuoy's own
+# flag parser) -- hence building it into an array (never word-split, unlike
+# $SONOBUOY_BASE_ARGS below) instead of appending it to that flat string.
+# Separately, go-runner (the conformance image's entrypoint) space-splits
+# E2E_EXTRA_GINKGO_ARGS by default before re-assembling ginkgo's own argv,
+# which would tear the label-filter value apart at its internal space --
+# E2E_EXTRA_ARGS_SEP repoints that split character to '|' instead, so
+# --json-report is appended with '|' too in the apply=1 shape (plain space
+# would vanish under that repointed split character) and with a plain space
+# in the apply=0 shape (which never overrides the default space-splitting).
+#
+# GINKGO_SUITE_TIMEOUT (e.g. "3600s"), when set, adds ginkgo's own --timeout so a
+# total hang is cut off at suite level instead of ginkgo's 24h default.
+#
+# E2E_EXTRA_ARGS (e2e.test flags) replaces the plugin manifest's own value, so
+# it repeats --progress-report-url and adds --num-nodes: under --provider=local
+# the framework's node count defaults to -1 and SkipUnlessNodeCountIsAtLeast
+# self-skips every multi-node spec. It splits on the same separator as the
+# ginkgo args.
+build_filter_args() {
+  local apply="$1"
+  local gt="" gt_pipe=""
+  local e2e_sep=" "
+  [ "$apply" -eq 1 ] && e2e_sep="|"
+  local e2e_args="--progress-report-url=http://localhost:8099/progress${e2e_sep}--num-nodes=${#NODES[@]}"
+  if [ -n "${GINKGO_SUITE_TIMEOUT:-}" ]; then
+    gt=" --timeout=${GINKGO_SUITE_TIMEOUT}"
+    gt_pipe="|--timeout=${GINKGO_SUITE_TIMEOUT}"
   fi
-  "$(dirname "$0")/dry-run-spec-count.sh" --vm "$VM_NAME" --image "registry.k8s.io/conformance:v${K8S_VERSION}" \
+  # The disruptive pass selects by ginkgo label (ANDed with the plugin's focus)
+  # because RE2 focus/skip regexes cannot express "focus X and also [Disruptive]".
+  # The parallel pass skips by text tag only when apply=1; apply=0 uses labels.
+  if [ "$apply" -eq 1 ]; then
+    local label="$FEATUREGATE_LABEL_FILTER" skip='\[Flaky\]'
+    if [ "$PASS" = "disruptive" ]; then
+      label="(${FEATUREGATE_LABEL_FILTER}) && Disruptive"
+    else
+      skip='\[Flaky\]|\[Disruptive\]'
+      [ "$PASS" = "parallel" ] && [ -n "${HEAVY_SKIP:-}" ] && skip="${skip}|${HEAVY_SKIP}"
+    fi
+    FILTER_ARGS=(
+      "--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=--procs=${PROCS}|--label-filter=${label}|--json-report=${JSON_REPORT_PATH}${gt_pipe}"
+      "--plugin-env=e2e.E2E_EXTRA_ARGS_SEP=|"
+      "--plugin-env=e2e.E2E_EXTRA_ARGS=${e2e_args}"
+      "--e2e-skip=${skip}"
+    )
+  else
+    # sonobuoy rejects --e2e-skip/--e2e-focus combined with --mode, so both
+    # passes split on the ginkgo label instead -- complementary by construction.
+    local extra=" --label-filter=!Disruptive"
+    [ "$PASS" = "disruptive" ] && extra=" --label-filter=Disruptive"
+    FILTER_ARGS=("--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=--procs=${PROCS} --json-report=${JSON_REPORT_PATH}${gt}${extra}"
+      "--plugin-env=e2e.E2E_EXTRA_ARGS=${e2e_args}")
+  fi
+}
+
+# Number of [Disruptive] specs this focus selects: the label filter and skip regex are read back
+# from the argv build_filter_args gives the disruptive pass, so the check cannot drift from the pass.
+disruptive_spec_count() {
+  local apply=1 sep='|' args label skip=()
+  [ "$UNSAFE_FOCUS" -ne 1 ] || { apply=0; sep=' '; }
+  args="$(PASS=disruptive PROCS=1 JSON_REPORT_PATH=/dev/null NODES=(n); build_filter_args "$apply"; printf '%s\n' "${FILTER_ARGS[@]}")"
+  label="$(sed -n 's/^--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=//p' <<<"$args" | tr "$sep" '\n' | sed -n 's/^--label-filter=//p')"
+  [ "$apply" -ne 1 ] || skip=(--skip "$(sed -n 's/^--e2e-skip=//p' <<<"$args")")
+  "$(dirname "$0")/disruptive-spec-count.sh" --image "registry.k8s.io/conformance:v${K8S_VERSION}" \
     --focus "$FOCUS" --label-filter "$label" ${skip[@]+"${skip[@]}"}
 }
 
@@ -495,70 +559,6 @@ JSON_REPORT_PATH="/tmp/sonobuoy/results/report.json"
 NODES=("$VM_NAME")
 [ -n "$EXTRA_NODE" ] && NODES+=("$EXTRA_NODE")
 
-# build_filter_args populates the FILTER_ARGS array with the sonobuoy argv
-# elements for this invocation. apply=1 wires in the FeatureGate allow-set
-# above plus the existing [Flaky] skip; apply=0 (the --unsafe-focus escape
-# hatch) omits both, carrying only --procs=16. --json-report is carried in
-# BOTH shapes -- it isn't a filter, so it always applies.
-#
-# The label-filter value needs an internal space ("FeatureGate: isSubsetOf
-# {...}" -- ginkgo's own tokenizer requires it), so it must survive as ONE
-# argv element end-to-end (this script -> limactl shell -> sonobuoy's own
-# flag parser) -- hence building it into an array (never word-split, unlike
-# $SONOBUOY_BASE_ARGS below) instead of appending it to that flat string.
-# Separately, go-runner (the conformance image's entrypoint) space-splits
-# E2E_EXTRA_GINKGO_ARGS by default before re-assembling ginkgo's own argv,
-# which would tear the label-filter value apart at its internal space --
-# E2E_EXTRA_ARGS_SEP repoints that split character to '|' instead, so
-# --json-report is appended with '|' too in the apply=1 shape (plain space
-# would vanish under that repointed split character) and with a plain space
-# in the apply=0 shape (which never overrides the default space-splitting).
-#
-# GINKGO_SUITE_TIMEOUT (e.g. "3600s"), when set, adds ginkgo's own --timeout so a
-# total hang is cut off at suite level instead of ginkgo's 24h default.
-#
-# E2E_EXTRA_ARGS (e2e.test flags) replaces the plugin manifest's own value, so
-# it repeats --progress-report-url and adds --num-nodes: under --provider=local
-# the framework's node count defaults to -1 and SkipUnlessNodeCountIsAtLeast
-# self-skips every multi-node spec. It splits on the same separator as the
-# ginkgo args.
-build_filter_args() {
-  local apply="$1"
-  local gt="" gt_pipe=""
-  local e2e_sep=" "
-  [ "$apply" -eq 1 ] && e2e_sep="|"
-  local e2e_args="--progress-report-url=http://localhost:8099/progress${e2e_sep}--num-nodes=${#NODES[@]}"
-  if [ -n "${GINKGO_SUITE_TIMEOUT:-}" ]; then
-    gt=" --timeout=${GINKGO_SUITE_TIMEOUT}"
-    gt_pipe="|--timeout=${GINKGO_SUITE_TIMEOUT}"
-  fi
-  # The disruptive pass selects by ginkgo label (ANDed with the plugin's focus)
-  # because RE2 focus/skip regexes cannot express "focus X and also [Disruptive]".
-  # The parallel pass skips by text tag only when apply=1; apply=0 uses labels.
-  if [ "$apply" -eq 1 ]; then
-    local label="$FEATUREGATE_LABEL_FILTER" skip='\[Flaky\]'
-    if [ "$PASS" = "disruptive" ]; then
-      label="(${FEATUREGATE_LABEL_FILTER}) && Disruptive"
-    else
-      skip='\[Flaky\]|\[Disruptive\]'
-      [ "$PASS" = "parallel" ] && [ -n "${HEAVY_SKIP:-}" ] && skip="${skip}|${HEAVY_SKIP}"
-    fi
-    FILTER_ARGS=(
-      "--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=--procs=${PROCS}|--label-filter=${label}|--json-report=${JSON_REPORT_PATH}${gt_pipe}"
-      "--plugin-env=e2e.E2E_EXTRA_ARGS_SEP=|"
-      "--plugin-env=e2e.E2E_EXTRA_ARGS=${e2e_args}"
-      "--e2e-skip=${skip}"
-    )
-  else
-    # sonobuoy rejects --e2e-skip/--e2e-focus combined with --mode, so both
-    # passes split on the ginkgo label instead -- complementary by construction.
-    local extra=" --label-filter=!Disruptive"
-    [ "$PASS" = "disruptive" ] && extra=" --label-filter=Disruptive"
-    FILTER_ARGS=("--plugin-env=e2e.E2E_EXTRA_GINKGO_ARGS=--procs=${PROCS} --json-report=${JSON_REPORT_PATH}${gt}${extra}"
-      "--plugin-env=e2e.E2E_EXTRA_ARGS=${e2e_args}")
-  fi
-}
-
 # suite_timeout_seconds <focus> prints the suite-level cap: ~2x the slowest
 # passing suite (conformance max 28.3 min, csi-hostpath max 43 min). An outer
 # bound on a total hang, independent of the per-namespace watchdog above.
@@ -834,7 +834,7 @@ if [ "$UNPACK" -eq 1 ]; then
     read -r _ FAILURES < <(junit_spec_totals "$JUNIT")
     echo ""
     echo "=== Results summary ==="
-    print_results_summary "$JUNIT"
+    print_results_summary "$JUNIT" "$PASS"
     if [ "${FAILURES:-0}" -gt 0 ]; then
       echo ""
       echo "  Failing tests:"

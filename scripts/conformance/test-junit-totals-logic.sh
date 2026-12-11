@@ -79,6 +79,24 @@ SUMMARY="$(print_results_summary "$TMP/passed25.xml")"
 assert "printed summary shows e2e.txt's passed count ($E2E_PASSED), not 0" \
   "$([ "$(printf '%s\n' "$SUMMARY" | sed -n 's/^  Passed: //p')" = "$E2E_PASSED" ] && echo 1 || echo 0)"
 
+has_note() { print_results_summary "$1" "$2" | grep -q "selects no \[Disruptive\] spec" && echo 1 || echo 0; }
+# A direct --pass disruptive run whose focus selects nothing must say so: a bare "Passed: 0"
+# reads as a result, and nothing ran.
+{
+  echo '<testsuites tests="2" disabled="0" errors="0" failures="0" time="1.0">'
+  echo '  <testsuite name="Kubernetes e2e suite" tests="2" disabled="0" skipped="0" errors="0" failures="0">'
+  echo '    <testcase name="[SynchronizedBeforeSuite]" classname="Kubernetes e2e suite" status="passed" time="0.03"></testcase>'
+  echo '    <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="passed" time="0.03"></testcase>'
+  echo '  </testsuite>'
+  echo '</testsuites>'
+} > "$TMP/empty.xml"
+assert "an empty disruptive pass says the focus selects no [Disruptive] spec" \
+  "$(has_note "$TMP/empty.xml" disruptive)"
+assert "an empty parallel pass carries no such note" \
+  "$(has_note "$TMP/empty.xml" parallel | tr 01 10)"
+assert "a disruptive pass that ran specs carries no note" \
+  "$(has_note "$TMP/passed25.xml" disruptive | tr 01 10)"
+
 # The script's final line is its exit computation; running it verbatim proves
 # --no-unpack (which skips the junit branch) cannot exit 0 after a failed run.
 SCRIPT_06="$(cd "$(dirname "$0")" && pwd)/06-run-sonobuoy.sh"
