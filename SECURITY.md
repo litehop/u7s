@@ -9,7 +9,7 @@ are no backported patches to older tags.
 ## Reporting a vulnerability
 
 Report vulnerabilities privately through
-[GitHub Security Advisories](../../security/advisories/new) for this
+[GitHub Security Advisories](https://github.com/litehop/u7s/security/advisories/new) for this
 repository. Do not open a public issue for a suspected vulnerability.
 
 Include:
