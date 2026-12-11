@@ -7,6 +7,12 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Added
+
+- `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
+  `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
+  CertificateSigningRequests and stale PodCertificateRequests are deleted.
+
 ### Breaking
 
 - Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
