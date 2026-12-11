@@ -36,6 +36,9 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
         "bootstrap-signer-controller" => "bootstrap-signer",
         "certificatesigningrequest-approving-controller"
         | "certificatesigningrequest-signing-controller" => "certificate-controller",
+        "kube-apiserver-serving-clustertrustbundle-publisher-controller" => {
+            "kube-apiserver-serving-clustertrustbundle-publisher"
+        }
         "cronjob-controller" => "cronjob-controller",
         "daemonset-controller" => "daemon-set-controller",
         "deployment-controller" => "deployment-controller",
