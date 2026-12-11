@@ -14,6 +14,10 @@ release ends with a `### Benchmark` line linking its stamped
   volume modes, capacity keys other than `storage`, non-positive quantities,
   malformed names, class names and selectors, and invalid volume source
   fields are rejected with 422 instead of being stored.
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
 
 ## [0.5.0] - 2026-12-11
 

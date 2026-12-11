@@ -6002,8 +6002,8 @@ mod tests {
             "metadata": { "name": "test", "namespace": "default" },
             "spec": spec,
         });
-        obj["spec"]["template"] =
-            serde_json::json!({ "spec": { "restartPolicy": "Never", "containers": [] } });
+        obj["spec"]["template"] = serde_json::json!({ "spec": { "restartPolicy": "Never",
+                "containers": [{ "name": "c", "image": "busybox" }] } });
         apply_defaults("batch", "jobs", &mut obj);
         obj
     }
