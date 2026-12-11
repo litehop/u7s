@@ -7,6 +7,12 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Added
+
+- `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
+  `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
+  CertificateSigningRequests and stale PodCertificateRequests are deleted.
+
 ### Breaking
 
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
@@ -23,6 +29,10 @@ release ends with a `### Benchmark` line linking its stamped
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
   response header, as client-go does, instead of reading the delay from the
   Status body.
+- Server-side apply drops a manager whose fieldset becomes empty (an applier that
+  omits its last field, or an Update that empties a map), and a non-apply write
+  that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
+  it absent, matching upstream.
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
   (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
   `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the

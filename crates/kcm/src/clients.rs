@@ -35,6 +35,7 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
     Some(match controller {
         "bootstrap-signer-controller" => "bootstrap-signer",
         "certificatesigningrequest-approving-controller"
+        | "certificatesigningrequest-cleaner-controller"
         | "certificatesigningrequest-signing-controller" => "certificate-controller",
         "cronjob-controller" => "cronjob-controller",
         "daemonset-controller" => "daemon-set-controller",
@@ -56,6 +57,7 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
         "persistentvolume-protection-controller" => "pv-protection-controller",
         "persistentvolumeclaim-protection-controller" => "pvc-protection-controller",
         "pod-garbage-collector-controller" => "pod-garbage-collector",
+        "podcertificaterequest-cleaner-controller" => "podcertificaterequestcleaner",
         "replicaset-controller" => "replicaset-controller",
         "replicationcontroller-controller" => "replication-controller",
         "resourcequota-controller" => "resourcequota-controller",
