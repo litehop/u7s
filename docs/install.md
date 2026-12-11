@@ -78,14 +78,19 @@ embed them first:
 sudo kubectl --kubeconfig=/var/lib/u7s/kubeconfig config view --raw --flatten
 ```
 
-## Controllers that are off by default
+## Controllers that are off
 
-`install.sh` starts kube-controller-manager with these 12 controllers off. A
+`install.sh` runs the Rust controller manager, `u7s-kcm`, which takes an
+explicit list of controllers. These 12 upstream controllers are not in it. A
 two-node Conformance run passes without them, and each saves memory on a small
 host. The apiserver still serves the APIs they belong to; only the
-reconciliation loop is missing.
+reconciliation loop is missing. `u7s-kcm` implements none of them, so there is
+no `--enable-controller` flag: it was removed together with the upstream Go
+controller manager, and `install.sh` refuses it (and `U7S_ENABLE_CONTROLLERS`).
+An `ENABLE_CONTROLLERS` line left in `/var/lib/u7s/config` by an older install
+is ignored with a warning.
 
-| Controller (`--enable-controller` name) | What stops working while it is off |
+| Controller | What stops working while it is off |
 | --- | --- |
 | `validatingadmissionpolicy-status` | `ValidatingAdmissionPolicy` `status.typeChecking` stays empty |
 | `storage-version-migrator` | `StorageVersionMigration` objects are accepted but never migrate anything |
@@ -99,22 +104,6 @@ reconciliation loop is missing.
 | `ttl` | the `node.alpha.kubernetes.io/ttl` node annotation is not set |
 | `legacy-serviceaccount-token-cleaner` | unused legacy ServiceAccount token Secrets are not removed (u7s creates none) |
 | `podgroup-protection` | `PodGroup` objects get no deletion protection (needs the `GenericWorkload` gate) |
-
-To run one, pass `--enable-controller <name>` (repeatable, or comma-separated)
-or set `U7S_ENABLE_CONTROLLERS`:
-
-```bash
-sudo bash install.sh --tarball <path> --enable-controller storage-version-migrator,resourceclaim
-```
-
-The flag applies to the control plane only. The set is saved in
-`/var/lib/u7s/config` (like `--pod-mtu`), so a bare re-run or upgrade keeps the
-controllers you enabled. A flag or `U7S_ENABLE_CONTROLLERS` value on a re-run
-replaces the saved set (it does not add to it), so list every controller you
-want. To go back to the default of all 12 off, pass an empty value:
-`--enable-controller ""` (or `U7S_ENABLE_CONTROLLERS=`). A name outside the
-table fails the install with the list of valid names, before anything is
-changed.
 
 ## Pod MTU
 

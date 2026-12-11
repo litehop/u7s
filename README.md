@@ -28,7 +28,7 @@ between releases. Do not run production workloads against it yet.
 
 `install.sh` bootstraps a single-node cluster on a fresh Ubuntu host: it
 installs CRI-O, stages the u7s binaries and the vendored kubelet and
-kube-controller-manager, and writes a systemd unit for each. Every step
+u7s-kcm, and writes a systemd unit for each. Every step
 below uses the downloaded script; the join step needs it, because the token
 is read from stdin. For flags, signature verification and reinstalling, see
 [docs/install.md](docs/install.md). For upgrades, see
@@ -165,7 +165,7 @@ reach the node's InternalIP.
 
 u7s implements the Kubernetes REST API surface natively rather than
 wrapping or proxying `kube-apiserver`, and reuses unmodified upstream
-components (kubelet, kube-controller-manager) for now. Measurements show
+components (the kubelet) for now. Measurements show
 these two are the largest memory consumers in the stack; an upstream
 config-tuning audit is next, and a native rewrite of either remains an open
 question. See `docs/decisions/` for the reasoning behind these and other

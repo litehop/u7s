@@ -25,10 +25,9 @@ mkdir -p "$STAGE/manifests"
 echo "==> cargo zigbuild u7s-apiserver + u7s-scheduler + u7s-kcm ($TARGET)" >&2
 cargo zigbuild --release --target "$TARGET.2.35" --manifest-path "$ROOT_DIR/Cargo.toml" \
   -p u7s-apiserver -p u7s-scheduler -p u7s-kcm >&2
-cp "$ROOT_DIR/target/$TARGET/release/u7s-apiserver" "$ROOT_DIR/target/$TARGET/release/u7s-scheduler" "$STAGE/"
-cp "$ROOT_DIR/target/$TARGET/release/u7s-kcm" "$OUT/u7s-kcm"
+cp "$ROOT_DIR/target/$TARGET/release/u7s-apiserver" "$ROOT_DIR/target/$TARGET/release/u7s-scheduler" "$ROOT_DIR/target/$TARGET/release/u7s-kcm" "$STAGE/"
 
-for bin in kubelet kube-controller-manager; do
+for bin in kubelet; do
   if [ ! -x "$CACHE/$bin" ]; then
     url="https://dl.k8s.io/release/v${K8S_VERSION}/bin/linux/arm64/${bin}"
     echo "==> fetching $url" >&2
@@ -58,4 +57,4 @@ echo "$(shasum -a 256 "$OUT/$TARBALL_NAME" | cut -d' ' -f1)  $TARBALL_NAME" > "$
 
 cp "$ROOT_DIR/scripts/install.sh" "$OUT/install.sh"
 chmod +x "$OUT/install.sh"
-echo "==> wrote $OUT/$TARBALL_NAME (+ .sha256, install.sh, u7s-kcm)" >&2
+echo "==> wrote $OUT/$TARBALL_NAME (+ .sha256, install.sh)" >&2

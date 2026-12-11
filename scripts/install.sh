@@ -13,8 +13,8 @@ fi
 # u7s host-level install bootstrap.
 #
 # Takes a fresh Ubuntu LTS box to a running control plane + kubelet: installs
-# CRI-O + crun via apt, stages u7s-apiserver/u7s-scheduler plus the vendored
-# kubelet and kube-controller-manager from a release tarball, and writes
+# CRI-O + crun via apt, stages u7s-apiserver/u7s-scheduler/u7s-kcm plus the vendored
+# kubelet from a release tarball, and writes
 # systemd units for u7s-apiserver, u7s-kcm, and kubelet. u7s-apiserver runs
 # with --embedded-scheduler true, so u7s-scheduler gets no unit of its own --
 # never run it standalone against the same cluster, since it keeps
@@ -23,7 +23,7 @@ fi
 # manifests.
 #
 # Multi-node join goes through the real certificates.k8s.io CSR API: u7s's
-# kube-controller-manager is unmodified upstream, so its builtin
+# u7s-kcm ports the upstream controllers, so its
 # csrapproving/csrsigning controllers auto-approve and sign join CSRs against
 # u7s's CA once the nodeclient/selfnodeclient RBAC grants exist. Two
 # additional modes:
@@ -99,11 +99,6 @@ fi
 #                                 the apiserver's well-known auto-applied
 #                                 folder -- docs/decisions/
 #                                 well-known-manifest-folder.md).
-#   --enable-controller / U7S_ENABLE_CONTROLLERS
-#                                 Comma-separated KCM controllers to run that
-#                                 u7s disables by default; see usage. Control
-#                                 plane only; saved in the config file and
-#                                 replaced by a later value (empty resets).
 #   U7S_READY_TIMEOUT_SECONDS     How long the control-plane install waits for
 #                                 the node and the vendored kube-system
 #                                 workloads to be Ready before failing
@@ -111,8 +106,8 @@ fi
 #
 # The default and --join modes need a tarball, from --tarball <path>,
 # --tarball-url <url>, or DEFAULT_TARBALL_URL below. It must contain the
-# binaries the mode needs (u7s-apiserver, u7s-scheduler, kubelet,
-# kube-controller-manager; kubelet alone for --join, plus u7s-apiserver to build
+# binaries the mode needs (u7s-apiserver, u7s-scheduler, u7s-kcm, kubelet;
+# kubelet alone for --join, plus u7s-apiserver to build
 # the node identity CSR), findable anywhere in
 # its extracted tree.
 set -euo pipefail
@@ -120,7 +115,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  install.sh [--tarball <path> | --tarball-dir <dir> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]] [--service-cidr <cidr>] [--cluster-cidr <cidr>] [--cluster-dns <ip>] [--pod-mtu <mtu>] [--manifest-output-dir <path>] [--allow-service-external-ips] [--enable-controller <name>[,<name>]]
+  install.sh [--tarball <path> | --tarball-dir <dir> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]] [--service-cidr <cidr>] [--cluster-cidr <cidr>] [--cluster-dns <ip>] [--pod-mtu <mtu>] [--manifest-output-dir <path>] [--allow-service-external-ips]
   install.sh --mint-join-token
   install.sh --join <url> [--token <token> | --token -] --ca-cert-hash sha256:<hash> [--tarball <path> | --tarball-url <url>] [--node-name <name>] [--iface <iface>] [--node-ip <ip>[,<ip>]]
 
@@ -163,14 +158,6 @@ Usage:
   --allow-service-external-ips
                          Omit the apiserver's --deny-service-external-ips, which
                          by default rejects new/changed Service externalIPs.
-  --enable-controller <name>[,<name>]
-                         Run a kube-controller-manager controller u7s turns off
-                         by default (repeatable; also U7S_ENABLE_CONTROLLERS).
-                         Control plane only; saved and reused by re-runs, a
-                         new value replaces it, "" resets. Names:
-EOF
-  echo "${KCM_DISABLED_CONTROLLERS// /, }" | fold -s -w 60 | sed 's/ *$//; s/^/                         /' >&2
-  cat >&2 <<'EOF'
   --mint-join-token    Run on an existing control-plane node: create a 24h
                          single-use join token and print the join command.
   --join <url>          Join an existing cluster at <url> (e.g. https://1.2.3.4:6443).
@@ -231,35 +218,13 @@ DOWNLOAD_DIR=""
 DOWNLOAD_DEADLINE=0
 MINT_JOIN_TOKEN=0
 ALLOW_SERVICE_EXTERNAL_IPS=0
-# KCM controllers u7s leaves off (names without the -controller suffix). A 2-node
-# Conformance run passes without them; --enable-controller turns one back on.
-# Order is irrelevant. An unknown name in the resulting --controllers is fatal
-# to KCM, so every name here must exist in the pinned KCM's registry.
-KCM_DISABLED_CONTROLLERS="certificatesigningrequest-cleaner persistentvolume-expander resourceclaim device-taint-eviction ttl legacy-serviceaccount-token-cleaner validatingadmissionpolicy-status storage-version-migrator storageversion-garbage-collector kube-apiserver-serving-clustertrustbundle-publisher podcertificaterequest-cleaner podgroup-protection"
-ENABLE_CONTROLLERS="${U7S_ENABLE_CONTROLLERS:-}"
-ENABLE_CONTROLLERS_EXPLICIT=0
-[ -z "${U7S_ENABLE_CONTROLLERS+x}" ] || ENABLE_CONTROLLERS_EXPLICIT=1
-
-# BEGIN kcm_controller_excludes
-# $1: comma-separated names to re-enable. stdout: the ",-<name>-controller" suffix
-# for every KCM_DISABLED_CONTROLLERS entry not re-enabled. Returns 1 (message on
-# stderr) on a name that is not a disabled controller.
-kcm_controller_excludes() {
-  local want="${1//[[:space:]]/}" n d found out=""
-  for n in ${want//,/ }; do
-    found=0
-    for d in $KCM_DISABLED_CONTROLLERS; do [ "$d" = "$n" ] && found=1; done
-    if [ "$found" -eq 0 ]; then
-      echo "error: --enable-controller $n: not a controller u7s disables. Valid names: ${KCM_DISABLED_CONTROLLERS// /, }" >&2
-      return 1
-    fi
-  done
-  for d in $KCM_DISABLED_CONTROLLERS; do
-    case ",$want," in *",$d,"*) ;; *) out="$out,-$d-controller" ;; esac
-  done
-  printf '%s' "$out"
-}
-# END kcm_controller_excludes
+# The controllers u7s-kcm runs (it takes explicit names, no "*" default). The
+# upstream controllers absent here are off on purpose: a 2-node Conformance run
+# passes without them, or they are disabled/alpha-gated upstream or inert without
+# a service-account signing key. An unknown name is fatal to u7s-kcm, so every
+# name must be in its registry (scripts/conformance/kcm-ported-controllers.txt
+# lists the same set; test-install-logic.sh keeps them equal).
+KCM_CONTROLLERS="endpoints-controller,endpointslice-controller,pod-garbage-collector-controller,root-ca-certificate-publisher-controller,serviceaccount-controller,ttl-after-finished-controller,endpointslice-mirroring-controller,replicaset-controller,replicationcontroller-controller,deployment-controller,cronjob-controller,daemonset-controller,job-controller,statefulset-controller,node-ipam-controller,disruption-controller,resourcequota-controller,garbage-collector-controller,namespace-controller,node-lifecycle-controller,taint-eviction-controller,persistentvolume-protection-controller,persistentvolumeclaim-protection-controller,volumeattributesclass-protection-controller,ephemeral-volume-controller,persistentvolume-binder-controller,persistentvolume-attach-detach-controller,bootstrap-signer-controller,token-cleaner-controller,certificatesigningrequest-approving-controller,certificatesigningrequest-signing-controller,horizontal-pod-autoscaler-controller"
 JOIN_SERVER=""
 JOIN_TOKEN=""
 CA_CERT_HASH=""
@@ -287,7 +252,7 @@ while [ $# -gt 0 ]; do
     --tarball-dir) TARBALL_DIR="$2"; shift 2 ;;
     --tarball-url) TARBALL_URL="$2"; TARBALL_URL_EXPLICIT=1; shift 2 ;;
     --allow-service-external-ips) ALLOW_SERVICE_EXTERNAL_IPS=1; shift ;;
-    --enable-controller) ENABLE_CONTROLLERS="${ENABLE_CONTROLLERS:+$ENABLE_CONTROLLERS,}$2"; ENABLE_CONTROLLERS_EXPLICIT=1; shift 2 ;;
+    --enable-controller) echo "error: --enable-controller is no longer supported: u7s-kcm runs a fixed controller set" >&2; exit 1 ;;
     --mint-join-token) MINT_JOIN_TOKEN=1; shift ;;
     --join) JOIN_SERVER="$2"; shift 2 ;;
     --token) JOIN_TOKEN="$2"; shift 2 ;;
@@ -300,7 +265,7 @@ done
 SERVICE_CIDR="${SERVICE_CIDR//[[:space:]]/}"
 POD_CLUSTER_CIDR="${POD_CLUSTER_CIDR//[[:space:]]/}"
 NODE_IP="${NODE_IP//[[:space:]]/}"
-KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")" || exit 1
+[ -z "${U7S_ENABLE_CONTROLLERS:-}" ] || { echo "error: U7S_ENABLE_CONTROLLERS is no longer supported: u7s-kcm runs a fixed controller set" >&2; exit 1; }
 
 if [ -n "$TARBALL" ] && [ "$TARBALL_URL_EXPLICIT" -eq 1 ]; then
   echo "error: --tarball and --tarball-url are mutually exclusive -- pass a local path or a URL to fetch, not both" >&2
@@ -352,7 +317,7 @@ fi
 BIN_DIR=/opt/u7s/bin
 # Upstream payload the tarball must ship. scripts/lib/release-fetch.sh reads these
 # three assignments (one-line, double-quoted) so the tarball builders cannot drift.
-K8S_COMPONENT_BINARIES="kubelet kube-controller-manager"
+K8S_COMPONENT_BINARIES="kubelet"
 K8S_CLIENT_BINARIES="kubectl"
 CNI_PLUGINS="bridge host-local loopback portmap"
 STATE_DIR=/var/lib/u7s
@@ -426,25 +391,6 @@ wait_for_apiserver_files() {
   done
   echo "error: u7s-apiserver did not write $missing within 120s (check: systemctl status u7s-apiserver, journalctl -u u7s-apiserver)" >&2
   exit 1
-}
-
-# KCM's delegated authn/authz treats a missing
-# kube-system/extension-apiserver-authentication ConfigMap as fatal at start, and
-# the apiserver publishes it from a spawned reconciler after its files exist.
-wait_for_authentication_configmap() {
-  local kubeconfig_path="$1" ready=0
-  echo "Waiting for the apiserver to publish kube-system/extension-apiserver-authentication..."
-  for _ in $(seq 1 60); do
-    if kubectl --kubeconfig="$kubeconfig_path" -n kube-system get configmap extension-apiserver-authentication >/dev/null 2>&1; then
-      ready=1
-      break
-    fi
-    sleep 2
-  done
-  if [ "$ready" -ne 1 ]; then
-    echo "error: kube-system/extension-apiserver-authentication was not published within 120s (check: journalctl -u u7s-apiserver); u7s-kcm needs it for delegated authn/authz" >&2
-    exit 1
-  fi
 }
 
 # Every apt-get goes through apt_get: bounded connect/read time, retry of
@@ -1430,7 +1376,7 @@ discover_cluster_ca() {
   done
   if [ -z "$jws" ]; then
     rm -rf "$work"
-    echo "error: kube-public/cluster-info at $JOIN_SERVER carries no signature for token id '$token_id' (token unknown, expired or already used? check that kube-controller-manager's bootstrap-signer-controller is running)" >&2
+    echo "error: kube-public/cluster-info at $JOIN_SERVER carries no signature for token id '$token_id' (token unknown, expired or already used? check that u7s-kcm's bootstrap-signer-controller is running)" >&2
     exit 1
   fi
 
@@ -1604,7 +1550,7 @@ join_cluster() {
 
   # KCM's csrapproving/csrsigning controllers react to the create event; this
   # loop only waits on them, it approves nothing itself.
-  echo "Waiting for kube-controller-manager to auto-approve and sign the CSR..."
+  echo "Waiting for u7s-kcm to auto-approve and sign the CSR..."
   local signed_cert_b64=""
   for _ in $(seq 1 60); do
     signed_cert_b64="$(jq -r 'select(.object.status.certificate != null) | .object.status.certificate' "$watch_out" 2>/dev/null | head -n1 || true)"
@@ -1616,7 +1562,7 @@ join_cluster() {
   kill "$watch_pid" 2>/dev/null || true
   rm -f "$watch_out"
   if [ -z "$signed_cert_b64" ]; then
-    echo "error: CSR '$csr_name' was not approved+signed within 120s (check: kubectl get csr $csr_name, kube-controller-manager logs on the control-plane node). The join token is spent once a certificate was issued; mint a new one to retry." >&2
+    echo "error: CSR '$csr_name' was not approved+signed within 120s (check: kubectl get csr $csr_name, u7s-kcm logs (journalctl -u u7s-kcm) on the control-plane node). The join token is spent once a certificate was issued; mint a new one to retry." >&2
     exit 1
   fi
   printf '%s' "$signed_cert_b64" | base64 -d > "$STATE_DIR/kubelet-client.crt"
@@ -1686,7 +1632,7 @@ issue_cp_kubelet_identity() {
     | "${admin[@]}" create -f - >/dev/null
   rm -f "$STATE_DIR/kubelet-client.csr"
 
-  echo "Waiting for kube-controller-manager to auto-approve and sign CSR '$csr_name'..."
+  echo "Waiting for u7s-kcm to auto-approve and sign CSR '$csr_name'..."
   local signed_cert_b64=""
   for _ in $(seq 1 60); do
     signed_cert_b64="$("${admin[@]}" get csr "$csr_name" -o jsonpath='{.status.certificate}' 2>/dev/null || true)"
@@ -2191,7 +2137,6 @@ PERSISTED_POD_CLUSTER_CIDR=""
 PERSISTED_CLUSTER_DNS=""
 PERSISTED_CLUSTER_FAMILIES=""
 PERSISTED_POD_MTU=""
-PERSISTED_ENABLE_CONTROLLERS=""
 normalize_node_name() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'; }
 NODE_NAME="$(normalize_node_name "$NODE_NAME")"
 # The kubelet stamps the node name into the kubernetes.io/hostname label, whose
@@ -2228,7 +2173,9 @@ if [ -f "$CONFIG_FILE" ]; then
   # shellcheck disable=SC1090
   PERSISTED_POD_MTU="$(. "$CONFIG_FILE"; printf '%s' "${POD_MTU:-}")"
   # shellcheck disable=SC1090
-  PERSISTED_ENABLE_CONTROLLERS="$(. "$CONFIG_FILE"; printf '%s' "${ENABLE_CONTROLLERS:-}")"
+  if [ -n "$(. "$CONFIG_FILE"; printf '%s' "${ENABLE_CONTROLLERS:-}")" ]; then
+    echo "warning: ignoring ENABLE_CONTROLLERS in $CONFIG_FILE: u7s-kcm runs a fixed controller set and none of the controllers u7s disables is implemented" >&2
+  fi
 fi
 
 # On an upgrade, an unset --iface/--node-name defaults to what was persisted
@@ -2275,10 +2222,6 @@ if [ "$WORKER_MODE" -eq 1 ]; then
     echo "error: --service-cidr/--cluster-cidr/--cluster-dns/--pod-mtu are control-plane settings; a joining or already-joined worker reads them from the cluster (kube-system/u7s-cluster-config) or has none" >&2
     exit 1
   fi
-  if [ -n "$ENABLE_CONTROLLERS" ]; then
-    echo "error: --enable-controller is a control-plane setting (it selects kube-controller-manager controllers); a joining or already-joined worker runs none" >&2
-    exit 1
-  fi
   if [ "$JOIN_MODE" -eq 1 ]; then
     join_discover
   else
@@ -2297,12 +2240,6 @@ else
   # An explicit pod MTU outlives a bare re-run (which would otherwise reset the
   # cluster-wide flannel ConfigMap to the derived value); a new flag overwrites.
   [ -n "$POD_MTU" ] || POD_MTU="$PERSISTED_POD_MTU"
-  # Same for re-enabled controllers; an explicit empty value (--enable-controller ""
-  # or U7S_ENABLE_CONTROLLERS="") clears them back to the default.
-  if [ "$ENABLE_CONTROLLERS_EXPLICIT" -eq 0 ]; then
-    ENABLE_CONTROLLERS="$PERSISTED_ENABLE_CONTROLLERS"
-    KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")" || exit 1
-  fi
 fi
 validate_network_config "$WORKER_MODE" || exit 1
 [ "$WORKER_MODE" -eq 1 ] || CLUSTER_FAMILIES="$(cluster_families_from_cidrs "$SERVICE_CIDR" "$POD_CLUSTER_CIDR")"
@@ -2574,7 +2511,9 @@ if [ "$WORKER_MODE" -eq 1 ]; then
   stage_binaries kubelet u7s-ca-refresh
 else
   # shellcheck disable=SC2086 # fixed word list
-  stage_binaries u7s-apiserver u7s-scheduler $K8S_COMPONENT_BINARIES
+  stage_binaries u7s-apiserver u7s-scheduler u7s-kcm $K8S_COMPONENT_BINARIES
+  # An upgrade from a release that ran the upstream Go KCM leaves its binary behind.
+  rm -f "$BIN_DIR/kube-controller-manager"
 fi
 
 # kubectl goes on PATH: the install and operators call it unqualified.
@@ -2614,7 +2553,6 @@ install -d -m 0755 /etc/u7s/static-pods
   if [ "$WORKER_MODE" -eq 0 ]; then
     printf 'SERVICE_CIDR="%s"\nPOD_CLUSTER_CIDR="%s"\n' "$SERVICE_CIDR" "$POD_CLUSTER_CIDR"
     if [ "$POD_MTU_EXPLICIT" -eq 1 ]; then printf 'POD_MTU="%s"\n' "$POD_MTU"; fi
-    if [ -n "$ENABLE_CONTROLLERS" ]; then printf 'ENABLE_CONTROLLERS="%s"\n' "${ENABLE_CONTROLLERS//[[:space:]]/}"; fi
   else
     printf 'CLUSTER_FAMILIES="%s"\n' "$CLUSTER_FAMILIES"
   fi
@@ -2861,7 +2799,7 @@ EOF
 
 write_private /etc/systemd/system/u7s-kcm.service <<EOF
 [Unit]
-Description=u7s kube-controller-manager
+Description=u7s-kcm (Rust kube-controller-manager)
 After=u7s-apiserver.service
 Requires=u7s-apiserver.service
 StartLimitIntervalSec=0
@@ -2869,52 +2807,21 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 WorkingDirectory=$STATE_DIR
-# ca.crt is DER from u7s but KCM needs PEM, converted at start rather than at
+# ca.crt is DER from u7s but the PEM copy is needed, converted at start rather than at
 # install time because it does not exist until apiserver's first run.
 # No --service-account-private-key-file: u7s does not support legacy
-# service-account token Secrets, so KCM's token controller stays off.
-# kcm-kubeconfig references files, so KCM live-reloads a re-issued client cert and
+# service-account token Secrets, so the token controller stays off.
+# kcm-kubeconfig references files, so u7s-kcm live-reloads a re-issued client cert and
 # CA; --root-ca-file is read once, hence the restart hook below.
-# --authentication-kubeconfig/--authorization-kubeconfig (same kubeconfig, as
-# kubeadm does) delegate authn/authz to the apiserver so :10257/metrics is
-# RBAC-gated (system:monitoring) instead of 403 for everyone; /healthz,
-# /readyz and /livez stay open by default. KCM treats a failed lookup of
-# kube-system/extension-apiserver-authentication as fatal and Restart=always
-# retries until the apiserver has published it.
-# ExecStartPre rather than a bash -c wrapper so --controllers=*,-... stays a
-# literal argv entry: systemd's own line-splitting never globs, but a real
-# shell would expand that "*" against WorkingDirectory's contents.
+# u7s-kcm takes explicit controller names (no "*" default), serves no HTTP port and does
+# not leader-elect, so the Go flags --authentication-kubeconfig, --authorization-kubeconfig,
+# --bind-address, --leader-elect and --kube-api-content-type have no counterpart.
+# RuntimeDirectory is where --use-service-account-credentials keeps its per-controller
+# bearer tokens; systemd removes it when the unit stops.
 ExecStartPre=/usr/bin/openssl x509 -inform DER -in $STATE_DIR/ca.crt -out $STATE_DIR/ca.pem
-# Go-runtime memory tuning ported from the conformance dev-loop
-# (scripts/conformance/04-start-kcm.sh), same lever class as kubelet's own
-# fix below, measured independently for KCM rather than assumed to
-# transfer. GOMEMLIMIT is a soft cap (GC works harder as it's approached,
-# never OOM-kills), so this is safe to trial and fully reversible.
-# Round-2: 200MiB->128MiB. Two tuned full-conformance samples measured
-# KCM peak at 109.2MB/112.8MB (transient 115.48MB) -- 128MiB still clears
-# that by 19-25MB while giving GC less headroom to coast on.
-Environment=GOMEMLIMIT=128MiB
-Environment=GOGC=50
-Environment=GOMAXPROCS=2
-# -clusterrole-aggregation-controller: u7s never sets ClusterRole.aggregationRule
-# (no shipped ClusterRole uses it, no code reads it) so this controller has no
-# object to ever act on; the informer it shares (ClusterRoles) is already kept
-# warm by RBAC authorization itself.
-# The KCM_DISABLED_CONTROLLERS exclusions (-name-controller, spliced in from
-# $KCM_CONTROLLER_EXCLUDES) are controllers a 2-node Conformance run does not need.
-# device-taint-eviction and resourceclaim do nothing without DRA allocation: u7s's
-# scheduler has no DRA code and no driver ships; the DeviceTaintRule API itself is
-# served by the apiserver regardless. --enable-controller re-enables any of them.
-# cloud-node-lifecycle-controller / node-route-controller / service-lb-controller
-# are deliberately NOT excluded, on any pinned KCM version: without
-# --cloud-provider set, KCM 1.35/1.36 already no-op all three at construction
-# time (KEP-2395 log line: "no cloud provider functionality is available in
-# kube-controller-manager ... will not configure ..."), and KCM 1.37 removed
-# them from its known-controllers registry entirely -- excluding a name KCM
-# no longer knows about is a hard --controllers validation error ("is not
-# in the list of known controllers") that crash-loops kcm before it ever
-# reaches its control loops.
-ExecStart=$BIN_DIR/kube-controller-manager --kubeconfig=$STATE_DIR/kcm-kubeconfig --authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig --authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller$KCM_CONTROLLER_EXCLUDES --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true --leader-elect=false --bind-address=127.0.0.1 --kube-api-content-type=application/json
+RuntimeDirectory=u7s-kcm
+RuntimeDirectoryMode=0700
+ExecStart=$BIN_DIR/u7s-kcm --kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$KCM_CONTROLLERS --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true
 # system-node-critical equivalent: kubelet gives kubeadm's static control-plane pods -997
 OOMScoreAdjust=-997
 Restart=always
@@ -2995,7 +2902,6 @@ if ! systemctl restart u7s-apiserver.service; then
   exit 1
 fi
 wait_for_apiserver_files "$STATE_DIR"
-wait_for_authentication_configmap "$STATE_DIR/kubeconfig"
 systemctl enable u7s-kcm.service
 systemctl restart u7s-kcm.service
 systemctl enable u7s-kcm-restart.path

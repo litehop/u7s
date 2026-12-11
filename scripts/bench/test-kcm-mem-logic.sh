@@ -108,7 +108,7 @@ check "R writes no drop-in, so the shipped unit is what runs" "" "$(printf '%s\n
 t_body="$(printf '%s\n' "$golden" | kcm_mode_dropin T)"
 check "T drop-in resets ExecStart before redefining it (systemd would otherwise reject two ExecStart)" \
   $'[Service]\nExecStart=' "$(sed -n '1,2p' <<<"$t_body")"
-want="${golden/,-service-cidr-controller /,-service-cidr-controller,$KCM_TRIM_EXCLUDE }"
+want="${golden/ --allocate-node-cidrs=true/,$KCM_TRIM_EXCLUDE --allocate-node-cidrs=true}"
 check "T keeps the shipped ExecStart and only appends exclusions to --controllers" "$want" "$(sed -n '3p' <<<"$t_body")"
 check "T excludes all 12 install.sh default-disabled controllers" "12" \
   "$(sed -n '3p' <<<"$t_body" | grep -o -e ',-[a-z-]*-controller' | sort -u | grep -c -v -e clusterrole-aggregation -e service-cidr)"

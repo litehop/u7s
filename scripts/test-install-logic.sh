@@ -87,15 +87,15 @@ assert_false "(regression guard) install.sh no longer wraps any ExecStart in 'ba
 assert_true "u7s-kcm.service converts the CA from DER to PEM via ExecStartPre, separately from the real launch" \
   grep -qF 'ExecStartPre=/usr/bin/openssl x509 -inform DER -in $STATE_DIR/ca.crt -out $STATE_DIR/ca.pem' "$INSTALL"
 
-assert_true "u7s-kcm.service's ExecStart invokes kube-controller-manager directly as argv, not through a shell" \
-  grep -qF 'ExecStart=$BIN_DIR/kube-controller-manager --kubeconfig=$STATE_DIR/kcm-kubeconfig' "$INSTALL"
+assert_true "u7s-kcm.service's ExecStart invokes u7s-kcm directly as argv, not through a shell" \
+  grep -qF 'ExecStart=$BIN_DIR/u7s-kcm --kubeconfig=$STATE_DIR/kcm-kubeconfig' "$INSTALL"
 
 # ---------------------------------------------------------------------------
 # File-path kubeconfigs: KCM and the kubelet only live-reload a re-issued client
 # cert / CA when the kubeconfig names files, so a worker's kubeconfig must never
 # embed -data, and KCM's one-shot inputs must have a restart hook.
 # ---------------------------------------------------------------------------
-kcm_exec_line="$(grep -F 'ExecStart=$BIN_DIR/kube-controller-manager' "$INSTALL")"
+kcm_exec_line="$(grep -F 'ExecStart=$BIN_DIR/u7s-kcm' "$INSTALL")"
 assert_false "u7s-kcm.service passes no --service-account-private-key-file: legacy service-account token Secrets are unsupported, so KCM's token controller must stay off" \
   grep -qF -- '--service-account-private-key-file' <<<"$kcm_exec_line"
 
@@ -105,29 +105,17 @@ assert_true "u7s-kcm.service runs each controller as its own system:controller:*
 assert_true "u7s-kcm.service reads --root-ca-file from the apiserver-published ca-bundle.pem, the file the restart hook watches" \
   grep -qF -- '--root-ca-file=$STATE_DIR/ca-bundle.pem' <<<"$kcm_exec_line"
 
-assert_true "u7s-kcm.service delegates authentication to the apiserver via the file-path kcm-kubeconfig -- without it :10257/metrics is 403 for every caller incl. cluster-admin" \
-  grep -qF -- '--authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig' <<<"$kcm_exec_line"
-assert_true "u7s-kcm.service delegates authorization to the apiserver (SubjectAccessReview), so /metrics honours system:monitoring RBAC" \
-  grep -qF -- '--authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig' <<<"$kcm_exec_line"
 kcm_unit="$(awk '/^write_private \/etc\/systemd\/system\/u7s-kcm.service/,/^EOF$/' "$INSTALL")"
 kcm_unit_section="$(awk '/^\[Unit\]$/{u=1;next} /^\[/{u=0} u' <<<"$kcm_unit")"
 assert_true "u7s-kcm.service sets StartLimitIntervalSec=0 in [Unit] (systemd ignores it in [Service]) -- KCM exits until the apiserver publishes extension-apiserver-authentication, and systemd's default 5 starts/10s would leave it failed for good" \
   grep -qx 'StartLimitIntervalSec=0' <<<"$kcm_unit_section"
 assert_true "u7s-kcm.service runs at OOMScoreAdjust=-997 so the control plane outlives pods under node OOM (kubeadm static pods are node-critical)" \
   grep -qx 'OOMScoreAdjust=-997' <<<"$kcm_unit"
+assert_true "u7s-kcm.service has a 0700 RuntimeDirectory: --use-service-account-credentials writes per-controller bearer tokens there, and without it they fall back to the shared /tmp and outlive the unit" \
+  grep -qx 'RuntimeDirectoryMode=0700' <<<"$kcm_unit"
 apiserver_unit="$(awk '/^write_private \/etc\/systemd\/system\/u7s-apiserver.service/,/^EOF$/' "$INSTALL")"
 assert_true "u7s-apiserver.service (apiserver+scheduler) runs at OOMScoreAdjust=-997 so the control plane outlives pods under node OOM" \
   grep -qx 'OOMScoreAdjust=-997' <<<"$apiserver_unit"
-assert_true "install waits for kube-system/extension-apiserver-authentication before restarting u7s-kcm.service, so KCM does not start into its fatal lookup failure" \
-  grep -qF 'wait_for_authentication_configmap "$STATE_DIR/kubeconfig"' "$INSTALL"
-cm_wait_line="$(grep -n '^wait_for_authentication_configmap "' "$INSTALL" | cut -d: -f1)"
-cm_kcm_line="$(grep -n '^systemctl restart u7s-kcm.service' "$INSTALL" | cut -d: -f1)"
-assert "the ConfigMap wait precedes the KCM restart (otherwise it guards nothing)" \
-  "$([ -n "$cm_wait_line" ] && [ -n "$cm_kcm_line" ] && [ "$cm_wait_line" -lt "$cm_kcm_line" ] && echo 1 || echo 0)"
-assert_false "u7s-kcm.service does not set --authentication-tolerate-lookup-failure: a KCM that silently skips delegated authn would serve /metrics unauthenticated-looking" \
-  grep -qF -- '--authentication-tolerate-lookup-failure' <<<"$kcm_exec_line"
-assert_false "u7s-kcm.service opens no extra anonymous paths: /metrics must stay RBAC-gated" \
-  grep -qF -- '--authorization-always-allow-paths' <<<"$kcm_exec_line"
 
 assert_true "KCM restarts when ca-bundle.pem changes (--root-ca-file is read once, so root succession would otherwise leave KCM publishing a stale kube-root-ca.crt)" \
   grep -qF 'PathChanged=$STATE_DIR/ca-bundle.pem' "$INSTALL"
@@ -481,7 +469,7 @@ assert_false "(regression guard) node-ipam-controller is not in u7s-kcm.service'
   grep -qF -- '-node-ipam-controller' "$INSTALL"
 
 assert_true "u7s-kcm.service enables the off-by-default bootstrap-signer and token-cleaner controllers -- without them expired join tokens are never deleted and cluster-info is never signed" \
-  grep -qF -- '--controllers=*,bootstrap-signer-controller,token-cleaner-controller,' "$INSTALL"
+  grep -qE '^KCM_CONTROLLERS=".*bootstrap-signer-controller,.*token-cleaner-controller' "$INSTALL"
 
 assert_true "u7s-kcm.service's ExecStart allocates per-node pod CIDRs (--allocate-node-cidrs=true --cluster-cidr=...), which node-ipam-controller needs to stamp Node.spec.podCIDR at all" \
   grep -qF -- '--allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR' "$INSTALL"
@@ -1196,7 +1184,6 @@ write_persist_config_write_runner() {
     echo 'IFACE="$3"'
     echo 'NODE_IP="${4:-}"; NODE_IPS_EXPLICIT=0; [ -z "$NODE_IP" ] || NODE_IPS_EXPLICIT=1'
     echo 'POD_MTU="${5:-}"; POD_MTU_EXPLICIT=0; [ -z "$POD_MTU" ] || POD_MTU_EXPLICIT=1'
-    echo 'ENABLE_CONTROLLERS="${6:-}"'
     echo 'WORKER_MODE=0; CLUSTER_DNS=10.96.0.10; SERVICE_CIDR=10.96.0.0/12; POD_CLUSTER_CIDR=10.244.0.0/16'
     awk 'prev == "{" && /NODE_NAME=/ {p=1; print prev} p {print} p && /^} > "\$CONFIG_FILE"$/ {exit} {prev=$0}' "$install_script"
   } > "$runner"
@@ -1214,15 +1201,8 @@ write_persist_config_check_runner() {
     echo 'IFACE="$4"'
     echo 'NODE_IP="${5:-}"'
     echo 'POD_MTU="${6:-}"'
-    echo 'ENABLE_CONTROLLERS="${7:-}"; ENABLE_CONTROLLERS_EXPLICIT=0; [ -z "${8:-}" ] || ENABLE_CONTROLLERS_EXPLICIT=1'
-    sed -n '/^# BEGIN kcm_controller_excludes$/,/^# END kcm_controller_excludes$/p' "$install_script"
-    sed -n '/^KCM_DISABLED_CONTROLLERS=/p' "$install_script"
-    echo 'KCM_CONTROLLER_EXCLUDES="$(kcm_controller_excludes "$ENABLE_CONTROLLERS")"'
     awk '/^PERSISTED_NODE_NAME=""$/,/^# --- Network ranges: defaults/ { if ($0 !~ /^# --- Network ranges: defaults/) print }' "$install_script"
     grep -F '|| POD_MTU="$PERSISTED_POD_MTU"' "$install_script" || true
-    awk '/^  if \[ "\$ENABLE_CONTROLLERS_EXPLICIT" -eq 0 \]; then$/,/^  fi$/' "$install_script"
-    echo 'echo "ENABLE=$ENABLE_CONTROLLERS"'
-    echo 'echo "EXCL=$KCM_CONTROLLER_EXCLUDES"'
     echo 'echo "POD_MTU=$POD_MTU"'
     echo 'echo "NODE_NAME=$NODE_NAME"'
     echo 'echo "IFACE=$IFACE"'
@@ -1268,35 +1248,25 @@ assert "a new --pod-mtu overrides the persisted one" \
 assert "with nothing persisted, a re-run without --pod-mtu stays unset (derived)" \
   "$(printf "%s\n" "$(bash "$PERSIST_CHECK_RUNNER" "$PERSIST_WORK/mtu-derived" 1 "" "" "" "" 2>&1)" | drain_grep -qx 'POD_MTU=' && echo 1 || echo 0)"
 
-# --enable-controller persists like --pod-mtu: without it a bare re-run or upgrade
-# silently turns a re-enabled controller (and its feature) off again. A flag on
-# a re-run replaces the saved value; an explicit empty one resets to the default.
+# A v0.5.0 config may carry ENABLE_CONTROLLERS (the upstream Go KCM could re-enable
+# controllers). u7s-kcm implements none of them, so an upgrade must say it drops them
+# instead of silently running without what the operator asked for, and must not
+# write the value back.
 ctl_dir="$PERSIST_WORK/ctl-persist"
 mkdir -p "$ctl_dir"
-bash "$PERSIST_WRITE_RUNNER" "$ctl_dir" "node-a" "eth0" "" "" "ttl"
-assert_true "--enable-controller is persisted to \$STATE_DIR/config" \
-  grep -qF 'ENABLE_CONTROLLERS="ttl"' "$ctl_dir/config"
-ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "" "" 2>&1)"
-assert "a bare re-run still enables ttl, i.e. does not exclude -ttl-controller (else an upgrade silently turns the controller off)" \
-  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=ttl' && ! printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-resourceclaim-controller' && echo 1 || echo 0)"
-ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "resourceclaim" 1 2>&1)"
-assert "a new --enable-controller replaces the saved set" \
-  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=resourceclaim' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && echo 1 || echo 0)"
-ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" "" 1 2>&1)"
-assert "an explicit empty value resets to all controllers disabled, so there is a way back to the default" \
-  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=' && printf '%s\n' "$ctl_out" | drain_grep -qF -- '-ttl-controller' && echo 1 || echo 0)"
+printf 'NODE_NAME="node-a"\nIFACE="eth0"\nENABLE_CONTROLLERS="ttl"\n' > "$ctl_dir/config"
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$ctl_dir" 1 "" "" "" "" 2>&1)"
+assert "an upgrade whose saved config re-enabled a controller warns that it is ignored (u7s-kcm cannot run it)" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qF 'warning: ignoring ENABLE_CONTROLLERS' && echo 1 || echo 0)"
+assert "the same upgrade still restores the persisted node-name and iface (the rest of the re-run is unchanged)" \
+  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'NODE_NAME=node-a' && printf '%s\n' "$ctl_out" | drain_grep -qx 'IFACE=eth0' && echo 1 || echo 0)"
 mkdir -p "$PERSIST_WORK/ctl-default"
 bash "$PERSIST_WRITE_RUNNER" "$PERSIST_WORK/ctl-default" "node-a" "eth0"
-assert_false "nothing re-enabled writes no ENABLE_CONTROLLERS line" \
+assert_false "the rewritten config carries no ENABLE_CONTROLLERS line" \
   grep -q 'ENABLE_CONTROLLERS' "$PERSIST_WORK/ctl-default/config"
-# Upgrade from a config written before --enable-controller existed: no
-# ENABLE_CONTROLLERS line, so all disabled controllers stay disabled and the
-# persisted node settings are still honoured.
-ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$PERSIST_WORK/ctl-default" 1 "" "" "" "" "" "" 2>&1)"
-assert "upgrading a pre-existing config with no ENABLE_CONTROLLERS line keeps all 12 controllers disabled" \
-  "$([ "$(printf '%s\n' "$ctl_out" | sed -n 's/^EXCL=//p' | tr ',' '\n' | grep -c -e '^-.*-controller$')" -eq 12 ] && printf '%s\n' "$ctl_out" | drain_grep -qx 'ENABLE=' && echo 1 || echo 0)"
-assert "the pre-existing config upgrade still restores the persisted node-name and iface (the rest of the re-run is unchanged)" \
-  "$(printf '%s\n' "$ctl_out" | drain_grep -qx 'NODE_NAME=node-a' && printf '%s\n' "$ctl_out" | drain_grep -qx 'IFACE=eth0' && echo 1 || echo 0)"
+ctl_out="$(bash "$PERSIST_CHECK_RUNNER" "$PERSIST_WORK/ctl-default" 1 "" "" "" "" 2>&1)"
+assert_false "a config with no ENABLE_CONTROLLERS line upgrades without the warning" \
+  grep -qF 'ENABLE_CONTROLLERS' <<<"$ctl_out"
 
 # Case 2: an upgrade re-run with no --iface/--node-name flags (NODE_NAME/IFACE
 # arrive empty, exactly as install.sh's own flag-parsing leaves them unset)
@@ -2221,23 +2191,6 @@ for missing in ca.crt kcm-kubeconfig intermediate.key; do
 done
 rm -rf "$WAITFILES_WORK"
 
-CMWAIT_RUNNER="$(mktemp)"
-{
-  echo '#!/usr/bin/env bash'
-  echo 'set -euo pipefail'
-  echo 'polls=0; sleep() { :; }'
-  echo 'kubectl() { polls=$((polls+1)); [ "$polls" -gt "${FAIL_FIRST:-0}" ]; }'
-  awk '/^wait_for_authentication_configmap\(\) \{/,/^\}/' "$INSTALL"
-  echo 'wait_for_authentication_configmap /dev/null; echo "polls=$polls"'
-} > "$CMWAIT_RUNNER"
-cm_out="$(FAIL_FIRST=3 bash "$CMWAIT_RUNNER" 2>&1)" && cm_status=0 || cm_status=$?
-assert "install keeps polling until the authentication ConfigMap appears (KCM must not start before it exists)" \
-  "$([ "$cm_status" -eq 0 ] && printf '%s' "$cm_out" | drain_grep -q 'polls=4' && echo 1 || echo 0)"
-cm_out="$(FAIL_FIRST=9999 bash "$CMWAIT_RUNNER" 2>&1)" && cm_status=0 || cm_status=$?
-assert "a ConfigMap that never appears fails the install with a clear timeout message instead of hanging" \
-  "$([ "$cm_status" -ne 0 ] && printf '%s' "$cm_out" | drain_grep -qF 'extension-apiserver-authentication was not published within 120s' && echo 1 || echo 0)"
-rm -f "$CMWAIT_RUNNER"
-
 wf_apiserver_line="$(grep -n '^if ! systemctl restart u7s-apiserver.service' "$INSTALL" | cut -d: -f1)"
 wf_wait_line="$(grep -n '^wait_for_apiserver_files "\$STATE_DIR"' "$INSTALL" | cut -d: -f1)"
 wf_kcm_line="$(grep -n '^systemctl restart u7s-kcm.service' "$INSTALL" | cut -d: -f1)"
@@ -2702,7 +2655,7 @@ golden_scenario='SERVICE_CIDR=10.96.0.0/12; POD_CLUSTER_CIDR=10.244.0.0/16; CLUS
 BIN_DIR=/usr/local/bin; STATE_DIR=/var/lib/u7s; IFACE=eth0; IFACE_IP=192.168.1.5; IFACE_IP_HOST=192.168.1.5; APISERVER_LISTEN=192.168.1.5:6443; NODE_IPS=192.168.1.5; APISERVER_EXTRA_SANS_FLAG=""; NODE_NAME=n1; KUBE_VERSION=1.37.3
 validate_network_config 0 || exit 1
 KCM_NODE_CIDR_MASK_FLAGS="$(kcm_node_cidr_mask_flags)"
-KCM_CONTROLLER_EXCLUDES=""
+'"$(sed -n '/^KCM_CONTROLLERS=/p' "$INSTALL")"'
 '
 for allow in 0 1; do
   golden_scenario+="ALLOW_SERVICE_EXTERNAL_IPS=$allow
@@ -2784,17 +2737,12 @@ assert_true "the install flow resolves the pod MTU on a control plane only (a wo
 worker_guard="$(awk '/^  if \[ -n "\$SERVICE_CIDR" \] \|\| .*POD_MTU/ {p=1} /^  if \[ "\$JOIN_MODE" -eq 1 \]; then$/ {exit} p {print}' "$INSTALL")"
 assert "the worker guard was extracted from install.sh (if this fails the next checks test nothing)" \
   "$([ -n "$worker_guard" ] && echo 1 || echo 0)"
-net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=1300; ENABLE_CONTROLLERS=""
+net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=1300
 '"$worker_guard"'
 echo not-refused'
 assert "a worker is refused --pod-mtu (the CNI config is cluster-wide, applied from the control plane)" \
   "$([ "$NET_STATUS" -ne 0 ] && printf '%s' "$NET_OUT" | drain_grep -qF -- '--pod-mtu' && echo 1 || echo 0)"
-net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""; ENABLE_CONTROLLERS=ttl
-'"$worker_guard"'
-echo not-refused'
-assert "a worker is refused --enable-controller rather than silently ignoring it (a worker runs no kube-controller-manager)" \
-  "$([ "$NET_STATUS" -ne 0 ] && printf '%s' "$NET_OUT" | drain_grep -qF -- '--enable-controller' && echo 1 || echo 0)"
-net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""; ENABLE_CONTROLLERS=""
+net_run 'SERVICE_CIDR=""; POD_CLUSTER_CIDR=""; CLUSTER_DNS=""; POD_MTU=""
 '"$worker_guard"'
 echo not-refused'
 assert "a worker with no control-plane flags passes the guard" \
@@ -3736,47 +3684,52 @@ assert_false "no systemd unit or kubelet-config.yaml is written with a bare 'cat
   grep -qE '^ *cat > ("\$STATE_DIR/kubelet-config\.yaml"|/etc/systemd/system/)' "$INSTALL"
 rm -rf "$PRIV_WORK"
 
-# --- --enable-controller / KCM_DISABLED_CONTROLLERS ---------------------------
-eval "$(sed -n '/^# BEGIN kcm_controller_excludes$/,/^# END kcm_controller_excludes$/p' "$INSTALL")"
-KCM_DISABLED_CONTROLLERS="$(sed -n 's/^KCM_DISABLED_CONTROLLERS="\(.*\)"$/\1/p' "$INSTALL")"
-assert_true "install.sh exposes KCM_DISABLED_CONTROLLERS and kcm_controller_excludes to the test" \
-  test -n "$KCM_DISABLED_CONTROLLERS"
-all_excl="$(kcm_controller_excludes "")"
-assert "with nothing re-enabled every disabled controller is excluded as -<name>-controller -- a wrong suffix is an unknown name and crash-loops KCM" \
-  "$([ "$all_excl" = "$(for d in $KCM_DISABLED_CONTROLLERS; do printf ',-%s-controller' "$d"; done)" ] && echo 1 || echo 0)"
-one_excl="$(kcm_controller_excludes "storage-version-migrator, resourceclaim")"
-assert "--enable-controller drops exactly the named controllers from the exclusions, so the feature's controller really runs" \
-  "$([[ "$one_excl" != *storage-version-migrator* && "$one_excl" != *resourceclaim* && "$one_excl" == *-ttl-controller* ]] && echo 1 || echo 0)"
-assert_false "an unknown --enable-controller name fails at install time, not as a KCM crash-loop" \
-  kcm_controller_excludes "not-a-controller" 2>/dev/null
-assert_false "a controller u7s does not disable (ttl-after-finished) is rejected rather than silently ignored" \
-  kcm_controller_excludes "ttl-after-finished" 2>/dev/null
-assert_true "the kcm unit splices KCM_CONTROLLER_EXCLUDES into --controllers" \
-  grep -qF -- '-service-cidr-controller$KCM_CONTROLLER_EXCLUDES ' "$INSTALL"
-# Golden: the full --controllers value with every default exclusion. The expected
-# string is written out by hand from upstream release-1.37 controller names, so a
-# typo in KCM_DISABLED_CONTROLLERS (an unknown name crash-loops KCM) fails here.
+# --- u7s-kcm: controller set, flags, removed --enable-controller ---------------
+KCM_CONTROLLERS="$(sed -n 's/^KCM_CONTROLLERS="\(.*\)"$/\1/p' "$INSTALL")"
+ported_file="$ROOT_DIR/scripts/conformance/kcm-ported-controllers.txt"
+assert "the controllers install.sh hands u7s-kcm equal the ported list the conformance rig validates, so the gate validates what ships" \
+  "$([ "$(tr ',' '\n' <<<"$KCM_CONTROLLERS" | sort)" = "$(grep -v '^[[:space:]]*\(#\|$\)' "$ported_file" | sort)" ] && echo 1 || echo 0)"
 kcm_line="$(awk '$0 == "write_private /etc/systemd/system/u7s-kcm.service <<EOF" {p=1; next} p && /^EOF$/ {exit} p && /^ExecStart=/ {print}' "$INSTALL")"
-KCM_CONTROLLER_EXCLUDES="$all_excl" STATE_DIR=/s BIN_DIR=/b POD_CLUSTER_CIDR=10.244.0.0/16 SERVICE_CIDR=10.96.0.0/12 KCM_NODE_CIDR_MASK_FLAGS=
-rendered_kcm="$(eval "cat <<EOF
+rendered_kcm="$(KCM_CONTROLLERS="$KCM_CONTROLLERS" STATE_DIR=/s BIN_DIR=/b POD_CLUSTER_CIDR=10.244.0.0/16 SERVICE_CIDR=10.96.0.0/12 KCM_NODE_CIDR_MASK_FLAGS= eval "cat <<EOF
 $kcm_line
 EOF")"
-rendered_controllers="$(grep -o -e '--controllers=[^ ]*' <<<"$rendered_kcm")"
-want_controllers='--controllers=*,bootstrap-signer-controller,token-cleaner-controller,-clusterrole-aggregation-controller,-service-cidr-controller,-certificatesigningrequest-cleaner-controller,-persistentvolume-expander-controller,-resourceclaim-controller,-device-taint-eviction-controller,-ttl-controller,-legacy-serviceaccount-token-cleaner-controller,-validatingadmissionpolicy-status-controller,-storage-version-migrator-controller,-storageversion-garbage-collector-controller,-kube-apiserver-serving-clustertrustbundle-publisher-controller,-podcertificaterequest-cleaner-controller,-podgroup-protection-controller'
-assert "the rendered KCM --controllers carries exactly the 12 upstream controller names, so a typo in the disabled list cannot ship" \
-  "$([ "$rendered_controllers" = "$want_controllers" ] && echo 1 || echo 0)"
-upstream_names="$ROOT_DIR/scripts/testdata/kcm-controller-names.txt"
-assert "the upstream names fixture is non-empty (if this fails the next checks test nothing)" \
-  "$([ "$(grep -vc '^#' "$upstream_names")" -gt 40 ] && echo 1 || echo 0)"
-for d in $KCM_DISABLED_CONTROLLERS; do
-  assert "KCM_DISABLED_CONTROLLERS entry '$d' is an upstream release-1.37 controller (an unknown name crash-loops KCM), independent of the golden string above" \
-    "$(grep -qxF -- "$d-controller" "$upstream_names" && echo 1 || echo 0)"
+assert "the unit passes exactly the controller list, and no '*' default (u7s-kcm rejects a name outside its registry, which crash-loops it)" \
+  "$([ "$(grep -o -e '--controllers=[^ ]*' <<<"$rendered_kcm")" = "--controllers=$KCM_CONTROLLERS" ] && echo 1 || echo 0)"
+# Every flag in the unit must be one u7s-kcm parses: an unknown flag exits 2 and Restart=always
+# loops it forever, so a flag carried over from the upstream binary would ship a dead control plane.
+kcm_main="$ROOT_DIR/crates/kcm/src/main.rs"
+for flag in $(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' '); do
+  assert "u7s-kcm parses $flag, a flag in the shipped unit (an unknown flag crash-loops it)" \
+    "$(grep -qF "\"$flag\"" "$kcm_main" && echo 1 || echo 0)"
 done
-rig_excl="$(sed -n 's/^KCM_TRIM_EXCLUDE="${KCM_TRIM_EXCLUDE:-\(.*\)}"$/\1/p' "$ROOT_DIR/scripts/conformance/kcm-mode.sh")"
-assert "the conformance rig's trim set equals what install.sh disables, so the gate validates what ships" \
-  "$([ "$(tr ',' '\n' <<<"$rig_excl" | sort)" = "$(tr ',' '\n' <<<"$all_excl" | sed '/^$/d' | sort)" ] && echo 1 || echo 0)"
+dup_flags="$(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' ' | sort | uniq -d)"
+assert "no flag appears twice in the u7s-kcm ExecStart (a re-run rewrites the unit from scratch; a duplicate would mean it appends to the old one)" \
+  "$([ -z "$dup_flags" ] && echo 1 || echo 0)"
+upstream_names="$ROOT_DIR/scripts/testdata/kcm-controller-names.txt"
+assert "the upstream names fixture is non-empty (if this fails the next check tests nothing)" \
+  "$([ "$(grep -vc '^#' "$upstream_names")" -gt 40 ] && echo 1 || echo 0)"
+# Upstream controllers left out on purpose: 12 u7s disabled, two with no object to act on, two off
+# by default/alpha upstream, and the token controller (inert without a signing key). Any other
+# upstream controller missing from KCM_CONTROLLERS would silently stop reconciling.
+left_out="certificatesigningrequest-cleaner persistentvolume-expander resourceclaim device-taint-eviction ttl legacy-serviceaccount-token-cleaner validatingadmissionpolicy-status storage-version-migrator storageversion-garbage-collector kube-apiserver-serving-clustertrustbundle-publisher podcertificaterequest-cleaner podgroup-protection clusterrole-aggregation service-cidr resourcepoolstatusrequest selinux-warning serviceaccount-token"
+unaccounted="$({ grep -v '^#' "$upstream_names" | grep -v '^$'; tr ',' '\n' <<<"$KCM_CONTROLLERS"; for d in $left_out; do echo "$d-controller"; done; } | sort | uniq -c | awk '$1 == 1 {print $2}')"
+assert "every upstream 1.37 controller is either run by u7s-kcm or deliberately left out (unaccounted: ${unaccounted:-none})" \
+  "$([ -z "$unaccounted" ] && echo 1 || echo 0)"
+assert_true "the upgrade removes the upstream Go kube-controller-manager binary a v0.5.0 install left in \$BIN_DIR" \
+  grep -qF 'rm -f "$BIN_DIR/kube-controller-manager"' "$INSTALL"
+assert_false "install.sh no longer lists kube-controller-manager as a tarball payload (the release would otherwise keep shipping the Go binary)" \
+  grep -qE '^K8S_COMPONENT_BINARIES=.*kube-controller-manager' "$INSTALL"
+assert_true "the tarball build compiles and packages u7s-kcm like the other u7s binaries (without it install.sh aborts on a missing binary)" \
+  grep -qE 'cargo build .*-p u7s-kcm' "$ROOT_DIR/scripts/build-release-tarball.sh"
+assert_true "the release tarball stages u7s-kcm" \
+  grep -qF 'release/u7s-kcm" "$STAGE_DIR/"' "$ROOT_DIR/scripts/build-release-tarball.sh"
+assert_true "the arm64 gate tarball stages u7s-kcm, so run-all.sh --install tests what ships" \
+  grep -qF 'release/u7s-kcm" "$STAGE/"' "$ROOT_DIR/scripts/release-gate/build-arm64-tarball.sh"
+assert_true "--enable-controller is refused rather than ignored: u7s-kcm implements none of the controllers it could enable" \
+  grep -qF -- '--enable-controller) echo "error: --enable-controller is no longer supported' "$INSTALL"
+assert_true "U7S_ENABLE_CONTROLLERS is refused rather than ignored, for the same reason" \
+  grep -qF 'U7S_ENABLE_CONTROLLERS is no longer supported' "$INSTALL"
 
-echo ""
 echo "Results:${PASS} passed, ${FAIL} failed"
 if [ "$FAIL" -gt 0 ]; then
   exit 1

@@ -5,7 +5,7 @@ This file is bundled inside every u7s release tarball (see
 alongside `u7s-apiserver` and `u7s-scheduler`, independent of whatever license
 u7s itself ultimately adopts.
 
-## Kubernetes (`kubelet`, `kube-controller-manager`, `kubectl`)
+## Kubernetes (`kubelet`, `kubectl`)
 
 - Project: [kubernetes/kubernetes](https://github.com/kubernetes/kubernetes)
 - License: Apache License, Version 2.0

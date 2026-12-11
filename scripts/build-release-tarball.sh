@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the u7s release tarball for linux/x86_64: cargo-builds
-# u7s-apiserver + u7s-scheduler for x86_64-unknown-linux-gnu, downloads the
-# matching kubelet + kube-controller-manager + kubectl from dl.k8s.io (checksum- and
+# u7s-apiserver + u7s-scheduler + u7s-kcm for x86_64-unknown-linux-gnu, downloads the
+# matching kubelet + kubectl from dl.k8s.io (checksum- and
 # cosign-verified when cosign is installed; the .sig/.cert ship alongside) plus the CNI plugins CRI-O and
 # flannel call (SHA-256 pinned below), and packages them into the layout scripts/install.sh
 # expects (it finds each binary by name anywhere in the extracted tree, so
@@ -44,17 +44,18 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR" "$OUT_DIR"
 
-echo "==> Building u7s-apiserver + u7s-scheduler for $TARGET" >&2
+echo "==> Building u7s-apiserver + u7s-scheduler + u7s-kcm for $TARGET" >&2
 rustup target add "$TARGET" >&2
 # Stamped into --version and /version (crates/version); the tag's leading 'v'
 # is dropped so gitVersion reads v<k8s>+u7s-<release>.
 U7S_RELEASE="${VERSION#v}" \
 U7S_GIT_COMMIT="$(git -C "$ROOT_DIR" rev-parse HEAD)" \
 U7S_BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  cargo build --locked --release --target "$TARGET" --manifest-path "$ROOT_DIR/Cargo.toml" -p u7s-apiserver -p u7s-scheduler
+  cargo build --locked --release --target "$TARGET" --manifest-path "$ROOT_DIR/Cargo.toml" -p u7s-apiserver -p u7s-scheduler -p u7s-kcm
 
 cp "$ROOT_DIR/target/$TARGET/release/u7s-apiserver" "$STAGE_DIR/"
 cp "$ROOT_DIR/target/$TARGET/release/u7s-scheduler" "$STAGE_DIR/"
+cp "$ROOT_DIR/target/$TARGET/release/u7s-kcm" "$STAGE_DIR/"
 
 # Shared with scripts/release-gate/build-arm64-tarball.sh: kubectl fetch +
 # sha256 + cosign, and the pinned CNI plugin fetch.
@@ -67,19 +68,19 @@ else
   echo "==> cosign verification skipped because cosign isn't installed; upstream binaries are sha256-verified only" >&2
 fi
 
-echo "==> Fetching kubelet + kube-controller-manager + kubectl v$K8S_VERSION for linux/$K8S_ARCH" >&2
-for bin in kubelet kube-controller-manager kubectl; do
+echo "==> Fetching kubelet + kubectl v$K8S_VERSION for linux/$K8S_ARCH" >&2
+for bin in kubelet kubectl; do
   fetch_k8s_binary "$STAGE_DIR" "$K8S_ARCH" "$bin"
 done
 
 install -m 0755 "$ROOT_DIR/scripts/u7s-ca-refresh.sh" "$STAGE_DIR/u7s-ca-refresh"
-chmod +x "$STAGE_DIR/u7s-apiserver" "$STAGE_DIR/u7s-scheduler"
+chmod +x "$STAGE_DIR/u7s-apiserver" "$STAGE_DIR/u7s-scheduler" "$STAGE_DIR/u7s-kcm"
 
 echo "==> Fetching CNI plugins v$CNI_PLUGINS_VERSION ($CNI_PLUGINS) for linux/$K8S_ARCH" >&2
 fetch_cni_plugins_for_arch "$STAGE_DIR/cni-plugins" "$K8S_ARCH"
 
 # Apache-2.0 section 4 requires redistributing this license text alongside
-# the unmodified kubelet/kube-controller-manager/kubectl binaries and CNI
+# the unmodified kubelet/kubectl binaries and CNI
 # plugins fetched above.
 cp "$ROOT_DIR/THIRD_PARTY_LICENSES.md" "$STAGE_DIR/"
 
