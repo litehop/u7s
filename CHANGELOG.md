@@ -20,6 +20,8 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
+  upstream does; previously a `status.loadBalancer` was persisted.
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
   (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
   `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
