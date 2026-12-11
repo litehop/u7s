@@ -1384,3 +1384,93 @@ mod ratchet {
         );
     }
 }
+
+mod grandfathered_through_the_router {
+    use super::{call, make_state_with_store, seed_namespace};
+    use axum::http::StatusCode;
+    use serde_json::{json, Value};
+
+    async fn router_with(key: String, stored: Value) -> axum::Router {
+        let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
+        let state = make_state_with_store(store);
+        seed_namespace(&state, "ns").await;
+        u7s_store::Store::put(
+            &*state.store,
+            &key,
+            bytes::Bytes::from(stored.to_string()),
+            Some(0),
+        )
+        .await
+        .unwrap();
+        crate::build_router(state)
+    }
+
+    fn stored_service() -> Value {
+        json!({"apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": "s", "namespace": "ns", "uid": "u-1",
+                "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": {"type": "LoadBalancer", "externalTrafficPolicy": "Cluster",
+                "allocateLoadBalancerNodePorts": false,
+                "ports": [{"port": 80, "targetPort": 80, "protocol": "TCP"}],
+                "externalIPs": ["1.2.3.04"],
+                "loadBalancerSourceRanges": ["10.0.0.1/24"]}})
+    }
+
+    fn stored_ingress() -> Value {
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "Ingress",
+            "metadata": {"name": "i", "namespace": "ns", "uid": "u-2",
+                "creationTimestamp": "2020-01-01T00:00:00Z"},
+            "spec": {"defaultBackend": {"service": {"name": "b", "port": {"number": 80}}},
+                "tls": [{"secretName": "Bad_Name"}]}})
+    }
+
+    async fn label_patch_and_put_succeed(router: &axum::Router, uri: &str, what: &str) {
+        let (s, r) = call(
+            router,
+            "PATCH",
+            uri,
+            "application/merge-patch+json",
+            &json!({"metadata": {"labels": {"touched": "patch"}}}),
+        )
+        .await;
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "{what}: a label-only PATCH must pass on grandfathered values, or any edit of a pre-existing object is bricked: {r}"
+        );
+        let (s, mut cur) = call(router, "GET", uri, "application/json", &json!({})).await;
+        assert_eq!(s, StatusCode::OK, "{cur}");
+        cur["metadata"]["labels"]["touched"] = json!("put");
+        let (s, r) = call(router, "PUT", uri, "application/json", &cur).await;
+        assert_eq!(
+            s,
+            StatusCode::OK,
+            "{what}: a label-only PUT must pass on grandfathered values: {r}"
+        );
+    }
+
+    #[tokio::test]
+    async fn service_with_grandfathered_values_accepts_label_only_patch_and_put() {
+        let router = router_with(
+            crate::keys::object_key("services", "ns", "s"),
+            stored_service(),
+        )
+        .await;
+        label_patch_and_put_succeed(&router, "/api/v1/namespaces/ns/services/s", "Service").await;
+    }
+
+    #[tokio::test]
+    async fn ingress_with_grandfathered_values_accepts_label_only_patch_and_put() {
+        let router = router_with(
+            crate::keys::group_object_key("networking.k8s.io", "ingresses", Some("ns"), "i"),
+            stored_ingress(),
+        )
+        .await;
+        label_patch_and_put_succeed(
+            &router,
+            "/apis/networking.k8s.io/v1/namespaces/ns/ingresses/i",
+            "Ingress",
+        )
+        .await;
+    }
+}

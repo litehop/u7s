@@ -149,6 +149,76 @@ fn validate_service(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
             ));
         }
     }
+    if ty == "ClusterIP" {
+        for (i, port) in ports.iter().enumerate() {
+            if port["nodePort"].as_i64().unwrap_or(0) != 0 {
+                errs.push(FieldError::forbidden(
+                    &format!("spec.ports[{i}].nodePort"),
+                    "may not be used when `type` is 'ClusterIP'",
+                ));
+            }
+        }
+    }
+    if !spec["allocateLoadBalancerNodePorts"].is_null() && ty != "LoadBalancer" {
+        errs.push(FieldError::forbidden(
+            "spec.allocateLoadBalancerNodePorts",
+            "may only be used when `type` is 'LoadBalancer'",
+        ));
+    }
+    let load_balancer_class = &spec["loadBalancerClass"];
+    if ty != "LoadBalancer" {
+        if !load_balancer_class.is_null() {
+            errs.push(FieldError::forbidden(
+                "spec.loadBalancerClass",
+                "may only be used when `type` is 'LoadBalancer'",
+            ));
+        }
+    } else if old.is_some_and(|o| {
+        o["spec"]["type"].as_str() == Some("LoadBalancer")
+            && o["spec"]["loadBalancerClass"] != *load_balancer_class
+    }) {
+        errs.push(FieldError::invalid(
+            "spec.loadBalancerClass",
+            load_balancer_class.as_str().map_or("null".into(), go_quote),
+            "may not change once set",
+        ));
+    }
+    let externally_accessible = matches!(ty, "LoadBalancer" | "NodePort")
+        || (ty == "ClusterIP" && len(&spec["externalIPs"]) > 0);
+    let traffic_policy = spec["externalTrafficPolicy"].as_str().unwrap_or("");
+    if !externally_accessible {
+        if !traffic_policy.is_empty() {
+            errs.push(FieldError::invalid(
+                "spec.externalTrafficPolicy",
+                go_quote(traffic_policy),
+                "may only be set for externally-accessible services",
+            ));
+        }
+    } else if !matches!(traffic_policy, "" | "Cluster" | "Local") {
+        errs.push(FieldError::not_supported(
+            "spec.externalTrafficPolicy",
+            go_quote(traffic_policy),
+            "\"Cluster\", \"Local\"",
+        ));
+    }
+    let health_check_port = spec["healthCheckNodePort"].as_i64().unwrap_or(0);
+    if ty == "LoadBalancer" && traffic_policy == "Local" {
+        if health_check_port != 0 {
+            for msg in is_valid_port_num(health_check_port) {
+                errs.push(FieldError::invalid(
+                    "spec.healthCheckNodePort",
+                    health_check_port,
+                    msg,
+                ));
+            }
+        }
+    } else if health_check_port != 0 {
+        errs.push(FieldError::invalid(
+            "spec.healthCheckNodePort",
+            health_check_port,
+            "may only be set when `type` is 'LoadBalancer' and `externalTrafficPolicy` is 'Local'",
+        ));
+    }
     let old_strings = |v: &Value| -> Vec<String> {
         v.as_array()
             .map_or(&[][..], Vec::as_slice)
@@ -217,10 +287,11 @@ fn validate_service(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
     errs
 }
 
-/// Upstream's `dropTypeDependentFields`, for the part that must run before validation: a
-/// Service moved to ExternalName loses the ClusterIP-family fields it was allocated, unless the
-/// same request also changed them (which validation then rejects).
-pub(crate) fn drop_external_name_ip_fields(old_spec: &Value, spec: &mut Value) {
+/// Upstream's `dropTypeDependentFields`: fields a type change makes meaningless are wiped when
+/// the same request did not also change them (a changed one stays and validation rejects it).
+/// Runs before validation and allocation, so the dropped clusterIPs, nodePorts and
+/// healthCheckNodePort are released by the allocation step.
+pub(crate) fn drop_type_dependent_fields(old_spec: &Value, spec: &mut Value) {
     let ty = |s: &Value| {
         s["type"]
             .as_str()
@@ -228,23 +299,85 @@ pub(crate) fn drop_external_name_ip_fields(old_spec: &Value, spec: &mut Value) {
             .unwrap_or("ClusterIP")
             .to_owned()
     };
-    if ty(spec) != "ExternalName" || ty(old_spec) == "ExternalName" {
-        return;
-    }
-    let unchanged: Vec<&str> = ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"]
-        .into_iter()
-        .filter(|k| old_spec[*k] == spec[*k])
-        .collect();
-    let drop_ips = unchanged.contains(&"clusterIP") && unchanged.contains(&"clusterIPs");
-    for key in ["clusterIP", "clusterIPs"] {
-        if drop_ips {
-            spec[key] = Value::Null;
+    let (old_ty, new_ty) = (ty(old_spec), ty(spec));
+    if old_ty != "ExternalName" && new_ty == "ExternalName" {
+        let unchanged: Vec<&str> = ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"]
+            .into_iter()
+            .filter(|k| old_spec[*k] == spec[*k])
+            .collect();
+        let drop_ips = unchanged.contains(&"clusterIP") && unchanged.contains(&"clusterIPs");
+        for key in ["clusterIP", "clusterIPs"] {
+            if drop_ips {
+                clear(spec, key);
+            }
+        }
+        for key in ["ipFamilies", "ipFamilyPolicy"] {
+            if unchanged.contains(&key) {
+                clear(spec, key);
+            }
         }
     }
-    for key in ["ipFamilies", "ipFamilyPolicy"] {
-        if unchanged.contains(&key) {
-            spec[key] = Value::Null;
+
+    let needs_node_port = |t: &str| matches!(t, "NodePort" | "LoadBalancer");
+    if needs_node_port(&old_ty) && !needs_node_port(&new_ty) {
+        let node_ports = |s: &Value| -> std::collections::BTreeSet<i64> {
+            s["ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p["nodePort"].as_i64().filter(|&n| n != 0))
+                .collect()
+        };
+        if node_ports(spec).is_subset(&node_ports(old_spec)) {
+            for p in crate::util::array_mut(spec, "ports").into_iter().flatten() {
+                if let Some(o) = p.as_object_mut() {
+                    o.remove("nodePort");
+                }
+            }
         }
+    }
+
+    let needs_health_check = |s: &Value, t: &str| {
+        t == "LoadBalancer" && s["externalTrafficPolicy"].as_str() == Some("Local")
+    };
+    let health_check_port = |s: &Value| s["healthCheckNodePort"].as_i64().unwrap_or(0);
+    if needs_health_check(old_spec, &old_ty)
+        && !needs_health_check(spec, &new_ty)
+        && health_check_port(old_spec) == health_check_port(spec)
+    {
+        clear(spec, "healthCheckNodePort");
+    }
+
+    if old_ty == "LoadBalancer"
+        && new_ty != "LoadBalancer"
+        && !spec["allocateLoadBalancerNodePorts"].is_null()
+        && old_spec["allocateLoadBalancerNodePorts"] == spec["allocateLoadBalancerNodePorts"]
+    {
+        clear(spec, "allocateLoadBalancerNodePorts");
+    }
+
+    if old_ty == "LoadBalancer"
+        && new_ty != "LoadBalancer"
+        && old_spec["loadBalancerClass"] == spec["loadBalancerClass"]
+    {
+        clear(spec, "loadBalancerClass");
+    }
+
+    let externally_accessible = |s: &Value, t: &str| {
+        matches!(t, "LoadBalancer" | "NodePort") || (t == "ClusterIP" && len(&s["externalIPs"]) > 0)
+    };
+    let traffic_policy = |s: &Value| s["externalTrafficPolicy"].as_str().unwrap_or("").to_owned();
+    if externally_accessible(old_spec, &old_ty)
+        && !externally_accessible(spec, &new_ty)
+        && traffic_policy(old_spec) == traffic_policy(spec)
+    {
+        clear(spec, "externalTrafficPolicy");
+    }
+}
+
+fn clear(spec: &mut Value, key: &str) {
+    if let Some(o) = spec.as_object_mut() {
+        o.remove(key);
     }
 }
 
