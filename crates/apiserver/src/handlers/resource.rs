@@ -58,15 +58,24 @@ fn restore_or_strip_status(
     body: &mut serde_json::Value,
     stored_status: &Option<serde_json::Value>,
 ) {
-    if !has_status_subresource {
-        return;
-    }
-    match stored_status {
-        Some(s) if !s.is_null() => {
-            body["status"] = s.clone();
+    if has_status_subresource {
+        match stored_status {
+            Some(s) if !s.is_null() => {
+                body["status"] = s.clone();
+            }
+            _ => {
+                body.as_object_mut().map(|m| m.remove("status"));
+            }
         }
-        _ => {
-            body.as_object_mut().map(|m| m.remove("status"));
+    }
+    // Upstream's `dropTypeDependentFields` clears the load-balancer status of a Service that
+    // is no longer a LoadBalancer; it must run after the stored status is restored above.
+    if body["apiVersion"] == "v1"
+        && body["kind"] == "Service"
+        && body["spec"]["type"] != "LoadBalancer"
+    {
+        if let Some(status) = body.get_mut("status").and_then(|s| s.as_object_mut()) {
+            status.remove("loadBalancer");
         }
     }
 }
@@ -5239,7 +5248,7 @@ pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
     let old_spec = old.map(|o| &o["spec"]);
     if let Some(old) = old_spec {
-        super::networking_validation::drop_external_name_ip_fields(old, &mut body["spec"]);
+        super::networking_validation::drop_type_dependent_fields(old, &mut body["spec"]);
     }
     // Rejected before any address is taken from the pool; rejecting after would leak it.
     super::defaults::validate_resource_update_or_invalid("", "services", old, body)?;
