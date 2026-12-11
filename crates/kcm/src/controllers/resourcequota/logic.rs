@@ -1,5 +1,5 @@
 use crate::narrow::{Phase, Pod};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use u7s_quota::{quantity::parse_quantity_milli, source_of, Source};
 
@@ -73,11 +73,19 @@ pub fn is_dirty(quota: &Value, measured: &BTreeMap<String, String>) -> bool {
     !quantities_equal(&used, &status["used"])
 }
 
-/// The status to write onto the live quota: its current limits and the next usage.
+/// The status to write onto the live quota: its current limits and the next usage. An empty
+/// list is omitted, as upstream's `omitempty` ResourceLists are, never written as null.
 pub fn status_of(live: &Value, measured: &BTreeMap<String, String>) -> Value {
     let hard = live["spec"]["hard"].clone();
     let used = next_used(&live["status"]["used"], &hard, measured);
-    json!({"hard": hard, "used": used})
+    let mut status = Map::new();
+    if hard.as_object().is_some_and(|h| !h.is_empty()) {
+        status.insert("hard".into(), hard);
+    }
+    if !used.is_empty() {
+        status.insert("used".into(), Value::Object(used));
+    }
+    Value::Object(status)
 }
 
 /// Whether the pod still holds quota (upstream `QuotaV1Pod`) as the cache sees it.

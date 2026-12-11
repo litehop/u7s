@@ -106,6 +106,22 @@ fn recalculation_keeps_keys_it_cannot_measure_and_drops_keys_no_longer_limited()
 }
 
 #[test]
+fn a_quota_without_limits_gets_a_status_with_no_null_or_empty_lists() {
+    for live in [
+        json!({"metadata": {"name": "q"}}),
+        json!({"spec": {}, "status": {}}),
+        json!({"spec": {"hard": {}}}),
+    ] {
+        let status = status_of(&live, &measured(&[]));
+        assert_eq!(
+            status,
+            json!({}),
+            "upstream omits empty hard/used; a null hard in the status PUT is rejected or stored as garbage: {live}"
+        );
+    }
+}
+
+#[test]
 fn status_is_dirty_only_when_something_would_change() {
     let spec = json!({"hard": {"pods": "2"}});
     let settled = quota(spec.clone(), json!({"hard": {"pods": "2"}, "used": {"pods": "1"}}));
