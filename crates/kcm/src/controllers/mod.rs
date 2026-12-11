@@ -49,6 +49,7 @@ macro_rules! controllers {
 controllers![
     bootstrap_signer,
     cronjob,
+    csr_cleaner,
     csr_approving,
     csr_signing,
     daemonset,
@@ -69,6 +70,7 @@ controllers![
     persistentvolume_protection,
     persistentvolumeclaim_protection,
     pod_gc,
+    podcertificaterequest_cleaner,
     replicaset,
     replicationcontroller,
     resourcequota,
