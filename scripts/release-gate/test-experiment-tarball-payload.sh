@@ -84,5 +84,18 @@ assert "unused CNI plugins (dhcp) stay out of the payload" \
 assert "the experiment builder stages upstream payload through the shared function rather than its own list" \
   "$(grep -q '^stage_upstream_payload "\$STAGE" amd64 "\$CACHE"$' "$BUILDER" && echo 1 || echo 0)"
 
+REPO="$WORK/oldrepo"
+mkdir -p "$REPO/scripts/release-gate" "$REPO/scripts/lib" "$WORK/stubbin"
+cp "$BUILDER" "$REPO/scripts/release-gate/"
+printf '# predates stage_upstream_payload\n' > "$REPO/scripts/lib/release-fetch.sh"
+for t in cargo rustup; do printf '#!/bin/sh\necho invoked >> "%s/tool-calls"\n' "$WORK" > "$WORK/stubbin/$t"; chmod +x "$WORK/stubbin/$t"; done
+git -C "$REPO" init -q
+git -C "$REPO" add -A
+git -C "$REPO" -c user.email=t@t -c user.name=t commit -q -m old
+old_rc=0
+PATH="$WORK/stubbin:$PATH" bash "$REPO/scripts/release-gate/build-experiment-tarball.sh" HEAD "$WORK/old-out" > "$WORK/old.out" 2>&1 || old_rc=$?
+assert "a ref without stage_upstream_payload is rejected before any build (rc=$old_rc); otherwise the full cargo build runs and then dies with 'command not found'" \
+  "$([ "$old_rc" -ne 0 ] && grep -q 'predates the shared payload list' "$WORK/old.out" && [ ! -e "$WORK/tool-calls" ] && echo 1 || echo 0)"
+
 echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

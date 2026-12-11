@@ -19,6 +19,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 REF="${1:?usage: $0 <ref> [out-dir]}"
 SHA="$(git -C "$ROOT_DIR" rev-parse --verify "$REF^{commit}")"
 SHA12="${SHA:0:12}"
+FETCH_LIB="$(git -C "$ROOT_DIR" show "$SHA:scripts/lib/release-fetch.sh" 2>/dev/null || true)"
+grep -q "^stage_upstream_payload()" <<<"$FETCH_LIB" || {
+  echo "error: ref $REF predates the shared payload list (no stage_upstream_payload in scripts/lib/release-fetch.sh); rebase onto main" >&2
+  exit 1
+}
 OUT="${2:-$PWD/temp/experiment-tarball/$SHA12}"
 TARGET="x86_64-unknown-linux-gnu"
 TARBALL_NAME="u7s-gate-experiment-$SHA12-x86_64.tar.gz"
