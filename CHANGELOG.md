@@ -39,6 +39,9 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
 - Server-side apply drops a manager whose fieldset becomes empty (an applier that
   omits its last field, or an Update that empties a map), and a non-apply write
   that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores

@@ -1,9 +1,9 @@
 //! The API client every controller request goes through: a client-side token bucket and
-//! 429 retry, as client-go's REST client applies to every request.
+//! `Retry-After` retry, as client-go's REST client applies to every request.
 
-use hyper::{Method, StatusCode};
-use politeia::{BearerSource, HyperApiClient, SwapConnector};
-use std::future::Future;
+use hyper::header::RETRY_AFTER;
+use hyper::{HeaderMap, Method, StatusCode};
+use politeia::{BearerSource, HyperApiClient, SwapConnector, ACCEPT_JSON};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -16,6 +16,9 @@ pub const DEFAULT_BURST: u32 = 30;
 /// client-go `Request.maxRetries` default (`rest/request.go`): a throttled request is replayed
 /// this many times before the 429 is returned.
 const MAX_RETRIES: u32 = 10;
+
+/// politeia's default request timeout, which its `request_response` takes explicitly.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Bucket {
     qps: f64,
@@ -41,7 +44,7 @@ impl Bucket {
 }
 
 /// A [`HyperApiClient`] whose request methods are throttled to a token bucket and retry a 429
-/// that names a delay. Watches are the one explicit exception: client-go's `Request.Watch`
+/// or 5xx that carries `Retry-After`. Watches are the one explicit exception: client-go's `Request.Watch`
 /// takes no token ("We specifically don't want to rate limit watches"). Each retry takes a token again, as `withRetry.Before`
 /// throttles retried requests.
 pub struct ApiClient {
@@ -87,11 +90,8 @@ impl ApiClient {
         body: Option<String>,
         content_type: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
-        self.throttled(|| {
-            self.inner
-                .request_with_content_type(method.clone(), path, body.clone(), content_type)
-        })
-        .await
+        self.send(method, path, body, content_type, ACCEPT_JSON)
+            .await
     }
 
     pub async fn request_accept(
@@ -100,7 +100,7 @@ impl ApiClient {
         path: &str,
         accept: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
-        self.throttled(|| self.inner.request_accept(method.clone(), path, accept))
+        self.send(method, path, None, "application/json", accept)
             .await
     }
 
@@ -113,39 +113,52 @@ impl ApiClient {
         self.inner.watch_stream_accept(url, accept, on_event).await
     }
 
-    async fn throttled<F, Fut>(&self, call: F) -> anyhow::Result<(StatusCode, String)>
-    where
-        F: Fn() -> Fut,
-        Fut: Future<Output = anyhow::Result<(StatusCode, String)>>,
-    {
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<String>,
+        content_type: &str,
+        accept: &str,
+    ) -> anyhow::Result<(StatusCode, String)> {
         let mut retries = 0;
         loop {
             if let Some(b) = &self.bucket {
                 tokio::time::sleep(b.reserve()).await;
             }
-            let (status, body) = call().await?;
-            match retry_after(status, &body) {
+            let r = self
+                .inner
+                .request_response(
+                    method.clone(),
+                    path,
+                    body.clone(),
+                    content_type,
+                    accept,
+                    REQUEST_TIMEOUT,
+                )
+                .await?;
+            match retry_after(r.status, &r.headers) {
                 Some(wait) if retries < MAX_RETRIES => {
                     retries += 1;
                     tokio::time::sleep(wait).await;
                 }
-                _ => return Ok((status, body)),
+                _ => return Ok((r.status, r.body)),
             }
         }
     }
 }
 
-/// The delay a 429 asks for. politeia returns no response headers, so it is read from the
-/// Status body's `details.retryAfterSeconds`, which the apiserver sets alongside `Retry-After`.
-/// A 429 that names none (a PodDisruptionBudget refusal) is final, as in client-go.
-fn retry_after(status: StatusCode, body: &str) -> Option<Duration> {
-    if status != StatusCode::TOO_MANY_REQUESTS {
+/// The delay the server asks for, as client-go reads it (`checkWait`, `retryAfterSeconds`): only
+/// the `Retry-After` header, as integer seconds, on a 429 or any 5xx. The Status body's
+/// `details.retryAfterSeconds` never drives the wait. A 429 without the header (a
+/// PodDisruptionBudget refusal) is final. client-go's default backoff is zero, so the delay is
+/// the header value alone.
+fn retry_after(status: StatusCode, headers: &HeaderMap) -> Option<Duration> {
+    if status != StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
         return None;
     }
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    v["details"]["retryAfterSeconds"]
-        .as_u64()
-        .map(Duration::from_secs)
+    let secs: i64 = headers.get(RETRY_AFTER)?.to_str().ok()?.parse().ok()?;
+    Some(Duration::from_secs(secs.max(0) as u64))
 }
 
 #[cfg(test)]
@@ -172,19 +185,43 @@ mod tests {
         );
     }
 
+    fn header(v: &'static str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(RETRY_AFTER, v.parse().unwrap());
+        h
+    }
+
     #[test]
-    fn only_a_429_that_names_a_delay_is_retried() {
-        let named = r#"{"kind":"Status","details":{"retryAfterSeconds":3}}"#;
+    fn the_retry_after_header_is_read_as_integer_seconds_on_429_and_5xx_only() {
+        let h = header("3");
+        for s in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            assert_eq!(retry_after(s, &h), Some(Duration::from_secs(3)), "{s}");
+        }
         assert_eq!(
-            retry_after(StatusCode::TOO_MANY_REQUESTS, named),
-            Some(Duration::from_secs(3))
+            retry_after(StatusCode::CONFLICT, &h),
+            None,
+            "client-go replays only 429 and 5xx; a 409 must reach the caller"
         );
-        assert_eq!(retry_after(StatusCode::CONFLICT, named), None);
+        for bad in ["soon", "1.5", "Wed, 21 Oct 2015 07:28:00 GMT"] {
+            assert_eq!(
+                retry_after(StatusCode::TOO_MANY_REQUESTS, &header(bad)),
+                None,
+                "client-go parses with Atoi and ignores anything else: {bad}"
+            );
+        }
         assert_eq!(
-            retry_after(
-                StatusCode::TOO_MANY_REQUESTS,
-                r#"{"details":{"causes":[]}}"#
-            ),
+            retry_after(StatusCode::TOO_MANY_REQUESTS, &header("-4")),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn a_429_without_the_header_is_final_so_a_pdb_refusal_reaches_the_caller() {
+        assert_eq!(
+            retry_after(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new()),
             None,
             "an eviction refused by a PodDisruptionBudget is an answer, not overload"
         );
