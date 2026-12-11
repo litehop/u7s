@@ -156,6 +156,8 @@ assert "release workflow finds the gh release create command (guards the --targe
   "$(printf '%s' "$gh_create" | drain_grep -q 'gh release create' && echo 1 || echo 0)"
 assert "gh release create passes no --target" \
   "$(printf '%s' "$gh_create" | drain_grep -q -- '--target' && echo 0 || echo 1)"
+assert "gh release create passes --verify-tag" \
+  "$(printf '%s' "$gh_create" | drain_grep -q -- '--verify-tag' && echo 1 || echo 0)"
 
 # --tarball is a trusted local file (no .sig exists beside a locally built
 # tarball): the help text must say so rather than imply verification.
