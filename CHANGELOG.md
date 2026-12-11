@@ -7,9 +7,35 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+### Breaking
+
+- Node names longer than 63 characters, accepted by v0.4.5 through v0.4.7,
+  are no longer supported, matching upstream's hostname-label limit.
+  `install.sh` refuses them and such Nodes fail apiserver label validation.
+  Re-join affected nodes with a `--node-name` of 63 characters or fewer
+  before upgrading. (#2205, #2197)
+
+### Added
+
+- `install.sh --enable-controller <name>` (or `U7S_ENABLE_CONTROLLERS`) turns
+  back on any of 12 kube-controller-manager controllers that are now off by
+  default because conformance does not need them; see `docs/install.md`.
+  (#2539, #2547)
+- Workers refresh their CA bundle hourly through `u7s-ca-refresh`. (#2405)
+- `--pki-key-algorithm ml-dsa-65` selects ML-DSA-65 certificates; ECDSA P-256
+  stays the default. (#2467)
+- The apiserver repairs leaked Service IPs and nodePorts every 3 minutes and
+  reports conflicts as Events. (#2543)
+- `apiserver_request_total` has a bounded `user` label, and per-identity and
+  per-IP open-connection gauges are exported. (#2301, #2468)
+- `docs/upgrading.md`: single upgrade guide plus a verified backup and
+  restore procedure. (#2193, #2199)
+
 ### Changed
 
-- The bundled beep LoadBalancer is now v0.9.0.
+- The bundled beep LoadBalancer is now v0.9.0. (#2610)
   - Its redirected-return packet mark is now `0x00003000` (was `0xbeeb0001`),
     clear of kube-proxy, Cilium, Calico and Tailscale marks. This is
     defensive: no released beep overlapped kube-proxy's `0x4000`/`0x8000`, so
@@ -20,12 +46,69 @@ release ends with a `### Benchmark` line linking its stamped
   - Egress now drops a backend's oversized TCP and UDP reply fragments bound
     for external clients instead of leaking them with the pod's source
     address. Keep replies within the pod MTU.
+- Kubernetes target is 1.37.3 (was 1.37.1). (#2277)
+- The apiserver requires TLS 1.3 and prefers the hybrid X25519MLKEM768
+  group; classical key exchange is still accepted. (#2469, #2202)
+- Request bodies are capped at 3 MiB (was 4 MiB) with a 6 MiB in-flight
+  total, over-limit bodies get a 413 Status, and proxied requests time out
+  after 60 s waiting for upstream headers. (#2235, #2527, #2243)
+- Startup fails on an empty or wildcard `--apiserver-cert-extra-sans` entry;
+  the serving cert no longer carries `host.lima.internal`. (#2247, #2232)
+- CEL expressions nested deeper than 96 levels are rejected (was 250 for CRD
+  rules, 128 for policies). (#2260)
+- Per-kubelet watch cap is 128 (was 64); system and addon watches use a
+  reserved pool so tenants cannot starve kube-proxy or CoreDNS. (#2372, #2611)
+- The scheduler ignores pods whose `spec.schedulerName` is not
+  `default-scheduler`, and binds and preempts by pod UID. (#2242, #2295, #2311)
+- `kubectl get` Table output carries upstream's printer columns and AGE
+  formatting for every built-in kind. (#2617, #2628, #2630, #2632)
+- Resource categories, error Statuses (AlreadyExists, Conflict, 410 Expired,
+  Accept-negotiated encoding), Event limits and discovery ETags match
+  upstream. (#2529, #2504, #2541, #2513, #2514, #2536)
+- HorizontalPodAutoscalers are stored once at `autoscaling/v2` and served
+  at v1 and v2 through version conversion. (#2563, #2566, #2567, #2576)
 
-- **Breaking:** node names longer than 63 characters, accepted by
-  v0.4.5 through v0.4.7, are no longer supported, matching upstream's
-  hostname-label limit. `install.sh` refuses them and such Nodes fail
-  apiserver label validation. Re-join affected nodes with a `--node-name` of
-  63 characters or fewer before upgrading.
+### Fixed
+
+- Writes: PUT, PATCH, SSA, DELETE and eviction no longer resurrect deleted
+  objects or overwrite concurrent writes, and honour preconditions,
+  `gracePeriodSeconds` and immutable metadata (422). (#2204, #2215, #2297,
+  #2298, #2322, #2302, #2440)
+- JSON patch works on `scale` and `pods/status`; merge-patch `null` deletes
+  the key; no field is served or stored as an autovivified `null`. (#2226,
+  #2229, #2329, #2638, #2629, #2619)
+- Server-side apply prunes dropped fields and handles atomic structures and
+  CRD map keys like upstream. (#2601, #2606, #2609, #2618, #2626)
+- Validation parity for labels, Jobs, CRDs (including `nullable`),
+  namespaces, status writes and webhook configs; every stored object gets a
+  `uid` and `creationTimestamp`. (#2197, #2415, #2424, #2392, #2551, #2533,
+  #2474)
+- Watch and LIST: no lost objects on `rv=0` watches or selector-scoped
+  replay, upstream Status bodies for malformed resourceVersions, and
+  consistent pagination and selectors for custom resources. (#2278, #2531,
+  #2350, #2367, #2382)
+- ResourceQuota covers PVC storage on create and resize and
+  VolumeAttributesClass. (#2584, #2589)
+- `install.sh`: a changed `--pod-mtu` rolls flannel, worker upgrade verifies
+  the full certificate chain, a pre-keyring `sa.key` is detected with its
+  remedy. (#2200, #2293, #2234)
+- Client-signer CSRs return the bare leaf certificate like upstream. (#2506)
+
+### Security
+
+- Node authorizer denies by default and scopes ServiceAccounts, PV-referenced
+  Secrets, VolumeAttachments, ResourceClaims and PodCertificateRequests to the
+  node's own pods; kubelets may use generic ephemeral-volume PVCs. (#2498,
+  #2495, #2492, #2328)
+- Tokens bound to a deleted Secret or Node are revoked. (#2522)
+- `pods/resize` is subject to quota and LimitRange; APIService backends no
+  longer follow redirects; a client certificate with an empty CN no longer
+  authenticates; ClusterTrustBundle writes require `attest`. (#2385, #2393)
+- Join-token secrets are 16 characters over `[a-z0-9]`, about 83 bits (were
+  64), as they key the cluster-info signature. (#2600)
+- install.sh writes kubelet config and systemd units mode 0600. (#2381)
+- Bounded memory for HTTP/2 pre-admission, request bodies, proxied uploads,
+  regex compilation and CRD patterns. (#2477, #2422, #2286, #2289, #2528)
 
 ## [0.4.7] - 2026-11-18
 
