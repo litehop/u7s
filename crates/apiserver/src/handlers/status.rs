@@ -637,20 +637,13 @@ pub async fn patch_resource_status<S: Store>(
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
                 if let Some(status_patch) = patch.get("status") {
-                    let entry = current.body.as_object_mut().map(|m| {
-                        m.entry("status")
-                            .or_insert(serde_json::Value::Object(Default::default()))
-                    });
-                    if let Some(entry) = entry {
-                        match patch_type {
-                            PatchType::Merge => crate::patch::merge_patch(entry, status_patch),
-                            PatchType::StrategicMerge => {
-                                crate::patch::strategic_merge_patch(entry, status_patch)
-                                    .map_err(Status::patch_error)?;
-                            }
-                            PatchType::Json => unreachable!(),
-                        }
-                    }
+                    crate::patch::patch_field(
+                        &mut current.body,
+                        "status",
+                        status_patch,
+                        matches!(patch_type, PatchType::StrategicMerge),
+                    )
+                    .map_err(Status::patch_error)?;
                 }
                 merge_incoming_metadata(
                     &mut current.body,
@@ -1098,20 +1091,13 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
             _ => {
                 // Merge and strategic merge: apply status and metadata from the patch body.
                 if let Some(status_patch) = patch.get("status") {
-                    let entry = current.body.as_object_mut().map(|m| {
-                        m.entry("status")
-                            .or_insert(serde_json::Value::Object(Default::default()))
-                    });
-                    if let Some(entry) = entry {
-                        match patch_type {
-                            PatchType::Merge => crate::patch::merge_patch(entry, status_patch),
-                            PatchType::StrategicMerge => {
-                                crate::patch::strategic_merge_patch(entry, status_patch)
-                                    .map_err(Status::patch_error)?;
-                            }
-                            PatchType::Json => unreachable!(),
-                        }
-                    }
+                    crate::patch::patch_field(
+                        &mut current.body,
+                        "status",
+                        status_patch,
+                        matches!(patch_type, PatchType::StrategicMerge),
+                    )
+                    .map_err(Status::patch_error)?;
                 }
                 merge_incoming_metadata(
                     &mut current.body,
@@ -2360,6 +2346,144 @@ mod tests {
                 v["status"]["phase"], "Active",
                 "the rejected PUT must not have been persisted for input {bad_status}"
             );
+        }
+    }
+
+    fn ct_headers(ct: &'static str) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(ct),
+        );
+        h
+    }
+
+    const NULL_PATCH_TYPES: [&str; 2] = [
+        "application/merge-patch+json",
+        "application/strategic-merge-patch+json",
+    ];
+
+    /// `status.<key>: null` on the /status subresource deletes the key for both patch flavours
+    /// (cluster-scoped handler); storing the null leaves clients unable to tell it from unset.
+    #[tokio::test]
+    async fn patch_resource_status_null_deletes_key_and_status() {
+        for ct in NULL_PATCH_TYPES {
+            for (patch, expect_status_gone) in [
+                (serde_json::json!({"status": {"phase": null}}), false),
+                (serde_json::json!({"status": null}), true),
+            ] {
+                let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+                let key = "/registry/storage.k8s.io/csinodes/null-node";
+                let csinode = serde_json::json!({
+                    "apiVersion": "storage.k8s.io/v1", "kind": "CSINode",
+                    "metadata": { "name": "null-node" },
+                    "spec": { "drivers": [] },
+                    "status": { "phase": "Bound" }
+                });
+                store
+                    .put(
+                        key,
+                        bytes::Bytes::from(serde_json::to_vec(&csinode).unwrap()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let state = crate::state::AppState::new(
+                    store.clone(),
+                    None,
+                    std::collections::HashMap::new(),
+                    "https://localhost:6443".into(),
+                );
+                patch_resource_status(
+                    axum::extract::State(state),
+                    axum::extract::Path((
+                        "storage.k8s.io".into(),
+                        "v1".into(),
+                        "csinodes".into(),
+                        "null-node".into(),
+                    )),
+                    axum::Extension(test_user()),
+                    ct_headers(ct),
+                    bytes::Bytes::from(serde_json::to_vec(&patch).unwrap()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{ct} {patch}: {e:?}"));
+                let v: serde_json::Value =
+                    serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap();
+                if expect_status_gone {
+                    assert!(
+                        v.get("status").is_none(),
+                        "{ct}: status: null stored as {v}"
+                    );
+                } else {
+                    assert!(
+                        v["status"].get("phase").is_none(),
+                        "{ct}: status.phase: null must delete the key, got {v}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Same invariant on the namespaced /status handler.
+    #[tokio::test]
+    async fn patch_namespaced_resource_status_null_deletes_key_and_status() {
+        for ct in NULL_PATCH_TYPES {
+            for (patch, expect_status_gone) in [
+                (serde_json::json!({"status": {"phase": null}}), false),
+                (serde_json::json!({"status": null}), true),
+            ] {
+                let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+                let key = "/registry/coordination.k8s.io/leases/kube-node-lease/null-w";
+                let lease = serde_json::json!({
+                    "apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+                    "metadata": { "name": "null-w", "namespace": "kube-node-lease" },
+                    "spec": { "holderIdentity": "null-w" },
+                    "status": { "phase": "Bound" }
+                });
+                store
+                    .put(
+                        key,
+                        bytes::Bytes::from(serde_json::to_vec(&lease).unwrap()),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                let state = crate::state::AppState::new(
+                    store.clone(),
+                    None,
+                    std::collections::HashMap::new(),
+                    "https://localhost:6443".into(),
+                );
+                patch_namespaced_resource_status(
+                    axum::extract::State(state),
+                    axum::extract::Path((
+                        "coordination.k8s.io".into(),
+                        "v1".into(),
+                        "kube-node-lease".into(),
+                        "leases".into(),
+                        "null-w".into(),
+                    )),
+                    None,
+                    ct_headers(ct),
+                    bytes::Bytes::from(serde_json::to_vec(&patch).unwrap()),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{ct} {patch}: {e:?}"));
+                let v: serde_json::Value =
+                    serde_json::from_slice(&store.get(key).await.unwrap().unwrap().value).unwrap();
+                if expect_status_gone {
+                    assert!(
+                        v.get("status").is_none(),
+                        "{ct}: status: null stored as {v}"
+                    );
+                } else {
+                    assert!(
+                        v["status"].get("phase").is_none(),
+                        "{ct}: status.phase: null must delete the key, got {v}"
+                    );
+                }
+            }
         }
     }
 

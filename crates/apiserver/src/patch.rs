@@ -9,6 +9,9 @@ use thiserror::Error;
 /// - any other value → overwrite
 /// - if patch or target is not an object → replace target with patch clone
 pub fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
+    if patch.is_object() && !target.is_object() {
+        *target = serde_json::Value::Object(Default::default());
+    }
     if let (Some(t), Some(p)) = (target.as_object_mut(), patch.as_object()) {
         for (k, v) in p {
             if v.is_null() {
@@ -26,6 +29,32 @@ pub fn merge_patch(target: &mut serde_json::Value, patch: &serde_json::Value) {
         }
     } else {
         *target = patch.clone();
+    }
+}
+
+/// Apply the patch's `field` value (`status` for the status subresources) to `body[field]`.
+/// A `null` patch value deletes the field (RFC 7396) instead of storing `field: null`.
+pub(crate) fn patch_field(
+    body: &mut serde_json::Value,
+    field: &str,
+    field_patch: &serde_json::Value,
+    strategic: bool,
+) -> Result<(), PatchError> {
+    let Some(obj) = body.as_object_mut() else {
+        return Ok(());
+    };
+    if field_patch.is_null() {
+        obj.remove(field);
+        return Ok(());
+    }
+    let entry = obj
+        .entry(field)
+        .or_insert(serde_json::Value::Object(Default::default()));
+    if strategic {
+        strategic_merge_patch(entry, field_patch)
+    } else {
+        merge_patch(entry, field_patch);
+        Ok(())
     }
 }
 
@@ -4504,5 +4533,43 @@ mod tests {
             2,
             "list-type=map under an additionalProperties value must merge by key"
         );
+    }
+
+    #[test]
+    fn merge_patch_onto_absent_target_drops_nested_nulls() {
+        let mut target = serde_json::Value::Null;
+        merge_patch(&mut target, &json!({"a": 1, "b": null, "c": {"d": null}}));
+        assert_eq!(
+            target,
+            json!({"a": 1, "c": {}}),
+            "a null in a patch applied to an absent target must not be stored (RFC 7396: the \
+             target starts as an empty object)"
+        );
+    }
+
+    #[test]
+    fn patch_field_null_deletes_the_field_in_both_merge_flavours() {
+        for strategic in [false, true] {
+            let mut body = json!({"spec": {"a": 1}, "status": {"phase": "Running"}});
+            patch_field(&mut body, "status", &json!(null), strategic).unwrap();
+            assert_eq!(
+                body,
+                json!({"spec": {"a": 1}}),
+                "strategic={strategic}: `status: null` must delete status, not store null"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_field_null_member_deletes_the_key_in_both_merge_flavours() {
+        for strategic in [false, true] {
+            let mut body = json!({"status": {"phase": "Running", "message": "m"}});
+            patch_field(&mut body, "status", &json!({"message": null}), strategic).unwrap();
+            assert_eq!(
+                body,
+                json!({"status": {"phase": "Running"}}),
+                "strategic={strategic}: `status.message: null` must delete the key"
+            );
+        }
     }
 }
