@@ -1404,3 +1404,13 @@ fn active_pod_order_deletes_unassigned_then_pending_then_unready_then_newest() {
         "keep the pods that have been serving longest"
     );
 }
+
+#[test]
+fn indexed_pod_without_init_containers_gets_no_null_init_containers_key() {
+    let j = indexed(json!({}));
+    let body = pod_from_template(&j, Some(0), None).unwrap();
+    assert!(
+        body["spec"].get("initContainers").is_none(),
+        "a null initContainers would be sent to the apiserver on every Indexed Job pod create"
+    );
+}

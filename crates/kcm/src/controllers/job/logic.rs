@@ -1223,7 +1223,12 @@ pub fn pod_from_template(
             labels[COMPLETION_INDEX] = json!(ix_str);
             spec["hostname"] = json!(format!("{}-{ix}", job.name));
             for list in ["initContainers", "containers"] {
-                for c in spec[list].as_array_mut().into_iter().flatten() {
+                for c in spec
+                    .get_mut(list)
+                    .and_then(Value::as_array_mut)
+                    .into_iter()
+                    .flatten()
+                {
                     let env = c["env"].as_array().cloned().unwrap_or_default();
                     if !env.iter().any(|e| e["name"] == "JOB_COMPLETION_INDEX") {
                         let mut env = env;

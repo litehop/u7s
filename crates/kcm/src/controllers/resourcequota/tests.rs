@@ -148,3 +148,13 @@ fn pod_finishing_or_stuck_terminating_releases_quota_but_a_running_update_does_n
         "a pod stuck terminating past its grace period stops blocking replacements"
     );
 }
+
+#[test]
+fn a_quota_without_spec_or_status_keeps_them_absent_in_the_status_write_body() {
+    let q: Quota = serde_json::from_value(json!({"metadata": {"name": "q", "namespace": "ns"}}))
+        .unwrap();
+    assert!(
+        q.doc.get("spec").is_none() && q.doc.get("status").is_none(),
+        "doc is the PUT body of the status write; a null spec would be sent to the apiserver"
+    );
+}
