@@ -4,6 +4,7 @@
 //! `ValidateIPAddress`). Each returns every error, like a `field.ErrorList`. Format checks
 //! (DNS names, path syntax, port names) are not ported.
 
+use crate::field_manager::go_quote;
 use crate::status::FieldError;
 use serde_json::Value;
 
@@ -31,14 +32,87 @@ fn validate_service(obj: &Value) -> Vec<FieldError> {
     if len(&spec["ports"]) == 0 && !headless && ty != "ExternalName" {
         errs.push(FieldError::required("spec.ports", ""));
     }
-    if ty == "ExternalName"
-        && spec["externalName"]
-            .as_str()
-            .is_none_or(|n| n.trim_end_matches('.').is_empty())
-    {
-        errs.push(FieldError::required("spec.externalName", ""));
+    match ty {
+        "LoadBalancer" | "NodePort" if headless => errs.push(FieldError::invalid(
+            "spec.clusterIPs[0]",
+            "\"None\"",
+            format!("may not be set to 'None' for {ty} services"),
+        )),
+        "ExternalName" => {
+            if len(cluster_ips) > 0 || !is_blank(&spec["clusterIP"]) {
+                errs.push(FieldError::forbidden(
+                    "spec.clusterIPs",
+                    "may not be set for ExternalName services",
+                ));
+            }
+            if len(&spec["ipFamilies"]) > 0 {
+                errs.push(FieldError::forbidden(
+                    "spec.ipFamilies",
+                    "may not be set for ExternalName services",
+                ));
+            }
+            if !spec["ipFamilyPolicy"].is_null() {
+                errs.push(FieldError::forbidden(
+                    "spec.ipFamilyPolicy",
+                    "may not be set for ExternalName services",
+                ));
+            }
+            if spec["externalName"]
+                .as_str()
+                .is_none_or(|n| n.trim_end_matches('.').is_empty())
+            {
+                errs.push(FieldError::required("spec.externalName", ""));
+            }
+        }
+        _ => {}
+    }
+    let ports = spec["ports"].as_array().map_or(&[][..], Vec::as_slice);
+    for (i, port) in ports.iter().enumerate() {
+        let at = format!("spec.ports[{i}]");
+        if ports.len() > 1 && is_blank(&port["name"]) {
+            errs.push(FieldError::required(&format!("{at}.name"), ""));
+        }
+        let number = port["port"].as_i64().unwrap_or(0);
+        if !(1..=65535).contains(&number) {
+            errs.push(FieldError::invalid(
+                &format!("{at}.port"),
+                number,
+                "must be between 1 and 65535, inclusive",
+            ));
+        }
     }
     errs
+}
+
+/// Upstream's `dropTypeDependentFields`, for the part that must run before validation: a
+/// Service moved to ExternalName loses the ClusterIP-family fields it was allocated, unless the
+/// same request also changed them (which validation then rejects).
+pub(crate) fn drop_external_name_ip_fields(old_spec: &Value, spec: &mut Value) {
+    let ty = |s: &Value| {
+        s["type"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .unwrap_or("ClusterIP")
+            .to_owned()
+    };
+    if ty(spec) != "ExternalName" || ty(old_spec) == "ExternalName" {
+        return;
+    }
+    let unchanged: Vec<&str> = ["clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"]
+        .into_iter()
+        .filter(|k| old_spec[*k] == spec[*k])
+        .collect();
+    let drop_ips = unchanged.contains(&"clusterIP") && unchanged.contains(&"clusterIPs");
+    for key in ["clusterIP", "clusterIPs"] {
+        if drop_ips {
+            spec[key] = Value::Null;
+        }
+    }
+    for key in ["ipFamilies", "ipFamilyPolicy"] {
+        if unchanged.contains(&key) {
+            spec[key] = Value::Null;
+        }
+    }
 }
 
 /// `validateIngressBackend`.
@@ -127,12 +201,35 @@ fn validate_ingress(obj: &Value) -> Vec<FieldError> {
         }
         for (j, p) in paths.iter().enumerate() {
             let p_path = format!("{http_path}.paths[{j}]");
-            if is_blank(&p["pathType"]) {
-                errs.push(FieldError::required(
+            let path = p["path"].as_str().unwrap_or_default();
+            match p["pathType"].as_str() {
+                None => {
+                    errs.push(FieldError::required(
+                        &format!("{p_path}.pathType"),
+                        "pathType must be specified",
+                    ));
+                    continue;
+                }
+                Some("Exact" | "Prefix") if !path.starts_with('/') => {
+                    errs.push(FieldError::invalid(
+                        &format!("{p_path}.path"),
+                        go_quote(path),
+                        "must be an absolute path",
+                    ));
+                }
+                Some("ImplementationSpecific") if !path.is_empty() && !path.starts_with('/') => {
+                    errs.push(FieldError::invalid(
+                        &format!("{p_path}.path"),
+                        go_quote(path),
+                        "must be an absolute path",
+                    ));
+                }
+                Some("Exact" | "Prefix" | "ImplementationSpecific") => {}
+                Some(other) => errs.push(FieldError::not_supported(
                     &format!("{p_path}.pathType"),
-                    "pathType must be specified",
-                ));
-                continue;
+                    go_quote(other),
+                    "\"Exact\", \"ImplementationSpecific\", \"Prefix\"",
+                )),
             }
             ingress_backend_errors(&p["backend"], &format!("{p_path}.backend"), &mut errs);
         }
@@ -154,6 +251,23 @@ fn validate_ingress_class(obj: &Value) -> Vec<FieldError> {
         }
         if is_blank(&params["name"]) {
             errs.push(FieldError::required("spec.parameters.name", ""));
+        }
+        let namespace = &params["namespace"];
+        match params["scope"].as_str().unwrap_or("Cluster") {
+            "Namespace" if namespace.is_null() => errs.push(FieldError::required(
+                "spec.parameters.namespace",
+                "`parameters.scope` is set to 'Namespace'",
+            )),
+            "Cluster" if !namespace.is_null() => errs.push(FieldError::forbidden(
+                "spec.parameters.namespace",
+                "`parameters.scope` is set to 'Cluster'",
+            )),
+            "Namespace" | "Cluster" => {}
+            other => errs.push(FieldError::not_supported(
+                "spec.parameters.scope",
+                go_quote(other),
+                "\"Cluster\", \"Namespace\"",
+            )),
         }
     }
     errs

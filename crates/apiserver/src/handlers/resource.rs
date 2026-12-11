@@ -5241,6 +5241,9 @@ pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
     body: &mut serde_json::Value,
     dry_run: bool,
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
+    if let Some(old) = old_spec {
+        super::networking_validation::drop_external_name_ip_fields(old, &mut body["spec"]);
+    }
     // Rejected before any address is taken from the pool; rejecting after would leak it.
     super::defaults::validate_resource_or_invalid("", "services", body)?;
     if body["spec"]["type"].as_str() == Some("ExternalName") {
@@ -25764,18 +25767,12 @@ mod tests {
         }
     }
 
-    /// PATCH changing spec.clusterIP is exempted from the immutability check when the
-    /// Service is transitioning to/from ExternalName.
-    ///
-    /// ExternalName Services carry no clusterIP at all — apply_defaults unconditionally
-    /// clears the field for that type — so there is no VIP to protect against collision
-    /// while either the stored or incoming type is ExternalName. This mirrors upstream's
-    /// `validateUpgradeDowngradeClusterIPs`, which bails out entirely for ExternalName on
-    /// either side. If the exemption regresses, ordinary type-transition patches (e.g. the
-    /// conformance test flow that flips a Service to ExternalName) start failing with 422
-    /// instead of completing the transition.
+    /// A Service transitioning to ExternalName loses its allocated clusterIP: the type needs
+    /// none, and upstream wipes an unchanged clusterIP before validating, which forbids
+    /// `clusterIPs` on ExternalName. If the wipe regresses, the ordinary type-transition patch
+    /// (the conformance flow that flips a Service to ExternalName) starts failing with 422.
     #[tokio::test]
-    async fn patch_service_allows_cluster_ip_change_during_externalname_transition() {
+    async fn patch_service_to_externalname_wipes_allocated_cluster_ip() {
         use axum::body::to_bytes;
         use axum::extract::{Path, Query, State};
         use axum::response::IntoResponse;
@@ -25799,14 +25796,12 @@ mod tests {
         .await
         .expect("Service create with static clusterIP must succeed");
 
-        // Transition to ExternalName while ALSO explicitly changing clusterIP in the same
-        // patch — this is the exact combination that would trip the immutability check
-        // were it not exempted for an ExternalName transition.
+        // The patch leaves clusterIP/clusterIPs/ipFamilies untouched, as a client flipping the
+        // type does.
         let patch = serde_json::json!({
             "spec": {
                 "type": "ExternalName",
-                "externalName": "my.external.host.example.com",
-                "clusterIP": "10.96.0.177"
+                "externalName": "my.external.host.example.com"
             }
         });
         let mut merge_headers = json_headers();
@@ -25845,8 +25840,7 @@ mod tests {
             v["spec"]["clusterIP"],
             serde_json::Value::String(String::new()),
             "an ExternalName Service must end up with clusterIP cleared, matching \
-             default_service_spec, regardless of what clusterIP value the transitioning \
-             patch carried"
+             default_service_spec"
         );
     }
 

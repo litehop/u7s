@@ -330,3 +330,296 @@ fn headless_and_external_name_services_need_no_ports() {
         "externalName required"
     );
 }
+
+fn field_errors(group: &str, plural: &str, obj: Value) -> Vec<(String, &'static str, String)> {
+    super::networking_validation::validate(group, plural, &obj)
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|e| (e.field, e.reason, e.message))
+        .collect()
+}
+
+fn assert_reports(errs: &[(String, &'static str, String)], want: (&str, &str, &str), why: &str) {
+    assert!(
+        errs.iter()
+            .any(|(f, r, m)| (f.as_str(), *r, m.as_str()) == want),
+        "{why}: expected {want:?} among {errs:#?}"
+    );
+}
+
+fn svc(spec: Value) -> Vec<(String, &'static str, String)> {
+    field_errors("", "services", json!({"spec": spec}))
+}
+
+fn ing(spec: Value) -> Vec<(String, &'static str, String)> {
+    field_errors("networking.k8s.io", "ingresses", json!({"spec": spec}))
+}
+
+fn ing_path(path: Value) -> Vec<(String, &'static str, String)> {
+    let mut entry = json!({"backend": {"service": {"name": "s", "port": {"number": 80}}}});
+    entry
+        .as_object_mut()
+        .unwrap()
+        .extend(path.as_object().unwrap().clone());
+    ing(json!({"rules": [{"http": {"paths": [entry]}}]}))
+}
+
+const REQUIRED: &str = "FieldValueRequired";
+const INVALID: &str = "FieldValueInvalid";
+
+#[test]
+fn service_with_several_ports_must_name_each_of_them() {
+    let errs = svc(json!({"ports": [{"port": 80, "name": "a"}, {"port": 81}]}));
+    assert_reports(
+        &errs,
+        ("spec.ports[1].name", REQUIRED, "Required value"),
+        "an unnamed port among several cannot be addressed by Endpoints/EndpointSlice port names",
+    );
+    assert!(
+        !errs.iter().any(|e| e.0 == "spec.ports[0].name"),
+        "the named port must pass"
+    );
+    assert!(
+        svc(json!({"ports": [{"port": 80}]})).is_empty(),
+        "a single port needs no name"
+    );
+}
+
+#[test]
+fn service_port_number_must_be_in_range_and_missing_counts_as_zero() {
+    let msg = "Invalid value: 0: must be between 1 and 65535, inclusive";
+    assert_reports(
+        &svc(json!({"ports": [{"name": "a"}]})),
+        ("spec.ports[0].port", INVALID, msg),
+        "a port-less entry would otherwise be stored and break kube-proxy",
+    );
+    assert_reports(
+        &svc(json!({"ports": [{"port": 65536}]})),
+        (
+            "spec.ports[0].port",
+            INVALID,
+            "Invalid value: 65536: must be between 1 and 65535, inclusive",
+        ),
+        "upper bound",
+    );
+}
+
+#[test]
+fn external_name_service_may_not_carry_cluster_ip_fields() {
+    let forbidden = |f: &'static str| -> Expected {
+        (
+            f,
+            "FieldValueForbidden",
+            "Forbidden: may not be set for ExternalName services",
+        )
+    };
+    let base = |extra: Value| {
+        let mut s = json!({"type": "ExternalName", "externalName": "a.example.com"});
+        s.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        svc(s)
+    };
+    assert_reports(
+        &base(json!({"clusterIPs": ["10.0.0.1"]})),
+        forbidden("spec.clusterIPs"),
+        "clusterIPs",
+    );
+    assert_reports(
+        &base(json!({"clusterIP": "10.0.0.1"})),
+        forbidden("spec.clusterIPs"),
+        "clusterIP is normalized into clusterIPs upstream",
+    );
+    assert_reports(
+        &base(json!({"ipFamilies": ["IPv4"]})),
+        forbidden("spec.ipFamilies"),
+        "ipFamilies",
+    );
+    assert_reports(
+        &base(json!({"ipFamilyPolicy": "SingleStack"})),
+        forbidden("spec.ipFamilyPolicy"),
+        "ipFamilyPolicy",
+    );
+    assert!(base(json!({})).is_empty(), "plain ExternalName is valid");
+}
+
+#[test]
+fn node_port_and_load_balancer_services_cannot_be_headless() {
+    for ty in ["NodePort", "LoadBalancer"] {
+        for headless in [
+            json!({"clusterIP": "None"}),
+            json!({"clusterIPs": ["None"]}),
+        ] {
+            let mut spec = json!({"type": ty, "ports": [{"port": 80}]});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(headless.as_object().unwrap().clone());
+            assert_reports(
+                &svc(spec),
+                (
+                    "spec.clusterIPs[0]",
+                    INVALID,
+                    &format!("Invalid value: \"None\": may not be set to 'None' for {ty} services"),
+                ),
+                "a headless NodePort/LoadBalancer has no VIP to expose",
+            );
+        }
+    }
+}
+
+#[test]
+fn ingress_exact_and_prefix_paths_must_be_absolute() {
+    for ty in ["Exact", "Prefix"] {
+        for (path, shown) in [
+            (json!({"pathType": ty}), "\"\""),
+            (json!({"pathType": ty, "path": "foo"}), "\"foo\""),
+        ] {
+            assert_reports(
+                &ing_path(path),
+                (
+                    "spec.rules[0].http.paths[0].path",
+                    INVALID,
+                    &format!("Invalid value: {shown}: must be an absolute path"),
+                ),
+                "controllers match these types on the leading '/'",
+            );
+        }
+    }
+    assert!(
+        !ing_path(json!({"pathType": "ImplementationSpecific"}))
+            .iter()
+            .any(|e| e.0.ends_with(".path")),
+        "ImplementationSpecific may omit the path"
+    );
+    assert_reports(
+        &ing_path(json!({"pathType": "ImplementationSpecific", "path": "x"})),
+        (
+            "spec.rules[0].http.paths[0].path",
+            INVALID,
+            "Invalid value: \"x\": must be an absolute path",
+        ),
+        "a given ImplementationSpecific path is still absolute",
+    );
+}
+
+#[test]
+fn empty_string_path_type_is_unsupported_not_required() {
+    assert_reports(
+        &ing_path(json!({"pathType": ""})),
+        (
+            "spec.rules[0].http.paths[0].pathType",
+            "FieldValueNotSupported",
+            "Unsupported value: \"\": supported values: \"Exact\", \"ImplementationSpecific\", \"Prefix\"",
+        ),
+        "only a nil pathType is Required upstream; \"\" is a non-nil unknown value",
+    );
+    assert!(
+        !ing_path(json!({"pathType": ""}))
+            .iter()
+            .any(|e| e.1 == REQUIRED),
+        "no Required cause for an empty pathType"
+    );
+}
+
+#[test]
+fn ingress_with_empty_rules_list_reports_a_non_nil_slice() {
+    assert_reports(
+        &ing(json!({"rules": []})),
+        (
+            "spec",
+            INVALID,
+            "Invalid value: []networking.IngressRule{}: either `defaultBackend` or `rules` must be specified",
+        ),
+        "Go renders an empty non-nil slice as {} and a nil one as (nil)",
+    );
+}
+
+#[test]
+fn ingress_class_parameters_namespace_must_agree_with_scope() {
+    let class = |params: Value| {
+        field_errors(
+            "networking.k8s.io",
+            "ingressclasses",
+            json!({"spec": {"controller": "example.com/c", "parameters": params}}),
+        )
+    };
+    let base = json!({"kind": "K", "name": "n"});
+    let with = |extra: Value| {
+        let mut p = base.clone();
+        p.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        p
+    };
+    assert_reports(
+        &class(with(json!({"scope": "Namespace"}))),
+        (
+            "spec.parameters.namespace",
+            REQUIRED,
+            "Required value: `parameters.scope` is set to 'Namespace'",
+        ),
+        "a namespaced reference without a namespace cannot be resolved",
+    );
+    let forbidden: Expected = (
+        "spec.parameters.namespace",
+        "FieldValueForbidden",
+        "Forbidden: `parameters.scope` is set to 'Cluster'",
+    );
+    assert_reports(
+        &class(with(json!({"scope": "Cluster", "namespace": "ns"}))),
+        forbidden,
+        "cluster scope",
+    );
+    assert_reports(
+        &class(with(json!({"namespace": "ns"}))),
+        forbidden,
+        "v1 defaulting makes an absent scope Cluster",
+    );
+    assert!(class(with(json!({"scope": "Namespace", "namespace": "ns"}))).is_empty());
+    assert_reports(
+        &class(with(json!({"scope": "Galaxy"}))),
+        (
+            "spec.parameters.scope",
+            "FieldValueNotSupported",
+            "Unsupported value: \"Galaxy\": supported values: \"Cluster\", \"Namespace\"",
+        ),
+        "unknown scope",
+    );
+}
+
+#[tokio::test]
+async fn service_moved_to_external_name_keeps_its_allocated_ip_fields_out_of_validation() {
+    let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
+    let mut state = make_state_with_store(store);
+    state.service_ip_allocator = Some(std::sync::Arc::new(
+        crate::state::ServiceIpAllocator::from_cidr("10.0.0.0/24").unwrap(),
+    ));
+    seed_namespace(&state, "ns").await;
+    let router = crate::build_router(state);
+    let base = "/api/v1/namespaces/ns/services";
+    let body = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "s"},
+        "spec": {"ports": [{"port": 80}]}});
+    let (s, created) = call(&router, "POST", base, "application/json", &body).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    assert!(
+        created["spec"]["clusterIPs"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "setup: the Service must hold an allocated clusterIPs"
+    );
+    let patch = json!({"spec": {"type": "ExternalName", "externalName": "a.example.com"}});
+    let (s, r) = call(
+        &router,
+        "PATCH",
+        &format!("{base}/s"),
+        "application/merge-patch+json",
+        &patch,
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "ClusterIP -> ExternalName is a supported conversion; the old IP fields are dropped, not rejected: {r}"
+    );
+}
