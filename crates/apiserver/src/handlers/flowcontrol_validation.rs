@@ -71,7 +71,11 @@ fn with_default_if_zero(spec: &mut Value, key: &str, default: i64) {
 }
 
 fn defaulted_flow_schema_spec(spec: &Value) -> Value {
-    let mut spec = spec.clone();
+    let mut spec = if spec.is_null() {
+        Value::Object(Default::default())
+    } else {
+        spec.clone()
+    };
     if spec.is_object() {
         with_default_if_zero(&mut spec, "matchingPrecedence", 1000);
     }

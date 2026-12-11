@@ -69,13 +69,16 @@ fn valid_api_service_has_no_errors() {
     assert_eq!(errs(&api_service(valid_spec())), vec![]);
 }
 
-/// metrics-server's APIService (applied by the conformance rig) must keep validating: local
-/// TLS skip is allowed once a service is named, and the port is omitted-defaulted to 443.
+/// The shipped metrics-server manifest's APIService (applied by the conformance rig) must keep
+/// validating: TLS skip is allowed once a service is named, and the port is defaulted to 443.
 #[test]
 fn metrics_server_api_service_validates() {
-    let obj = api_service(json!({"group": "metrics.k8s.io", "version": "v1beta1",
-        "groupPriorityMinimum": 100, "versionPriority": 100, "insecureSkipTLSVerify": true,
-        "service": {"name": "metrics-server", "namespace": "kube-system"}}));
+    let manifest = include_str!("../../../../scripts/conformance/manifests/metrics-server.yaml");
+    let doc = crate::bootstrap_apply::split_yaml_documents(manifest)
+        .into_iter()
+        .find(|d| d.contains("kind: APIService"))
+        .expect("manifest ships an APIService");
+    let obj = super::json_patch::ssa_body_to_json(doc.as_bytes()).expect("parse APIService");
     assert_eq!(errs(&obj), vec![]);
 }
 

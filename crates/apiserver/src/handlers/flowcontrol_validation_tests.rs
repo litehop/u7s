@@ -1021,3 +1021,19 @@ async fn flow_schema_status_write_rejects_duplicate_condition_types() {
         "duplicate status condition type",
     );
 }
+
+/// A FlowSchema with no spec decodes to a zero-value spec upstream, which v1 defaulting gives
+/// precedence 1000; only the missing priority level may be reported, not a spurious precedence 0.
+#[test]
+fn spec_less_flow_schema_reports_only_the_missing_priority_level() {
+    let obj = json!({"apiVersion": "flowcontrol.apiserver.k8s.io/v1", "kind": "FlowSchema",
+        "metadata": {"name": "bare"}});
+    assert_eq!(
+        errs("flowschemas", &obj),
+        vec![(
+            "spec.priorityLevelConfiguration.name".to_string(),
+            REQUIRED,
+            "Required value: must reference a priority level".to_string()
+        )]
+    );
+}
