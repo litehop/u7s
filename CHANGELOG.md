@@ -14,6 +14,10 @@ release ends with a `### Benchmark` line linking its stamped
   rules and subjects, impossible queuing, edits to the mandatory `exempt` and
   `catch-all` objects, and an APIService whose name is not `version.group` or whose
   priorities are out of range.
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
 
 ## [0.5.0] - 2026-12-11
 

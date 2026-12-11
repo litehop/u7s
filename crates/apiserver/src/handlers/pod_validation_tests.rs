@@ -147,7 +147,7 @@ fn assert_required(status: StatusCode, resp: &Value, expected: &[&str], what: &s
         let (reason, message) = if field.ends_with("metadata.labels") {
             (
                 "FieldValueInvalid",
-                "Invalid value: map[string]string(nil): `selector` does not match template `labels`",
+                "Invalid value: null: `selector` does not match template `labels`",
             )
         } else {
             ("FieldValueRequired", "Required value")
@@ -272,4 +272,284 @@ cells! {
     daemonset_strategic_patch_dropping_containers_is_422: Kind::DaemonSet, Verb::Strategic;
     daemonset_json_patch_dropping_containers_is_422: Kind::DaemonSet, Verb::Json;
     daemonset_apply_create_without_spec_is_422: Kind::DaemonSet, Verb::Apply;
+}
+
+struct Workload {
+    base: &'static str,
+    api_version: &'static str,
+    kind: &'static str,
+    /// Prefix of the pod spec inside the object.
+    pod_spec: &'static [&'static str],
+    spec: Value,
+}
+
+fn workloads() -> Vec<Workload> {
+    let sel = json!({"matchLabels": {"a": "b"}});
+    let tmpl = |restart: Option<&str>| {
+        let mut t = labelled_template();
+        if let Some(r) = restart {
+            t["spec"]["restartPolicy"] = json!(r);
+        }
+        t
+    };
+    vec![
+        Workload {
+            base: "/apis/apps/v1/namespaces/ns/deployments",
+            api_version: "apps/v1",
+            kind: "Deployment",
+            pod_spec: &["spec", "template", "spec"],
+            spec: json!({"selector": sel, "template": tmpl(None)}),
+        },
+        Workload {
+            base: "/apis/apps/v1/namespaces/ns/replicasets",
+            api_version: "apps/v1",
+            kind: "ReplicaSet",
+            pod_spec: &["spec", "template", "spec"],
+            spec: json!({"selector": sel, "template": tmpl(None)}),
+        },
+        Workload {
+            base: "/apis/apps/v1/namespaces/ns/statefulsets",
+            api_version: "apps/v1",
+            kind: "StatefulSet",
+            pod_spec: &["spec", "template", "spec"],
+            spec: json!({"selector": sel, "serviceName": "svc", "template": tmpl(None)}),
+        },
+        Workload {
+            base: "/apis/batch/v1/namespaces/ns/jobs",
+            api_version: "batch/v1",
+            kind: "Job",
+            pod_spec: &["spec", "template", "spec"],
+            spec: json!({"template": tmpl(Some("Never"))}),
+        },
+        Workload {
+            base: "/apis/batch/v1/namespaces/ns/cronjobs",
+            api_version: "batch/v1",
+            kind: "CronJob",
+            pod_spec: &["spec", "jobTemplate", "spec", "template", "spec"],
+            spec: json!({"schedule": "* * * * *",
+                "jobTemplate": {"spec": {"template": tmpl(Some("Never"))}}}),
+        },
+    ]
+}
+
+fn assert_cause(resp: &Value, field: &str, reason: &str, message: &str, what: &str) {
+    let causes = resp["details"]["causes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c["field"] == field && c["reason"] == reason && c["message"] == message),
+        "{what}: missing `{field}: {message}` ({reason}) cause in {resp}"
+    );
+}
+
+async fn workload_router() -> axum::Router {
+    let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
+    let state = make_state_with_store(store);
+    seed_namespace(&state, "ns").await;
+    crate::build_router(state)
+}
+
+fn workload_body(w: &Workload, name: &str) -> Value {
+    json!({"apiVersion": w.api_version, "kind": w.kind,
+        "metadata": {"name": name}, "spec": w.spec})
+}
+
+/// A pod template whose container has no image yields a pod the kubelet cannot run; upstream
+/// refuses it at the controller object, with the path prefixed by where the template sits.
+#[tokio::test]
+async fn workload_create_with_imageless_container_is_422_at_template_path() {
+    for w in workloads() {
+        let router = workload_router().await;
+        let prefix = w.pod_spec.join(".");
+        for (key, blank) in [("containers", "image"), ("initContainers", "image")] {
+            let mut body = workload_body(&w, "bad");
+            let mut spec = body
+                .pointer_mut(&format!("/{}", w.pod_spec.join("/")))
+                .unwrap()
+                .take();
+            spec[key] = json!([{"name": "c", "image": ""}]);
+            spec["containers"] = if key == "containers" {
+                spec["containers"].clone()
+            } else {
+                json!([{"name": "c", "image": "busybox"}])
+            };
+            *body
+                .pointer_mut(&format!("/{}", w.pod_spec.join("/")))
+                .unwrap() = spec;
+            let (s, r) = call(&router, "POST", w.base, "application/json", &body).await;
+            let what = format!("{} create, empty {key}[0].{blank}", w.kind);
+            assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {r}");
+            assert_cause(
+                &r,
+                &format!("{prefix}.{key}[0].{blank}"),
+                "FieldValueRequired",
+                "Required value",
+                &what,
+            );
+        }
+    }
+}
+
+/// An update that blanks a container image must be refused as on create, or a controller object
+/// can be edited into a state creation forbids.
+#[tokio::test]
+async fn workload_put_blanking_image_is_422_and_leaves_stored_object() {
+    for w in workloads() {
+        let router = workload_router().await;
+        let (s, created) = call(
+            &router,
+            "POST",
+            w.base,
+            "application/json",
+            &workload_body(&w, "ok"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{} valid create: {created}", w.kind);
+        let mut body = created.clone();
+        let ptr = format!("/{}/containers/0/image", w.pod_spec.join("/"));
+        *body.pointer_mut(&ptr).unwrap() = json!("");
+        let uri = format!("{}/ok", w.base);
+        let (s, r) = call(&router, "PUT", &uri, "application/json", &body).await;
+        let what = format!("{} PUT", w.kind);
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{what}: {r}");
+        assert_cause(
+            &r,
+            &format!("{}.containers[0].image", w.pod_spec.join(".")),
+            "FieldValueRequired",
+            "Required value",
+            &what,
+        );
+        let (_, after) = call(&router, "GET", &uri, "application/json", &Value::Null).await;
+        assert_eq!(
+            after["metadata"]["resourceVersion"], created["metadata"]["resourceVersion"],
+            "{what}: a refused write must not change the stored object"
+        );
+    }
+}
+
+fn daemonset(selector: Value, labels: Value) -> Value {
+    json!({"apiVersion": "apps/v1", "kind": "DaemonSet", "metadata": {"name": "ds"},
+        "spec": {"selector": selector,
+            "template": {"metadata": {"labels": labels},
+                "spec": {"containers": [{"name": "c", "image": "busybox"}]}}}})
+}
+
+const DS: &str = "/apis/apps/v1/namespaces/ns/daemonsets";
+
+/// A DaemonSet whose selector cannot select its own pods would orphan them every sync.
+#[tokio::test]
+async fn daemonset_selector_not_matching_template_labels_is_422() {
+    let router = workload_router().await;
+    let body = daemonset(json!({"matchLabels": {"a": "b"}}), json!({"a": "other"}));
+    let (s, r) = call(&router, "POST", DS, "application/json", &body).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    assert_cause(
+        &r,
+        "spec.template.metadata.labels",
+        "FieldValueInvalid",
+        "Invalid value: {\"a\":\"other\"}: `selector` does not match template `labels`",
+        "DaemonSet non-null mismatching selector",
+    );
+}
+
+/// An empty selector would match every pod in the namespace.
+#[tokio::test]
+async fn daemonset_empty_selector_is_422() {
+    let router = workload_router().await;
+    for selector in [json!({}), json!({"matchLabels": {}})] {
+        let body = daemonset(selector.clone(), json!({"a": "b"}));
+        let (s, r) = call(&router, "POST", DS, "application/json", &body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{selector}: {r}");
+        let want = "Invalid value: {}: empty selector is invalid for daemonset";
+        assert_cause(
+            &r,
+            "spec.selector",
+            "FieldValueInvalid",
+            want,
+            "DaemonSet empty selector",
+        );
+    }
+}
+
+/// Dropping a container from a running pod would orphan its process; upstream says so with
+/// `Forbidden`, not with the generic `Required` an emptied list gets.
+#[tokio::test]
+async fn pod_update_removing_container_is_forbidden_field_error() {
+    let router = workload_router().await;
+    let pods = "/api/v1/namespaces/ns/pods";
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+        "spec": {"containers": [{"name": "a", "image": "x"}, {"name": "b", "image": "x"}]}});
+    let (s, created) = call(&router, "POST", pods, "application/json", &pod).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let uri = format!("{pods}/p");
+    let mut put = created.clone();
+    put["spec"]["containers"] = json!([{"name": "a", "image": "x"}]);
+    let (s, r) = call(&router, "PUT", &uri, "application/json", &put).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueForbidden",
+        "Forbidden: pod updates may not add or remove containers",
+        "pod PUT removing a container",
+    );
+    let patch = json!({"spec": {"containers": [{"name": "a", "image": "x"}, {"name": "b", "image": "x"}, {"name": "c", "image": "x"}]}});
+    let (s, r) = call(
+        &router,
+        "PATCH",
+        &uri,
+        "application/merge-patch+json",
+        &patch,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueForbidden",
+        "Forbidden: pod updates may not add or remove containers",
+        "pod merge-patch adding a container",
+    );
+}
+
+/// Upstream's `ValidatePodUpdate` runs `ValidatePodSpec` on the new pod before
+/// `ValidateContainerUpdates`, so an emptied `containers` list reports both `Required` and the
+/// `Forbidden` (the stop only skips the later init-container and field-update checks).
+#[tokio::test]
+async fn pod_update_emptying_containers_reports_required_and_forbidden() {
+    let router = workload_router().await;
+    let pods = "/api/v1/namespaces/ns/pods";
+    let pod = json!({"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "p"},
+        "spec": {"containers": [{"name": "a", "image": "x"}]}});
+    let (s, created) = call(&router, "POST", pods, "application/json", &pod).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let mut put = created.clone();
+    put["spec"]["containers"] = json!([]);
+    let (s, r) = call(
+        &router,
+        "PUT",
+        &format!("{pods}/p"),
+        "application/json",
+        &put,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{r}");
+    let what = "pod PUT emptying containers";
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueRequired",
+        "Required value",
+        what,
+    );
+    assert_cause(
+        &r,
+        "spec.containers",
+        "FieldValueForbidden",
+        "Forbidden: pod updates may not add or remove containers",
+        what,
+    );
 }
