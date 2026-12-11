@@ -396,7 +396,7 @@ async fn create_pod_from_object<S: Store>(
     // full apply_pod_create_defaults (not just apply_pod_spec_defaults) also
     // re-establishes status.phase/conditions the clear_create_status call just wiped.
     apply_pod_create_defaults(&mut obj.body);
-    super::pod_validation::validate_pod_or_invalid(&obj.body)?;
+    super::pod_validation::validate_pod_or_invalid(None, &obj.body)?;
     validate_pod_sysctls(&obj.body).map_err(Status::unprocessable_entity)?;
     super::defaults::validate_pod_certificate_projections(&obj.body)
         .map_err(Status::unprocessable_entity)?;
@@ -742,7 +742,7 @@ pub(crate) async fn replace_pod<S: Store>(
             "",
             "Pod",
         )?;
-        super::pod_validation::validate_pod_or_invalid(&obj.body)?;
+        super::pod_validation::validate_pod_or_invalid(Some(&spec_before), &obj.body)?;
         validate_pod_spec_immutable(&spec_before, &obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(&state, &obj.body, Some(&stored_obj.body), &admission_ctx).await?;
@@ -1641,7 +1641,7 @@ pub(crate) async fn patch_pod<S: Store>(
         // without this, a caller holding only `patch pods` (not `pods/binding`) could set
         // spec.nodeName directly, bypassing the scheduler entirely, or rewrite containers/
         // resources/tolerations on an already-running pod a live kubelet is watching.
-        super::pod_validation::validate_pod_or_invalid(&current_obj.body)?;
+        super::pod_validation::validate_pod_or_invalid(Some(&spec_before), &current_obj.body)?;
         validate_pod_spec_immutable(&spec_before, &current_obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(

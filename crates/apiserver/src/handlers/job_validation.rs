@@ -211,6 +211,11 @@ pub(crate) fn validate_job(obj: &Value) -> Vec<FieldError> {
     }
     validate_gang_min_count(&mut errs, spec);
     validate_selector(&mut errs, spec);
+    super::pod_validation::validate_pod_spec_required(
+        &spec["template"]["spec"],
+        "spec.template.spec",
+        &mut errs,
+    );
     validate_restart_policy(&mut errs, spec);
     errs
 }
