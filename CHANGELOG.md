@@ -7,6 +7,13 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
+
 ### Fixed
 
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
