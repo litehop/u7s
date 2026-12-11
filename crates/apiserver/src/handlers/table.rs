@@ -3567,26 +3567,14 @@ fn age_string(creation_ts: &str) -> String {
         .unwrap_or_default()
         .as_secs();
 
-    let created = match parse_rfc3339_to_secs(creation_ts) {
-        Some(s) => s,
-        None => return "<unknown>".to_string(),
-    };
-
-    let elapsed = now.saturating_sub(created);
-    let secs = elapsed;
-    let mins = secs / 60;
-    let hours = mins / 60;
-    let days = hours / 24;
-
-    if days >= 1 {
-        format!("{days}d")
-    } else if hours >= 1 {
-        format!("{hours}h")
-    } else if mins >= 1 {
-        format!("{mins}m")
-    } else {
-        format!("{secs}s")
+    match parse_rfc3339_to_secs(creation_ts) {
+        Some(created) => age_between(created, now),
+        None => "<unknown>".to_string(),
     }
+}
+
+fn age_between(created: u64, now: u64) -> String {
+    human_duration(now as i64 - created as i64)
 }
 
 #[path = "table_upstream_docs.rs"]
@@ -3848,26 +3836,90 @@ mod tests {
     }
 
     #[test]
-    fn age_string_formats_durations_correctly() {
-        let future = "2099-01-01T00:00:00Z";
+    fn age_string_edge_inputs() {
         assert_eq!(
-            age_string(future),
-            "0s",
-            "future timestamps (clock skew) must show 0s not negative"
+            age_string("2099-01-01T00:00:00Z"),
+            "<invalid>",
+            "upstream HumanDuration prints <invalid> for creation times more than 1s in the future"
         );
-
         assert_eq!(
             age_string(""),
             "<unknown>",
             "missing creationTimestamp must display as <unknown> not panic"
         );
-
-        let epoch = "1970-01-01T00:00:00Z";
-        let a = age_string(epoch);
+        let a = age_string("1970-01-01T00:00:00Z");
         assert!(
-            a.ends_with('d'),
-            "old timestamp must format as days: got {a}"
+            a.ends_with('y'),
+            "56-year-old object must format in years: got {a}"
         );
+    }
+
+    /// kubectl get AGE must match upstream HumanDuration byte for byte; cases are
+    /// ported verbatim from apimachinery duration_test.go (sub-second offsets truncated toward zero as Go does).
+    #[test]
+    fn age_cells_match_upstream_human_duration_table() {
+        const S: i128 = 1_000_000_000;
+        const MS: i128 = 1_000_000;
+        const M: i128 = 60 * S;
+        const H: i128 = 60 * M;
+        const D: i128 = 24 * H;
+        const Y: i128 = 365 * D;
+        let cases: &[(i128, &str)] = &[
+            (S, "1s"),
+            (70 * S, "70s"),
+            (190 * S, "3m10s"),
+            (70 * M, "70m"),
+            (47 * H, "47h"),
+            (49 * H, "2d1h"),
+            (8 * D + 2 * H, "8d"),
+            (367 * D, "367d"),
+            (2 * Y + 25 * H, "2y1d"),
+            (8 * Y + 2 * H, "8y"),
+            (-2 * S, "<invalid>"),
+            (-2 * S + 1, "0s"),
+            (0, "0s"),
+            (S - MS, "0s"),
+            (2 * M - MS, "119s"),
+            (2 * M, "2m"),
+            (2 * M + S, "2m1s"),
+            (10 * M - MS, "9m59s"),
+            (10 * M, "10m"),
+            (10 * M + S, "10m"),
+            (3 * H - MS, "179m"),
+            (3 * H, "3h"),
+            (3 * H + M, "3h1m"),
+            (8 * H - MS, "7h59m"),
+            (8 * H, "8h"),
+            (8 * H + 59 * M, "8h"),
+            (2 * D - MS, "47h"),
+            (2 * D, "2d"),
+            (2 * D + H, "2d1h"),
+            (8 * D - MS, "7d23h"),
+            (8 * D, "8d"),
+            (8 * D + 23 * H, "8d"),
+            (2 * Y - MS, "729d"),
+            (2 * Y, "2y"),
+            (2 * Y + 23 * H, "2y"),
+            (2 * Y + 23 * H + 59 * M, "2y"),
+            (2 * Y + D - MS, "2y"),
+            (2 * Y + D, "2y1d"),
+            (3 * Y, "3y"),
+            (4 * Y, "4y"),
+            (5 * Y, "5y"),
+            (6 * Y, "6y"),
+            (7 * Y, "7y"),
+            (8 * Y - MS, "7y364d"),
+            (8 * Y, "8y"),
+            (8 * Y + 364 * D, "8y"),
+            (9 * Y, "9y"),
+        ];
+        for &(nanos, want) in cases {
+            assert_eq!(
+                age_between(1_000_000_000, (1_000_000_000 + nanos / S) as u64),
+                want,
+                "{nanos}ns"
+            );
+        }
     }
 
     #[test]
