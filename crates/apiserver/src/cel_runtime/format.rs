@@ -94,7 +94,10 @@ fn mask_trailing_dash(s: &str) -> String {
     }
 }
 
-fn regex_error(msg: &str, fmt: &str, examples: &[&str]) -> String {
+pub(crate) fn regex_error(msg: &str, fmt: &str, examples: &[&str]) -> String {
+    if examples.is_empty() {
+        return format!("{msg} (regex used for validation is '{fmt}')");
+    }
     let mut out = format!("{msg} (e.g. ");
     for (i, e) in examples.iter().enumerate() {
         if i > 0 {
@@ -106,13 +109,13 @@ fn regex_error(msg: &str, fmt: &str, examples: &[&str]) -> String {
     out
 }
 
-fn max_len_error(n: usize) -> String {
+pub(crate) fn max_len_error(n: usize) -> String {
     format!("must be no more than {n} characters")
 }
 
 const DNS1123_LABEL_FMT: &str = "[a-z0-9]([-a-z0-9]*[a-z0-9])?";
 const DNS1123_LABEL_MSG: &str = "a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-', and must start and end with an alphanumeric character";
-const DNS1123_SUBDOMAIN_FMT: &str =
+pub(crate) const DNS1123_SUBDOMAIN_FMT: &str =
     "[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*";
 const DNS1123_SUBDOMAIN_MSG: &str = "a lowercase RFC 1123 subdomain must consist of lower case alphanumeric characters, '-' or '.', and must start and end with an alphanumeric character";
 const DNS1035_LABEL_FMT: &str = "[a-z]([-a-z0-9]*[a-z0-9])?";
@@ -137,7 +140,7 @@ pub(crate) fn on_compile_stack<T: Send>(compile: impl FnOnce() -> T + Send) -> T
     })
 }
 
-fn anchored(fmt: &str) -> Regex {
+pub(crate) fn anchored(fmt: &str) -> Regex {
     let pattern = format!("^(?:{fmt})$");
     on_compile_stack(|| Regex::new(&pattern).expect("static pattern"))
 }
@@ -179,7 +182,7 @@ fn uuid_re() -> &'static Regex {
     })
 }
 
-pub(super) fn is_dns1123_label(v: &str) -> Vec<String> {
+pub(crate) fn is_dns1123_label(v: &str) -> Vec<String> {
     let mut errs = Vec::new();
     if v.len() > 63 {
         errs.push(max_len_error(63));
@@ -198,7 +201,7 @@ pub(super) fn is_dns1123_label(v: &str) -> Vec<String> {
     errs
 }
 
-pub(super) fn is_dns1123_subdomain(v: &str) -> Vec<String> {
+pub(crate) fn is_dns1123_subdomain(v: &str) -> Vec<String> {
     let mut errs = Vec::new();
     if v.len() > 253 {
         errs.push(max_len_error(253));
