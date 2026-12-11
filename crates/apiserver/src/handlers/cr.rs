@@ -6862,6 +6862,11 @@ async fn cr_scale_patch_impl<S: Store>(
         Some(_) => super::scale::Scale::default(),
         None => super::scale::decode_scale_body(body, headers)?,
     };
+    let removes_replicas = !content_type(headers).contains("apply-patch+yaml")
+        && extract_body_quiet(body, content_type(headers))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| super::scale::merge_patch_removes_replicas(&v));
 
     let key = cr_store_key(target.group, target.plural, target.ns, target.name);
     let expected_rv = parse_resource_version(scale_body.metadata.resource_version.as_deref())?;
@@ -6899,10 +6904,9 @@ async fn cr_scale_patch_impl<S: Store>(
             );
             super::json_patch::apply_json_patch(&mut scale, ops)?;
             gu.check_patched_pin(rv_before.as_deref(), &scale)?;
-            serde_json::from_value::<super::scale::ScaleSpec>(scale["spec"].take())
-                .map_err(|e| Status::bad_request(format!("invalid Scale after patch: {e}")))?
-                .replicas
-                .map(i64::from)
+            super::scale::json_patched_replicas(&scale)?
+        } else if removes_replicas {
+            Some(0)
         } else {
             scale_body.spec.replicas.map(i64::from)
         };
@@ -29822,6 +29826,15 @@ mod tests {
         name: &str,
         ops: serde_json::Value,
     ) -> Result<(), crate::status::StatusError> {
+        seed_gizmo_and_patch_scale(state, name, "application/json-patch+json", ops).await
+    }
+
+    async fn seed_gizmo_and_patch_scale(
+        state: &AppState,
+        name: &str,
+        content_type: &str,
+        patch_body: serde_json::Value,
+    ) -> Result<(), crate::status::StatusError> {
         install_namespaced_crd_with_scale_subresource(state).await;
         let create_body = Bytes::from(
             serde_json::json!({
@@ -29849,7 +29862,7 @@ mod tests {
         let mut headers = axum::http::HeaderMap::new();
         headers.insert(
             axum::http::header::CONTENT_TYPE,
-            "application/json-patch+json".parse().unwrap(),
+            content_type.parse().unwrap(),
         );
         patch_cr_namespaced_scale(
             State(state.clone()),
@@ -29862,10 +29875,73 @@ mod tests {
             )),
             None,
             headers,
-            Bytes::from(ops.to_string()),
+            Bytes::from(patch_body.to_string()),
         )
         .await
         .map(|_| ())
+    }
+
+    /// A CR's scale removal must read 0 at the CRD's specReplicasPath, as upstream's
+    /// non-pointer int32 does; ignoring it leaves the CR running at its old count.
+    async fn assert_cr_scale_removal_writes_zero(
+        name: &str,
+        content_type: &str,
+        patch_body: serde_json::Value,
+    ) {
+        let state = make_state();
+        seed_gizmo_and_patch_scale(&state, name, content_type, patch_body.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{content_type} {patch_body} must be accepted: {e:?}"));
+        assert_eq!(
+            stored_desired_replicas(&state, name).await,
+            0,
+            "{content_type} {patch_body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn namespaced_cr_scale_merge_patch_null_replicas_reads_zero() {
+        assert_cr_scale_removal_writes_zero(
+            "mp-null-replicas",
+            "application/merge-patch+json",
+            serde_json::json!({"spec": {"replicas": null}}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn namespaced_cr_scale_merge_patch_null_spec_reads_zero() {
+        assert_cr_scale_removal_writes_zero(
+            "mp-null-spec",
+            "application/merge-patch+json",
+            serde_json::json!({"spec": null}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn namespaced_cr_scale_json_patch_remove_replicas_reads_zero() {
+        assert_cr_scale_removal_writes_zero(
+            "jp-remove",
+            "application/json-patch+json",
+            serde_json::json!([{"op": "remove", "path": "/spec/replicas"}]),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn namespaced_cr_scale_strategic_merge_is_415_as_for_any_custom_resource() {
+        let state = make_state();
+        let err = seed_gizmo_and_patch_scale(
+            &state,
+            "smp",
+            "application/strategic-merge-patch+json",
+            serde_json::json!({"spec": {"replicas": null}}),
+        )
+        .await
+        .expect_err("custom resources do not support strategic merge patch");
+        assert_eq!(err.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(stored_desired_replicas(&state, "smp").await, 2);
     }
 
     async fn stored_desired_replicas(state: &AppState, name: &str) -> serde_json::Value {
