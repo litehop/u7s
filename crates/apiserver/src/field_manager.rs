@@ -174,6 +174,43 @@ impl<'a> Shape<'a> {
     }
 }
 
+impl Shape<'_> {
+    /// Built-in map fields Go serializes with `omitempty`: an empty one is stored absent.
+    /// `nodeSelector` is the one such field in the atomic table.
+    fn omits_empty(&self, dotted: &str, kind: &str) -> bool {
+        if self.schema.is_some() {
+            return false;
+        }
+        self.builtin_maps.is_some_and(|set| set.contains(dotted))
+            || (self.builtin.is_some_and(|set| set.contains(dotted))
+                && (dotted.ends_with("template.spec.nodeSelector")
+                    || dotted == "scheduling.nodeSelector"
+                    || (dotted == "spec.nodeSelector" && kind == "Pod")))
+    }
+}
+
+/// Drop every empty built-in omitempty map from `v`, as the typed round trip of a write does.
+fn strip_empty_maps(v: &mut Value, dotted: &str, shape: Shape<'_>, kind: &str) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, child| {
+                let d = join(dotted, k);
+                if child.as_object().is_some_and(Map::is_empty) && shape.omits_empty(&d, kind) {
+                    return false;
+                }
+                strip_empty_maps(child, &d, shape, kind);
+                true
+            });
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_empty_maps(item, dotted, shape, kind);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn join(dotted: &str, key: &str) -> String {
     if dotted.is_empty() {
         key.to_string()
@@ -966,14 +1003,17 @@ pub(crate) fn plan_apply(
         Some(i) => managers[i] = mine,
         None => managers.push(mine),
     }
+    // An applier that already had an entry loses it when it ends up owning nothing. A first
+    // apply of an empty config keeps its (empty) entry: no oracle cell covers that.
     managers.retain(|m| {
         !m.set.is_empty()
-            || m.is(
-                req.manager,
-                OPERATION_APPLY,
-                req.subresource,
-                req.api_version,
-            )
+            || (me.is_none()
+                && m.is(
+                    req.manager,
+                    OPERATION_APPLY,
+                    req.subresource,
+                    req.api_version,
+                ))
     });
     let mine = managers.iter().position(|m| {
         m.is(
@@ -1329,6 +1369,9 @@ pub(crate) fn record_update(
     after: &mut Value,
     req: &Request<'_>,
 ) -> Result<(), crate::status::StatusError> {
+    let kind = after["kind"].as_str().unwrap_or("").to_string();
+    let shape = Shape::of(after, req.schema);
+    strip_empty_maps(after, "", shape, &kind);
     let here = compare(&extract(before, req.schema), &extract(after, req.schema));
     let changed = here.touched.clone();
 
@@ -4746,5 +4789,509 @@ mod tests {
             "{live}"
         );
         assert!(owns_path(&live, "a", &crd_spec_path(&["f:nl"])), "{live}");
+    }
+
+    /// `[manager, operation, fieldsV1]` of every entry, sorted by manager: the part of
+    /// managedFields the oracle tables quote.
+    fn entries(obj: &Value) -> Vec<Value> {
+        let mut out: Vec<Value> = obj["metadata"]["managedFields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|e| json!([e["manager"], e["operation"], e["fieldsV1"]]))
+            .collect();
+        out.sort_by_key(Value::to_string);
+        out
+    }
+
+    fn cm(extra: Value) -> Value {
+        let mut cm = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c"}});
+        for (k, v) in extra.as_object().unwrap() {
+            if k == "labels" || k == "annotations" {
+                cm["metadata"][k] = v.clone();
+            } else {
+                cm[k] = v.clone();
+            }
+        }
+        cm
+    }
+
+    fn created_by(manager: &str, mut obj: Value) -> Value {
+        record_update(&Value::Null, &mut obj, &req(manager)).unwrap();
+        obj
+    }
+
+    /// An Update by `manager` that turns `live` into `edit(live)`.
+    fn updated_by(manager: &str, live: &Value, edit: impl FnOnce(&mut Value)) -> Value {
+        let mut after = live.clone();
+        edit(&mut after);
+        record_update(live, &mut after, &req(manager)).unwrap();
+        after
+    }
+
+    fn assert_no_field(obj: &Value, field: &str, why: &str) {
+        assert!(obj.get(field).is_none_or(Value::is_null), "{why}: {obj}");
+    }
+
+    /// Oracle k3s v1.37.3+k3s1 cell v4a: a create with empty `data`/`binaryData` stores neither
+    /// and records no manager at all. A stored `{}` would make every later apply see a field
+    /// that upstream never has.
+    #[test]
+    fn oracle_v4a_create_with_empty_maps_stores_and_owns_nothing() {
+        let live = created_by("upd", cm(json!({"data": {}, "binaryData": {}})));
+        assert_no_field(&live, "data", "v4a data");
+        assert_no_field(&live, "binaryData", "v4a binaryData");
+        assert!(live["metadata"].get("managedFields").is_none(), "{live}");
+    }
+
+    /// Oracle cell v4b: only the non-empty map is owned; empty `labels`/`annotations` leave no
+    /// entry and are not stored.
+    #[test]
+    fn oracle_v4b_create_with_empty_labels_and_annotations_owns_only_the_data() {
+        let live = created_by(
+            "upd",
+            cm(json!({"data": {"a": "b"}, "labels": {}, "annotations": {}})),
+        );
+        assert!(live["metadata"].get("labels").is_none(), "{live}");
+        assert!(live["metadata"].get("annotations").is_none(), "{live}");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["upd", "Update", {"f:data": {".": {}, "f:a": {}}}])],
+            "{live}"
+        );
+    }
+
+    fn base_cm() -> Value {
+        first_apply(cm(json!({"immutable": false})), "base")
+    }
+
+    /// Oracle cells v4c, v4d, v4e: a merge-patch, JSON-patch `add /data {}` and a replace all
+    /// leave `data` absent; `upd` gets no entry and `base` keeps `{"f:immutable":{}}`.
+    #[test]
+    fn oracle_v4c_v4d_v4e_write_of_empty_data_over_a_cm_without_data_changes_nothing() {
+        let live = base_cm();
+        let after = updated_by("upd", &live, |o| o["data"] = json!({}));
+        assert_no_field(&after, "data", "v4c/d/e data");
+        assert_eq!(
+            entries(&after),
+            vec![json!(["base", "Apply", {"f:immutable": {}}])],
+            "{after}"
+        );
+    }
+
+    /// Oracle cell v4f: a Deployment created with `template.spec.nodeSelector: {}` stores no
+    /// nodeSelector and `upd` owns no `f:nodeSelector`.
+    #[test]
+    fn oracle_v4f_create_with_empty_node_selector_owns_no_node_selector() {
+        let live = created_by("upd", pod_spec(json!({"nodeSelector": {}})));
+        assert!(
+            live["spec"]["template"]["spec"]
+                .get("nodeSelector")
+                .is_none(),
+            "{live}"
+        );
+        assert!(
+            !update_fields(&live, "upd")
+                .to_string()
+                .contains("f:nodeSelector"),
+            "{live}"
+        );
+    }
+
+    /// data{a,b} created by `upd`, data{c} applied by `app`: the state before the emptying
+    /// write in oracle cells C2a/C2d.
+    fn upd_and_app_own_data() -> Value {
+        let mut live = created_by("upd", cm(json!({"data": {"a": "1", "b": "2"}})));
+        apply(&mut live, &cm(json!({"data": {"c": "3"}})), "app", false).unwrap();
+        assert_eq!(
+            entries(&live),
+            vec![
+                json!(["app", "Apply", {"f:data": {"f:c": {}}}]),
+                json!(["upd", "Update", {"f:data": {".": {}, "f:a": {}, "f:b": {}}}]),
+            ],
+            "C2a precondition: {live}"
+        );
+        live
+    }
+
+    /// Oracle cell C2a: emptying `data` stores it absent and drops every manager left empty,
+    /// the Apply manager `app` (which owned only `f:data.f:c`) included.
+    #[test]
+    fn oracle_c2a_emptying_data_drops_the_apply_manager_too() {
+        let live = upd_and_app_own_data();
+        let after = updated_by("upd2", &live, |o| o["data"] = json!({}));
+        assert_no_field(&after, "data", "C2a data");
+        assert!(after["metadata"].get("managedFields").is_none(), "{after}");
+    }
+
+    /// Oracle cell C2b: the same through `metadata.labels`.
+    #[test]
+    fn oracle_c2b_emptying_labels_drops_both_managers() {
+        let mut live = created_by("upd", cm(json!({"labels": {"u": "1"}})));
+        apply(&mut live, &cm(json!({"labels": {"x": "1"}})), "app", false).unwrap();
+        let after = updated_by("upd2", &live, |o| o["metadata"]["labels"] = json!({}));
+        assert!(after["metadata"].get("labels").is_none(), "{after}");
+        assert!(after["metadata"].get("managedFields").is_none(), "{after}");
+    }
+
+    /// Oracle cell C2c: an Update-only `data{a}` emptied by `upd2` leaves no managers.
+    #[test]
+    fn oracle_c2c_emptying_an_update_only_map_leaves_no_managers() {
+        let live = created_by("upd", cm(json!({"data": {"a": "1"}})));
+        let after = updated_by("upd2", &live, |o| o["data"] = json!({}));
+        assert_no_field(&after, "data", "C2c data");
+        assert!(after["metadata"].get("managedFields").is_none(), "{after}");
+    }
+
+    /// Oracle cell C2d: a replace with `data: {}` after an Update and an Apply agrees with C2a.
+    #[test]
+    fn oracle_c2d_replace_with_empty_data_drops_the_apply_manager_too() {
+        let live = upd_and_app_own_data();
+        let mut put = cm(json!({"data": {}}));
+        put["metadata"]["managedFields"] = live["metadata"]["managedFields"].clone();
+        record_update(&live, &mut put, &req("upd2")).unwrap();
+        assert_no_field(&put, "data", "C2d data");
+        assert!(put["metadata"].get("managedFields").is_none(), "{put}");
+    }
+
+    /// Oracle cell C2e: the creating manager itself patching `data` to `{}` also leaves no
+    /// managers.
+    #[test]
+    fn oracle_c2e_same_manager_emptying_its_map_leaves_no_managers() {
+        let live = created_by("upd", cm(json!({"data": {"a": "1"}})));
+        let after = updated_by("upd", &live, |o| o["data"] = json!({}));
+        assert_no_field(&after, "data", "C2e data");
+        assert!(after["metadata"].get("managedFields").is_none(), "{after}");
+    }
+
+    /// Oracle cell C2f: a merge-patch `{"data":null}` removes the map and its owner.
+    #[test]
+    fn oracle_c2f_merge_patch_of_null_data_leaves_no_managers() {
+        let live = created_by("upd", cm(json!({"data": {"a": "1"}})));
+        let after = updated_by("upd2", &live, |o| {
+            o.as_object_mut().unwrap().remove("data");
+        });
+        assert_no_field(&after, "data", "C2f data");
+        assert!(after["metadata"].get("managedFields").is_none(), "{after}");
+    }
+
+    /// Oracle cell iv2a: an Apply manager that owned only `data.a` and omits it disappears,
+    /// not left behind as `Apply {}`.
+    #[test]
+    fn oracle_iv2a_applier_omitting_its_only_field_disappears() {
+        let mut live = first_apply(cm(json!({"data": {"a": "1"}})), "m1");
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_no_field(&live, "data", "iv2a data");
+        assert!(live["metadata"].get("managedFields").is_none(), "{live}");
+    }
+
+    /// Oracle cell iv2b: a manager that still owns labels keeps its (shrunk) entry.
+    #[test]
+    fn oracle_iv2b_applier_keeps_a_shrunk_entry_while_it_owns_something() {
+        let mut live = first_apply(cm(json!({"labels": {"x": "1"}, "data": {"a": "1"}})), "m1");
+        apply(&mut live, &cm(json!({"labels": {"x": "1"}})), "m1", false).unwrap();
+        assert_no_field(&live, "data", "iv2b data");
+        assert_eq!(live["metadata"]["labels"], json!({"x": "1"}), "{live}");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["m1", "Apply", {"f:metadata": {"f:labels": {"f:x": {}}}}])],
+            "{live}"
+        );
+    }
+
+    /// Oracle cell iv2c: m1 omitting its key leaves m2's key and only m2's entry.
+    #[test]
+    fn oracle_iv2c_omitting_applier_leaves_only_the_other_managers_key() {
+        let mut live = first_apply(cm(json!({"data": {"a": "1"}})), "m1");
+        apply(&mut live, &cm(json!({"data": {"b": "2"}})), "m2", false).unwrap();
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_eq!(live["data"], json!({"b": "2"}), "{live}");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["m2", "Apply", {"f:data": {"f:b": {}}}])],
+            "{live}"
+        );
+    }
+
+    /// Oracle cell iv2d: a co-owned key survives m1 omitting it, owned by m2 alone.
+    #[test]
+    fn oracle_iv2d_co_owned_key_survives_the_omitting_applier() {
+        let mut live = first_apply(cm(json!({"data": {"a": "1"}})), "m1");
+        apply(&mut live, &cm(json!({"data": {"a": "1"}})), "m2", false).unwrap();
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_eq!(live["data"], json!({"a": "1"}), "{live}");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["m2", "Apply", {"f:data": {"f:a": {}}}])],
+            "{live}"
+        );
+    }
+
+    /// Oracle cell iv2e: an omitted scalar goes and its manager with it.
+    #[test]
+    fn oracle_iv2e_omitted_scalar_removes_it_and_the_manager() {
+        let mut live = first_apply(cm(json!({"immutable": false})), "m1");
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_no_field(&live, "immutable", "iv2e immutable");
+        assert!(live["metadata"].get("managedFields").is_none(), "{live}");
+    }
+
+    /// Oracle cell iv2f: an applier's key goes when omitted; the Update manager that created
+    /// the map keeps it and its entry.
+    #[test]
+    fn oracle_iv2f_omitting_applier_leaves_the_update_managers_entry() {
+        let mut live = created_by("upd", cm(json!({"data": {"a": "1"}})));
+        apply(&mut live, &cm(json!({"data": {"b": "2"}})), "m1", false).unwrap();
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_eq!(live["data"], json!({"a": "1"}), "{live}");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["upd", "Update", {"f:data": {".": {}, "f:a": {}}}])],
+            "{live}"
+        );
+    }
+
+    /// Oracle cell iv2g: an Apply that owned only the empty map `f:data:{}` also disappears
+    /// when it omits it.
+    #[test]
+    fn oracle_iv2g_applier_owning_only_an_empty_map_disappears_on_omit() {
+        let mut live = first_apply(cm(json!({"data": {}})), "m1");
+        assert_eq!(
+            entries(&live),
+            vec![json!(["m1", "Apply", {"f:data": {}}])],
+            "precondition: {live}"
+        );
+        apply(&mut live, &cm(json!({})), "m1", false).unwrap();
+        assert_no_field(&live, "data", "iv2g data");
+        assert!(live["metadata"].get("managedFields").is_none(), "{live}");
+    }
+
+    /// Oracle cell iv2h: a Deployment manager that omits `minReadySeconds` loses the field and
+    /// its entry; the other manager's entry is untouched.
+    #[test]
+    fn oracle_iv2h_deployment_manager_omitting_its_field_disappears() {
+        let base = pod_spec(json!({}));
+        let mut live = first_apply(base.clone(), "m1");
+        let m1_before = entries(&live);
+        let head = json!({"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": "d", "namespace": "ns"}});
+        let mut with_min = head.clone();
+        with_min["spec"] = json!({"minReadySeconds": 5});
+        apply(&mut live, &with_min, "m2", false).unwrap();
+        assert_eq!(live["spec"]["minReadySeconds"], 5, "{live}");
+        apply(&mut live, &head, "m2", false).unwrap();
+        assert_no_field(&live["spec"], "minReadySeconds", "iv2h minReadySeconds");
+        assert_eq!(entries(&live).len(), 1, "{live}");
+        assert_eq!(entries(&live), m1_before, "{live}");
+    }
+
+    async fn call(
+        router: &axum::Router,
+        method: &str,
+        uri: &str,
+        content_type: &str,
+        body: &Value,
+    ) -> (axum::http::StatusCode, Value) {
+        use tower::ServiceExt as _;
+        let mut req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", content_type)
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap();
+        req.extensions_mut().insert(crate::auth::UserInfo {
+            username: "admin".into(),
+            uid: String::new(),
+            groups: vec![],
+            extra: Default::default(),
+        });
+        let resp = router.clone().oneshot(req).await.expect("router");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    const CMS: &str = "/api/v1/namespaces/ns/configmaps";
+    const JSON: &str = "application/json";
+    const APPLY: &str = "application/apply-patch+yaml";
+
+    async fn cm_router() -> axum::Router {
+        let state = crate::handlers::test_support::make_state();
+        crate::handlers::test_support::seed_namespace(&state, "ns").await;
+        crate::build_router(state)
+    }
+
+    async fn ok(r: (axum::http::StatusCode, Value)) -> Value {
+        assert!(r.0.is_success(), "{} {}", r.0, r.1);
+        r.1
+    }
+
+    fn named(mut obj: Value) -> Value {
+        obj["metadata"]["name"] = json!("c");
+        obj["metadata"]["namespace"] = json!("ns");
+        obj
+    }
+
+    /// Oracle cell v4a through the router: create stores and owns nothing for empty maps.
+    #[tokio::test]
+    async fn router_v4a_create_with_empty_maps() {
+        let router = cm_router().await;
+        let body = named(cm(json!({"data": {}, "binaryData": {}})));
+        ok(call(
+            &router,
+            "POST",
+            &format!("{CMS}?fieldManager=upd"),
+            JSON,
+            &body,
+        )
+        .await)
+        .await;
+        let got = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+        assert_no_field(&got, "data", "v4a");
+        assert_no_field(&got, "binaryData", "v4a");
+        assert!(got["metadata"].get("managedFields").is_none(), "{got}");
+    }
+
+    /// Oracle cells v4c (merge-patch), v4d (JSON-patch add) and v4e (replace) through the
+    /// router, over a CM `base` applied: `data` stays absent, `upd` gets no entry.
+    #[tokio::test]
+    async fn router_v4c_v4d_v4e_empty_data_writes() {
+        let router = cm_router().await;
+        let base = named(cm(json!({"immutable": false})));
+        ok(call(
+            &router,
+            "PATCH",
+            &format!("{CMS}/c?fieldManager=base&force=true"),
+            APPLY,
+            &base,
+        )
+        .await)
+        .await;
+        for (cell, ct, body, method) in [
+            (
+                "v4c",
+                "application/merge-patch+json",
+                json!({"data": {}}),
+                "PATCH",
+            ),
+            (
+                "v4d",
+                "application/json-patch+json",
+                json!([{"op": "add", "path": "/data", "value": {}}]),
+                "PATCH",
+            ),
+            (
+                "v4e",
+                JSON,
+                named(cm(json!({"data": {}, "immutable": false}))),
+                "PUT",
+            ),
+        ] {
+            let mut body = body;
+            if method == "PUT" {
+                let cur =
+                    ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+                body["metadata"]["resourceVersion"] = cur["metadata"]["resourceVersion"].clone();
+            }
+            ok(call(
+                &router,
+                method,
+                &format!("{CMS}/c?fieldManager=upd"),
+                ct,
+                &body,
+            )
+            .await)
+            .await;
+            let got = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+            assert_no_field(&got, "data", cell);
+            assert_eq!(
+                entries(&got),
+                vec![json!(["base", "Apply", {"f:immutable": {}}])],
+                "{cell}: {got}"
+            );
+        }
+    }
+
+    /// Oracle cell C2a through the router: create by `upd`, apply by `app`, JSON-patch
+    /// `replace /data {}` by `upd2` leaves data absent and an empty managedFields.
+    #[tokio::test]
+    async fn router_c2a_emptying_data_drops_every_manager() {
+        let router = cm_router().await;
+        let created = named(cm(json!({"data": {"a": "1", "b": "2"}})));
+        ok(call(
+            &router,
+            "POST",
+            &format!("{CMS}?fieldManager=upd"),
+            JSON,
+            &created,
+        )
+        .await)
+        .await;
+        let app = named(cm(json!({"data": {"c": "3"}})));
+        ok(call(
+            &router,
+            "PATCH",
+            &format!("{CMS}/c?fieldManager=app"),
+            APPLY,
+            &app,
+        )
+        .await)
+        .await;
+        let before = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+        assert_eq!(
+            entries(&before),
+            vec![
+                json!(["app", "Apply", {"f:data": {"f:c": {}}}]),
+                json!(["upd", "Update", {"f:data": {".": {}, "f:a": {}, "f:b": {}}}]),
+            ],
+            "{before}"
+        );
+        let patch = json!([{"op": "replace", "path": "/data", "value": {}}]);
+        ok(call(
+            &router,
+            "PATCH",
+            &format!("{CMS}/c?fieldManager=upd2"),
+            "application/json-patch+json",
+            &patch,
+        )
+        .await)
+        .await;
+        let got = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+        assert_no_field(&got, "data", "C2a");
+        assert!(got["metadata"].get("managedFields").is_none(), "{got}");
+    }
+
+    /// Oracle cell iv2a through the router: re-applying without `data` drops the manager.
+    #[tokio::test]
+    async fn router_iv2a_apply_omitting_data_drops_the_manager() {
+        let router = cm_router().await;
+        let with = named(cm(json!({"data": {"a": "1"}})));
+        ok(call(
+            &router,
+            "PATCH",
+            &format!("{CMS}/c?fieldManager=m1"),
+            APPLY,
+            &with,
+        )
+        .await)
+        .await;
+        let without = named(cm(json!({})));
+        ok(call(
+            &router,
+            "PATCH",
+            &format!("{CMS}/c?fieldManager=m1"),
+            APPLY,
+            &without,
+        )
+        .await)
+        .await;
+        let got = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
+        assert_no_field(&got, "data", "iv2a");
+        assert!(got["metadata"].get("managedFields").is_none(), "{got}");
     }
 }

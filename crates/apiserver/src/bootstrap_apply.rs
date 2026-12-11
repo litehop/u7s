@@ -257,7 +257,7 @@ async fn already_applied_remote(
 /// Split a `---`-separated multi-document YAML bundle into its individual documents,
 /// preserving each document's own raw bytes (rather than re-serializing) so the exact text the
 /// manifest author wrote is what gets sent as the PATCH body.
-fn split_yaml_documents(text: &str) -> Vec<String> {
+pub(crate) fn split_yaml_documents(text: &str) -> Vec<String> {
     let mut docs = Vec::new();
     let mut current = String::new();
     for line in text.lines() {

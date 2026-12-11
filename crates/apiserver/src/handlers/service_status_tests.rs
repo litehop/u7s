@@ -241,3 +241,40 @@ async fn leaving_load_balancer_clears_status_on_put_even_though_status_is_preser
         "a ClusterIP Service must not advertise a load balancer ingress: {cur}"
     );
 }
+
+#[tokio::test]
+async fn status_json_patch_changes_status_and_refuses_spec_paths() {
+    let state = provisioned("LoadBalancer").await;
+    let spec_before = live(&state).await["spec"].clone();
+    let uri = format!("{SVC}/web/status");
+    let ct = "application/json-patch+json";
+    let (code, v) = send(
+        &state,
+        "PATCH",
+        &uri,
+        ct,
+        json!([{"op": "replace", "path": "/status/loadBalancer/ingress/0/ip", "value": "198.51.100.4"}]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let cur = live(&state).await;
+    assert_eq!(
+        cur["status"]["loadBalancer"]["ingress"][0]["ip"], "198.51.100.4",
+        "a load balancer controller patching services/status must be able to publish: {cur}"
+    );
+
+    let (code, v) = send(
+        &state,
+        "PATCH",
+        &uri,
+        ct,
+        json!([{"op": "replace", "path": "/spec/ports/0/port", "value": 8080}]),
+    )
+    .await;
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(
+        live(&state).await["spec"],
+        spec_before,
+        "a status patch must not change spec"
+    );
+}

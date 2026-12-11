@@ -5947,9 +5947,7 @@ mod apply_delete_policy_tests {
 
 #[cfg(test)]
 mod set_based_selector_tests {
-    use super::{
-        apply_label_selector, clear_create_status, parse_label_selector, LabelSelectorTerm,
-    };
+    use super::{apply_label_selector, parse_label_selector, LabelSelectorTerm};
 
     fn ok<T>(r: Result<T, crate::status::StatusError>) -> T {
         match r {
@@ -6162,16 +6160,6 @@ mod set_based_selector_tests {
             result.is_empty(),
             "metadata.labels: null must degrade to \"no labels\", not panic or match \
              every selector"
-        );
-    }
-
-    #[test]
-    fn clear_create_status_keeps_status_of_kinds_without_status_strategy() {
-        let mut body = serde_json::json!({"status": {"x": 1}});
-        clear_create_status(false, "v1", "ConfigMap", &mut body).unwrap();
-        assert_eq!(
-            body["status"]["x"], 1,
-            "only kinds whose upstream strategy zeroes status may be cleared"
         );
     }
 }

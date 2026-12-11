@@ -15,6 +15,11 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Breaking
 
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
   `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
   `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
@@ -25,6 +30,8 @@ release ends with a `### Benchmark` line linking its stamped
   upstream.
 - Creating or updating a `LoadBalancer` Service whose `spec.loadBalancerClass` is not a qualified
   name (e.g. contains spaces or more than one `/`) now fails with 422, matching upstream.
+- A Service's `status` written through PUT, PATCH or server-side apply on the main resource,
+  which worked in v0.5.0, is now ignored; write it through `services/status`.
 
 ### Fixed
 
@@ -33,6 +40,10 @@ release ends with a `### Benchmark` line linking its stamped
   `services/status` writes change it, as upstream.
 - Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
   upstream does; previously a `status.loadBalancer` was persisted.
+- Server-side apply drops a manager whose fieldset becomes empty (an applier that
+  omits its last field, or an Update that empties a map), and a non-apply write
+  that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
+  it absent, matching upstream.
 - A Service type change now drops every field upstream's `dropTypeDependentFields` drops
   (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
   `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
