@@ -1423,6 +1423,9 @@ pub fn validate_resource_or_invalid(
     {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
+    if let Some((kind, errs)) = super::networking_validation::validate(group, plural, obj) {
+        batch_invalid_in(group, kind, obj, &errs)?;
+    }
     event_invalid(group, plural, None, obj)?;
     if (group, plural) == ("batch", "cronjobs") {
         return batch_invalid(

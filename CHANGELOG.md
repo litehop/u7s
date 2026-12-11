@@ -7,6 +7,11 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Breaking
+
+- Service, Ingress, IngressClass and IPAddress objects missing required spec
+  fields are rejected with 422 (was accepted). PR_NUMBER
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking
