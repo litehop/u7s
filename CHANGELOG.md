@@ -12,6 +12,9 @@ release ends with a `### Benchmark` line linking its stamped
 - `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
   `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
   CertificateSigningRequests and stale PodCertificateRequests are deleted.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
 
 ### Breaking
 
@@ -20,6 +23,11 @@ release ends with a `### Benchmark` line linking its stamped
   volume modes, capacity keys other than `storage`, non-positive quantities,
   malformed names, class names and selectors, and invalid volume source
   fields are rejected with 422 instead of being stored.
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
   `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
   `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
