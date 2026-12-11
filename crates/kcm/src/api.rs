@@ -265,7 +265,7 @@ fn mutate_pinned(
 ) -> Result<(), String> {
     let status = put_path.ends_with("/status");
     if status {
-        if let Some(m) = obj["metadata"].as_object_mut() {
+        if let Some(m) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
             m.remove("resourceVersion");
         }
     }
@@ -322,6 +322,17 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[test]
+    fn a_status_write_on_an_object_without_metadata_does_not_insert_a_null_metadata() {
+        let mut obj = json!({"status": {}});
+        let err = mutate_pinned(&mut obj, "/x/status", |_| {}).unwrap_err();
+        assert!(err.contains("no resourceVersion"), "{err}");
+        assert!(
+            obj.get("metadata").is_none(),
+            "a null metadata would reach the apiserver if the pin check ever moved"
+        );
+    }
 
     #[test]
     fn merge_patch_keeps_foreign_fields_and_null_deletes_so_an_update_equals_the_patch_it_replaces()
