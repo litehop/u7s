@@ -7,20 +7,34 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
-### Breaking
-
-- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
-  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
-  labels, and pod updates that add or remove containers are now rejected with 422, matching
-  upstream.
-
 ### Added
 
+- `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
+  `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
+  CertificateSigningRequests and stale PodCertificateRequests are deleted.
 - `u7s-kcm` serves the kube-controller-manager secure port (`--secure-port`, default 10257):
   `/healthz` open, `/metrics` behind delegated authentication and authorization
   (`--authentication-kubeconfig`, `--authorization-kubeconfig`, the
   `extension-apiserver-authentication` ConfigMap), with the HPA controller's seven
   `horizontal_pod_autoscaler_controller_*` metrics.
+
+### Breaking
+
+- Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
+  `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
+  `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
+  that is not externally accessible. v0.5.0 stripped these; upstream rejects them.
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
+
+### Fixed
+
+- A Service type change now drops every field upstream's `dropTypeDependentFields` drops
+  (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
+  `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
+  freed ports; a changed value is rejected (422) instead of silently wiped.
 
 ## [0.5.0] - 2026-12-11
 
