@@ -3699,8 +3699,8 @@ assert "the unit passes exactly the controller list, and no '*' default (u7s-kcm
 # loops it forever, so a flag carried over from the upstream binary would ship a dead control plane.
 kcm_main="$ROOT_DIR/crates/kcm/src/main.rs"
 for flag in $(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' '); do
-  assert "u7s-kcm parses $flag, a flag in the shipped unit (an unknown flag crash-loops it)" \
-    "$(grep -qF "\"$flag\"" "$kcm_main" && echo 1 || echo 0)"
+  assert "u7s-kcm parses $flag, a flag in the shipped unit, via a real match arm in the CLI parser (an unknown flag crash-loops it)" \
+    "$(grep -qE "^[[:space:]]*\"$flag\" =>" "$kcm_main" && echo 1 || echo 0)"
 done
 dup_flags="$(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' ' | sort | uniq -d)"
 assert "no flag appears twice in the u7s-kcm ExecStart (a re-run rewrites the unit from scratch; a duplicate would mean it appends to the old one)" \
@@ -3715,6 +3715,16 @@ left_out="certificatesigningrequest-cleaner persistentvolume-expander resourcecl
 unaccounted="$({ grep -v '^#' "$upstream_names" | grep -v '^$'; tr ',' '\n' <<<"$KCM_CONTROLLERS"; for d in $left_out; do echo "$d-controller"; done; } | sort | uniq -c | awk '$1 == 1 {print $2}')"
 assert "every upstream 1.37 controller is either run by u7s-kcm or deliberately left out (unaccounted: ${unaccounted:-none})" \
   "$([ -z "$unaccounted" ] && echo 1 || echo 0)"
+kcm_restart_line="$(grep -n '^systemctl restart u7s-kcm.service' "$INSTALL" | cut -d: -f1)"
+rm_go_line="$(grep -n '^rm -f "\$BIN_DIR/kube-controller-manager"' "$INSTALL" | cut -d: -f1 || true)"
+assert "the Go binary is removed only after u7s-kcm.service is restarted, so an install aborted earlier cannot leave a unit pointing at a missing binary" \
+  "$([ -n "$kcm_restart_line" ] && [ -n "$rm_go_line" ] && [ "$kcm_restart_line" -lt "$rm_go_line" ] && echo 1 || echo 0)"
+dropin_line="$(grep -n '^rm -f /etc/systemd/system/u7s-kcm.service.d/90-kcm-mode.conf' "$INSTALL" | cut -d: -f1 || true)"
+reload_line="$(awk -v d="${dropin_line:-0}" 'NR > d && /^systemctl daemon-reload$/ {print NR; exit}' "$INSTALL")"
+assert "a leftover kcm-mode drop-in (Go-only ExecStart that u7s-kcm rejects) is removed before the daemon-reload that precedes the u7s-kcm restart" \
+  "$([ -n "$dropin_line" ] && [ -n "$reload_line" ] && [ "$reload_line" -lt "$kcm_restart_line" ] && echo 1 || echo 0)"
+assert_true "the PKI rotation e2e finds the running u7s-kcm by its real process name, not the Go kube-controller comm" \
+  grep -qF 'pgrep -x "u7s-kcm(-rust)?"' "$ROOT_DIR/scripts/e2e-pki-rotation/leaf-rotation.sh"
 assert_true "the upgrade removes the upstream Go kube-controller-manager binary a v0.5.0 install left in \$BIN_DIR" \
   grep -qF 'rm -f "$BIN_DIR/kube-controller-manager"' "$INSTALL"
 assert_false "install.sh no longer lists kube-controller-manager as a tarball payload (the release would otherwise keep shipping the Go binary)" \

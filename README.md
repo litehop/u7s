@@ -164,12 +164,11 @@ reach the node's InternalIP.
 ## Architecture
 
 u7s implements the Kubernetes REST API surface natively rather than
-wrapping or proxying `kube-apiserver`, and reuses unmodified upstream
-components (the kubelet) for now. Measurements show
-these two are the largest memory consumers in the stack; an upstream
-config-tuning audit is next, and a native rewrite of either remains an open
-question. See `docs/decisions/` for the reasoning behind these and other
-component choices, one Architecture Decision Record per decision.
+wrapping or proxying `kube-apiserver`, and reuses the unmodified upstream
+kubelet for now. The controller manager is the native `u7s-kcm`. A native
+kubelet remains an open question. See `docs/decisions/` for the reasoning
+behind these and other component choices, one Architecture Decision Record
+per decision.
 
 ## Contributing
 

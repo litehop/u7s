@@ -2512,8 +2512,6 @@ if [ "$WORKER_MODE" -eq 1 ]; then
 else
   # shellcheck disable=SC2086 # fixed word list
   stage_binaries u7s-apiserver u7s-scheduler u7s-kcm $K8S_COMPONENT_BINARIES
-  # An upgrade from a release that ran the upstream Go KCM leaves its binary behind.
-  rm -f "$BIN_DIR/kube-controller-manager"
 fi
 
 # kubectl goes on PATH: the install and operators call it unqualified.
@@ -2811,7 +2809,7 @@ WorkingDirectory=$STATE_DIR
 # install time because it does not exist until apiserver's first run.
 # No --service-account-private-key-file: u7s does not support legacy
 # service-account token Secrets, so the token controller stays off.
-# kcm-kubeconfig references files, so u7s-kcm live-reloads a re-issued client cert and
+# kcm-kubeconfig references files, so u7s-kcm (via politeia) reloads a re-issued client cert and
 # CA; --root-ca-file is read once, hence the restart hook below.
 # u7s-kcm takes explicit controller names (no "*" default), serves no HTTP port and does
 # not leader-elect, so the Go flags --authentication-kubeconfig, --authorization-kubeconfig,
@@ -2891,6 +2889,8 @@ EOF
 
 CP_IDENTITY_BEFORE="$(cp_identity_fingerprint)"
 
+# A kcm-mode.sh drop-in from the Go era replaces ExecStart with Go-only flags, which u7s-kcm rejects.
+rm -f /etc/systemd/system/u7s-kcm.service.d/90-kcm-mode.conf
 systemctl daemon-reload
 # restart rather than start: on a re-run against an already-active unit,
 # start is a no-op, so the running process would never re-exec against the
@@ -2904,6 +2904,8 @@ fi
 wait_for_apiserver_files "$STATE_DIR"
 systemctl enable u7s-kcm.service
 systemctl restart u7s-kcm.service
+# A release that ran the upstream Go KCM leaves its binary behind; removed only now that the new unit is running.
+rm -f "$BIN_DIR/kube-controller-manager"
 systemctl enable u7s-kcm-restart.path
 systemctl restart u7s-kcm-restart.path
 issue_cp_kubelet_identity

@@ -3,7 +3,7 @@
 # (run-all.sh --install) and restarts u7s-kcm, in either mode, so both start from a fresh process.
 #
 #   R  the Go KCM with the --controllers the rig or install.sh chose: removes this script's drop-in if present.
-#   T  the shipped Go KCM with extra --controllers exclusions (KCM_TRIM_EXCLUDE), applied as a
+#   T  NOT SUPPORTED on a u7s-kcm install (it rejects the exclusions); on the Go rig: the shipped Go KCM with extra --controllers exclusions (KCM_TRIM_EXCLUDE), applied as a
 #      systemd drop-in derived from the installed unit's own ExecStart. On a rig (04-start-kcm.sh) T is the
 #      set install.sh disables by default; on an install-mode VM the unit already carries it.
 #
@@ -32,7 +32,7 @@ kcm_trim_execstart() {
 kcm_mode_dropin() {
   case "$1" in
     R) ;;
-    T) printf '[Service]\nExecStart=\n'; kcm_trim_execstart ;;
+    T) echo "kcm-mode: mode T is not supported: the installed u7s-kcm takes an explicit --controllers list and rejects the -<name>-controller exclusions T appends" >&2; return 2 ;;
     *) echo "kcm-mode: mode must be R or T, got '$1'" >&2; return 2 ;;
   esac
 }
@@ -44,7 +44,7 @@ kcm_mode_apply() {
   if [ "$mode" = T ]; then
     exec_line="$(limactl shell "$vm" sudo grep '^ExecStart=' /etc/systemd/system/u7s-kcm.service)"
     [ -n "$exec_line" ] || { echo "kcm-mode: no ExecStart in the installed u7s-kcm.service" >&2; return 1; }
-    body="$(printf '%s\n' "$exec_line" | kcm_mode_dropin T)"
+    body="$(printf '%s\n' "$exec_line" | kcm_mode_dropin T)" || return
     limactl shell "$vm" sudo mkdir -p "$(dirname "$KCM_DROPIN")"
     printf '%s\n' "$body" | limactl shell "$vm" sudo tee "$KCM_DROPIN" >/dev/null
   fi

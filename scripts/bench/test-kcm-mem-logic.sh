@@ -105,15 +105,10 @@ check "mode H records the ported list, so a result can be tied to what u7s-kcm o
 
 golden="$(cat "$REPO/scripts/testdata/install-golden-ipv4/u7s-kcm.allow0.ExecStart")"
 check "R writes no drop-in, so the shipped unit is what runs" "" "$(printf '%s\n' "$golden" | kcm_mode_dropin R)"
-t_body="$(printf '%s\n' "$golden" | kcm_mode_dropin T)"
-check "T drop-in resets ExecStart before redefining it (systemd would otherwise reject two ExecStart)" \
-  $'[Service]\nExecStart=' "$(sed -n '1,2p' <<<"$t_body")"
-want="${golden/ --allocate-node-cidrs=true/,$KCM_TRIM_EXCLUDE --allocate-node-cidrs=true}"
-check "T keeps the shipped ExecStart and only appends exclusions to --controllers" "$want" "$(sed -n '3p' <<<"$t_body")"
-check "T excludes all 12 install.sh default-disabled controllers" "12" \
-  "$(sed -n '3p' <<<"$t_body" | grep -o -e ',-[a-z-]*-controller' | sort -u | grep -c -v -e clusterrole-aggregation -e service-cidr)"
-check "T keeps HPA: README.md documents it as supported, so the trim must not drop it" "0" \
-  "$(grep -c -e '-horizontal-pod-autoscaler-controller' <<<"$t_body" || true)"
+printf '%s\n' "$golden" | kcm_mode_dropin T >/dev/null 2>&1
+check "T is rejected: the shipped u7s-kcm unit takes an explicit --controllers list and crash-loops on the -<name> exclusions T appends" "2" "$?"
+t_msg="$(printf '%s\n' "$golden" | kcm_mode_dropin T 2>&1 >/dev/null || true)"
+check "the T rejection says why" "1" "$(grep -c 'rejects the -<name>-controller exclusions' <<<"$t_msg")"
 printf '%s\n' "$golden" | kcm_mode_dropin X >/dev/null 2>&1
 check "an unknown mode is rejected" "2" "$?"
 
