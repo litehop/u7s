@@ -70,6 +70,7 @@ controllers![
     persistentvolume_protection,
     persistentvolumeclaim_protection,
     pod_gc,
+    podcertificaterequest_cleaner,
     replicaset,
     replicationcontroller,
     resourcequota,
