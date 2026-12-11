@@ -1,24 +1,28 @@
 ---
-updated: 2026-12-11T04:29 JST
+updated: 2026-12-12T04:36 JST
 ---
-# Dashboard — 2026-12-11 (handoff)
+# Dashboard — 2026-12-12 (handoff snapshot)
 **Stance:** alpha; correctness > security > perf > features; match upstream unless a significant security/perf gain keeps API compat; timeouts minimal and measured; pre-existing is no mitigation; queue on green, never `--admin`; to operator: divergences, security, component-fit changes. HPA and the KCM port first.
-**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-10b` (and `-2026-12-10`), `ssa-expectations-require-real-apiserver-oracle-run`.
+**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-11` (and `-2026-12-10b`), `hold-pr-by-draft-mayor-tick-auto-enqueues`, `field-error-values-print-json-first-like-errorbody`, `ssa-expectations-require-real-apiserver-oracle-run`.
 
 ## 🎯 Operator
-- **Release gates green, so the operator can cut the release** (operator-only): Conformance 460/460 + 2/2 (`d474926a`); burst gate with beep 4/4 EXPERIMENT (`144d9880`); `xdw6u` not a blocker. Rust HPA, SSA, null-list and Table merges landed after both runs.
-- Decided this session: no install-time add-on opt-out (`mccuj`); bundle beep like flannel.
+- Decide `5eqi2`: CHANGELOG `[Unreleased]` conflicts make every merge DIRTY the rest of the queue (fragments / union driver / write at release). Changes the release flow.
 
-## Next (in order)
-- P2: `rnkor` merge-patch null stores null; `ov58a` spec-less Pod/RC accepted (upstream 422); `rxse8` Rust quantity parsers must not panic; `jvkdb` experiment tarball lacks kubectl + CNI.
-- SSA: `lzetu`, `wmpve`, `fe7pd`, `onz07`, `4y3by`, `a6611` (oracle first).
-- Small: `3zrbj` AGE format, `9v703`, `07a28`, `si6ei`, `m8koo`, `ygd6s`. Held: `n6njd`.
+## ▶ Approved, DIRTY: merge main, merge-only review, re-queue
+- #2665 `rq5k7.17` KCM :10257 serving. #2666 `2jqrs`+`smnpk`+`x9q7l` Service status subresource.
 
-## ✅ Merged this session (#2611-#2630)
-- HPA: #2613, #2617, #2622 **Rust HPA 29/29**.
-- Correctness: #2611 APF watches; #2618 SSA atomic maps; #2619 + #2629 no autovivified nulls; #2626 SSA `.` marker; #2628 + #2630 Table columns (38 kinds).
-- Gates/docs: #2624, #2627; #2615 CRI-O pin guard.
-- Tooling/deps: #2616, #2621, #2620, #2623, #2625.
+## Next
+- **Rust KCM switch** (#2657 `rq5k7.13`, DRAFT on purpose). Remaining blockers: `rq5k7.20` VAP status (k3s oracle for typeChecking text first), `rq5k7.21` resourceclaim. Then #2657: merge main, add the #2665 flags (`--bind-address=127.0.0.1 --authentication-kubeconfig --authorization-kubeconfig`), add controller names for .18/.19/.22, re-review; then delta audits `rq5k7.14`/`.15`/`.16` + full 2-node conformance. Follow-ons: `jdxx6` metric gaps, `rq5k7.23` cleaner black-box test, `vdxcj` stale Go-KCM tooling.
+- **SSA** (oracle `git show 0686d672:ai/findings/2026-12-11-mayor-lzetu-ssa-oracle-wave.md`, serial in field_manager.rs): `409zz` omitempty-driven strip table first, then `4y3by`, `fe7pd`, re-scoped `onz07` and `a6611`.
+- **Validation:** `jabsp` remaining slices (HPA v1/v2, LeaseCandidate, MAP/MAPB, VAP/VAPB, ResourceSlice); `68e0j` persist flowcontrol/APIService defaults; `9l0xt`, `axpfd` storage immutability; `x2gsa` DaemonSet selector values; `mu9le` /scale edges (oracle first).
+- **Bugs:** `hk901` PV/PVC lifecycle conformance spec hangs on main; flakes `87f7g` (apiserver proxy wall-clock tests), `2jl3a` (kcm quota test).
+- Needs split first: `rxse8`. Held: `n6njd`.
+
+## ✅ Merged this session
+- v0.5.0 released (`a2c3a4c7`); #2650 capacity benchmark; #2654 `--target` dropped + `--verify-tag`, tag-push-only releases.
+- Validation: #2652 Service type-flip drops; #2653 workload templates/DaemonSet selector/pod container set; #2662 FlowSchema/PLC/APIService; #2660 PV/PVC/VolumeAttachment.
+- SSA: #2651 oracle wave findings; #2656 `lzetu`+`wmpve` empty-manager prune.
+- KCM: #2658 Retry-After (politeia v0.7.0); #2661 CSR + PCR cleaners; #2664 CTB publisher.
 
 <!-- BEGIN AUTO: open-prs -->
 <!-- END AUTO: open-prs -->
