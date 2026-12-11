@@ -7,6 +7,12 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Fixed
+
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

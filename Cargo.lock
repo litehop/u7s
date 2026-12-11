@@ -2105,6 +2105,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "politeia"
+version = "0.7.0"
+source = "git+https://github.com/litehop/politeia?tag=v0.7.0#756e7e3bb9ebe88209dfd4d254ee05d05bd05fa6"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "bytes",
+ "h2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustls",
+ "rustls-post-quantum",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+]
+
+[[package]]
 name = "portable-atomic"
 version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3680,7 +3700,7 @@ dependencies = [
  "hyper",
  "jiff",
  "libc",
- "politeia",
+ "politeia 0.7.0",
  "rcgen",
  "rustls",
  "serde",
@@ -3702,7 +3722,7 @@ dependencies = [
  "anyhow",
  "clap",
  "hyper",
- "politeia",
+ "politeia 0.6.0",
  "rcgen",
  "rustls",
  "serde",
@@ -3742,7 +3762,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "politeia",
+ "politeia 0.6.0",
  "rcgen",
  "rustls",
  "serde",
