@@ -106,6 +106,22 @@ fn recalculation_keeps_keys_it_cannot_measure_and_drops_keys_no_longer_limited()
 }
 
 #[test]
+fn a_quota_without_limits_gets_a_status_with_no_null_or_empty_lists() {
+    for live in [
+        json!({"metadata": {"name": "q"}}),
+        json!({"spec": {}, "status": {}}),
+        json!({"spec": {"hard": {}}}),
+    ] {
+        let status = status_of(&live, &measured(&[]));
+        assert_eq!(
+            status,
+            json!({}),
+            "upstream omits empty hard/used; a null hard in the status PUT is rejected or stored as garbage: {live}"
+        );
+    }
+}
+
+#[test]
 fn status_is_dirty_only_when_something_would_change() {
     let spec = json!({"hard": {"pods": "2"}});
     let settled = quota(spec.clone(), json!({"hard": {"pods": "2"}, "used": {"pods": "1"}}));
@@ -157,4 +173,29 @@ fn a_quota_without_spec_or_status_keeps_them_absent_in_the_status_write_body() {
         q.doc.get("spec").is_none() && q.doc.get("status").is_none(),
         "doc is the PUT body of the status write; a null spec would be sent to the apiserver"
     );
+}
+
+#[test]
+fn a_status_written_by_status_of_is_not_dirty_so_resync_does_not_put_again() {
+    for spec in [json!({}), json!({"hard": {"example.com/thing": "3"}})] {
+        let live = json!({"metadata": {"name": "q"}, "spec": spec});
+        let stored = json!({"spec": spec, "status": status_of(&live, &measured(&[]))});
+        assert!(
+            !is_dirty(&stored, &measured(&[])),
+            "an omitted empty hard/used is what upstream stores; treating it as dirty PUTs every resync: {spec}"
+        );
+    }
+}
+
+#[test]
+fn quota_with_no_status_syncs_once_and_real_changes_are_dirty() {
+    assert!(
+        is_dirty(&json!({"spec": {}}), &measured(&[])),
+        "a never-synced quota must get its first status"
+    );
+    let stored = |hard: Value, used: Value| {
+        json!({"spec": {"hard": {"pods": "2"}}, "status": {"hard": hard, "used": used}})
+    };
+    assert!(is_dirty(&stored(json!({"pods": "1"}), json!({"pods": "1"})), &measured(&[("pods", "1")])));
+    assert!(is_dirty(&stored(json!({"pods": "2"}), json!({"pods": "0"})), &measured(&[("pods", "1")])));
 }
