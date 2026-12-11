@@ -79,7 +79,7 @@ SUMMARY="$(print_results_summary "$TMP/passed25.xml")"
 assert "printed summary shows e2e.txt's passed count ($E2E_PASSED), not 0" \
   "$([ "$(printf '%s\n' "$SUMMARY" | sed -n 's/^  Passed: //p')" = "$E2E_PASSED" ] && echo 1 || echo 0)"
 
-has_note() { print_results_summary "$1" "$2" | grep -q "selects no \[Disruptive\] spec" && echo 1 || echo 0; }
+has_note() { case "$(print_results_summary "$1" "$2")" in *"selects no [Disruptive] spec"*) echo 1 ;; *) echo 0 ;; esac; }
 # A direct --pass disruptive run whose focus selects nothing must say so: a bare "Passed: 0"
 # reads as a result, and nothing ran.
 {
