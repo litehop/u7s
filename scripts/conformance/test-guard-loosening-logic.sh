@@ -20,6 +20,7 @@ W="$TMP/w"
 mkdir -p "$W/scripts/conformance" "$W/.githooks"
 for f in scripts/conformance/kcm-baseline-specs.txt scripts/conformance/kcm-baseline-failures.txt \
   scripts/conformance/kcm-pod-bytes.txt scripts/conformance/sonobuoy-plugin-e2e.yaml \
+  scripts/conformance/disruptive-specs.txt \
   scripts/conformance/06-run-sonobuoy.sh scripts/conformance/kcm-mode.sh \
   .githooks/sensitive-conformance-focus.yaml scripts/conformance/guard.sha256 \
   scripts/conformance/guard-check.sh scripts/conformance/guard-loosening-check.sh \
@@ -55,6 +56,12 @@ sed -i.bak '1d' "$SPECS"; rm -f "$SPECS.bak"
 verdict fail "removing a baseline spec fails: fewer specs means a smaller locked target"
 printf 'passed\t[It] new spec [Conformance]\n' >> "$SPECS"
 verdict pass "adding a baseline spec passes: a larger locked set tightens"
+
+DISR="$W/scripts/conformance/disruptive-specs.txt"
+sed -i.bak '3d' "$DISR"; rm -f "$DISR.bak"
+verdict fail "removing a disruptive spec row fails: focused runs would skip that spec's disruptive pass"
+printf '[sig-x] new spec [Disruptive]\t\n' >> "$DISR"
+verdict pass "adding a disruptive spec row passes: a larger disruptive set tightens"
 
 printf 'new flake B\n' >> "$FAILS"
 verdict fail "adding an expected failure fails: it lets a regression count as baseline"

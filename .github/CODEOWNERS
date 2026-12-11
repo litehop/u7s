@@ -12,5 +12,6 @@
 /scripts/conformance/kcm-pod-bytes.txt               @valerauko
 /scripts/conformance/kcm-baseline-specs.txt          @valerauko
 /scripts/conformance/kcm-baseline-failures.txt       @valerauko
+/scripts/conformance/disruptive-specs.txt            @valerauko
 /.githooks/sensitive-conformance-focus.yaml          @valerauko
 /.github/CODEOWNERS                                  @valerauko
