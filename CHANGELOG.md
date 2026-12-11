@@ -15,6 +15,11 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Breaking
 
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
 - Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
   `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
   `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
