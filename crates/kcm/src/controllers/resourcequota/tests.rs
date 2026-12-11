@@ -174,3 +174,28 @@ fn a_quota_without_spec_or_status_keeps_them_absent_in_the_status_write_body() {
         "doc is the PUT body of the status write; a null spec would be sent to the apiserver"
     );
 }
+
+#[test]
+fn a_status_written_by_status_of_is_not_dirty_so_resync_does_not_put_again() {
+    for spec in [json!({}), json!({"hard": {"example.com/thing": "3"}})] {
+        let live = json!({"metadata": {"name": "q"}, "spec": spec});
+        let stored = json!({"spec": spec, "status": status_of(&live, &measured(&[]))});
+        assert!(
+            !is_dirty(&stored, &measured(&[])),
+            "an omitted empty hard/used is what upstream stores; treating it as dirty PUTs every resync: {spec}"
+        );
+    }
+}
+
+#[test]
+fn quota_with_no_status_syncs_once_and_real_changes_are_dirty() {
+    assert!(
+        is_dirty(&json!({"spec": {}}), &measured(&[])),
+        "a never-synced quota must get its first status"
+    );
+    let stored = |hard: Value, used: Value| {
+        json!({"spec": {"hard": {"pods": "2"}}, "status": {"hard": hard, "used": used}})
+    };
+    assert!(is_dirty(&stored(json!({"pods": "1"}), json!({"pods": "1"})), &measured(&[("pods", "1")])));
+    assert!(is_dirty(&stored(json!({"pods": "2"}), json!({"pods": "0"})), &measured(&[("pods", "1")])));
+}

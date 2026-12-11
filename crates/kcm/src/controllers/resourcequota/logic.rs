@@ -60,12 +60,13 @@ pub fn next_used(
     used
 }
 
-/// Whether the cached quota's status differs from what a sync would write.
+/// Whether the cached quota's status differs from what a sync would write. Like upstream's
+/// semantic comparison, a missing list equals an empty one; only a quota with no status at all
+/// (never synced) is dirty by default.
 pub fn is_dirty(quota: &Value, measured: &BTreeMap<String, String>) -> bool {
     let status = &quota["status"];
     if !quantities_equal(&quota["spec"]["hard"], &status["hard"])
-        || status["hard"].is_null()
-        || status["used"].is_null()
+        || status.is_null()
     {
         return true;
     }
