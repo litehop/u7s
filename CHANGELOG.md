@@ -7,16 +7,6 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
-### Breaking
-
-- Service, Ingress, IngressClass and IPAddress objects missing required spec
-  fields are rejected with 422 (was accepted). (#2645)
-- Service, Ingress, IngressClass and IPAddress validation now matches upstream
-  (port names and numbers, DNS names, paths, IPs/CIDRs); objects upstream
-  rejects are rejected with 422.
-- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects missing
-  required spec fields are rejected with 422 (was accepted). (#2648)
-
 ## [0.5.0] - 2026-12-11
 
 ### Breaking
@@ -67,6 +57,13 @@ release ends with a `### Benchmark` line linking its stamped
   Failed/Succeeded hard-delete it with grace 0, overriding an explicit
   `gracePeriodSeconds` above 0. Eviction of an unhealthy unscheduled pod no
   longer gets a PDB 429. (#2404)
+- Service, Ingress, IngressClass and IPAddress objects missing required spec
+  fields are rejected with 422 (was accepted). (#2645)
+- Service, Ingress, IngressClass and IPAddress validation now matches upstream
+  (port names and numbers, DNS names, paths, IPs/CIDRs); objects upstream
+  rejects are rejected with 422.
+- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects missing
+  required spec fields are rejected with 422 (was accepted). (#2648)
 
 ### Added
 
