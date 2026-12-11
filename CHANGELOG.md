@@ -17,6 +17,8 @@ release ends with a `### Benchmark` line linking its stamped
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
+- Creating or updating a `LoadBalancer` Service whose `spec.loadBalancerClass` is not a qualified
+  name (e.g. contains spaces or more than one `/`) now fails with 422, matching upstream.
 
 ### Fixed
 
