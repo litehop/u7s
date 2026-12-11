@@ -2066,3 +2066,16 @@ async fn orphan_release_spares_a_reservation_retaken_after_the_last_sighting() {
     );
     assert!(held(&st, &key).await, "the re-taken reservation survives");
 }
+
+#[tokio::test]
+async fn begin_does_not_autovivify_spec_on_a_spec_less_body() {
+    let st = state();
+    let mut body = json!({"metadata": {"name": "nospec"}});
+    super::begin(&st, "default", "nospec", None, &mut body, None, true)
+        .await
+        .unwrap();
+    assert!(
+        body.get("spec").is_none(),
+        "allocation must not store `spec: null` on a body that had no spec, got {body}"
+    );
+}
