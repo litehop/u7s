@@ -46,6 +46,17 @@ release ends with a `### Benchmark` line linking its stamped
   are rejected with 422 on create, update and patch; previously they were
   accepted. Stored spec-less objects now fail every update, including
   finalizer removal. Delete them or add a spec before upgrading. (#2642)
+- `events.k8s.io/v1` Events are validated strictly: `eventTime` is required,
+  `count` and `source` are rejected, and `type` must be `Normal` or `Warning`.
+  Clients that omit `eventTime` or send the rejected fields now get 422.
+  (#2524)
+- Kubelet mirror pods whose volumes name only a volume without a type are
+  rejected with 403 "unknown volume type", and creating a mirror pod for a
+  missing Node returns 404 (was 403). (#2538)
+- DELETE, DeleteCollection and eviction of an unscheduled pod or one in phase
+  Failed/Succeeded hard-delete it with grace 0, overriding an explicit
+  `gracePeriodSeconds` above 0. Eviction of an unhealthy unscheduled pod no
+  longer gets a PDB 429. (#2404)
 
 ### Added
 
@@ -96,10 +107,8 @@ release ends with a `### Benchmark` line linking its stamped
 
 - Writes: PUT, PATCH, SSA, DELETE and eviction no longer resurrect deleted
   objects or overwrite concurrent writes, and honour preconditions,
-  `gracePeriodSeconds` and immutable metadata (422). Pods with no node or in
-  phase Failed/Succeeded are deleted with grace 0 on every delete path. (#2404,
-  #2204, #2215, #2297, #2298,
-  #2322, #2302, #2440)
+  `gracePeriodSeconds` and immutable metadata (422). (#2204, #2215, #2297,
+  #2298, #2322, #2302, #2440)
 - JSON patch works on `scale` and `pods/status`; merge-patch `null` deletes
   the key; no field is served or stored as an autovivified `null`.
   `/scale` accepts null and removed `replicas` on every target and patch
@@ -109,9 +118,9 @@ release ends with a `### Benchmark` line linking its stamped
 - Server-side apply prunes dropped fields and handles atomic structures and
   CRD map keys like upstream. (#2601, #2606, #2609, #2618, #2626)
 - Validation parity for labels, Jobs, CRDs (including `nullable`),
-  namespaces, status writes, webhook configs and events.k8s.io Events;
-  every stored object gets a `uid` and `creationTimestamp`. (#2197, #2415, #2424, #2392, #2551, #2533,
-  #2474, #2524)
+  namespaces, status writes and webhook configs;
+  every stored object gets a `uid` and `creationTimestamp`. (#2197, #2415,
+  #2424, #2392, #2551, #2533, #2474)
 - Watch and LIST: no lost objects on `rv=0` watches or selector-scoped
   replay, upstream Status bodies for malformed resourceVersions, and
   consistent pagination and selectors for custom resources. An empty
@@ -134,7 +143,6 @@ release ends with a `### Benchmark` line linking its stamped
 - `pods/resize` is subject to quota and LimitRange; APIService backends no
   longer follow redirects; a client certificate with an empty CN no longer
   authenticates; ClusterTrustBundle writes require `attest`. (#2385, #2393)
-- NodeRestriction mirror-pod API-reference checks match upstream. (#2538)
 - Join-token secrets are 16 characters over `[a-z0-9]`, about 83 bits (were
   64), as they key the cluster-info signature. (#2600)
 - install.sh writes kubelet config and systemd units mode 0600. (#2381)
