@@ -17,6 +17,14 @@
 //!          --horizontal-pod-autoscaler-initial-readiness-delay <d>
 //!          --concurrent-horizontal-pod-autoscaler-syncs <n>]
 //!         [--use-service-account-credentials[=<bool>]]
+//!         [--bind-address <ip> --secure-port <n> --tls-cert-file <path> --tls-private-key-file <path>
+//!          --authentication-kubeconfig <path> --authorization-kubeconfig <path> --client-ca-file <path>
+//!          --authentication-skip-lookup --authentication-tolerate-lookup-failure
+//!          --authentication-token-webhook-cache-ttl <d> --requestheader-client-ca-file <path>
+//!          --requestheader-username-headers <h>,.. --requestheader-group-headers <h>,..
+//!          --requestheader-extra-headers-prefix <p>,.. --requestheader-allowed-names <cn>,..
+//!          --authorization-webhook-cache-authorized-ttl <d> --authorization-webhook-cache-unauthorized-ttl <d>
+//!          --authorization-always-allow-paths <path>,..]
 //!
 //! Runs the named controllers; any controller failing ends the process so the
 //! supervisor restarts it. Names are upstream KCM controller names.
@@ -28,7 +36,9 @@ use u7s_kcm::{
     controllers::{
         self, csr_signing, hpa, namespace, node_ipam, node_lifecycle, resourcequota, Ctx,
     },
+    metrics,
     registry::Registry,
+    serving,
 };
 
 struct Args {
@@ -43,6 +53,7 @@ struct Args {
     namespace: namespace::Flags,
     hpa: hpa::Flags,
     use_service_account_credentials: bool,
+    serving: serving::Options,
 }
 
 fn mask_size(k: &str, v: &str) -> Result<Option<u8>, String> {
@@ -59,11 +70,15 @@ fn flags() -> Result<Args, String> {
     let mut namespace = namespace::Flags::default();
     let mut hpa = hpa::Flags::default();
     let mut use_sa_credentials = false;
+    let mut serving = serving::Options::default();
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let (k, v) = match a.split_once('=') {
             Some((k, v)) => (k.to_owned(), v.to_owned()),
-            None if a == "--allocate-node-cidrs" || a == "--use-service-account-credentials" => {
+            None if a == "--allocate-node-cidrs"
+                || a == "--use-service-account-credentials"
+                || serving::Options::is_bool_flag(&a) =>
+            {
                 (a, "true".to_owned())
             }
             None => (a.clone(), args.next().ok_or(format!("{a} needs a value"))?),
@@ -148,9 +163,11 @@ fn flags() -> Result<Args, String> {
             "--terminated-pod-gc-threshold" => {
                 threshold = v.parse().map_err(|e| format!("{k}: {e}"))?;
             }
+            _ if serving.set(&k, &v)? => {}
             _ => return Err(format!("unknown flag {k}")),
         }
     }
+    serving.validate()?;
     let names = names.ok_or("--controllers is required")?;
     if let Some(bad) = names
         .iter()
@@ -173,6 +190,7 @@ fn flags() -> Result<Args, String> {
         namespace,
         hpa,
         use_service_account_credentials: use_sa_credentials,
+        serving,
     })
 }
 
@@ -213,6 +231,7 @@ async fn run(thp: Result<(), std::io::Error>) {
         namespace,
         hpa,
         use_service_account_credentials: use_sa_credentials,
+        serving,
     } = flags().unwrap_or_else(|e| {
         eprintln!("u7s-kcm: {e}");
         std::process::exit(2);
@@ -248,6 +267,12 @@ async fn run(thp: Result<(), std::io::Error>) {
         namespace: Arc::new(namespace),
         hpa: Arc::new(hpa),
     };
+    metrics::register_build_info();
+    metrics::register_running_controllers(&names);
+    if let Err(e) = serving::start(serving, names.clone()).await {
+        tracing::error!("secure serving: {e}");
+        std::process::exit(1);
+    }
     let mut set = tokio::task::JoinSet::new();
     for name in names {
         let ctx = ctx.clone();

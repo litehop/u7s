@@ -25,6 +25,7 @@ use super::{
     object::Hpa,
     quantity::Quantity,
     replica::{PodInfo, ReplicaCalculator, Tolerances},
+    monitor::{self, Action, Fault},
     selector_store::{Key, SelectorStore},
     types::{
         HpaStatus, MetricSpec, MetricStatus, MetricTarget, ABLE_TO_SCALE, CONTAINER_RESOURCE,
@@ -41,10 +42,28 @@ use crate::{
 use serde_json::Value;
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
+/// What a reconcile reports to the metrics beyond its result.
+struct Seen {
+    action: Action,
+    /// The error was the HPA's own spec (`errSpec`).
+    spec: bool,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Seen {
+            action: Action::None,
+            spec: false,
+        }
+    }
+}
+
 /// `retry.DefaultRetry`: five attempts, ten milliseconds apart.
+const KNOWN_SOURCES: [&str; 5] = [OBJECT, PODS, RESOURCE, CONTAINER_RESOURCE, EXTERNAL];
+
 const RESCALE_ATTEMPTS: usize = 5;
 const RESCALE_BACKOFF: Duration = Duration::from_millis(10);
 
@@ -160,7 +179,7 @@ impl<H: Http, E: Events> Reconciler<H, E> {
     /// `enqueueHPA`'s bookkeeping: until a reconcile parses the real selector, the HPA selects
     /// no pod, so it cannot make another HPA's pods look ambiguous.
     pub fn register(&self, hpa: &Hpa) {
-        self.selectors.put_if_absent(
+        let added = self.selectors.put_if_absent(
             &hpa.namespace,
             Key {
                 namespace: hpa.namespace.clone(),
@@ -168,6 +187,9 @@ impl<H: Http, E: Events> Reconciler<H, E> {
             },
             Selector::nothing(),
         );
+        if added {
+            monitor::hpa_added();
+        }
     }
 
     /// `deleteHPA`'s bookkeeping.
@@ -183,6 +205,7 @@ impl<H: Http, E: Events> Reconciler<H, E> {
                 name: hpa.name.clone(),
             },
         );
+        monitor::hpa_deleted();
     }
 
     /// `reconcileKey`: whether the HPA is gone (so the key is not requeued), and the outcome.
@@ -200,6 +223,7 @@ impl<H: Http, E: Events> Reconciler<H, E> {
         }
         let ready = self.consistency.lock().unwrap().ensure_ready(key, read_rv);
         if let Err(stale) = ready {
+            monitor::requeue_skip("autoscaling", "horizontalpodautoscalers");
             return (false, Err(stale.to_string()));
         }
         let Some(hpa) = cached else {
@@ -237,6 +261,27 @@ impl<H: Http, E: Events> Reconciler<H, E> {
         key: &str,
         now_ms: i64,
     ) -> Result<(), String> {
+        let started = Instant::now();
+        let mut seen = Seen::default();
+        let result = self
+            .reconcile_autoscaler_observed(shared, key, now_ms, &mut seen)
+            .await;
+        let fault = match (&result, seen.spec) {
+            (Ok(()), _) => Fault::None,
+            (Err(_), true) => Fault::Spec,
+            (Err(_), false) => Fault::Internal,
+        };
+        monitor::reconciliation(seen.action, fault, started.elapsed());
+        result
+    }
+
+    async fn reconcile_autoscaler_observed(
+        &self,
+        shared: &Hpa,
+        key: &str,
+        now_ms: i64,
+        seen: &mut Seen,
+    ) -> Result<(), String> {
         let mut hpa = shared.clone();
         let original = hpa.status.clone();
         let ns = hpa.namespace.clone();
@@ -247,6 +292,7 @@ impl<H: Http, E: Events> Reconciler<H, E> {
             Ok(g) => g,
             Err(e) => {
                 self.failed_get_scale(&mut hpa, &original, &e, now_ms).await;
+                seen.spec = true;
                 return Err(format!(
                     "invalid API version in scale target reference: {e}"
                 ));
@@ -450,6 +496,11 @@ impl<H: Http, E: Events> Reconciler<H, E> {
                 desired,
                 now_ms,
             );
+            seen.action = if desired > current {
+                Action::ScaleUp
+            } else {
+                Action::ScaleDown
+            };
             tracing::info!(
                 "Successfully rescaled HPA {key} from {current} to {desired}: {rescale_reason}"
             );
@@ -478,6 +529,7 @@ impl<H: Http, E: Events> Reconciler<H, E> {
         }
 
         set_status(&mut hpa, current, desired, statuses, rescale, now_ms);
+        monitor::desired_replicas(&hpa.namespace, &hpa.name, desired);
         self.update_status_if_needed(&original, &hpa).await?;
         match ret_err {
             Some(e) => Err(e),
@@ -622,10 +674,19 @@ impl<H: Http, E: Events> Reconciler<H, E> {
         let specs = hpa.spec.metrics.clone();
         let mut results = Vec::with_capacity(specs.len());
         for spec in &specs {
-            results.push(
-                self.compute_replicas_for_metric(hpa, spec, scale, &pods, now_ms)
-                    .await,
-            );
+            let started = Instant::now();
+            let r = self
+                .compute_replicas_for_metric(hpa, spec, scale, &pods, now_ms)
+                .await;
+            let (action, fault) = match &r {
+                Ok(p) => (Action::of(p.replicas, hpa.status.current_replicas), Fault::None),
+                Err(_) if !KNOWN_SOURCES.contains(&spec.type_.as_str()) => {
+                    (Action::None, Fault::Spec)
+                }
+                Err(_) => (Action::None, Fault::Internal),
+            };
+            monitor::metric_computation(action, fault, started.elapsed(), &spec.type_);
+            results.push(r);
         }
         aggregate_metrics(&mut hpa.status.conditions, scale.replicas, results, now_ms)
     }

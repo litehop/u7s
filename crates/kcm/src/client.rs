@@ -1,6 +1,7 @@
 //! The API client every controller request goes through: a client-side token bucket and
 //! 429 retry, as client-go's REST client applies to every request.
 
+use crate::metrics;
 use hyper::{Method, StatusCode};
 use politeia::{BearerSource, HyperApiClient, SwapConnector};
 use std::future::Future;
@@ -87,7 +88,7 @@ impl ApiClient {
         body: Option<String>,
         content_type: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
-        self.throttled(|| {
+        self.throttled(&method, || {
             self.inner
                 .request_with_content_type(method.clone(), path, body.clone(), content_type)
         })
@@ -100,8 +101,10 @@ impl ApiClient {
         path: &str,
         accept: &str,
     ) -> anyhow::Result<(StatusCode, String)> {
-        self.throttled(|| self.inner.request_accept(method.clone(), path, accept))
-            .await
+        self.throttled(&method, || {
+            self.inner.request_accept(method.clone(), path, accept)
+        })
+        .await
     }
 
     pub(crate) async fn watch_stream_accept(
@@ -113,7 +116,34 @@ impl ApiClient {
         self.inner.watch_stream_accept(url, accept, on_event).await
     }
 
-    async fn throttled<F, Fut>(&self, call: F) -> anyhow::Result<(StatusCode, String)>
+    /// `rest_client_requests_total` and `rest_client_request_duration_seconds`, per attempt.
+    fn observe(
+        &self,
+        method: &Method,
+        result: &anyhow::Result<(StatusCode, String)>,
+        started: Instant,
+    ) {
+        let host = self
+            .inner
+            .server
+            .split_once("://")
+            .map_or(self.inner.server.as_str(), |(_, h)| h);
+        let code = result
+            .as_ref()
+            .map_or("<error>".to_owned(), |(s, _)| s.as_u16().to_string());
+        metrics::REST_CLIENT_REQUESTS
+            .with_label_values(&[&code, host, method.as_str()])
+            .inc();
+        metrics::REST_CLIENT_LATENCY
+            .with_label_values(&[host, method.as_str()])
+            .observe(started.elapsed().as_secs_f64());
+    }
+
+    async fn throttled<F, Fut>(
+        &self,
+        method: &Method,
+        call: F,
+    ) -> anyhow::Result<(StatusCode, String)>
     where
         F: Fn() -> Fut,
         Fut: Future<Output = anyhow::Result<(StatusCode, String)>>,
@@ -123,7 +153,10 @@ impl ApiClient {
             if let Some(b) = &self.bucket {
                 tokio::time::sleep(b.reserve()).await;
             }
-            let (status, body) = call().await?;
+            let started = Instant::now();
+            let result = call().await;
+            self.observe(method, &result, started);
+            let (status, body) = result?;
             match retry_after(status, &body) {
                 Some(wait) if retries < MAX_RETRIES => {
                     retries += 1;

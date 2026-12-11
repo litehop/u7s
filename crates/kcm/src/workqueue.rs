@@ -2,13 +2,14 @@
 //! collapsed into one sync, and a key added while it is being synced is
 //! queued again, so the sync always sees the latest state.
 
+use crate::metrics;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     convert::Infallible,
     future::Future,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
     },
     task::Poll,
     time::{Duration, Instant},
@@ -95,6 +96,10 @@ struct State {
     /// Keys that need a sync: queued, or re-added while being processed.
     dirty: HashSet<String>,
     processing: HashSet<String>,
+    /// When each waiting key was added and each running key was taken; kept only for a queue
+    /// with metrics.
+    added: HashMap<String, Instant>,
+    started: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -102,6 +107,7 @@ struct Inner {
     state: Mutex<State>,
     wake: Notify,
     timers: Mutex<HashMap<String, (Instant, AbortHandle)>>,
+    metrics: OnceLock<metrics::Workqueue>,
 }
 
 /// client-go's `workqueue` semantics: a key is queued at most once, and a key being processed
@@ -114,13 +120,29 @@ pub fn queue() -> Queue {
 }
 
 impl Queue {
+    /// Exports this queue's depth, adds, retries and wait and work durations as the workqueue
+    /// `name`; a queue is instrumented at most once.
+    pub fn instrument(&self, name: &str) {
+        let _ = self.0.metrics.set(metrics::Workqueue::new(name));
+    }
+
     pub fn add(&self, key: impl Into<String>) {
         let key = key.into();
         let mut s = self.0.state.lock().unwrap();
-        if !s.dirty.insert(key.clone()) || s.processing.contains(&key) {
+        if !s.dirty.insert(key.clone()) {
+            return;
+        }
+        if let Some(m) = self.0.metrics.get() {
+            m.adds.inc();
+            s.added.insert(key.clone(), Instant::now());
+        }
+        if s.processing.contains(&key) {
             return;
         }
         s.ready.push_back(key);
+        if let Some(m) = self.0.metrics.get() {
+            m.depth.set(s.ready.len() as i64);
+        }
         drop(s);
         self.0.wake.notify_one();
     }
@@ -133,6 +155,15 @@ impl Queue {
                 if let Some(key) = s.ready.pop_front() {
                     s.dirty.remove(&key);
                     s.processing.insert(key.clone());
+                    if let Some(m) = self.0.metrics.get() {
+                        let now = Instant::now();
+                        if let Some(at) = s.added.remove(&key) {
+                            m.queue_duration
+                                .observe(now.duration_since(at).as_secs_f64());
+                        }
+                        s.started.insert(key.clone(), now);
+                        m.depth.set(s.ready.len() as i64);
+                    }
                     if !s.ready.is_empty() {
                         self.0.wake.notify_one();
                     }
@@ -147,8 +178,16 @@ impl Queue {
     fn done(&self, key: &str) -> bool {
         let mut s = self.0.state.lock().unwrap();
         s.processing.remove(key);
+        if let Some(m) = self.0.metrics.get() {
+            if let Some(at) = s.started.remove(key) {
+                m.work_duration.observe(at.elapsed().as_secs_f64());
+            }
+        }
         if s.dirty.contains(key) {
             s.ready.push_back(key.to_owned());
+            if let Some(m) = self.0.metrics.get() {
+                m.depth.set(s.ready.len() as i64);
+            }
             drop(s);
             self.0.wake.notify_one();
             return false;
@@ -244,6 +283,9 @@ where
                 Err(e) => {
                     let delay = backoffs.lock().unwrap().failed(&key);
                     tracing::warn!("sync {key} failed, retrying in {delay:?}: {e}");
+                    if let Some(m) = q.0.metrics.get() {
+                        m.retries.inc();
+                    }
                     q.add_after(key.clone(), delay);
                 }
             }
@@ -276,6 +318,7 @@ where
     Fut: Future<Output = Result<(), String>>,
 {
     tracing::info!("{name} started");
+    q.instrument(name);
     match run(q, workers, retry, sync).await {}
 }
 
@@ -727,6 +770,65 @@ mod tests {
             b.len(),
             0,
             "a long-lived controller must not leak one entry per key it ever failed on"
+        );
+    }
+    #[test]
+    fn an_instrumented_queue_reports_its_depth_and_deduplicated_adds() {
+        let q = queue();
+        q.instrument("wq-metrics-depth");
+        let m = metrics::Workqueue::new("wq-metrics-depth");
+        q.add("a");
+        q.add("a");
+        q.add("b");
+        assert_eq!(
+            m.adds.get(),
+            2,
+            "a key added twice while waiting is one add, as client-go counts it"
+        );
+        assert_eq!(
+            m.depth.get(),
+            2,
+            "depth is what a stuck controller shows first"
+        );
+    }
+
+    #[tokio::test]
+    async fn taking_and_finishing_a_key_records_its_wait_and_work_and_a_mid_sync_add_is_queued_again(
+    ) {
+        let q = queue();
+        q.instrument("wq-metrics-durations");
+        let m = metrics::Workqueue::new("wq-metrics-durations");
+        q.add("a");
+        let key = q.get().await;
+        assert_eq!(
+            (m.depth.get(), m.queue_duration.get_sample_count()),
+            (0, 1),
+            "taking a key empties the depth and ends its wait"
+        );
+        q.add(key.clone());
+        assert_eq!(m.depth.get(), 0, "a key being processed is not yet waiting");
+        assert!(!q.done(&key));
+        assert_eq!(
+            (m.work_duration.get_sample_count(), m.depth.get()),
+            (1, 1),
+            "the sync that just ended is observed and the replay is waiting"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_sync_counts_a_retry() {
+        let q = queue();
+        q.instrument("wq-metrics-retries");
+        let m = metrics::Workqueue::new("wq-metrics-retries");
+        q.add("a");
+        let task = tokio::spawn(run(q, 1, fixed(Duration::from_millis(10)), |_| async {
+            Err("down".to_owned())
+        }));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        task.abort();
+        assert!(
+            m.retries.get() >= 2,
+            "retries_total is how an operator sees a controller hammering a failing key"
         );
     }
 }

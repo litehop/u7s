@@ -14,6 +14,14 @@ release ends with a `### Benchmark` line linking its stamped
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
 
+### Added
+
+- `u7s-kcm` serves the kube-controller-manager secure port (`--secure-port`, default 10257):
+  `/healthz` open, `/metrics` behind delegated authentication and authorization
+  (`--authentication-kubeconfig`, `--authorization-kubeconfig`, the
+  `extension-apiserver-authentication` ConfigMap), with the HPA controller's seven
+  `horizontal_pod_autoscaler_controller_*` metrics.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

@@ -160,7 +160,7 @@ pub fn parse_spec_request(request: &str) -> Result<Parsed, String> {
     parse_csr_pem(&pem)
 }
 
-fn atv_string(value: &Any) -> Option<String> {
+pub(crate) fn atv_string(value: &Any) -> Option<String> {
     use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
     match value.tag() {
         Tag::Utf8String => value
@@ -179,8 +179,8 @@ fn atv_string(value: &Any) -> Option<String> {
     }
 }
 
-const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
-const OID_ORG: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
+pub(crate) const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+pub(crate) const OID_ORG: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
 
 /// Fails closed on a CN or O in a string type this parser cannot read: it decides identity, so
 /// skipping it could hide an organization the signer later copies verbatim.

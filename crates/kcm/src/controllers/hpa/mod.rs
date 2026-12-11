@@ -15,6 +15,7 @@ pub mod conditions;
 pub mod consistency;
 pub mod label_selector;
 pub mod metrics_calc;
+pub mod monitor;
 pub mod object;
 pub mod quantity;
 pub mod reconcile;
@@ -73,6 +74,7 @@ struct Controller {
 }
 
 pub async fn run(ctx: Ctx) -> Result<(), String> {
+    crate::metrics::hpa::register_all();
     let f = &ctx.hpa;
     let settings = Settings {
         tolerance: f.tolerance,
