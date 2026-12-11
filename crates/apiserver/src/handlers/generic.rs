@@ -1469,7 +1469,10 @@ pub(crate) fn clear_create_status(
     kind: &str,
     obj_body: &mut serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
-    if !has_status_subresource {
+    // Service is registered without a status subresource flag, but upstream's
+    // `svcStrategy.PrepareForCreate` still zeroes `Status`.
+    let is_service = api_version == "v1" && kind == "Service";
+    if !has_status_subresource && !is_service {
         return Ok(());
     }
     let incoming_status = &obj_body["status"];
@@ -5947,7 +5950,9 @@ mod apply_delete_policy_tests {
 
 #[cfg(test)]
 mod set_based_selector_tests {
-    use super::{apply_label_selector, parse_label_selector, LabelSelectorTerm};
+    use super::{
+        apply_label_selector, clear_create_status, parse_label_selector, LabelSelectorTerm,
+    };
 
     fn ok<T>(r: Result<T, crate::status::StatusError>) -> T {
         match r {
@@ -6160,6 +6165,30 @@ mod set_based_selector_tests {
             result.is_empty(),
             "metadata.labels: null must degrade to \"no labels\", not panic or match \
              every selector"
+        );
+    }
+
+    #[test]
+    fn clear_create_status_drops_service_status_despite_no_status_subresource_flag() {
+        let mut body = serde_json::json!({
+            "kind": "Service",
+            "spec": {"type": "ClusterIP"},
+            "status": {"loadBalancer": {"ingress": [{"ip": "1.2.3.4"}]}}
+        });
+        clear_create_status(false, "v1", "Service", &mut body).unwrap();
+        assert!(
+            body.get("status").is_none(),
+            "a client-forged Service status.loadBalancer must not be persisted on create"
+        );
+    }
+
+    #[test]
+    fn clear_create_status_keeps_status_of_kinds_without_status_strategy() {
+        let mut body = serde_json::json!({"status": {"x": 1}});
+        clear_create_status(false, "v1", "ConfigMap", &mut body).unwrap();
+        assert_eq!(
+            body["status"]["x"], 1,
+            "only kinds whose upstream strategy zeroes status may be cleared"
         );
     }
 }

@@ -1474,3 +1474,42 @@ mod grandfathered_through_the_router {
         .await;
     }
 }
+
+#[test]
+fn load_balancer_class_must_be_a_qualified_name_only_for_load_balancer_services() {
+    let lb = |class: &str| svc(json!({"type": "LoadBalancer", "loadBalancerClass": class}));
+    let msgs = |errs: Vec<(String, &'static str, String)>| {
+        errs.into_iter()
+            .filter(|(f, r, _)| f == "spec.loadBalancerClass" && *r == INVALID)
+            .map(|(_, _, m)| m)
+            .collect::<Vec<_>>()
+    };
+
+    let bad = msgs(lb("not valid!"));
+    assert_eq!(bad.len(), 1, "one malformed name part: {bad:#?}");
+    assert!(
+        bad[0].starts_with("Invalid value: \"not valid!\": name part must consist of alphanumeric"),
+        "message must carry upstream's qualified-name text: {}",
+        bad[0]
+    );
+    assert!(
+        msgs(lb("a/b/c"))[0].contains("a qualified name"),
+        "three segments is not a qualified name"
+    );
+    assert!(
+        msgs(lb(""))
+            .iter()
+            .any(|m| m.contains("name part must be non-empty")),
+        "an empty class is a non-nil pointer upstream, so it is validated"
+    );
+    assert!(
+        msgs(lb("example.com/internal-vip")).is_empty(),
+        "a prefixed qualified name is what controllers advertise and must stay accepted"
+    );
+
+    let on_cluster_ip = svc(json!({"type": "ClusterIP", "loadBalancerClass": "not valid!"}));
+    assert!(
+        msgs(on_cluster_ip.clone()).is_empty(),
+        "non-LoadBalancer Services get only the Forbidden error: {on_cluster_ip:#?}"
+    );
+}
