@@ -60,6 +60,25 @@ EOF
 assert "a failed suite node still counts in failures so a broken BeforeSuite cannot read green" \
   "$([ "$(junit_spec_totals "$TMP/suitefail.xml")" = "2 1" ] && echo 1 || echo 0)"
 
+# The printed run summary is what operators and workers read; a "Passed: 0" there
+# for a run whose e2e.txt says "SUCCESS! -- 25 Passed" sends them chasing a failure
+# that did not happen.
+{
+  echo '<testsuites tests="30" disabled="0" errors="0" failures="0" time="1.0">'
+  echo '  <testsuite name="Kubernetes e2e suite" tests="30" disabled="0" skipped="3" errors="0" failures="0">'
+  echo '    <testcase name="[SynchronizedBeforeSuite]" classname="Kubernetes e2e suite" status="passed" time="0.03"></testcase>'
+  echo '    <testcase name="[SynchronizedAfterSuite]" classname="Kubernetes e2e suite" status="passed" time="0.03"></testcase>'
+  for i in $(seq 1 25); do echo "    <testcase name=\"[sig-a] spec $i\" classname=\"Kubernetes e2e suite\" status=\"passed\" time=\"1\"></testcase>"; done
+  for i in 1 2 3; do echo "    <testcase name=\"[sig-b] skipped $i\" classname=\"Kubernetes e2e suite\" status=\"skipped\" time=\"0\"></testcase>"; done
+  echo '  </testsuite>'
+  echo '</testsuites>'
+} > "$TMP/passed25.xml"
+echo "SUCCESS! -- 25 Passed | 0 Failed | 0 Pending | 3181 Skipped" > "$TMP/e2e.txt"
+E2E_PASSED="$(sed -n 's/^SUCCESS! -- \([0-9]*\) Passed.*/\1/p' "$TMP/e2e.txt")"
+SUMMARY="$(print_results_summary "$TMP/passed25.xml")"
+assert "printed summary shows e2e.txt's passed count ($E2E_PASSED), not 0" \
+  "$([ "$(printf '%s\n' "$SUMMARY" | sed -n 's/^  Passed: //p')" = "$E2E_PASSED" ] && echo 1 || echo 0)"
+
 # The script's final line is its exit computation; running it verbatim proves
 # --no-unpack (which skips the junit branch) cannot exit 0 after a failed run.
 SCRIPT_06="$(cd "$(dirname "$0")" && pwd)/06-run-sonobuoy.sh"

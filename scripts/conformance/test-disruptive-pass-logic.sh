@@ -189,6 +189,12 @@ FAKEBIN="$TMP/bin"
 mkdir -p "$FAKEBIN"
 cat > "$FAKEBIN/bash" <<'EOF'
 #!/bin/sh
+case "$*" in
+  *dry-run-spec-count.sh*)
+    echo "$*" >> "$FAKE_DRYRUN_LOG"
+    [ -n "${FAKE_DRYRUN_FAIL:-}" ] && exit 1
+    echo "${FAKE_DISRUPTIVE_SPECS:-11}"; exit 0 ;;
+esac
 echo "$*" >> "$FAKE_BASH_LOG"
 case "$*" in
   *"--pass disruptive"*) echo "  Ran:    11"; echo "  Passed: 11"; echo "  Failed: 0"; exit "${FAKE_DISRUPTIVE_EXIT:-0}" ;;
@@ -198,8 +204,8 @@ EOF
 chmod +x "$FAKEBIN/bash"
 
 run_wrapper() {
-  : > "$TMP/calls.log"
-  FAKE_BASH_LOG="$TMP/calls.log" PATH="$FAKEBIN:$PATH" "$@" > "$TMP/out.log" 2>&1 || return $?
+  : > "$TMP/calls.log"; : > "$TMP/dryrun.log"
+  FAKE_BASH_LOG="$TMP/calls.log" FAKE_DRYRUN_LOG="$TMP/dryrun.log" PATH="$FAKEBIN:$PATH" "$@" > "$TMP/out.log" 2>&1 || return $?
 }
 
 RC=0
@@ -270,6 +276,33 @@ run_wrapper env FAKE_PARALLEL_RAN=0 /bin/bash "$SCRIPT" --focus only-disruptive-
 OUT="$(cat "$TMP/out.log")"
 assert "a --focus pass that legitimately selects 0 specs is not flagged" \
   "$(contains "$OUT" 'RAN 0 SPECS' | tr 01 10)"
+
+# A focus that selects no [Disruptive] spec must not boot a whole sonobuoy run for a 0-spec pass:
+# it costs minutes and prints a misleading "Passed: 0" beside the real counts.
+RC=0
+run_wrapper env FAKE_DISRUPTIVE_SPECS=0 FAKE_PARALLEL_RAN=25 /bin/bash "$SCRIPT" --focus 'Pods should get a host IP' || RC=$?
+OUT="$(cat "$TMP/out.log")"
+assert "focus with no [Disruptive] spec runs only the parallel pass" \
+  "$([ "$(wc -l < "$TMP/calls.log" | tr -d ' ')" = "1" ] && [ "$(contains "$(cat "$TMP/calls.log")" "--pass parallel")" = 1 ] && echo 1 || echo 0)"
+assert "the skip is announced" "$(contains "$OUT" 'disruptive skipped')"
+assert "no misleading disruptive summary line is printed" "$(contains "$OUT" '[disruptive]' | tr 01 10)"
+assert "the parallel pass's real counts are the printed summary" "$(contains "$OUT" '[parallel] Ran: 25 Passed: 25 Failed: 0')"
+assert "skipping the disruptive pass still exits 0 on a clean parallel pass" "$([ "$RC" = 0 ] && echo 1 || echo 0)"
+WANT_LABEL='--label-filter (FeatureGate: isSubsetOf {VolumeAttributesClass, SidecarContainers}) && Disruptive --skip \[Flaky\]'
+assert "the dry-run selects Disruptive specs with the FeatureGate allow-set and [Flaky] skip, as the pass would" \
+  "$(contains "$(cat "$TMP/dryrun.log")" "$WANT_LABEL")"
+RC=0
+run_wrapper env FAKE_DRYRUN_FAIL=1 /bin/bash "$SCRIPT" --focus x || RC=$?
+assert "a failed dry-run fails the script instead of guessing whether to run the disruptive pass" \
+  "$([ "$RC" != 0 ] && [ ! -s "$TMP/calls.log" ] && echo 1 || echo 0)"
+RC=0
+run_wrapper env FAKE_DISRUPTIVE_SPECS=2 /bin/bash "$SCRIPT" --focus 'NoExecuteTaintManager' || RC=$?
+assert "focus selecting [Disruptive] specs still runs both passes" \
+  "$([ "$(wc -l < "$TMP/calls.log" | tr -d ' ')" = "2" ] && echo 1 || echo 0)"
+RC=0
+run_wrapper env FAKE_PARALLEL_RAN=96 /bin/bash "$SCRIPT" || RC=$?
+assert "a bare run never dry-runs: certified-conformance always has [Disruptive] specs" \
+  "$([ ! -s "$TMP/dryrun.log" ] && echo 1 || echo 0)"
 
 # sonobuoy refuses --mode together with --e2e-focus/--e2e-skip. The bare path
 # (apply=0) appends --mode=certified-conformance, so its filter args must never

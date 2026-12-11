@@ -103,6 +103,36 @@ UNSAFE_FOCUS=0
 # these two in sync.
 K8S_VERSION="1.37.3"
 
+# Allow-set for FeatureGate-tagged tests u7s knowingly supports beyond GA.
+# Grow item-by-item as new gates surface, always checking the new gate
+# against upstream's release-1.36 test/conformance/testdata/conformance.yaml
+# for a [Conformance] overlap FIRST -- Go's RE2 has no negative lookahead, so
+# "skip every FeatureGate:* except X" cannot be expressed as an --e2e-skip
+# regex; a curated ginkgo --label-filter allow-set is the correct shape.
+# VolumeAttributesClass is GA-since-1.34 and the ONLY FeatureGate-labeled
+# spec that overlaps [Conformance] at release-1.36 -- the label itself is
+# stale test metadata upstream hasn't removed yet. Ginkgo's
+# isSubsetOf semantics: a spec with no FeatureGate label always matches (the
+# empty set), a spec tagged [FeatureGate:VolumeAttributesClass] matches, any
+# OTHER [FeatureGate:X] is skipped -- this is what stops a Beta-gated spec
+# like HPAConfigurableTolerance (which crashed vendored kcm 14 minutes into a
+# 12.6h --all-e2e run, temp/e2e/0805-2202-conformance) from running at all.
+# SidecarContainers is GA+LockToDefault=true since 1.33 -- same stale-label
+# rationale as VolumeAttributesClass above.
+FEATUREGATE_LABEL_FILTER='FeatureGate: isSubsetOf {VolumeAttributesClass, SidecarContainers}'
+
+# Specs the disruptive pass would select for this focus, counted by an in-VM ginkgo dry-run with
+# the same label filter/skip build_filter_args gives that pass.
+disruptive_spec_count() {
+  local label="Disruptive" skip=()
+  if [ "$UNSAFE_FOCUS" -ne 1 ]; then
+    label="(${FEATUREGATE_LABEL_FILTER}) && Disruptive"
+    skip=(--skip '\[Flaky\]')
+  fi
+  "$(dirname "$0")/dry-run-spec-count.sh" --vm "$VM_NAME" --image "registry.k8s.io/conformance:v${K8S_VERSION}" \
+    --focus "$FOCUS" --label-filter "$label" ${skip[@]+"${skip[@]}"}
+}
+
 # "all" (default) runs two child passes of this script: "disruptive" (--procs 1,
 # only [Disruptive] specs) and "parallel" (everything else). [Disruptive] specs
 # restart kubelets and break exec/logs of concurrently running specs, and ginkgo
@@ -140,12 +170,20 @@ fi
 
 if [ "$PASS" = "all" ]; then
   # Disruptive pass first: run-all.sh resolves "this run's dir" as the newest
-  # temp/e2e/ entry, which should be the main parallel pass. A selection with no
-  # [Disruptive] specs just runs 0 specs in its pass (cheaper than a dry-run).
+  # temp/e2e/ entry, which should be the main parallel pass. A focus that
+  # selects no [Disruptive] spec skips that pass: it would only boot sonobuoy
+  # to run 0 specs and print a "Passed: 0" summary beside the real one.
+  PASSES="$(pass_list "$FOCUS" "$UNSAFE_FOCUS")"
+  DISRUPTIVE_SPECS=1
+  [ -z "$FOCUS" ] || DISRUPTIVE_SPECS="$(disruptive_spec_count)"
+  if [ "$DISRUPTIVE_SPECS" -eq 0 ]; then
+    echo "=== [06] pass: disruptive skipped (focus selects no [Disruptive] spec) ==="
+    PASSES="${PASSES#disruptive }"
+  fi
   PASS_LOG_DIR=$(mktemp -d)
   trap 'rm -rf "$PASS_LOG_DIR"' EXIT
   INFRA_EXIT=0
-  for P in $(pass_list "$FOCUS" "$UNSAFE_FOCUS"); do
+  for P in $PASSES; do
     echo "=== [06] pass: $P ==="
     P_EXIT=0
     bash "$0" ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"} --pass "$P" 2>&1 | tee "$PASS_LOG_DIR/$P.log" || P_EXIT=$?
@@ -154,10 +192,10 @@ if [ "$PASS" = "all" ]; then
     fi
   done
   echo ""
-  echo "=== Combined results (both passes) ==="
+  echo "=== Combined results (all passes) ==="
   TOTAL_FAILED=0
   SPEC_FAILED=0
-  for P in $(pass_list "$FOCUS" "$UNSAFE_FOCUS"); do
+  for P in $PASSES; do
     echo "  [$P] $(grep -E '^  (Ran|Passed|Failed):' "$PASS_LOG_DIR/$P.log" | sed 's/^ *//' | tr -s ' ' | tr '\n' ' ')"
     F=$(sed -n 's/^  Failed: *//p' "$PASS_LOG_DIR/$P.log" | head -1)
     SPEC_FAILED=$(( SPEC_FAILED + ${F:-0} ))
@@ -442,24 +480,6 @@ kubectl --kubeconfig="$KUBECONFIG" -n sonobuoy create secret generic e2e-ssh \
   --from-file=id_ed25519="$(e2e_ssh_key_path "$KUBECONFIG")" \
   --dry-run=client -o yaml | kubectl --kubeconfig="$KUBECONFIG" apply -f -
 SSH_USER="$(limactl shell "$VM_NAME" id -un)"
-
-# Allow-set for FeatureGate-tagged tests u7s knowingly supports beyond GA.
-# Grow item-by-item as new gates surface, always checking the new gate
-# against upstream's release-1.36 test/conformance/testdata/conformance.yaml
-# for a [Conformance] overlap FIRST -- Go's RE2 has no negative lookahead, so
-# "skip every FeatureGate:* except X" cannot be expressed as an --e2e-skip
-# regex; a curated ginkgo --label-filter allow-set is the correct shape.
-# VolumeAttributesClass is GA-since-1.34 and the ONLY FeatureGate-labeled
-# spec that overlaps [Conformance] at release-1.36 -- the label itself is
-# stale test metadata upstream hasn't removed yet. Ginkgo's
-# isSubsetOf semantics: a spec with no FeatureGate label always matches (the
-# empty set), a spec tagged [FeatureGate:VolumeAttributesClass] matches, any
-# OTHER [FeatureGate:X] is skipped -- this is what stops a Beta-gated spec
-# like HPAConfigurableTolerance (which crashed vendored kcm 14 minutes into a
-# 12.6h --all-e2e run, temp/e2e/0805-2202-conformance) from running at all.
-# SidecarContainers is GA+LockToDefault=true since 1.33 -- same stale-label
-# rationale as VolumeAttributesClass above.
-FEATUREGATE_LABEL_FILTER='FeatureGate: isSubsetOf {VolumeAttributesClass, SidecarContainers}'
 
 # Ginkgo v2's --json-report writes a JSON report containing
 # SpecReports[].StartTime/EndTime -- real per-spec wall-clock windows, unlike
@@ -811,12 +831,10 @@ if [ "$UNPACK" -eq 1 ]; then
 
   JUNIT="$UNPACK_DIR/plugins/e2e/results/global/junit_01.xml"
   if [ -f "$JUNIT" ]; then
-    read -r RAN FAILURES < <(junit_spec_totals "$JUNIT")
+    read -r _ FAILURES < <(junit_spec_totals "$JUNIT")
     echo ""
     echo "=== Results summary ==="
-    echo "  Ran:    $RAN"
-    echo "  Passed: $(( RAN - ${FAILURES:-0} ))"
-    echo "  Failed: ${FAILURES:-0}"
+    print_results_summary "$JUNIT"
     if [ "${FAILURES:-0}" -gt 0 ]; then
       echo ""
       echo "  Failing tests:"
