@@ -7,6 +7,13 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Fixed
+
+- A Service type change now drops every field upstream's `dropTypeDependentFields` drops
+  (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
+  `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
+  freed ports; a changed value is rejected (422) instead of silently wiped.
+
 ## [0.5.0] - 2026-12-11
 
 ### Breaking

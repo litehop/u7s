@@ -5239,7 +5239,7 @@ pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
     let old_spec = old.map(|o| &o["spec"]);
     if let Some(old) = old_spec {
-        super::networking_validation::drop_external_name_ip_fields(old, &mut body["spec"]);
+        super::networking_validation::drop_type_dependent_fields(old, &mut body["spec"]);
     }
     // Rejected before any address is taken from the pool; rejecting after would leak it.
     super::defaults::validate_resource_update_or_invalid("", "services", old, body)?;
