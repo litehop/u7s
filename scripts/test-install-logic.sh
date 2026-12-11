@@ -272,9 +272,13 @@ assert_false "(regression guard) install.sh's default --iface detection uses no 
 # without another full VM run to catch it again.
 # ---------------------------------------------------------------------------
 assert_true "install.sh installs the CNI plugins CRI-O's bridge config and flannel's chain reference (bridge host-local loopback portmap) into /opt/cni/bin from the tarball, or nodes sit NotReady with 'failed to find plugin'" \
-  grep -qF 'BIN_DIR=/opt/cni/bin stage_binaries bridge host-local loopback portmap' "$INSTALL"
+  grep -qF 'BIN_DIR=/opt/cni/bin stage_binaries $CNI_PLUGINS' "$INSTALL"
+assert_true "the shared CNI_PLUGINS list (read by the tarball builders) is exactly bridge host-local loopback portmap" \
+  grep -qxF 'CNI_PLUGINS="bridge host-local loopback portmap"' "$INSTALL"
 assert_true "kubectl is staged from the tarball into /usr/local/bin (on PATH, unconditionally for control-plane and worker): install.sh and operators call it unqualified, and /opt/u7s/bin is not on PATH" \
-  grep -qxF 'BIN_DIR=/usr/local/bin stage_binaries kubectl' "$INSTALL"
+  grep -qxF 'BIN_DIR=/usr/local/bin stage_binaries $K8S_CLIENT_BINARIES' "$INSTALL"
+assert_true "the shared K8S_CLIENT_BINARIES list (read by the tarball builders) is exactly kubectl" \
+  grep -qxF 'K8S_CLIENT_BINARIES="kubectl"' "$INSTALL"
 assert_false "install.sh adds no pkgs.k8s.io apt repo or key: its signing key expires and the tarball already carries verified kubectl and CNI plugins" \
   grep -qE 'pkgs\.k8s\.io|signed-by=[^ ]*kubernetes|apt-get install -y kubectl' "$INSTALL"
 
