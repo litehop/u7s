@@ -252,8 +252,8 @@ jobs:
             notes=(--notes-file release-notes/notes.md)
           fi
           # See docs/decisions/distribution-hosting-shape.md.
-          # No --target: the pushed tag already pins the commit, and GITHUB_TOKEN
-          # gets 403 on --target when the tagged commit's workflows differ from main's.
+          # No --target: the pushed tag already pins the commit. --target likely
+          # 403s under GITHUB_TOKEN when the tagged commit's workflows differ from main's.
           gh release create "$VERSION" dist/* \
             --title "$VERSION" \
             "${notes[@]}"

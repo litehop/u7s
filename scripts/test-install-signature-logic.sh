@@ -154,7 +154,7 @@ assert "release workflow signs install.sh (otherwise no install.sh.sig is publis
 gh_create="$(awk '/^ *gh release create /,/"\$\{notes\[@\]\}"/' "$WORKFLOW")"
 assert "release workflow finds the gh release create command (guards the --target check below)" \
   "$(printf '%s' "$gh_create" | drain_grep -q 'gh release create' && echo 1 || echo 0)"
-assert "gh release create passes no --target (GITHUB_TOKEN 403s on it when the tagged commit's workflows differ from main, failing the release; the pushed tag already pins the commit)" \
+assert "gh release create passes no --target" \
   "$(printf '%s' "$gh_create" | drain_grep -q -- '--target' && echo 0 || echo 1)"
 
 # --tarball is a trusted local file (no .sig exists beside a locally built
