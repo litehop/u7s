@@ -2,7 +2,7 @@
 
 Bead: mayor-lzetu (also mayor-wmpve, mayor-fe7pd, mayor-onz07, mayor-4y3by, mayor-a6611)
 
-All six beads' premises are confirmed by a real upstream apiserver, with three refinements: onz07's premise is half wrong (Update-op managers do get ` using <apiVersion>`), a6611's non-nullable null is rejected 422 rather than pruned, and fe7pd's `.` rule is "absent in the old Go object" (omitempty-zero or new list item), not pointer-ness alone.
+Five of the six premises are confirmed by a real upstream apiserver and onz07's is half refuted (Update-op managers do get ` using <apiVersion>`). Refinements: a6611's non-nullable null is rejected 422 rather than pruned, and fe7pd's `.` rule is "absent in the old Go object" (omitempty-zero or new list item), not pointer-ness alone.
 
 ## Method
 
@@ -64,15 +64,15 @@ Cells (all `kubectl create`, mgr `upd`, except f8):
 | f4 Ingress | `f:defaultBackend`, `f:defaultBackend.f:service` | `f:rules:{}`, `f:tls:{}` (atomic lists) |
 | f5 PVC | `f:resources.f:requests` (map) | `f:resources` (non-ptr struct on existing path), `f:dataSource:{}`, `f:selector:{}` (atomic) |
 | f6 HPA v2 | `f:behavior`, `f:behavior.f:scaleDown`, `f:scaleUp` | `f:metrics:{}`, `f:scaleTargetRef` |
-| f7 DaemonSet | `f:updateStrategy.f:rollingUpdate`, `metadata.f:annotations` | `f:updateStrategy` |
-| f7 Job | `f:podFailurePolicy`, `f:successPolicy` (ptrs), container item | `f:template`, `f:rules:{}` (atomic) |
+| f7a DaemonSet | `f:updateStrategy.f:rollingUpdate`, `metadata.f:annotations` | `f:updateStrategy` |
+| f7b Job | `f:podFailurePolicy`, `f:successPolicy` (ptrs), container item | `f:template`, `f:rules:{}` (atomic) |
 | f9 Pod | `f:spec.f:securityContext`, container item, `f:livenessProbe`, `f:httpGet`, container `f:securityContext` | `f:spec`, `f:containers`, `f:resources:{}` |
 | f10 CRD | `f:spec.f:conversion` (ptr) | `f:spec`, `f:names` (non-ptr), `f:versions:{}` |
 | f8 strategic-patch on existing Deployment (upd2 adds container securityContext+livenessProbe and pod affinity) | `f:affinity`, `f:affinity.f:nodeAffinity`, `f:livenessProbe`, `f:livenessProbe.f:httpGet`, container `f:securityContext` | the existing container item `k:{"name":"c"}` has no `.` (not added), `f:template`, `f:spec` |
 
 Key full lines: f8 `upd2 Update apps/v1 {"f:spec":{"f:template":{"f:spec":{"f:affinity":{".":{},"f:nodeAffinity":{".":{},"f:requiredDuringSchedulingIgnoredDuringExecution":{}}},"f:containers":{"k:{\"name\":\"c\"}":{"f:livenessProbe":{".":{},...},"f:securityContext":{".":{},"f:runAsUser":{}}}}}}}}`; f3 `{"f:spec":{"f:internalTrafficPolicy":{},"f:ports":{".":{},"k:{\"port\":80,\"protocol\":\"TCP\"}":{".":{},...}},"f:selector":{},"f:sessionAffinityConfig":{".":{},"f:clientIP":{".":{},"f:timeoutSeconds":{}}},...}}`.
 
-Go pointer-ness data: `core/v1`, `apps/v1`, `batch/v1`, `autoscaling/v1`, `autoscaling/v2`, `networking/v1` `types.go` at tag `kubernetes-1.37.3` (`gh api repos/kubernetes/api/contents/<grp>/types.go?ref=kubernetes-1.37.3`); 256 pointer-typed non-scalar fields listed in the appendix. Consistent with every oracle cell above: each `.` on a struct-valued path in f1-f10 is on a pointer field, an omitempty map/slice, or inside a new list item. Pointer-ness alone is insufficient: the port also needs omitempty and "is the list item new" (already available from the compare). `Selector *metav1.LabelSelector` etc. are listed but atomic in the schema, so they get no `.`.
+Go pointer-ness data: `core/v1`, `apps/v1`, `batch/v1`, `autoscaling/v1`, `autoscaling/v2`, `networking/v1` `types.go` at tag `kubernetes-1.37.3` (`gh api repos/kubernetes/api/contents/<grp>/types.go?ref=kubernetes-1.37.3`); the pointer structs these cells rely on are listed in the appendix. Consistent with every oracle cell above: each `.` on a struct-valued path in f1-f10 is on a pointer field, an omitempty map/slice, or inside a new list item. Pointer-ness alone is insufficient: the port also needs omitempty and "is the list item new" (already available from the compare). `Selector *metav1.LabelSelector` etc. are listed but atomic in the schema, so they get no `.`.
 
 Most likely to change the fix: do not look up a pointer-ness table for non-pointer structs inside newly created list items; the `.` there is data-dependent (container `resources`/`f:resources` has `.` when non-empty inside a created container, not when the container pre-exists).
 
@@ -97,7 +97,7 @@ Message grammar (from `message`, 409, `reason: Conflict`):
 | X6 | upd create@v1 -> m2 Apply@v2 | `conflict with "upd" using autoscaling/v1: .spec.targetCPUUtilizationPercentage` |
 | X7 | upd create@v2 -> m2 Apply@v1 | `conflict with "upd" using autoscaling/v2: .spec.metrics` |
 | X8 | upd create@v2 -> m2 Apply@v2 | `conflict with "upd" using autoscaling/v2: .spec.metrics` |
-| X9 | m1 Apply@v1, `kubectl patch hpa.v1.autoscaling` (editor) -> m2 Apply | `conflict with "editor" using autoscaling/v2: .spec.maxReplicas` (the patch is recorded at autoscaling/v2) |
+| X9 | m1 Apply@v1, `kubectl patch hpa.v1.autoscaling` (editor) -> m2 Apply | `conflict with "editor" using autoscaling/v2: .spec.maxReplicas`. Re-run 2026-12-11T14:28Z on a fresh VM: `kubectl patch hpa.v1.autoscaling -v=6` sends `PATCH /apis/autoscaling/v2/...` (kubectl resolves the resource to the preferred version, ignoring the `.v1` qualifier), so the entry is `editor Update autoscaling/v2`. A raw `PATCH /apis/autoscaling/v1/...` records `editor Update autoscaling/v1`. So the manager's apiVersion is the version of the request path actually sent, consistent with X15 (replace of a v1 manifest -> v1) and X16. A v1-only field patched via kubectl (`targetCPUUtilizationPercentage:70`) was "no change" here because the stored value is already that |
 | X15 | m1 Apply@v2, `kubectl replace` of a v1 manifest (upd) -> m2 Apply@v2 | `conflict with "upd" using autoscaling/v1: .spec.maxReplicas` (entry `upd Update autoscaling/v1`) |
 | X16 | m1 Apply@v1, replace of a v2 manifest (upd) -> m2 Apply@v1 | `conflict with "upd" using autoscaling/v2: .spec.maxReplicas` |
 | X10 | m1, m3 Apply@v2 co-own metrics; editor patch maxReplicas; m2 Apply both | `Apply failed with 3 conflicts: conflicts with "editor" using autoscaling/v2:\n- .spec.maxReplicas\nconflicts with "m1":\n- .spec.metrics\nconflicts with "m3":\n- .spec.metrics` |
@@ -114,7 +114,7 @@ Most likely to change the fix: the "using" suffix must be conditional on the own
 
 ## mayor-4y3by: built-in omitempty maps/slices emptied by apply
 
-Verdict: premise confirmed and general: every built-in omitempty map or slice applied as `{}`/`[]` is stored absent while the applier keeps ownership of the member as `f:X:{}`. Exception: defaults re-create it (HPA v2 `metrics`). Ownership is unchanged vs u7s.
+Verdict: premise confirmed for the cells measured: nodeSelector, tolerations, args, annotations, labels, data, selector, Secret data, and `env`/`ports` applied as `{}`/`[]` are stored absent. The applier keeps `f:X:{}` for maps and for `f:tolerations`/`f:args`, but does NOT own `env`/`ports` (list-map items drop), and `resources` stays a struct `{}` with `f:limits`/`f:requests` owned. A default re-creates it (HPA v2 `metrics`). Other omitempty maps/slices were not measured.
 
 | cell | input | oracle value | managedFields (applier) |
 |---|---|---|---|
@@ -132,7 +132,7 @@ Verdict: premise confirmed and general: every built-in omitempty map or slice ap
 | h-hpa-v2-metrics-emptied | metrics set then `metrics: []` | `metrics` re-defaulted to cpu 80 (default metric re-added) | `f:metrics:{}` kept |
 | h-pod-nodeselector, h-job-... | rejected by Pod/Job immutability (not a usable cell) | n/a | n/a |
 
-Most likely to change the fix: u7s stores `{}` for maps AND nothing special for slices; the fix must cover empty slices too (`tolerations`, `args`, `env`, `ports`, `hostAliases`...), not just maps, and must keep `f:X:{}` owned. HPA v2 `metrics: []` needs defaulting to re-add the 80 default after emptying.
+Most likely to change the fix: the bead text (not re-measured here) reports u7s storing `{}` for maps; the oracle shows slices (`tolerations`, `args`, `env`, `ports`) are stored absent too, so a map-only fix is insufficient, and ownership differs per field (`f:tolerations`/`f:args` kept, `env`/`ports` not owned). HPA v2 `metrics: []` is re-defaulted to cpu 80.
 
 ## mayor-a6611: null on CRD fields
 
@@ -148,7 +148,7 @@ CRD `widgets.oracle.test`, `spec.ns` `{type:string, nullable:true}`, `nn` `{type
 | n15 | a `{ns:null}`, b `{ns:null}` | `ns:null` | both a and b own f:ns (co-owned, no conflict) |
 | n7 | b `{ns:q}`, a applies null (no force) | conflict `conflict with "b": .spec.ns`; value stays q | b owns f:ns |
 | n8 | same with `--force-conflicts` | `ns:null` | only a owns f:ns |
-| n5 | nullable int/bool/object/array/map set (`ni 3, nb true, nobj {x:y}, nlist [a], nmap {k:v}`), then all null | all five keys `null` and present | `{"f:spec":{"f:nb":{},"f:ni":{},"f:nlist":{},"f:nmap":{},"f:nobj":{}}}` (leaf `{}` for the former maps, children dropped) |
+| n5 | nullable int/bool/object/array/map set (`ni 3, nb true, nobj {x:"y"}, nlist [a], nmap {k:v}`), then all null | all five keys `null` and present | `{"f:spec":{"f:nb":{},"f:ni":{},"f:nlist":{},"f:nmap":{},"f:nobj":{}}}` (leaf `{}` for the former maps, children dropped) |
 | n10 | nullable with default: `ndef:q` then null | `ndef:null` (default NOT re-applied) | a owns f:ndef |
 | n3 | non-nullable `nn:x` then `nn:null` | HTTP 422 `spec.nn: Invalid value: "null": spec.nn in body must be of type string: "null"`; object unchanged `nn:x` | a still owns f:nn |
 | n4 | non-nullable null as first apply | 422 same text; object not created | none |
@@ -162,265 +162,41 @@ CRD `widgets.oracle.test`, `spec.ns` `{type:string, nullable:true}`, `nn` `{type
 
 Most likely to change the fix: do not "prune" non-nullable null; it must be rejected by schema validation after the apply merge (422 with the quoted `"null"` message) and leave the object and ownership unchanged. For nullable, store null key + ownership; the nullable-with-default case must not re-default.
 
-## Appendix: pointer-typed struct fields (k8s.io/api tag kubernetes-1.37.3)
+## Appendix: pointer-typed struct fields the fe7pd cells rely on
 
-Extraction: for each `types.go`, `type X struct` tracked by awk, fields matching `\t<Name> *<Type> \`json:"..."` excluding scalar pointers (`int/int32/int64/string/bool/float64`, `metav1.Time`, `metav1.MicroTime`, `metav1.Duration`, `resource.Quantity`, `intstr.IntOrString`). Some listed types are string/enum aliases (e.g. `ScalingPolicySelect`, `PullPolicy`) and leaf scalars; atomic structs listed here do not get `.`.
+From `types.go` at tag `kubernetes-1.37.3` (core/v1, apps/v1, batch/v1, autoscaling/v2, networking/v1), `Type.Field` as declared (pointer to struct). Selector fields and `requiredDuring...` are atomic and get no `.`. CRD `spec.conversion` is from apiextensions and was not checked in source.
 
 ```
-StatefulSetUpdateStrategy.RollingUpdate -> RollingUpdateStatefulSetStrategy
-StatefulSetSpec.Selector -> metav1.LabelSelector
-StatefulSetSpec.PersistentVolumeClaimRetentionPolicy -> StatefulSetPersistentVolumeClaimRetentionPolicy
-StatefulSetSpec.Ordinals -> StatefulSetOrdinals
-DeploymentSpec.Selector -> metav1.LabelSelector
-DeploymentStrategy.RollingUpdate -> RollingUpdateDeployment
-DaemonSetUpdateStrategy.RollingUpdate -> RollingUpdateDaemonSet
-DaemonSetSpec.Selector -> metav1.LabelSelector
-ReplicaSetSpec.Selector -> metav1.LabelSelector
-MetricSpec.Object -> ObjectMetricSource
-MetricSpec.Pods -> PodsMetricSource
-MetricSpec.Resource -> ResourceMetricSource
-MetricSpec.ContainerResource -> ContainerResourceMetricSource
-MetricSpec.External -> ExternalMetricSource
-ObjectMetricSource.Selector -> metav1.LabelSelector
-PodsMetricSource.Selector -> metav1.LabelSelector
-ExternalMetricSource.MetricSelector -> metav1.LabelSelector
-MetricStatus.Object -> ObjectMetricStatus
-MetricStatus.Pods -> PodsMetricStatus
-MetricStatus.Resource -> ResourceMetricStatus
-MetricStatus.ContainerResource -> ContainerResourceMetricStatus
-MetricStatus.External -> ExternalMetricStatus
-ObjectMetricStatus.Selector -> metav1.LabelSelector
-PodsMetricStatus.Selector -> metav1.LabelSelector
-ExternalMetricStatus.MetricSelector -> metav1.LabelSelector
-HorizontalPodAutoscalerSpec.Behavior -> HorizontalPodAutoscalerBehavior
-MetricSpec.Object -> ObjectMetricSource
-MetricSpec.Pods -> PodsMetricSource
-MetricSpec.Resource -> ResourceMetricSource
-MetricSpec.ContainerResource -> ContainerResourceMetricSource
-MetricSpec.External -> ExternalMetricSource
-HorizontalPodAutoscalerBehavior.ScaleUp -> HPAScalingRules
-HorizontalPodAutoscalerBehavior.ScaleDown -> HPAScalingRules
-HPAScalingRules.SelectPolicy -> ScalingPolicySelect
-MetricIdentifier.Selector -> metav1.LabelSelector
-MetricStatus.Object -> ObjectMetricStatus
-MetricStatus.Pods -> PodsMetricStatus
-MetricStatus.Resource -> ResourceMetricStatus
-MetricStatus.ContainerResource -> ContainerResourceMetricStatus
-MetricStatus.External -> ExternalMetricStatus
-PodFailurePolicyRule.OnExitCodes -> PodFailurePolicyOnExitCodesRequirement
-JobSpec.PodFailurePolicy -> PodFailurePolicy
-JobSpec.SuccessPolicy -> SuccessPolicy
-JobSpec.Selector -> metav1.LabelSelector
-JobSpec.CompletionMode -> CompletionMode
-JobSpec.PodReplacementPolicy -> PodReplacementPolicy
-JobSpec.Scheduling -> JobSchedulingConfiguration
-JobSchedulingConfiguration.SchedulingPolicy -> schedulingv1alpha3.WorkloadPodGroupSchedulingPolicy
-JobSchedulingConfiguration.SchedulingConstraints -> schedulingv1alpha3.WorkloadPodGroupSchedulingConstraints
-JobSchedulingConfiguration.DisruptionMode -> schedulingv1alpha3.WorkloadPodGroupDisruptionMode
-JobStatus.UncountedTerminatedPods -> UncountedTerminatedPods
-VolumeSource.HostPath -> HostPathVolumeSource
-VolumeSource.EmptyDir -> EmptyDirVolumeSource
-VolumeSource.GCEPersistentDisk -> GCEPersistentDiskVolumeSource
-VolumeSource.AWSElasticBlockStore -> AWSElasticBlockStoreVolumeSource
-VolumeSource.GitRepo -> GitRepoVolumeSource
-VolumeSource.Secret -> SecretVolumeSource
-VolumeSource.NFS -> NFSVolumeSource
-VolumeSource.ISCSI -> ISCSIVolumeSource
-VolumeSource.Glusterfs -> GlusterfsVolumeSource
-VolumeSource.PersistentVolumeClaim -> PersistentVolumeClaimVolumeSource
-VolumeSource.RBD -> RBDVolumeSource
-VolumeSource.FlexVolume -> FlexVolumeSource
-VolumeSource.Cinder -> CinderVolumeSource
-VolumeSource.CephFS -> CephFSVolumeSource
-VolumeSource.Flocker -> FlockerVolumeSource
-VolumeSource.DownwardAPI -> DownwardAPIVolumeSource
-VolumeSource.FC -> FCVolumeSource
-VolumeSource.AzureFile -> AzureFileVolumeSource
-VolumeSource.ConfigMap -> ConfigMapVolumeSource
-VolumeSource.VsphereVolume -> VsphereVirtualDiskVolumeSource
-VolumeSource.Quobyte -> QuobyteVolumeSource
-VolumeSource.AzureDisk -> AzureDiskVolumeSource
-VolumeSource.PhotonPersistentDisk -> PhotonPersistentDiskVolumeSource
-VolumeSource.Projected -> ProjectedVolumeSource
-VolumeSource.PortworxVolume -> PortworxVolumeSource
-VolumeSource.ScaleIO -> ScaleIOVolumeSource
-VolumeSource.StorageOS -> StorageOSVolumeSource
-VolumeSource.CSI -> CSIVolumeSource
-VolumeSource.Ephemeral -> EphemeralVolumeSource
-VolumeSource.Image -> ImageVolumeSource
-PersistentVolumeSource.GCEPersistentDisk -> GCEPersistentDiskVolumeSource
-PersistentVolumeSource.AWSElasticBlockStore -> AWSElasticBlockStoreVolumeSource
-PersistentVolumeSource.HostPath -> HostPathVolumeSource
-PersistentVolumeSource.Glusterfs -> GlusterfsPersistentVolumeSource
-PersistentVolumeSource.NFS -> NFSVolumeSource
-PersistentVolumeSource.RBD -> RBDPersistentVolumeSource
-PersistentVolumeSource.ISCSI -> ISCSIPersistentVolumeSource
-PersistentVolumeSource.Cinder -> CinderPersistentVolumeSource
-PersistentVolumeSource.CephFS -> CephFSPersistentVolumeSource
-PersistentVolumeSource.FC -> FCVolumeSource
-PersistentVolumeSource.Flocker -> FlockerVolumeSource
-PersistentVolumeSource.FlexVolume -> FlexPersistentVolumeSource
-PersistentVolumeSource.AzureFile -> AzureFilePersistentVolumeSource
-PersistentVolumeSource.VsphereVolume -> VsphereVirtualDiskVolumeSource
-PersistentVolumeSource.Quobyte -> QuobyteVolumeSource
-PersistentVolumeSource.AzureDisk -> AzureDiskVolumeSource
-PersistentVolumeSource.PhotonPersistentDisk -> PhotonPersistentDiskVolumeSource
-PersistentVolumeSource.PortworxVolume -> PortworxVolumeSource
-PersistentVolumeSource.ScaleIO -> ScaleIOPersistentVolumeSource
-PersistentVolumeSource.Local -> LocalVolumeSource
-PersistentVolumeSource.StorageOS -> StorageOSPersistentVolumeSource
-PersistentVolumeSource.CSI -> CSIPersistentVolumeSource
-PersistentVolumeSpec.ClaimRef -> ObjectReference
-PersistentVolumeSpec.VolumeMode -> PersistentVolumeMode
-PersistentVolumeSpec.NodeAffinity -> VolumeNodeAffinity
-VolumeNodeAffinity.Required -> NodeSelector
-PersistentVolumeClaimSpec.Selector -> metav1.LabelSelector
-PersistentVolumeClaimSpec.VolumeMode -> PersistentVolumeMode
-PersistentVolumeClaimSpec.DataSource -> TypedLocalObjectReference
-PersistentVolumeClaimSpec.DataSourceRef -> TypedObjectReference
-PersistentVolumeClaimStatus.ModifyVolumeStatus -> ModifyVolumeStatus
-PersistentVolumeClaimStatus.HealthStatus -> VolumeHealthStatus
-HostPathVolumeSource.Type -> HostPathType
-RBDVolumeSource.SecretRef -> LocalObjectReference
-RBDPersistentVolumeSource.SecretRef -> SecretReference
-CinderVolumeSource.SecretRef -> LocalObjectReference
-CinderPersistentVolumeSource.SecretRef -> SecretReference
-CephFSVolumeSource.SecretRef -> LocalObjectReference
-CephFSPersistentVolumeSource.SecretRef -> SecretReference
-FlexPersistentVolumeSource.SecretRef -> SecretReference
-FlexVolumeSource.SecretRef -> LocalObjectReference
-ISCSIVolumeSource.SecretRef -> LocalObjectReference
-ISCSIPersistentVolumeSource.SecretRef -> SecretReference
-AzureDiskVolumeSource.CachingMode -> AzureDataDiskCachingMode
-AzureDiskVolumeSource.Kind -> AzureDataDiskKind
-ScaleIOVolumeSource.SecretRef -> LocalObjectReference
-ScaleIOPersistentVolumeSource.SecretRef -> SecretReference
-StorageOSVolumeSource.SecretRef -> LocalObjectReference
-StorageOSPersistentVolumeSource.SecretRef -> ObjectReference
-ClusterTrustBundleProjection.LabelSelector -> metav1.LabelSelector
-VolumeProjection.Secret -> SecretProjection
-VolumeProjection.DownwardAPI -> DownwardAPIProjection
-VolumeProjection.ConfigMap -> ConfigMapProjection
-VolumeProjection.ServiceAccountToken -> ServiceAccountTokenProjection
-VolumeProjection.ClusterTrustBundle -> ClusterTrustBundleProjection
-VolumeProjection.PodCertificate -> PodCertificateProjection
-CSIPersistentVolumeSource.ControllerPublishSecretRef -> SecretReference
-CSIPersistentVolumeSource.NodeStageSecretRef -> SecretReference
-CSIPersistentVolumeSource.NodePublishSecretRef -> SecretReference
-CSIPersistentVolumeSource.ControllerExpandSecretRef -> SecretReference
-CSIPersistentVolumeSource.NodeExpandSecretRef -> SecretReference
-CSIVolumeSource.NodePublishSecretRef -> LocalObjectReference
-EphemeralVolumeSource.VolumeClaimTemplate -> PersistentVolumeClaimTemplate
-VolumeMount.RecursiveReadOnly -> RecursiveReadOnlyMode
-VolumeMount.MountPropagation -> MountPropagationMode
-EnvVar.ValueFrom -> EnvVarSource
-EnvVarSource.FieldRef -> ObjectFieldSelector
-EnvVarSource.ResourceFieldRef -> ResourceFieldSelector
-EnvVarSource.ConfigMapKeyRef -> ConfigMapKeySelector
-EnvVarSource.SecretKeyRef -> SecretKeySelector
-EnvVarSource.FileKeyRef -> FileKeySelector
-EnvFromSource.ConfigMapRef -> ConfigMapEnvSource
-EnvFromSource.SecretRef -> SecretEnvSource
-HTTPGetAction.Protocol -> HTTPProtocol
-GRPCAction.Mode -> GRPCProbeMode
-Container.RestartPolicy -> ContainerRestartPolicy
-Container.LivenessProbe -> Probe
-Container.ReadinessProbe -> Probe
-Container.StartupProbe -> Probe
-Container.Lifecycle -> Lifecycle
-Container.SecurityContext -> SecurityContext
-ProbeHandler.Exec -> ExecAction
-ProbeHandler.HTTPGet -> HTTPGetAction
-ProbeHandler.TCPSocket -> TCPSocketAction
-ProbeHandler.GRPC -> GRPCAction
-LifecycleHandler.Exec -> ExecAction
-LifecycleHandler.HTTPGet -> HTTPGetAction
-LifecycleHandler.TCPSocket -> TCPSocketAction
-LifecycleHandler.Sleep -> SleepAction
-Lifecycle.PostStart -> LifecycleHandler
-Lifecycle.PreStop -> LifecycleHandler
-Lifecycle.StopSignal -> Signal
-ContainerState.Waiting -> ContainerStateWaiting
-ContainerState.Running -> ContainerStateRunning
-ContainerState.Terminated -> ContainerStateTerminated
-ContainerStatus.Resources -> ResourceRequirements
-ContainerStatus.User -> ContainerUser
-ContainerStatus.StopSignal -> Signal
-ContainerUser.Linux -> LinuxContainerUser
-VolumeMountStatus.RecursiveReadOnly -> RecursiveReadOnlyMode
-VolumeMountStatus.VolumeStatus -> VolumeStatus
-VolumeStatus.Image -> ImageVolumeStatus
-ContainerRestartRule.ExitCodes -> ContainerRestartRuleOnExitCodes
-Affinity.NodeAffinity -> NodeAffinity
-Affinity.PodAffinity -> PodAffinity
-Affinity.PodAntiAffinity -> PodAntiAffinity
-PodAffinityTerm.LabelSelector -> metav1.LabelSelector
-PodAffinityTerm.NamespaceSelector -> metav1.LabelSelector
-NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution -> NodeSelector
-PodSpec.SecurityContext -> PodSecurityContext
-PodSpec.Affinity -> Affinity
-PodSpec.DNSConfig -> PodDNSConfig
-PodSpec.PreemptionPolicy -> PreemptionPolicy
-PodSpec.OS -> PodOS
-PodSpec.Resources -> ResourceRequirements
-PodSpec.SchedulingGroup -> PodSchedulingGroup
-TopologySpreadConstraint.LabelSelector -> metav1.LabelSelector
-TopologySpreadConstraint.NodeAffinityPolicy -> NodeInclusionPolicy
-TopologySpreadConstraint.NodeTaintsPolicy -> NodeInclusionPolicy
-PodSecurityContext.SELinuxOptions -> SELinuxOptions
-PodSecurityContext.WindowsOptions -> WindowsSecurityContextOptions
-PodSecurityContext.SupplementalGroupsPolicy -> SupplementalGroupsPolicy
-PodSecurityContext.FSGroupChangePolicy -> PodFSGroupChangePolicy
-PodSecurityContext.SeccompProfile -> SeccompProfile
-PodSecurityContext.AppArmorProfile -> AppArmorProfile
-PodSecurityContext.SELinuxChangePolicy -> PodSELinuxChangePolicy
-EphemeralContainerCommon.RestartPolicy -> ContainerRestartPolicy
-EphemeralContainerCommon.LivenessProbe -> Probe
-EphemeralContainerCommon.ReadinessProbe -> Probe
-EphemeralContainerCommon.StartupProbe -> Probe
-EphemeralContainerCommon.Lifecycle -> Lifecycle
-EphemeralContainerCommon.SecurityContext -> SecurityContext
-PodStatus.ExtendedResourceClaimStatus -> PodExtendedResourceClaimStatus
-PodStatus.Resources -> ResourceRequirements
-ReplicationControllerSpec.Template -> PodTemplateSpec
-SessionAffinityConfig.ClientIP -> ClientIPConfig
-LoadBalancerIngress.IPMode -> LoadBalancerIPMode
-ServiceSpec.SessionAffinityConfig -> SessionAffinityConfig
-ServiceSpec.IPFamilyPolicy -> IPFamilyPolicy
-ServiceSpec.InternalTrafficPolicy -> ServiceInternalTrafficPolicy
-EndpointAddress.TargetRef -> ObjectReference
-NodeSpec.ConfigSource -> NodeConfigSource
-NodeSpec.PodPreemptionPolicy -> NodePodPreemptionPolicy
-NodeConfigSource.ConfigMap -> ConfigMapNodeConfigSource
-NodeRuntimeHandler.Features -> NodeRuntimeHandlerFeatures
-NodeSystemInfo.Swap -> NodeSwapStatus
-NodeConfigStatus.Assigned -> NodeConfigSource
-NodeConfigStatus.Active -> NodeConfigSource
-NodeConfigStatus.LastKnownGood -> NodeConfigSource
-NodeStatus.Config -> NodeConfigStatus
-NodeStatus.Features -> NodeFeatures
-PodSignature.PodController -> metav1.OwnerReference
-Preconditions.UID -> types.UID
-Event.Series -> EventSeries
-Event.Related -> ObjectReference
-ResourceQuotaSpec.ScopeSelector -> ScopeSelector
-DownwardAPIVolumeFile.FieldRef -> ObjectFieldSelector
-DownwardAPIVolumeFile.ResourceFieldRef -> ResourceFieldSelector
-SecurityContext.Capabilities -> Capabilities
-SecurityContext.SELinuxOptions -> SELinuxOptions
-SecurityContext.WindowsOptions -> WindowsSecurityContextOptions
-SecurityContext.ProcMount -> ProcMountType
-SecurityContext.SeccompProfile -> SeccompProfile
-SecurityContext.AppArmorProfile -> AppArmorProfile
-NetworkPolicyPort.Protocol -> v1.Protocol
-NetworkPolicyPeer.PodSelector -> metav1.LabelSelector
-NetworkPolicyPeer.NamespaceSelector -> metav1.LabelSelector
-NetworkPolicyPeer.IPBlock -> IPBlock
-IngressSpec.DefaultBackend -> IngressBackend
-IngressRuleValue.HTTP -> HTTPIngressRuleValue
-HTTPIngressPath.PathType -> PathType
-IngressBackend.Service -> IngressServiceBackend
-IngressBackend.Resource -> v1.TypedLocalObjectReference
-IngressClassSpec.Parameters -> IngressClassParametersReference
-IPAddressSpec.ParentRef -> ParentReference
+Affinity.NodeAffinity
+Container.Lifecycle
+Container.LivenessProbe
+Container.ReadinessProbe
+Container.SecurityContext
+DaemonSetUpdateStrategy.RollingUpdate
+DeploymentSpec.Selector
+DeploymentStrategy.RollingUpdate
+HorizontalPodAutoscalerBehavior.ScaleDown
+HorizontalPodAutoscalerBehavior.ScaleUp
+HorizontalPodAutoscalerSpec.Behavior
+IngressBackend.Service
+IngressSpec.DefaultBackend
+JobSpec.PodFailurePolicy
+JobSpec.SuccessPolicy
+Lifecycle.PreStop
+LifecycleHandler.Exec
+PersistentVolumeClaimSpec.DataSource
+PersistentVolumeClaimSpec.Selector
+PodSecurityContext.SELinuxOptions
+PodSpec.Affinity
+PodSpec.SecurityContext
+ProbeHandler.Exec
+ProbeHandler.HTTPGet
+SecurityContext.Capabilities
+ServiceSpec.SessionAffinityConfig
+SessionAffinityConfig.ClientIP
+StatefulSetSpec.Ordinals
+StatefulSetSpec.PersistentVolumeClaimRetentionPolicy
+StatefulSetUpdateStrategy.RollingUpdate
+VolumeSource.ConfigMap
+VolumeSource.EmptyDir
 ```
