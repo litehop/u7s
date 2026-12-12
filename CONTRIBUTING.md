@@ -43,7 +43,10 @@ rules, and which house rule each enforces, are in
 2. Keep the diff scoped to that bead — do not bundle unrelated changes.
 3. Run the project's tests and lints before opening the PR (see `CLAUDE.md`
    for the commands).
-4. Open the PR against `main`.
+4. For a user-visible change (install, manifests, API behaviour, flags), add
+   a changelog fragment `changelog.d/<bead-or-slug>.md`; do not edit
+   `CHANGELOG.md` (see [`changelog.d/README.md`](changelog.d/README.md)).
+5. Open the PR against `main`.
 
 A `critical-reviewer` pass runs against every PR from a worker branch and
 posts a verdict. The mayor merges any PR whose latest verdict is `LGTM` or
