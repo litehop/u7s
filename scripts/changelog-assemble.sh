@@ -4,7 +4,7 @@
 # empty `## [Unreleased]`, and deletes the consumed fragments.
 #
 # Fragment format (changelog.d/<bead-or-slug>.md): the first line is the section
-# name (Breaking, Added, Changed, Fixed or Security); the rest is the entry,
+# name (Breaking, Added, Changed, Fixed, Security or Benchmark); the rest is the entry,
 # starting with a `- ` bullet. Entries of one section are merged under a single
 # heading, so duplicate headings in [Unreleased] are folded too.
 #
@@ -21,7 +21,7 @@ fi
 version="${version#v}"
 file="${2:-$root/CHANGELOG.md}"
 fragdir="${3:-$root/changelog.d}"
-sections="Breaking Added Changed Fixed Security"
+sections="Breaking Added Changed Fixed Security Benchmark"
 
 die() { echo "error: $*" >&2; exit 1; }
 

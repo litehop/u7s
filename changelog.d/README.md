@@ -3,8 +3,8 @@
 A PR with a user-visible change adds one file here, `changelog.d/<bead-or-slug>.md`,
 instead of editing `CHANGELOG.md` (concurrent edits conflict on every merge).
 
-The first line is the section: `Breaking`, `Added`, `Changed`, `Fixed` or
-`Security`. The rest is the entry, starting with a `- ` bullet:
+The first line is the section: `Breaking`, `Added`, `Changed`, `Fixed`, `Security` or
+`Benchmark`. The rest is the entry, starting with a `- ` bullet:
 
 ```
 Fixed

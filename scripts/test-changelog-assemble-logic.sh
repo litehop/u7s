@@ -108,6 +108,13 @@ printf '# Changelog\n\n## [Unreleased]\n\n## [0.5.0] - 2026-12-11\n\n- old\n' > 
 rc=0; run 1.0.0 "$tmp/w/CHANGELOG.md" "$tmp/w/frags" || rc=$?
 assert "empty release is refused (an empty section fails the release workflow later)" "$([ "$rc" != 0 ] && ! grep -q '^## \[1.0.0\]' "$tmp/w/CHANGELOG.md" && echo 1 || echo 0)"
 
+setup
+printf '# Changelog\n\n## [Unreleased]\n\n### Benchmark\n\n- bench line\n\n### Added\n\n- a thing\n\n## [0.5.0] - 2026-12-11\n\n- old\n' > "$tmp/w/CHANGELOG.md"
+rm -f "$tmp/w/frags"/*-slug.md
+rc=0; run 1.0.0 "$tmp/w/CHANGELOG.md" "$tmp/w/frags" || rc=$?
+rel="$(bash "$SECTION" 1.0.0 "$tmp/w/CHANGELOG.md" 2>/dev/null || true)"
+assert "### Benchmark in Unreleased is accepted and ends the release section (minor releases end with it; rejecting it blocks their release)" "$([ "$rc" = 0 ] && [ "$(printf '%s\n' "$rel" | grep '^### ' | tail -n 1)" = '### Benchmark' ] && printf '%s' "$rel" | drain_grep -q 'bench line' && echo 1 || echo 0)"
+
 rc=0; bash "$SCRIPT" >/dev/null 2>&1 || rc=$?
 assert "no version argument fails" "$([ "$rc" != 0 ] && echo 1 || echo 0)"
 setup
