@@ -39,6 +39,9 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- A Service or ReplicationController written with `spec.selector: {}` stores no selector, as
+  upstream does. Empty maps are now dropped from built-in kinds by the field's Go `omitempty`
+  tag instead of by OpenAPI type, so a map field without `omitempty` would keep its `{}`.
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
   response header, as client-go does, instead of reading the delay from the
   Status body.

@@ -125,6 +125,41 @@ static BUILTIN_ATOMICS: LazyLock<PathTable> =
 static BUILTIN_MAPS: LazyLock<PathTable> =
     LazyLock::new(|| path_table(include_str!("../data/ssa-map-paths.txt")));
 
+/// Built-in map fields (atomic or not) whose Go field carries `json:",omitempty"`, in the same
+/// form. `scripts/ssa-map-owners.jq` lists every map field with the struct that declares it;
+/// `ssa-go-omitempty.txt` is that struct field's tag read from the Go types.
+static BUILTIN_OMIT_EMPTY: LazyLock<PathTable> = LazyLock::new(|| {
+    omit_empty_table(
+        include_str!("../data/ssa-map-owners.txt"),
+        include_str!("../data/ssa-go-omitempty.txt"),
+    )
+});
+
+fn omit_empty_table(owners: &'static str, go_tags: &'static str) -> PathTable {
+    let tags: HashMap<(&str, &str), bool> = go_tags
+        .lines()
+        .filter_map(|l| {
+            let mut p = l.split(' ');
+            Some(((p.next()?, p.next()?), p.next()? == "omitempty"))
+        })
+        .collect();
+    let mut m: PathTable = HashMap::new();
+    for line in owners.lines() {
+        let mut p = line.splitn(4, ' ');
+        if let (Some(api), Some(kind), Some(path), Some(owner)) =
+            (p.next(), p.next(), p.next(), p.next())
+        {
+            let field = path.rsplit('.').next().unwrap_or(path);
+            if tags.get(&(owner, field)) == Some(&true) {
+                m.entry(&line[..api.len() + 1 + kind.len()])
+                    .or_default()
+                    .insert(path);
+            }
+        }
+    }
+    m
+}
+
 /// Where the object's fields are atomic or maps: a CRD's schema, or the built-in tables for
 /// its kind.
 #[derive(Clone, Copy)]
@@ -132,25 +167,28 @@ struct Shape<'a> {
     schema: Option<&'a Value>,
     builtin: Option<&'static HashSet<&'static str>>,
     builtin_maps: Option<&'static HashSet<&'static str>>,
+    omit_empty: Option<&'static HashSet<&'static str>>,
 }
 
 impl<'a> Shape<'a> {
     fn of(obj: &Value, schema: Option<&'a Value>) -> Self {
-        let (builtin, builtin_maps) =
+        let (builtin, builtin_maps, omit_empty) =
             match (obj["apiVersion"].as_str(), obj["kind"].as_str(), schema) {
                 (Some(api), Some(kind), None) => {
                     let key = format!("{api} {kind}");
                     (
                         BUILTIN_ATOMICS.get(key.as_str()),
                         BUILTIN_MAPS.get(key.as_str()),
+                        BUILTIN_OMIT_EMPTY.get(key.as_str()),
                     )
                 }
-                _ => (None, None),
+                _ => (None, None, None),
             };
         Shape {
             schema,
             builtin,
             builtin_maps,
+            omit_empty,
         }
     }
 
@@ -175,36 +213,28 @@ impl<'a> Shape<'a> {
 }
 
 impl Shape<'_> {
-    /// Built-in map fields Go serializes with `omitempty`: an empty one is stored absent.
-    /// `nodeSelector` is the one such field in the atomic table.
-    fn omits_empty(&self, dotted: &str, kind: &str) -> bool {
-        if self.schema.is_some() {
-            return false;
-        }
-        self.builtin_maps.is_some_and(|set| set.contains(dotted))
-            || (self.builtin.is_some_and(|set| set.contains(dotted))
-                && (dotted.ends_with("template.spec.nodeSelector")
-                    || dotted == "scheduling.nodeSelector"
-                    || (dotted == "spec.nodeSelector" && kind == "Pod")))
+    /// Built-in map fields whose Go json tag has `omitempty`: an empty one is stored absent.
+    fn omits_empty(&self, dotted: &str) -> bool {
+        self.omit_empty.is_some_and(|set| set.contains(dotted))
     }
 }
 
 /// Drop every empty built-in omitempty map from `v`, as the typed round trip of a write does.
-fn strip_empty_maps(v: &mut Value, dotted: &str, shape: Shape<'_>, kind: &str) {
+fn strip_empty_maps(v: &mut Value, dotted: &str, shape: Shape<'_>) {
     match v {
         Value::Object(m) => {
             m.retain(|k, child| {
                 let d = join(dotted, k);
-                if child.as_object().is_some_and(Map::is_empty) && shape.omits_empty(&d, kind) {
+                if child.as_object().is_some_and(Map::is_empty) && shape.omits_empty(&d) {
                     return false;
                 }
-                strip_empty_maps(child, &d, shape, kind);
+                strip_empty_maps(child, &d, shape);
                 true
             });
         }
         Value::Array(items) => {
             for item in items {
-                strip_empty_maps(item, dotted, shape, kind);
+                strip_empty_maps(item, dotted, shape);
             }
         }
         _ => {}
@@ -1369,9 +1399,8 @@ pub(crate) fn record_update(
     after: &mut Value,
     req: &Request<'_>,
 ) -> Result<(), crate::status::StatusError> {
-    let kind = after["kind"].as_str().unwrap_or("").to_string();
     let shape = Shape::of(after, req.schema);
-    strip_empty_maps(after, "", shape, &kind);
+    strip_empty_maps(after, "", shape);
     let here = compare(&extract(before, req.schema), &extract(after, req.schema));
     let changed = here.touched.clone();
 
@@ -4898,6 +4927,39 @@ mod tests {
         );
     }
 
+    /// Go declares `Service.spec.selector` and `ReplicationController.spec.selector` as
+    /// `omitempty` maps, so upstream stores `selector: {}` absent. The selector is atomic, which
+    /// the earlier OpenAPI-map-type rule skipped; a client reading it back saw `{}` where
+    /// upstream's answer is no field.
+    #[test]
+    fn atomic_omitempty_selectors_are_stored_absent_when_written_empty() {
+        for (api, kind) in [("v1", "Service"), ("v1", "ReplicationController")] {
+            let obj = json!({"apiVersion": api, "kind": kind, "metadata": {"name": "s"},
+                "spec": {"selector": {}}});
+            let live = created_by("upd", obj);
+            assert!(live["spec"].get("selector").is_none(), "{kind}: {live}");
+        }
+    }
+
+    /// An empty map in a field Go tags without `omitempty` must survive as `{}`: stripping it
+    /// would hide a field the client sent and upstream returns.
+    #[test]
+    fn empty_map_without_omitempty_is_kept_and_with_omitempty_is_stripped() {
+        let table: &'static PathTable = Box::leak(Box::new(omit_empty_table(
+            "v1 Thing spec.always T\nv1 Thing spec.maybe T\n",
+            "T always keep\nT maybe omitempty\n",
+        )));
+        let shape = Shape {
+            schema: None,
+            builtin: None,
+            builtin_maps: None,
+            omit_empty: table.get("v1 Thing"),
+        };
+        let mut obj = json!({"spec": {"always": {}, "maybe": {}}});
+        strip_empty_maps(&mut obj, "", shape);
+        assert_eq!(obj, json!({"spec": {"always": {}}}));
+    }
+
     /// data{a,b} created by `upd`, data{c} applied by `app`: the state before the emptying
     /// write in oracle cells C2a/C2d.
     fn upd_and_app_own_data() -> Value {
@@ -5293,5 +5355,108 @@ mod tests {
         let got = ok(call(&router, "GET", &format!("{CMS}/c"), JSON, &json!({})).await).await;
         assert_no_field(&got, "data", "iv2a");
         assert!(got["metadata"].get("managedFields").is_none(), "{got}");
+    }
+}
+
+#[cfg(test)]
+mod omitempty_table_tests {
+    use super::*;
+
+    const RESEARCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../temp/research");
+
+    /// Go source (k8s.io/api, apimachinery and apiextensions-apiserver v0.37.3) declaring a
+    /// swagger definition.
+    fn go_file(def: &str) -> String {
+        let name = if def.starts_with("io.k8s.apimachinery.pkg.apis.meta.v1.") {
+            "apimachinery-meta-v1-types".to_string()
+        } else if def.contains("apiextensions.v1.") {
+            "apiext-v1-jsonschema".to_string()
+        } else {
+            let rest = def.strip_prefix("io.k8s.api.").unwrap();
+            let mut p = rest.split('.');
+            format!("api-{}-{}-types", p.next().unwrap(), p.next().unwrap())
+        };
+        format!("{RESEARCH}/{name}-0.37.3.go")
+    }
+
+    /// `omitempty` or `keep` for the field with json name `json_name` in Go struct `def`.
+    fn go_tag(src: &str, def: &str, json_name: &str) -> Option<&'static str> {
+        let ty = def.rsplit('.').next().unwrap();
+        let head = format!("type {ty} struct {{");
+        let body = src.lines().skip_while(|l| *l != head).skip(1);
+        for line in body.take_while(|l| *l != "}") {
+            let Some(tag) = line.split("json:\"").nth(1) else {
+                continue;
+            };
+            let tag = tag.split('"').next().unwrap();
+            let mut parts = tag.split(',');
+            if parts.next() == Some(json_name) {
+                return Some(if parts.any(|o| o == "omitempty") {
+                    "omitempty"
+                } else {
+                    "keep"
+                });
+            }
+        }
+        None
+    }
+
+    fn owners() -> BTreeSet<(&'static str, &'static str)> {
+        include_str!("../data/ssa-map-owners.txt")
+            .lines()
+            .map(|l| {
+                let mut p = l.splitn(4, ' ');
+                let path = p.nth(2).unwrap();
+                (p.next().unwrap(), path.rsplit('.').next().unwrap())
+            })
+            .collect()
+    }
+
+    /// Rewrites `ssa-go-omitempty.txt` from the Go sources cached in `temp/research/`.
+    #[test]
+    #[ignore = "regenerates a checked-in file from temp/research"]
+    fn regenerate_go_omitempty() {
+        let mut out = String::new();
+        for (def, field) in owners() {
+            let src = std::fs::read_to_string(go_file(def)).unwrap();
+            let tag = go_tag(&src, def, field).unwrap_or_else(|| panic!("{def}.{field} not in Go"));
+            out.push_str(&format!("{def} {field} {tag}\n"));
+        }
+        std::fs::write(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/data/ssa-go-omitempty.txt"),
+            out,
+        )
+        .unwrap();
+    }
+
+    /// A map field with no recorded Go tag would silently be treated as always serialized, so
+    /// a client's `labels: {}` would persist where upstream drops it.
+    #[test]
+    fn every_map_field_has_a_go_tag_and_nothing_else_does() {
+        let tagged: BTreeSet<_> = include_str!("../data/ssa-go-omitempty.txt")
+            .lines()
+            .map(|l| {
+                let mut p = l.split(' ');
+                (p.next().unwrap(), p.next().unwrap())
+            })
+            .collect();
+        assert_eq!(owners(), tagged, "regenerate_go_omitempty needs a run");
+    }
+
+    /// When the Go sources are cached, the checked-in tags must be exactly what they say.
+    #[test]
+    fn checked_in_tags_match_the_cached_go_sources() {
+        if !std::path::Path::new(RESEARCH)
+            .join("api-core-v1-types-0.37.3.go")
+            .exists()
+        {
+            return;
+        }
+        for l in include_str!("../data/ssa-go-omitempty.txt").lines() {
+            let mut p = l.split(' ');
+            let (def, field, tag) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
+            let src = std::fs::read_to_string(go_file(def)).unwrap();
+            assert_eq!(go_tag(&src, def, field), Some(tag), "{def}.{field}");
+        }
     }
 }
