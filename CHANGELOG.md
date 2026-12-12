@@ -39,6 +39,9 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- A custom resource with `null` on a schema that has no `type` and is not
+  `nullable` (for example a null `x-kubernetes-int-or-string` array item) is
+  admitted, as upstream does; only `enum` is checked against null there.
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
   response header, as client-go does, instead of reading the delay from the
   Status body.

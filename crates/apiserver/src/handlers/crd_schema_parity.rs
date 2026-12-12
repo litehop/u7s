@@ -279,3 +279,77 @@ fn crd_schema_shapes_validate_as_upstream_except_the_documented_gaps() {
     }
     assert_eq!(gaps, KNOWN_GAPS, "set of differences from upstream changed");
 }
+
+/// kube-openapi `SchemaValidator.Validate(nil)` runs only the type and enum checks, and
+/// the type check fires only when `type` is set: a null on a typeless, non-nullable schema
+/// is admitted whatever `anyOf`/`oneOf`/`allOf`/`not` say. Rejecting it would refuse CRs
+/// (e.g. a null int-or-string array item) that upstream creates.
+#[test]
+fn null_on_typeless_non_nullable_schema_is_admitted_like_upstream() {
+    let combinators = [
+        ("none", json!({})),
+        (
+            "anyOf",
+            json!({"x-kubernetes-int-or-string":true,"anyOf":[{"type":"integer"},{"type":"string"}]}),
+        ),
+        (
+            "oneOf",
+            json!({"oneOf":[{"type":"integer"},{"type":"string"}]}),
+        ),
+        ("allOf", json!({"allOf":[{"type":"string"}]})),
+        ("not", json!({"not":{"type":"null"}})),
+    ];
+    type Place = fn(Value) -> (Value, Value);
+    let placements: [(&str, Place); 3] = [
+        ("array_item", |s| {
+            (json!({"type":"array","items":s}), json!([null]))
+        }),
+        ("object_property", |s| {
+            (
+                json!({"type":"object","properties":{"a":s}}),
+                json!({"a":null}),
+            )
+        }),
+        ("root", |s| (s, json!(null))),
+    ];
+    let mut cells = 0;
+    for (cname, comb) in &combinators {
+        for (pname, place) in &placements {
+            let (schema, instance) = place(comb.clone());
+            let v = super::crd::build_schema_validator(&schema).expect("schema builds");
+            assert!(
+                v.iter_errors(&instance).next().is_none(),
+                "typeless/{cname}/{pname}: upstream admits null here"
+            );
+            cells += 1;
+        }
+    }
+    assert_eq!(cells, 15);
+}
+
+/// The enum check still runs on null upstream, typeless or not.
+#[test]
+fn null_on_typeless_schema_still_hits_enum_like_upstream() {
+    let rejects = super::crd::build_schema_validator(&json!({"enum":["a"]})).unwrap();
+    assert!(
+        rejects.iter_errors(&json!(null)).next().is_some(),
+        "enum without null must still reject null"
+    );
+    let admits = super::crd::build_schema_validator(&json!({"enum":["a", null]})).unwrap();
+    assert!(
+        admits.iter_errors(&json!(null)).next().is_none(),
+        "enum listing null admits it"
+    );
+}
+
+/// A typed non-nullable schema still rejects null even with a typeless-looking combinator.
+#[test]
+fn null_on_typed_non_nullable_schema_with_any_of_is_still_rejected() {
+    let v =
+        super::crd::build_schema_validator(&json!({"type":"string","anyOf":[{"type":"string"}]}))
+            .unwrap();
+    assert!(
+        v.iter_errors(&json!(null)).next().is_some(),
+        "type check fires when type is set and nullable is not"
+    );
+}
