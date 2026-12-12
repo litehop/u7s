@@ -451,6 +451,13 @@ impl Quantity {
     pub(crate) fn to_canonical_string(&self) -> String {
         self.dec().to_plain_string()
     }
+
+    /// `Quantity.Value()`: the magnitude rounded up, away from zero.
+    pub(crate) fn value(&self) -> i64 {
+        let d = self.dec();
+        let f = d.to_f64();
+        (if f < 0.0 { f.floor() } else { f.ceil() }) as i64
+    }
 }
 
 /// `(base, exponent, is_binary)` of a quantity suffix.

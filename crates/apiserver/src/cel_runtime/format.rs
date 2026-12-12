@@ -276,7 +276,7 @@ pub(crate) fn is_qualified_name(v: &str) -> Vec<String> {
     errs
 }
 
-fn is_valid_label_value(v: &str) -> Vec<String> {
+pub(crate) fn is_valid_label_value(v: &str) -> Vec<String> {
     let mut errs = Vec::new();
     if v.len() > 63 {
         errs.push(max_len_error(63));

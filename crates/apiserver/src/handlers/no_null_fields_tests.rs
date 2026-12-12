@@ -394,7 +394,7 @@ fn cases() -> Vec<(&'static str, &'static str, Value)> {
         (
             "storage.k8s.io",
             "volumeattachments",
-            json!({"spec": {"attacher": "example.com/a",
+            json!({"spec": {"attacher": "example.com",
             "nodeName": "n", "source": {"persistentVolumeName": "pv"}}}),
         ),
         (
