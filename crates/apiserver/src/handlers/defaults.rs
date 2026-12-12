@@ -1430,7 +1430,7 @@ fn validate_resource_or_invalid_against(
     }
     validate_resource(group, plural, obj).map_err(crate::status::Status::unprocessable_entity)?;
     if let Some((kind, errs)) =
-        super::pod_validation::validate_embedded_pod_spec(group, plural, obj)
+        super::pod_validation::validate_embedded_pod_spec(group, plural, old, obj)
     {
         batch_invalid_in(group, kind, obj, &errs)?;
     }
@@ -1492,7 +1492,8 @@ fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
             ))
         }),
         ("", "services" | "persistentvolumes" | "persistentvolumeclaims")
-        | ("networking.k8s.io", "ingresses") => Some(|group, plural, old, new| {
+        | ("networking.k8s.io", "ingresses")
+        | ("apps", "daemonsets") => Some(|group, plural, old, new| {
             validate_resource_or_invalid_against(group, plural, Some(old), new)
         }),
         _ => None,

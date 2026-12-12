@@ -39,6 +39,9 @@ release ends with a `### Benchmark` line linking its stamped
 
 ### Fixed
 
+- DaemonSet `spec.selector` is validated as upstream (`matchLabels` key and value format,
+  `matchExpressions` operator, values and key rules) on create and update. An update keeps
+  accepting a label value in `matchExpressions` that the stored selector already holds.
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
   response header, as client-go does, instead of reading the delay from the
   Status body.
