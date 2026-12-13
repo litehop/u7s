@@ -775,7 +775,8 @@ fn default_limitrange(obj: &mut serde_json::Value) {
 /// Wrapping in `matchLabels` would produce a JSON structure that KCM cannot parse as an RC
 /// selector and would re-introduce the empty-match runaway.
 ///
-/// Idempotent: an existing non-null selector is never overwritten.
+/// Idempotent: an existing non-empty selector is never overwritten. An empty one (`{}`) counts as
+/// absent, as upstream defaults on `len(Selector) == 0`.
 ///
 /// Upstream `SetDefaults_ReplicationController` (pkg/apis/core/v1/defaults.go) also backfills
 /// the RC's own top-level `metadata.labels` from the template labels when the RC has none.
@@ -792,7 +793,7 @@ fn default_replicationcontroller(obj: &mut serde_json::Value) {
 
     // Default spec.selector from template labels when absent.
     // RC selector is a flat map<string,string> — NOT wrapped in matchLabels.
-    if spec.selector.is_none() {
+    if spec.selector.as_ref().is_none_or(|s| s.is_empty()) {
         if let Some(labels) = template_labels.metadata.labels.clone() {
             spec.selector = Some(labels);
         }
@@ -3437,6 +3438,29 @@ mod tests {
             serde_json::Value::Number(1.into()),
             "spec.replicas must default to 1 — nil replicas panics KCM RC controller"
         );
+    }
+
+    /// Upstream `SetDefaults_ReplicationController` defaults on `len(Selector) == 0`, so a client
+    /// sending `selector: {}` still gets the template labels; leaving `{}` would be stripped as an
+    /// omitempty map and the RC would match every pod it creates as zero (runaway).
+    #[test]
+    fn rc_empty_selector_defaults_from_template_labels() {
+        let mut obj = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ReplicationController",
+            "metadata": { "name": "test", "namespace": "default" },
+            "spec": {
+                "selector": {},
+                "template": {
+                    "metadata": { "labels": { "app": "x" } },
+                    "spec": { "containers": [] }
+                }
+            }
+        });
+
+        apply_defaults("", "replicationcontrollers", &mut obj);
+
+        assert_eq!(obj["spec"]["selector"], serde_json::json!({ "app": "x" }));
     }
 
     /// An existing RC spec.selector must not be overwritten.

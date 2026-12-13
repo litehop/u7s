@@ -1300,7 +1300,11 @@ impl ApplyPlan {
         }
     }
 
+    /// Record the new ownership on `obj`. The applier keeps owning an empty omitempty map it
+    /// applied, but the stored object drops it, as the typed round trip does.
     pub(crate) fn record(&self, obj: &mut Value) {
+        let shape = Shape::of(obj, None);
+        strip_empty_maps(obj, "", shape);
         write_managers(obj, &self.managers);
     }
 }
@@ -4941,6 +4945,24 @@ mod tests {
         }
     }
 
+    /// Oracle (k3s v1.37.3): `kubectl apply --server-side` of a Service with `selector: {}`
+    /// stores no selector yet the applier's managedFields keep `f:selector: {}`.
+    #[test]
+    fn apply_of_empty_atomic_selector_stores_absent_but_keeps_ownership() {
+        let applied = json!({"apiVersion": "v1", "kind": "Service", "metadata": {"name": "s"},
+            "spec": {"selector": {}, "ports": [{"port": 80}]}});
+        let mut live = Value::Null;
+        let plan = plan_apply(&live, &applied, false, &req("sa")).unwrap();
+        live = applied.clone();
+        plan.record(&mut live);
+        assert!(live["spec"].get("selector").is_none(), "{live}");
+        assert_eq!(
+            live["metadata"]["managedFields"][0]["fieldsV1"]["f:spec"]["f:selector"],
+            json!({}),
+            "{live}"
+        );
+    }
+
     /// An empty map in a field Go tags without `omitempty` must survive as `{}`: stripping it
     /// would hide a field the client sent and upstream returns.
     #[test]
@@ -5363,6 +5385,7 @@ mod omitempty_table_tests {
     use super::*;
 
     const RESEARCH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../temp/research");
+    const UPSTREAM: &str = include_str!("../data/ssa-go-omitempty-upstream.go.txt");
 
     /// Go source (k8s.io/api, apimachinery and apiextensions-apiserver v0.37.3) declaring a
     /// swagger definition.
@@ -5379,26 +5402,43 @@ mod omitempty_table_tests {
         format!("{RESEARCH}/{name}-0.37.3.go")
     }
 
-    /// `omitempty` or `keep` for the field with json name `json_name` in Go struct `def`.
-    fn go_tag(src: &str, def: &str, json_name: &str) -> Option<&'static str> {
+    /// The Go field line of struct `def` whose json name is `json_name`.
+    fn go_line<'a>(src: &'a str, def: &str, json_name: &str) -> Option<&'a str> {
         let ty = def.rsplit('.').next().unwrap();
         let head = format!("type {ty} struct {{");
         let body = src.lines().skip_while(|l| *l != head).skip(1);
-        for line in body.take_while(|l| *l != "}") {
-            let Some(tag) = line.split("json:\"").nth(1) else {
-                continue;
-            };
-            let tag = tag.split('"').next().unwrap();
-            let mut parts = tag.split(',');
-            if parts.next() == Some(json_name) {
-                return Some(if parts.any(|o| o == "omitempty") {
-                    "omitempty"
-                } else {
-                    "keep"
-                });
-            }
+        body.take_while(|l| *l != "}").find(|l| {
+            l.split("json:\"")
+                .nth(1)
+                .and_then(|t| t.split('"').next())
+                .and_then(|t| t.split(',').next())
+                == Some(json_name)
+        })
+    }
+
+    /// `omitempty` or `keep` from the json tag of a Go field line.
+    fn tag_of(line: &str) -> &'static str {
+        let tag = line.split("json:\"").nth(1).unwrap();
+        if tag
+            .split('"')
+            .next()
+            .unwrap()
+            .split(',')
+            .any(|o| o == "omitempty")
+        {
+            "omitempty"
+        } else {
+            "keep"
         }
-        None
+    }
+
+    /// `(definition, field)` pairs of the checked-in upstream extract, which holds one
+    /// `<definition> <verbatim Go field line>` per map field.
+    fn extract_lines() -> Vec<(&'static str, &'static str)> {
+        UPSTREAM
+            .lines()
+            .map(|l| l.split_once(' ').unwrap())
+            .collect()
     }
 
     fn owners() -> BTreeSet<(&'static str, &'static str)> {
@@ -5412,21 +5452,25 @@ mod omitempty_table_tests {
             .collect()
     }
 
-    /// Rewrites `ssa-go-omitempty.txt` from the Go sources cached in `temp/research/`.
+    /// Rewrites `ssa-go-omitempty-upstream.go.txt` and `ssa-go-omitempty.txt` from the Go
+    /// sources cached in `temp/research/` (`<group>/<version>/types.go` of k8s.io/api,
+    /// `pkg/apis/meta/v1/types.go` of k8s.io/apimachinery and
+    /// `pkg/apis/apiextensions/v1/types_jsonschema.go` of apiextensions-apiserver, all at
+    /// v0.37.3, saved as the names `go_file` builds).
     #[test]
-    #[ignore = "regenerates a checked-in file from temp/research"]
+    #[ignore = "regenerates checked-in files from temp/research"]
     fn regenerate_go_omitempty() {
-        let mut out = String::new();
+        let (mut extract, mut table) = (String::new(), String::new());
         for (def, field) in owners() {
             let src = std::fs::read_to_string(go_file(def)).unwrap();
-            let tag = go_tag(&src, def, field).unwrap_or_else(|| panic!("{def}.{field} not in Go"));
-            out.push_str(&format!("{def} {field} {tag}\n"));
+            let line =
+                go_line(&src, def, field).unwrap_or_else(|| panic!("{def}.{field} not in Go"));
+            extract.push_str(&format!("{def} {}\n", line.trim()));
+            table.push_str(&format!("{def} {field} {}\n", tag_of(line)));
         }
-        std::fs::write(
-            concat!(env!("CARGO_MANIFEST_DIR"), "/data/ssa-go-omitempty.txt"),
-            out,
-        )
-        .unwrap();
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data");
+        std::fs::write(format!("{data}/ssa-go-omitempty-upstream.go.txt"), extract).unwrap();
+        std::fs::write(format!("{data}/ssa-go-omitempty.txt"), table).unwrap();
     }
 
     /// A map field with no recorded Go tag would silently be treated as always serialized, so
@@ -5443,20 +5487,24 @@ mod omitempty_table_tests {
         assert_eq!(owners(), tagged, "regenerate_go_omitempty needs a run");
     }
 
-    /// When the Go sources are cached, the checked-in tags must be exactly what they say.
+    /// The tags the apiserver strips by must be exactly what the committed upstream Go
+    /// extract says; without this the table is only checked against itself.
     #[test]
-    fn checked_in_tags_match_the_cached_go_sources() {
-        if !std::path::Path::new(RESEARCH)
-            .join("api-core-v1-types-0.37.3.go")
-            .exists()
-        {
-            return;
+    fn checked_in_tags_match_the_committed_upstream_go_extract() {
+        let mut from_go = String::new();
+        for (def, line) in extract_lines() {
+            let field = line
+                .split("json:\"")
+                .nth(1)
+                .unwrap()
+                .split(['"', ','])
+                .next()
+                .unwrap();
+            from_go.push_str(&format!("{def} {field} {}\n", tag_of(line)));
         }
-        for l in include_str!("../data/ssa-go-omitempty.txt").lines() {
-            let mut p = l.split(' ');
-            let (def, field, tag) = (p.next().unwrap(), p.next().unwrap(), p.next().unwrap());
-            let src = std::fs::read_to_string(go_file(def)).unwrap();
-            assert_eq!(go_tag(&src, def, field), Some(tag), "{def}.{field}");
-        }
+        assert!(
+            from_go == include_str!("../data/ssa-go-omitempty.txt"),
+            "ssa-go-omitempty.txt disagrees with ssa-go-omitempty-upstream.go.txt"
+        );
     }
 }
