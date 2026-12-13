@@ -5,12 +5,15 @@ operator first. Every release is gated, patch releases included. Whether
 `-snapshot.N` prereleases need the gate is undecided.
 
 1. **Finalize the changelog on main.** A PR with a user-visible change
-   (install, manifests, API behaviour, flags) appends a line under
-   `## [Unreleased]` in `CHANGELOG.md`, in Added / Changed / Fixed / Security,
-   with a Breaking subsection when relevant. Internal work gets no entry.
-   Before cutting the snapshot, rename `## [Unreleased]` to
-   `## [X.Y.Z] - <date>` and add a fresh empty Unreleased, so the gated commit
-   already carries the release section.
+   (install, manifests, API behaviour, flags) adds a fragment
+   `changelog.d/<bead-or-slug>.md` (format:
+   [changelog.d/README.md](../changelog.d/README.md)) rather than editing
+   `CHANGELOG.md`, so queued PRs do not conflict. Internal work gets no entry.
+   Before cutting the snapshot, run `scripts/changelog-assemble.sh X.Y.Z` and
+   commit the result: it moves the `## [Unreleased]` body and all fragments
+   into `## [X.Y.Z] - <date>` (one heading per section), leaves an empty
+   Unreleased and deletes the fragments, so the gated commit already carries
+   the release section.
 2. **Cut a snapshot from main**: tag main's commit and push the tag
    (`git tag vX.Y.Z-snapshot.N <sha>`, then
    `git push origin vX.Y.Z-snapshot.N`). A tag containing `-` is a

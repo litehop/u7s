@@ -83,6 +83,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
 
     let (q, nq) = (c.queue.clone(), c.node_queue.clone());
     let (c1, c2) = (c.clone(), c.clone());
+    q.instrument(NAME);
+    nq.instrument("daemonset-controller nodes");
     let sets = workqueue::run(q, WORKERS, workqueue::RETRY, move |key| {
         let c = c1.clone();
         async move { c.sync(&key).await }
