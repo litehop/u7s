@@ -4320,7 +4320,7 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         // gate `kubectl replace --dry-run=server` the same way it gates a real create, or an
         // over-quota dry-run create wrongly reports success instead of the denial a real create
         // would get.
-        let _quota_lock = if !object_existed {
+        let mut quota_lock = if !object_existed {
             let lock = state.quota_admission_locks.lock(&ns).await;
             quota::check_resource_quota(&state, &ns, &group, &plural, Some(&obj.body)).await?;
             Some(lock)
@@ -4361,11 +4361,11 @@ pub(crate) async fn replace_namespaced_resource<S: Store>(
         // update, or the object stays stuck Terminating forever.
         //
         // Gated on `object_existed`: a create-on-missing PUT can't be "completing a drain" of an
-        // object that was never there, and treating it as one here would call
-        // complete_finalizer_drain while `_quota_lock` (held above for the create-admission check)
-        // is still alive — complete_finalizer_drain reacquires the same per-namespace
-        // quota_admission_locks lock, which would deadlock on that non-reentrant semaphore.
+        // object that was never there. complete_finalizer_drain reacquires the per-namespace
+        // quota_admission_locks lock, which is a non-reentrant semaphore, so the PVC-update
+        // permit taken above is released first.
         if object_existed && finalizer_drain_complete(&obj.body) {
+            drop(quota_lock.take());
             let drained = complete_finalizer_drain(
                 &state,
                 &mut gu,
@@ -13034,6 +13034,86 @@ mod tests {
              by KCM's protection controllers; without it a PVC or VAC delete never completes \
              and stays stuck Terminating forever"
         );
+    }
+
+    /// A PVC PUT takes the namespace quota lock for its resize check; the finalizer-drain
+    /// delete it triggers takes the same lock again. Holding both wedged the namespace: the
+    /// pvc-protection PUT never answered and every later create in that namespace (the next
+    /// PVC) hung forever.
+    #[tokio::test]
+    async fn pvc_finalizer_drain_put_does_not_wedge_namespace_creates() {
+        use axum::extract::{Path, State};
+        use std::sync::Arc;
+        use u7s_store::SqliteStore;
+
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = crate::state::AppState::new(
+            store.clone(),
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        );
+
+        let obj = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": "drain-pvc",
+                "namespace": "default",
+                "deletionTimestamp": "2026-05-22T00:00:00Z",
+                "finalizers": ["kubernetes.io/pvc-protection"]
+            },
+            "spec": {
+                "accessModes": ["ReadWriteOnce"],
+                "resources": {"requests": {"storage": "1Gi"}},
+                "volumeMode": "Filesystem"
+            },
+            "status": {"phase": "Pending"}
+        });
+        let key = "/registry/persistentvolumeclaims/default/drain-pvc";
+        store
+            .put(
+                key,
+                bytes::Bytes::from(serde_json::to_vec(&obj).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let mut put_body = obj.clone();
+        put_body["metadata"]["finalizers"] = serde_json::json!([]);
+        put_body["metadata"]["resourceVersion"] =
+            serde_json::json!(store.get(key).await.unwrap().unwrap().revision.to_string());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            replace_namespaced_resource(
+                State(state.clone()),
+                Path((
+                    String::new(),
+                    "v1".into(),
+                    "default".into(),
+                    "persistentvolumeclaims".into(),
+                    "drain-pvc".into(),
+                )),
+                axum::extract::Query(ReplaceQuery::default()),
+                test_user(),
+                json_headers(),
+                bytes::Bytes::from(serde_json::to_vec(&put_body).unwrap()),
+            ),
+        )
+        .await
+        .expect("PVC finalizer-drain PUT deadlocked on the namespace quota lock")
+        .map(|_| ());
+        assert!(result.is_ok(), "drain PUT must succeed: {result:?}");
+        assert!(store.get(key).await.unwrap().is_none());
+
+        let _permit = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            state.quota_admission_locks.lock("default"),
+        )
+        .await
+        .expect("drain PUT leaked the namespace quota lock; the next PVC create would hang");
     }
 
     /// replace_namespaced_resource (PUT): the namespaced counterpart of
