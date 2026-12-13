@@ -341,10 +341,10 @@ fn validate_flow_schema(obj: &Value) -> Vec<FieldError> {
     if let Some(mandatory) = mandatory_spec("flowschemas", name) {
         let mut mandatory = mandatory.clone();
         super::defaults::default_flow_schema_spec(&mut mandatory);
-        if normalized(&spec) != normalized(&mandatory) {
+        if normalized(spec) != normalized(&mandatory) {
             errs.push(FieldError::invalid(
                 "spec",
-                go_flow_schema_spec(&spec),
+                go_flow_schema_spec(spec),
                 format!("spec of '{name}' must equal the fixed value"),
             ));
         }
@@ -545,7 +545,7 @@ fn validate_priority_level_configuration(obj: &Value) -> Vec<FieldError> {
             };
             errs.push(FieldError::invalid(
                 "spec",
-                go_priority_level_spec(&spec),
+                go_priority_level_spec(spec),
                 format!("spec of '{name}'{tail} must equal the fixed value"),
             ));
         }
