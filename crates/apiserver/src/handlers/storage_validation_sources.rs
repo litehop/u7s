@@ -138,6 +138,16 @@ fn value_errors(errs: &mut Vec<FieldError>, requirement_path: &str, values: &Val
     }
 }
 
+/// `LabelSelectorHasInvalidLabelValue`.
+pub(super) fn label_selector_has_invalid_label_value(selector: &Value) -> bool {
+    selector["matchExpressions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["values"].as_array().into_iter().flatten())
+        .any(|v| !is_valid_label_value(text(v)).is_empty())
+}
+
 /// `helper.HasInvalidLabelValueInNodeSelectorTerms`.
 pub(super) fn node_selector_has_invalid_label_value(selector: &Value) -> bool {
     selector["nodeSelectorTerms"]
