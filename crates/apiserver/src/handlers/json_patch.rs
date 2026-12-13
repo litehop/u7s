@@ -3059,7 +3059,6 @@ mod tests {
         "purge_crd",
         "delete_finalized_namespace",
         "update_quota_status",
-        "write_vap_status",
         "write_flowcontrol_status",
         "release_service_ip",
         "allocate_service_ip",

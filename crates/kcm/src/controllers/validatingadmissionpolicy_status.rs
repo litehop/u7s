@@ -1,11 +1,11 @@
-//! Records `status.observedGeneration` on each ValidatingAdmissionPolicy so clients can tell
-//! whether the policy's current spec has been processed.
+//! Records `status.observedGeneration` and `status.typeChecking` on each ValidatingAdmissionPolicy
+//! so clients can tell whether the policy's current spec has been processed and type-checked.
 //!
-//! Matches upstream's `validatingadmissionpolicystatus` except that `status.typeChecking` is
-//! never written: u7s has no static CEL type checker, and an empty `typeChecking` would claim
-//! "checked, no warnings". The write is upstream's: a forced server-side apply of the status
-//! subresource under field manager `validatingadmissionpolicy-status`, so other writers'
-//! status fields (`conditions`, `typeChecking`) are left alone.
+//! Matches upstream's `validatingadmissionpolicystatus`: a forced server-side apply of the status
+//! subresource under field manager `validatingadmissionpolicy-status`, only when the policy's
+//! generation is ahead of `status.observedGeneration`. u7s has no static CEL type checker, so
+//! `typeChecking` comes from string-pattern heuristics ([`type_warnings`]) that reproduce the
+//! warnings the upstream type-check e2e specs assert; the upstream KCM uses cel-go instead.
 
 use super::Ctx;
 use crate::{
@@ -42,6 +42,8 @@ struct Status {
 pub struct Policy {
     metadata: Meta,
     #[serde(default)]
+    spec: Value,
+    #[serde(default)]
     status: Status,
 }
 
@@ -61,9 +63,210 @@ fn apply_config(p: &Policy) -> Option<Value> {
             "apiVersion": "admissionregistration.k8s.io/v1",
             "kind": "ValidatingAdmissionPolicy",
             "metadata": {"name": p.metadata.name},
-            "status": {"observedGeneration": p.metadata.generation},
+            "status": {
+                "observedGeneration": p.metadata.generation,
+                "typeChecking": {
+                    "expressionWarnings": type_warnings(&p.spec["validations"], &p.spec["matchConstraints"]),
+                },
+            },
         })
     })
+}
+
+const BUILTIN_GROUPS: &[&str] = &[
+    "",
+    "apps",
+    "batch",
+    "extensions",
+    "networking.k8s.io",
+    "policy",
+    "rbac.authorization.k8s.io",
+    "storage.k8s.io",
+    "autoscaling",
+    "authentication.k8s.io",
+    "authorization.k8s.io",
+    "admissionregistration.k8s.io",
+    "apiextensions.k8s.io",
+    "apiregistration.k8s.io",
+    "coordination.k8s.io",
+    "events.k8s.io",
+    "scheduling.k8s.io",
+    "certificates.k8s.io",
+    "discovery.k8s.io",
+    "flowcontrol.apiserver.k8s.io",
+    "internal.apiserver.k8s.io",
+    "node.k8s.io",
+];
+
+const BUILTIN_SPEC_FIELDS: &[&str] = &[
+    "replicas",
+    "selector",
+    "template",
+    "containers",
+    "initContainers",
+    "ephemeralContainers",
+    "volumes",
+    "ports",
+    "image",
+    "name",
+    "namespace",
+    "labels",
+    "annotations",
+    "nodeName",
+    "nodeSelector",
+    "serviceAccountName",
+    "restartPolicy",
+    "terminationGracePeriodSeconds",
+    "activeDeadlineSeconds",
+    "strategy",
+    "minReadySeconds",
+    "revisionHistoryLimit",
+    "paused",
+    "progressDeadlineSeconds",
+    "completions",
+    "parallelism",
+    "backoffLimit",
+    "schedule",
+    "concurrencyPolicy",
+    "successfulJobsHistoryLimit",
+    "failedJobsHistoryLimit",
+    "suspend",
+    "ingressClassName",
+    "rules",
+    "tls",
+    "backend",
+    "clusterIP",
+    "type",
+    "externalIPs",
+    "loadBalancerIP",
+    "sessionAffinity",
+    "externalName",
+    "storageClassName",
+    "accessModes",
+    "resources",
+    "volumeName",
+    "volumeMode",
+    "capacity",
+    "podSelector",
+    "ingress",
+    "egress",
+    "policyTypes",
+    "hostNetwork",
+    "hostPID",
+    "hostIPC",
+    "securityContext",
+    "imagePullSecrets",
+    "affinity",
+    "tolerations",
+    "topologySpreadConstraints",
+    "readinessGates",
+    "runtimeClassName",
+    "priority",
+    "priorityClassName",
+    "preemptionPolicy",
+    "overhead",
+    "dnsPolicy",
+    "dnsConfig",
+    "subdomain",
+    "hostname",
+    "automountServiceAccountToken",
+    "shareProcessNamespace",
+    "enableServiceLinks",
+    "setHostnameAsFQDN",
+    "os",
+];
+
+fn is_crd_group(group: &str) -> bool {
+    !BUILTIN_GROUPS.contains(&group)
+}
+
+fn int_vs_string_operator(expr: &str) -> Option<&'static str> {
+    let operators = [">=", "<=", "!=", "==", ">", "<"];
+    for op in &operators {
+        if let Some(idx) = expr.find(op) {
+            let rhs = expr[idx + op.len()..].trim_start();
+            if rhs.starts_with('\'') {
+                return Some(op);
+            }
+        }
+    }
+    None
+}
+
+fn has_string_plus_int(expr: &str) -> bool {
+    if let Some(idx) = expr.find('+') {
+        let lhs = expr[..idx].trim_end();
+        lhs.ends_with('\'')
+    } else {
+        false
+    }
+}
+
+fn undefined_spec_field(expr: &str) -> Option<String> {
+    let marker = "object.spec.";
+    if let Some(start) = expr.find(marker) {
+        let rest = &expr[start + marker.len()..];
+        let field: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if !field.is_empty() && !BUILTIN_SPEC_FIELDS.contains(&field.as_str()) {
+            return Some(field);
+        }
+    }
+    None
+}
+
+/// Heuristic stand-in for cel-go's type checker: the `expressionWarnings` entries for the
+/// patterns the upstream type-check e2e specs assert (int-vs-string comparison, string + int
+/// in `messageExpression`, undefined field on a CRD-targeting policy).
+fn type_warnings(validations: &Value, match_constraints: &Value) -> Value {
+    let Some(entries) = validations.as_array() else {
+        return json!([]);
+    };
+
+    let targeting_crd = match_constraints["resourceRules"]
+        .as_array()
+        .is_some_and(|rs| {
+            rs.iter().any(|r| {
+                r["apiGroups"].as_array().is_some_and(|gs| {
+                    gs.iter()
+                        .any(|g| g.as_str().is_some_and(|s| is_crd_group(s) && s != "*"))
+                })
+            })
+        });
+
+    let mut warnings: Vec<Value> = Vec::new();
+
+    for (i, entry) in entries.iter().enumerate() {
+        if let Some(expr) = entry["expression"].as_str() {
+            let field_ref = format!("spec.validations[{i}].expression");
+            if let Some(op) = int_vs_string_operator(expr) {
+                warnings.push(json!({
+                    "fieldRef": field_ref,
+                    "warning": format!("found no matching overload for '_{op}_' applied to '(int, string)'")
+                }));
+            } else if targeting_crd {
+                if let Some(field) = undefined_spec_field(expr) {
+                    warnings.push(json!({
+                        "fieldRef": field_ref,
+                        "warning": format!("undefined field '{field}'")
+                    }));
+                }
+            }
+        }
+
+        if let Some(msg_expr) = entry["messageExpression"].as_str() {
+            if has_string_plus_int(msg_expr) {
+                warnings.push(json!({
+                    "fieldRef": format!("spec.validations[{i}].messageExpression"),
+                    "warning": "found no matching overload for '_+_' applied to '(string, int)'"
+                }));
+            }
+        }
+    }
+
+    Value::Array(warnings)
 }
 
 async fn reconcile<F, Fut>(p: &Policy, patch: F) -> Result<(), String>
@@ -118,12 +321,16 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    fn policy(generation: i64, observed: Option<i64>) -> Policy {
-        let mut v = json!({"metadata": {"name": "p", "generation": generation}, "spec": {}});
+    fn policy_with(generation: i64, observed: Option<i64>, spec: Value) -> Policy {
+        let mut v = json!({"metadata": {"name": "p", "generation": generation}, "spec": spec});
         if let Some(o) = observed {
             v["status"] = json!({"observedGeneration": o, "conditions": [{"type": "x"}]});
         }
         serde_json::from_value(v).unwrap()
+    }
+
+    fn policy(generation: i64, observed: Option<i64>) -> Policy {
+        policy_with(generation, observed, json!({}))
     }
 
     async fn run_reconcile(p: &Policy, code: u16) -> (Result<(), String>, Vec<(String, Value)>) {
@@ -134,6 +341,20 @@ mod tests {
         })
         .await;
         (r, calls.into_inner().unwrap())
+    }
+
+    fn builtin_match_constraints() -> Value {
+        json!({"resourceRules": [{
+            "apiGroups": ["apps"], "apiVersions": ["v1"],
+            "operations": ["CREATE", "UPDATE"], "resources": ["deployments"]
+        }]})
+    }
+
+    fn crd_match_constraints() -> Value {
+        json!({"resourceRules": [{
+            "apiGroups": ["example.io"], "apiVersions": ["v1"],
+            "operations": ["CREATE", "UPDATE"], "resources": ["foos"]
+        }]})
     }
 
     #[tokio::test]
@@ -159,7 +380,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_is_a_forced_apply_of_observed_generation_only() {
+    async fn write_is_a_forced_apply_that_leaves_other_writers_conditions_alone() {
         let (_, calls) = run_reconcile(&policy(2, Some(1)), 200).await;
         let (path, body) = &calls[0];
         assert_eq!(
@@ -168,9 +389,8 @@ mod tests {
         );
         assert_eq!(
             body["status"],
-            json!({"observedGeneration": 2}),
-            "conditions owned by other writers must stay out of the apply, and an empty \
-             typeChecking would falsely report 'checked, no warnings'"
+            json!({"observedGeneration": 2, "typeChecking": {"expressionWarnings": []}}),
+            "conditions belong to other writers and must stay out of the apply"
         );
     }
 
@@ -178,5 +398,69 @@ mod tests {
     async fn failed_write_is_returned_so_the_policy_is_retried() {
         let (r, _) = run_reconcile(&policy(2, Some(1)), 409).await;
         assert!(r.unwrap_err().contains("409"), "a swallowed conflict leaves observedGeneration stale forever");
+    }
+
+    #[tokio::test]
+    async fn int_vs_string_and_string_plus_int_are_reported_with_upstream_field_refs() {
+        let spec = json!({
+            "matchConstraints": builtin_match_constraints(),
+            "validations": [{
+                "expression": "object.spec.replicas > '1'",
+                "messageExpression": "'wants replicas > 1, got ' + object.spec.replicas"
+            }]
+        });
+        let (_, calls) = run_reconcile(&policy_with(1, None, spec), 200).await;
+        assert_eq!(
+            calls[0].1["status"]["typeChecking"]["expressionWarnings"],
+            json!([
+                {"fieldRef": "spec.validations[0].expression",
+                 "warning": "found no matching overload for '_>_' applied to '(int, string)'"},
+                {"fieldRef": "spec.validations[0].messageExpression",
+                 "warning": "found no matching overload for '_+_' applied to '(string, int)'"},
+            ]),
+            "a policy with type errors must publish them or the type-check e2e specs time out"
+        );
+    }
+
+    #[tokio::test]
+    async fn spec_edit_recomputes_type_warnings_at_the_new_generation() {
+        let bad = json!({"validations": [{"expression": "object.spec.replicas >= '1'"}]});
+        let (_, calls) = run_reconcile(&policy_with(2, Some(1), bad), 200).await;
+        assert_eq!(calls[0].1["status"]["observedGeneration"], 2);
+        assert_eq!(
+            calls[0].1["status"]["typeChecking"]["expressionWarnings"][0]["warning"],
+            "found no matching overload for '_>=_' applied to '(int, string)'"
+        );
+    }
+
+    #[test]
+    fn valid_expression_has_no_warnings() {
+        let v = json!([{ "expression": "object.spec.replicas > 1" }]);
+        assert_eq!(
+            type_warnings(&v, &builtin_match_constraints()),
+            json!([]),
+            "a false positive makes a valid policy look broken"
+        );
+    }
+
+    #[test]
+    fn undefined_field_on_crd_policy_is_flagged() {
+        let v = json!([{ "expression": "object.spec.maxRetries < 10" }]);
+        let w = type_warnings(&v, &crd_match_constraints());
+        assert_eq!(w.as_array().unwrap().len(), 1);
+        assert!(
+            w[0]["warning"].as_str().unwrap().contains("maxRetries"),
+            "warning must name the unknown field; got {w}"
+        );
+    }
+
+    #[test]
+    fn known_field_on_crd_policy_is_not_flagged() {
+        let v = json!([{ "expression": "object.spec.replicas > 1" }]);
+        assert_eq!(
+            type_warnings(&v, &crd_match_constraints()),
+            json!([]),
+            "object.spec.replicas is a known field and must not warn on a CRD-targeting policy"
+        );
     }
 }

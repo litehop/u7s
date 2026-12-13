@@ -591,12 +591,6 @@ mod tests {
             1,
         ),
         (
-            "handlers/resource.rs",
-            "write_vap_status",
-            Put::Conditional,
-            1,
-        ),
-        (
             "lib.rs",
             "reconcile_extension_apiserver_authentication",
             Put::Conditional,
