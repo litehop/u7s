@@ -48,7 +48,9 @@ macro_rules! controllers {
 
 controllers![
     bootstrap_signer,
+    clustertrustbundle_publisher,
     cronjob,
+    csr_cleaner,
     csr_approving,
     csr_signing,
     daemonset,
@@ -69,8 +71,10 @@ controllers![
     persistentvolume_protection,
     persistentvolumeclaim_protection,
     pod_gc,
+    podcertificaterequest_cleaner,
     replicaset,
     replicationcontroller,
+    resourceclaim,
     resourcequota,
     root_ca_cert_publisher,
     serviceaccount,
@@ -78,6 +82,7 @@ controllers![
     taint_eviction,
     token_cleaner,
     ttl_after_finished,
+    validatingadmissionpolicy_status,
     volumeattributesclass_protection,
 ];
 

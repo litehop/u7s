@@ -2097,3 +2097,252 @@ async fn begin_does_not_autovivify_spec_on_a_spec_less_body() {
         "allocation must not store `spec: null` on a body that had no spec, got {body}"
     );
 }
+
+/// Create `name` from `spec`, then PUT it back with `edit` applied to the stored object.
+async fn create_then_put(
+    st: &AppState<SqliteStore>,
+    name: &str,
+    spec: Value,
+    edit: impl FnOnce(&mut Value),
+) -> Reply {
+    create(st, name, spec, false).await.unwrap();
+    let mut stored = get(st, name).await;
+    edit(&mut stored["spec"]);
+    put(st, stored, false).await
+}
+
+fn lb_local(hc: i64) -> Value {
+    json!({"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": hc,
+        "ports": [{"port": 80, "nodePort": hc + 1}]})
+}
+
+#[tokio::test]
+async fn unchanged_health_check_node_port_is_dropped_and_freed_when_it_stops_applying() {
+    let st = state();
+    let (_, after) = create_then_put(&st, "a", lb_local(30200), |s| {
+        s["externalTrafficPolicy"] = json!("Cluster")
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        after["spec"]["healthCheckNodePort"].as_i64().unwrap_or(0),
+        0,
+        "a LoadBalancer no longer on Local keeps no health-check port: {after}"
+    );
+    assert!(
+        !held(&st, &port_key(30200)).await,
+        "a dropped healthCheckNodePort must return to the pool"
+    );
+    assert!(
+        held(&st, &port_key(30201)).await,
+        "the nodePort still applies to a LoadBalancer"
+    );
+    create(
+        &st,
+        "b",
+        json!({"type": "LoadBalancer", "externalTrafficPolicy": "Local", "healthCheckNodePort": 30200, "ports": [{"port": 80}]}),
+        false,
+    )
+        .await
+        .expect("the freed health-check port is reusable");
+}
+
+#[tokio::test]
+async fn changed_health_check_node_port_is_kept_and_rejected_when_it_no_longer_applies() {
+    let st = state();
+    let r = create_then_put(&st, "a", lb_local(30210), |s| {
+        s["externalTrafficPolicy"] = json!("Cluster");
+        s["healthCheckNodePort"] = json!(30299);
+    })
+    .await;
+    assert_422(r, "may only be set when `type` is 'LoadBalancer'");
+    assert!(
+        held(&st, &port_key(30210)).await,
+        "a rejected write must not release the stored port"
+    );
+    assert!(
+        !held(&st, &port_key(30299)).await,
+        "a rejected write must not reserve"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_node_ports_are_dropped_and_freed_on_any_flip_away_from_node_port_types() {
+    let st = state();
+    let (_, after) = create_then_put(&st, "a", lb_local(30220), |s| {
+        s["type"] = json!("ClusterIP")
+    })
+    .await
+    .unwrap();
+    for field in ["healthCheckNodePort", "externalTrafficPolicy"] {
+        assert!(
+            after["spec"][field].as_i64().unwrap_or(0) == 0
+                && after["spec"][field].as_str().unwrap_or("").is_empty(),
+            "{field} must be dropped on LoadBalancer -> ClusterIP: {after}"
+        );
+    }
+    assert_eq!(
+        after["spec"]["ports"][0]["nodePort"].as_i64().unwrap_or(0),
+        0
+    );
+    for p in [30220, 30221] {
+        assert!(!held(&st, &port_key(p)).await, "{p} must be released");
+    }
+    create(&st, "b", np_spec(80, 30221), false)
+        .await
+        .expect("a freed nodePort is reusable");
+}
+
+#[tokio::test]
+async fn changed_node_port_on_a_flip_to_cluster_ip_is_rejected_not_silently_dropped() {
+    let st = state();
+    let r = create_then_put(&st, "a", np_spec(80, 30230), |s| {
+        s["type"] = json!("ClusterIP");
+        s["ports"][0]["nodePort"] = json!(30231);
+    })
+    .await;
+    assert_422(r, "may not be used when `type` is 'ClusterIP'");
+    assert!(held(&st, &port_key(30230)).await);
+}
+
+#[tokio::test]
+async fn unchanged_allocate_load_balancer_node_ports_is_dropped_when_leaving_load_balancer() {
+    let st = state();
+    let spec = json!({"type": "LoadBalancer", "allocateLoadBalancerNodePorts": false, "ports": [{"port": 80}]});
+    let (_, after) = create_then_put(&st, "a", spec.clone(), |s| s["type"] = json!("ClusterIP"))
+        .await
+        .unwrap();
+    assert!(
+        after["spec"]["allocateLoadBalancerNodePorts"].is_null(),
+        "the field only applies to LoadBalancer: {after}"
+    );
+    let r = create_then_put(&st, "b", spec, |s| {
+        s["type"] = json!("ClusterIP");
+        s["allocateLoadBalancerNodePorts"] = json!(true);
+    })
+    .await;
+    assert_422(r, "may only be used when `type` is 'LoadBalancer'");
+}
+
+#[tokio::test]
+async fn unchanged_load_balancer_class_is_dropped_when_leaving_load_balancer() {
+    let st = state();
+    let spec = json!({"type": "LoadBalancer", "loadBalancerClass": "example.com/lb", "ports": [{"port": 80}]});
+    let (_, after) = create_then_put(&st, "a", spec.clone(), |s| s["type"] = json!("ClusterIP"))
+        .await
+        .unwrap();
+    assert!(
+        after["spec"]["loadBalancerClass"].is_null(),
+        "the field only applies to LoadBalancer: {after}"
+    );
+    let r = create_then_put(&st, "b", spec, |s| {
+        s["type"] = json!("ClusterIP");
+        s["loadBalancerClass"] = json!("example.com/other");
+    })
+    .await;
+    assert_422(r, "may only be used when `type` is 'LoadBalancer'");
+}
+
+#[tokio::test]
+async fn unchanged_external_traffic_policy_is_dropped_when_no_longer_externally_accessible() {
+    let st = state();
+    let spec =
+        json!({"type": "NodePort", "externalTrafficPolicy": "Local", "ports": [{"port": 80}]});
+    let (_, after) = create_then_put(&st, "a", spec.clone(), |s| s["type"] = json!("ClusterIP"))
+        .await
+        .unwrap();
+    assert!(
+        after["spec"]["externalTrafficPolicy"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "a ClusterIP Service without externalIPs has no traffic policy: {after}"
+    );
+    let r = create_then_put(&st, "b", spec, |s| {
+        s["type"] = json!("ClusterIP");
+        s["externalTrafficPolicy"] = json!("Cluster");
+    })
+    .await;
+    assert_422(r, "may only be set for externally-accessible services");
+}
+
+async fn set_load_balancer_status(st: &AppState<SqliteStore>, name: &str) {
+    let key = crate::keys::object_key("services", "default", name);
+    let stored = st.store.get(&key).await.unwrap().unwrap();
+    let mut body: Value = serde_json::from_slice(&stored.value).unwrap();
+    body["status"] = json!({"loadBalancer": {"ingress": [{"ip": "203.0.113.7"}]}});
+    st.store
+        .put(
+            key,
+            bytes::Bytes::from(body.to_string()),
+            Some(stored.revision),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn leaving_load_balancer_clears_its_status_on_patch_and_put_but_load_balancer_keeps_it() {
+    let st = state();
+    let lb = json!({"type": "LoadBalancer", "ports": [{"port": 80}]});
+    for name in ["patched", "put", "stays"] {
+        create(&st, name, lb.clone(), false).await.unwrap();
+        set_load_balancer_status(&st, name).await;
+    }
+    patch(
+        &st,
+        "patched",
+        "application/merge-patch+json",
+        json!({"spec": {"type": "ClusterIP"}}),
+    )
+    .await
+    .unwrap();
+    let mut put_body = get(&st, "put").await;
+    put_body["spec"]["type"] = json!("ClusterIP");
+    put(&st, put_body, false).await.unwrap();
+    patch(
+        &st,
+        "stays",
+        "application/merge-patch+json",
+        json!({"metadata": {"labels": {"x": "y"}}}),
+    )
+    .await
+    .unwrap();
+
+    for name in ["patched", "put"] {
+        assert!(
+            get(&st, name).await["status"]["loadBalancer"].is_null(),
+            "{name}: a ClusterIP Service must not advertise a load balancer ingress"
+        );
+    }
+    assert_eq!(
+        get(&st, "stays").await["status"]["loadBalancer"]["ingress"][0]["ip"],
+        "203.0.113.7",
+        "a Service that is still a LoadBalancer keeps its provisioned ingress"
+    );
+}
+
+#[tokio::test]
+async fn external_name_flip_frees_the_node_port_once_and_deleting_it_later_frees_nothing_else() {
+    let st = state();
+    create(&st, "a", np_spec(80, 30300), false).await.unwrap();
+    let mut a = get(&st, "a").await;
+    a["spec"]["type"] = json!("ExternalName");
+    a["spec"]["externalName"] = json!("example.com");
+    put(&st, a, false).await.unwrap();
+    assert!(
+        !held(&st, &port_key(30300)).await,
+        "the flip itself must release the nodePort"
+    );
+
+    create(&st, "b", np_spec(80, 30300), false)
+        .await
+        .expect("the released nodePort is reusable");
+    delete(&st, "a").await;
+    assert!(
+        held(&st, &port_key(30300)).await,
+        "deleting the ExternalName Service must not release the port its successor now owns"
+    );
+    delete(&st, "b").await;
+    assert!(!held(&st, &port_key(30300)).await);
+}

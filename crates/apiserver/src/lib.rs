@@ -3832,7 +3832,7 @@ async fn seed_flowcontrol(store: &SqliteStore) -> anyhow::Result<()> {
 
 /// Every upstream-bootstrap PriorityLevelConfiguration, then FlowSchema, as
 /// `(plural, name, object)`. Field values are copied from upstream's `default.go`.
-fn bootstrap_flowcontrol_objects() -> Vec<(&'static str, String, serde_json::Value)> {
+pub(crate) fn bootstrap_flowcontrol_objects() -> Vec<(&'static str, String, serde_json::Value)> {
     use serde_json::{json, Value};
 
     const TS: &str = "2024-01-01T00:00:00Z";
@@ -11209,9 +11209,14 @@ mod tests {
             out
         }
 
-        // Build: FlowSchema { metadata: ObjectMeta { name: "catch-all" } }
-        let meta_bytes = encode_ld(1, b"catch-all"); // ObjectMeta.name (field 1)
-        let flowschema_proto = encode_ld(1, &meta_bytes); // FlowSchema.metadata (field 1)
+        // Build: FlowSchema { metadata: { name }, spec: { priorityLevelConfiguration.name,
+        // matchingPrecedence } }; a spec-less FlowSchema is refused with a 422.
+        let meta_bytes = encode_ld(1, b"proto-fs"); // ObjectMeta.name (field 1)
+        let mut spec_bytes = encode_ld(1, &encode_ld(1, b"global-default"));
+        spec_bytes.extend_from_slice(&[0x10]); // FlowSchemaSpec.matchingPrecedence (field 2)
+        spec_bytes.extend_from_slice(&encode_varint(500));
+        let mut flowschema_proto = encode_ld(1, &meta_bytes); // FlowSchema.metadata (field 1)
+        flowschema_proto.extend_from_slice(&encode_ld(2, &spec_bytes)); // FlowSchema.spec
 
         // Build the k8s proto envelope: magic + Unknown{TypeMeta, raw, no contentType}
         const MAGIC: &[u8; 4] = &[0x6b, 0x38, 0x73, 0x00];
@@ -11605,11 +11610,10 @@ mod tests {
              client-supplied system:masters spoof — otherwise a caller could forge \
              membership in a privileged group for KCM's SAR-based auto-approval"
         );
-        assert_eq!(
-            stored_v["spec"]["extra"],
-            serde_json::json!({}),
+        assert!(
+            stored_v["spec"]["extra"].is_null(),
             "POST must stamp spec.extra from the authenticated caller, discarding the \
-             client-supplied extra spoof"
+             client-supplied extra spoof; an empty omitempty map is stored absent"
         );
 
         let rv1 = stored_v["metadata"]["resourceVersion"]
@@ -13730,7 +13734,11 @@ mod tests {
         // JobSpec { backoffLimit: 6 (field 7, wire type 0 = varint) }
         let mut job_spec = encode_varint_field(7, 6); // backoffLimit = 6
                                                       // template (field 6) -> PodTemplateSpec.spec (2) -> PodSpec.restartPolicy (3)
-        let pod_template = encode_ld(2, &encode_ld(3, b"Never"));
+        let mut container = encode_ld(1, b"c");
+        container.extend_from_slice(&encode_ld(2, b"busybox"));
+        let mut pod_spec = encode_ld(2, &container); // PodSpec.containers
+        pod_spec.extend_from_slice(&encode_ld(3, b"Never"));
+        let pod_template = encode_ld(2, &pod_spec);
         job_spec.extend_from_slice(&encode_ld(6, &pod_template));
 
         // JobTemplateSpec sub-message bytes: field 2 = spec (JobSpec)
@@ -14321,7 +14329,7 @@ mod tests {
         use http_body_util::Empty;
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use rustls::pki_types::CertificateDer;
-        use rustls::{ClientConfig, RootCertStore};
+        use rustls::RootCertStore;
         use std::time::Duration;
         use tokio::net::{TcpListener, TcpStream};
         use tokio::sync::Barrier;
@@ -14408,7 +14416,7 @@ mod tests {
         root_store
             .add(CertificateDer::from(tls.ca_cert_der.clone()))
             .expect("add CA cert to root store");
-        let mut client_config = ClientConfig::builder()
+        let mut client_config = crate::test_tls::client_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
         client_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

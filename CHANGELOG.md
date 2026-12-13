@@ -7,24 +7,63 @@ release ends with a `### Benchmark` line linking its stamped
 
 ## [Unreleased]
 
+### Added
+
+- `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
+  `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
+  CertificateSigningRequests and stale PodCertificateRequests are deleted.
+- `u7s-kcm` serves the kube-controller-manager secure port (`--secure-port`, default 10257):
+  `/healthz` open, `/metrics` behind delegated authentication and authorization
+  (`--authentication-kubeconfig`, `--authorization-kubeconfig`, the
+  `extension-apiserver-authentication` ConfigMap), with the HPA controller's seven
+  `horizontal_pod_autoscaler_controller_*` metrics.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
+
 ### Breaking
 
-- `install.sh` runs `u7s-kcm`, the Rust controller manager, in place of the
-  upstream `kube-controller-manager`; the release tarball no longer ships
-  the upstream binary. The unit keeps the name `u7s-kcm.service`, so
-  re-running `install.sh` upgrades in place and removes the old binary. The
-  `:10257` metrics and health endpoint is gone, and `--enable-controller` and
-  `U7S_ENABLE_CONTROLLERS` are refused: `u7s-kcm` implements none of the 12
-  disabled controllers listed under 0.5.0, so none can be re-enabled. An
-  `ENABLE_CONTROLLERS` line in `/var/lib/u7s/config` is ignored with a
-  warning.
+- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects are
+  now validated like upstream: unknown access modes, reclaim policies and
+  volume modes, capacity keys other than `storage`, non-positive quantities,
+  malformed names, class names and selectors, and invalid volume source
+  fields are rejected with 422 instead of being stored.
+- FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
+  with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
+  rules and subjects, impossible queuing, edits to the mandatory `exempt` and
+  `catch-all` objects, and an APIService whose name is not `version.group` or whose
+  priorities are out of range.
+- Creating or updating a Service now fails with 422 where v0.5.0 silently accepted it: a
+  `nodePort` on a `ClusterIP` Service, a `healthCheckNodePort` unless the Service is a
+  `LoadBalancer` with `externalTrafficPolicy: Local`, and an `externalTrafficPolicy` on a Service
+  that is not externally accessible. v0.5.0 stripped these; upstream rejects them.
+- Deployments, ReplicaSets, StatefulSets, Jobs and CronJobs whose pod template has a container
+  without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
+  labels, and pod updates that add or remove containers are now rejected with 422, matching
+  upstream.
+- Creating or updating a `LoadBalancer` Service whose `spec.loadBalancerClass` is not a qualified
+  name (e.g. contains spaces or more than one `/`) now fails with 422, matching upstream.
+- A Service's `status` written through PUT, PATCH or server-side apply on the main resource,
+  which worked in v0.5.0, is now ignored; write it through `services/status`.
 
-### Changed
+### Fixed
 
-- The control plane's controller manager is `u7s-kcm` (32 controllers,
-  including the horizontal pod autoscaler), signed and packaged with
-  `u7s-apiserver` and `u7s-scheduler`. A CA-bundle change restarts it, and a
-  re-run of `install.sh` rewrites its unit rather than editing it.
+- Service now has a `status` subresource: PUT, PATCH and server-side apply of a Service keep
+  the stored `status` (e.g. a load balancer's `status.loadBalancer.ingress`), and only
+  `services/status` writes change it, as upstream.
+- Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
+  upstream does; previously a `status.loadBalancer` was persisted.
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
+- Server-side apply drops a manager whose fieldset becomes empty (an applier that
+  omits its last field, or an Update that empties a map), and a non-apply write
+  that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores
+  it absent, matching upstream.
+- A Service type change now drops every field upstream's `dropTypeDependentFields` drops
+  (`healthCheckNodePort`, `allocateLoadBalancerNodePorts`, `loadBalancerClass`,
+  `externalTrafficPolicy`, `nodePort`s) only when the request left it unchanged, and releases the
+  freed ports; a changed value is rejected (422) instead of silently wiped.
 
 ## [0.5.0] - 2026-12-11
 

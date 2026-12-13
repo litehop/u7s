@@ -11,6 +11,8 @@ use std::sync::Arc;
 use tracing::{debug, error, info};
 
 mod run;
+#[cfg(test)]
+mod test_tls;
 
 /// The scheduler's one shared API client: every request and every watch reconnect
 /// goes through it, so the reloadable TLS material it holds keeps its state.
@@ -6112,7 +6114,7 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
 
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .expect("server TLS config");
@@ -6211,7 +6213,7 @@ mod tests {
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der).expect("add cert to root store");
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::test_tls::client_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
         let client = crate::fixed_client(
@@ -12750,7 +12752,7 @@ mod tests {
         let cert_der = cert.der().clone();
         let key_der = PrivateKeyDer::Pkcs8(key.serialize_der().into());
 
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key_der)
             .expect("server TLS config");
@@ -12808,7 +12810,7 @@ mod tests {
 
         let mut root_store = rustls::RootCertStore::empty();
         root_store.add(cert_der).expect("add cert to root store");
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::test_tls::client_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
         let client = crate::fixed_client(

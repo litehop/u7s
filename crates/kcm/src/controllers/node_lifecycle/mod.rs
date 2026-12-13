@@ -224,6 +224,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     let view = ReadyView::default();
     let mut monitor = Monitor::new(shared.clone(), view.clone());
     tracing::info!("{NAME} started");
+    node_queue.instrument("node-lifecycle-controller nodes");
+    pod_queue.instrument("node-lifecycle-controller pods");
     let (s1, s2) = (shared.clone(), shared.clone());
     tokio::select! {
         never = workqueue::run(node_queue, NODE_WORKERS, RETRY, move |k| {

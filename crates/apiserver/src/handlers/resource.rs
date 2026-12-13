@@ -58,15 +58,24 @@ fn restore_or_strip_status(
     body: &mut serde_json::Value,
     stored_status: &Option<serde_json::Value>,
 ) {
-    if !has_status_subresource {
-        return;
-    }
-    match stored_status {
-        Some(s) if !s.is_null() => {
-            body["status"] = s.clone();
+    if has_status_subresource {
+        match stored_status {
+            Some(s) if !s.is_null() => {
+                body["status"] = s.clone();
+            }
+            _ => {
+                body.as_object_mut().map(|m| m.remove("status"));
+            }
         }
-        _ => {
-            body.as_object_mut().map(|m| m.remove("status"));
+    }
+    // Upstream's `dropTypeDependentFields` clears the load-balancer status of a Service that
+    // is no longer a LoadBalancer; it must run after the stored status is restored above.
+    if body["apiVersion"] == "v1"
+        && body["kind"] == "Service"
+        && body["spec"]["type"] != "LoadBalancer"
+    {
+        if let Some(status) = body.get_mut("status").and_then(|s| s.as_object_mut()) {
+            status.remove("loadBalancer");
         }
     }
 }
@@ -1177,7 +1186,6 @@ async fn apply_cluster_write_effects<S: Store>(
             record_priority_level_metric(body);
         }
     }
-    write_vap_status(&*state.store, group, plural, &key, body, rv).await;
     write_flowcontrol_status(&*state.store, group, plural, &key, body, rv).await;
 }
 
@@ -5239,7 +5247,7 @@ pub(super) async fn maybe_allocate_cluster_ip<S: Store>(
 ) -> Result<Option<crate::service_alloc::AutoClusterIp<S>>, crate::status::StatusError> {
     let old_spec = old.map(|o| &o["spec"]);
     if let Some(old) = old_spec {
-        super::networking_validation::drop_external_name_ip_fields(old, &mut body["spec"]);
+        super::networking_validation::drop_type_dependent_fields(old, &mut body["spec"]);
     }
     // Rejected before any address is taken from the pool; rejecting after would leak it.
     super::defaults::validate_resource_update_or_invalid("", "services", old, body)?;
@@ -5398,279 +5406,10 @@ pub(crate) fn add_foreground_deletion_finalizer(obj: &mut Object) {
 /// these fields are non-empty on every create/get/update response. Without this,
 /// client-go reports "Object Kind is missing" and the operation fails.
 pub(crate) const ADMISSION_GROUP: &str = "admissionregistration.k8s.io";
-pub(crate) const VAP_PLURAL: &str = "validatingadmissionpolicies";
-pub(crate) const VAPB_PLURAL: &str = "validatingadmissionpolicybindings";
 pub(crate) const APISERVICE_GROUP: &str = "apiregistration.k8s.io";
 pub(crate) const FLOWCONTROL_GROUP: &str = "flowcontrol.apiserver.k8s.io";
 pub(crate) const FLOWSCHEMA_PLURAL: &str = "flowschemas";
 pub(crate) const PLC_PLURAL: &str = "prioritylevelconfigurations";
-
-const BUILTIN_GROUPS: &[&str] = &[
-    "",
-    "apps",
-    "batch",
-    "extensions",
-    "networking.k8s.io",
-    "policy",
-    "rbac.authorization.k8s.io",
-    "storage.k8s.io",
-    "autoscaling",
-    "authentication.k8s.io",
-    "authorization.k8s.io",
-    "admissionregistration.k8s.io",
-    "apiextensions.k8s.io",
-    "apiregistration.k8s.io",
-    "coordination.k8s.io",
-    "events.k8s.io",
-    "scheduling.k8s.io",
-    "certificates.k8s.io",
-    "discovery.k8s.io",
-    "flowcontrol.apiserver.k8s.io",
-    "internal.apiserver.k8s.io",
-    "node.k8s.io",
-];
-
-const BUILTIN_SPEC_FIELDS: &[&str] = &[
-    "replicas",
-    "selector",
-    "template",
-    "containers",
-    "initContainers",
-    "ephemeralContainers",
-    "volumes",
-    "ports",
-    "image",
-    "name",
-    "namespace",
-    "labels",
-    "annotations",
-    "nodeName",
-    "nodeSelector",
-    "serviceAccountName",
-    "restartPolicy",
-    "terminationGracePeriodSeconds",
-    "activeDeadlineSeconds",
-    "strategy",
-    "minReadySeconds",
-    "revisionHistoryLimit",
-    "paused",
-    "progressDeadlineSeconds",
-    "completions",
-    "parallelism",
-    "backoffLimit",
-    "schedule",
-    "concurrencyPolicy",
-    "successfulJobsHistoryLimit",
-    "failedJobsHistoryLimit",
-    "suspend",
-    "ingressClassName",
-    "rules",
-    "tls",
-    "backend",
-    "clusterIP",
-    "type",
-    "externalIPs",
-    "loadBalancerIP",
-    "sessionAffinity",
-    "externalName",
-    "storageClassName",
-    "accessModes",
-    "resources",
-    "volumeName",
-    "volumeMode",
-    "capacity",
-    "podSelector",
-    "ingress",
-    "egress",
-    "policyTypes",
-    "hostNetwork",
-    "hostPID",
-    "hostIPC",
-    "securityContext",
-    "imagePullSecrets",
-    "affinity",
-    "tolerations",
-    "topologySpreadConstraints",
-    "readinessGates",
-    "runtimeClassName",
-    "priority",
-    "priorityClassName",
-    "preemptionPolicy",
-    "overhead",
-    "dnsPolicy",
-    "dnsConfig",
-    "subdomain",
-    "hostname",
-    "automountServiceAccountToken",
-    "shareProcessNamespace",
-    "enableServiceLinks",
-    "setHostnameAsFQDN",
-    "os",
-];
-
-fn is_crd_group(group: &str) -> bool {
-    !BUILTIN_GROUPS.contains(&group)
-}
-
-fn int_vs_string_operator(expr: &str) -> Option<&'static str> {
-    let operators = [">=", "<=", "!=", "==", ">", "<"];
-    for op in &operators {
-        if let Some(idx) = expr.find(op) {
-            let rhs = expr[idx + op.len()..].trim_start();
-            if rhs.starts_with('\'') {
-                return Some(op);
-            }
-        }
-    }
-    None
-}
-
-fn has_string_plus_int(expr: &str) -> bool {
-    if let Some(idx) = expr.find('+') {
-        let lhs = expr[..idx].trim_end();
-        lhs.ends_with('\'')
-    } else {
-        false
-    }
-}
-
-fn undefined_spec_field(expr: &str) -> Option<String> {
-    let marker = "object.spec.";
-    if let Some(start) = expr.find(marker) {
-        let rest = &expr[start + marker.len()..];
-        let field: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if !field.is_empty() && !BUILTIN_SPEC_FIELDS.contains(&field.as_str()) {
-            return Some(field);
-        }
-    }
-    None
-}
-
-pub(crate) fn cel_type_warnings(
-    validations: &serde_json::Value,
-    match_constraints: &serde_json::Value,
-) -> serde_json::Value {
-    let empty = serde_json::Value::Array(vec![]);
-    let entries = match validations.as_array() {
-        Some(a) => a,
-        None => return empty,
-    };
-
-    let targeting_crd = {
-        let rules = match_constraints["resourceRules"].as_array();
-        rules.is_some_and(|rs| {
-            rs.iter().any(|r| {
-                r["apiGroups"].as_array().is_some_and(|gs| {
-                    gs.iter()
-                        .any(|g| g.as_str().is_some_and(|s| is_crd_group(s) && s != "*"))
-                })
-            })
-        })
-    };
-
-    let mut warnings: Vec<serde_json::Value> = Vec::new();
-
-    for (i, entry) in entries.iter().enumerate() {
-        if let Some(expr) = entry["expression"].as_str() {
-            let field_ref = format!("spec.validations[{i}].expression");
-            if let Some(op) = int_vs_string_operator(expr) {
-                let op_escaped = match op {
-                    ">" => "_>_",
-                    "<" => "_<_",
-                    ">=" => "_>=_",
-                    "<=" => "_<=_",
-                    "==" => "_==_",
-                    "!=" => "_!=_",
-                    _ => "_>_",
-                };
-                warnings.push(serde_json::json!({
-                    "fieldRef": field_ref,
-                    "warning": format!("found no matching overload for '{op_escaped}' applied to '(int, string)'")
-                }));
-            } else if targeting_crd {
-                if let Some(field) = undefined_spec_field(expr) {
-                    warnings.push(serde_json::json!({
-                        "fieldRef": field_ref,
-                        "warning": format!("undefined field '{field}'")
-                    }));
-                }
-            }
-        }
-
-        if let Some(msg_expr) = entry["messageExpression"].as_str() {
-            let field_ref = format!("spec.validations[{i}].messageExpression");
-            if has_string_plus_int(msg_expr) {
-                warnings.push(serde_json::json!({
-                    "fieldRef": field_ref,
-                    "warning": "found no matching overload for '_+_' applied to '(string, int)'"
-                }));
-            }
-        }
-    }
-
-    serde_json::Value::Array(warnings)
-}
-
-/// After a VAP or VAPB write, set status.observedGeneration, a Ready=True
-/// condition, and (for VAPs) status.typeChecking so conformance tests can
-/// proceed without hanging on poll-until-typeChecking-non-nil.
-/// Real kube does this via a background controller; u7s has no controller loop,
-/// so set it synchronously.  Store errors are silenced with `let _ =` so a
-/// status write failure never breaks the create/update response.
-pub(crate) async fn write_vap_status<S: Store>(
-    store: &S,
-    group: &str,
-    plural: &str,
-    key: &str,
-    obj_body: &mut serde_json::Value,
-    stored_rv: u64,
-) {
-    if group != ADMISSION_GROUP || (plural != VAP_PLURAL && plural != VAPB_PLURAL) {
-        return;
-    }
-    let generation = {
-        let g = obj_body["metadata"]["generation"].as_i64().unwrap_or(0);
-        if g < 1 {
-            obj_body["metadata"]["generation"] = serde_json::json!(1i64);
-            1i64
-        } else {
-            g
-        }
-    };
-    let now = crate::util::utc_now_rfc3339();
-    let type_checking = if plural == VAP_PLURAL {
-        let validations = obj_body["spec"]["validations"].clone();
-        let match_constraints = obj_body["spec"]["matchConstraints"].clone();
-        let warnings = cel_type_warnings(&validations, &match_constraints);
-        serde_json::json!({ "expressionWarnings": warnings })
-    } else {
-        serde_json::Value::Null
-    };
-    let mut status = serde_json::json!({
-        "observedGeneration": generation,
-        "conditions": [{
-            "type": "Ready",
-            "status": "True",
-            "reason": "ValidationSucceeded",
-            "message": "Expression compilation succeeded",
-            "lastTransitionTime": now
-        }]
-    });
-    if plural == VAP_PLURAL {
-        status["typeChecking"] = type_checking;
-    }
-    obj_body["status"] = status;
-    let bytes = match serde_json::to_vec(obj_body) {
-        Ok(b) => bytes::Bytes::from(b),
-        Err(_) => return,
-    };
-    if let Ok(new_rv) = store.put(key, bytes, Some(stored_rv)).await {
-        obj_body["metadata"]["resourceVersion"] = serde_json::Value::String(new_rv.to_string());
-    }
-}
 
 /// Set `apiserver_flowcontrol_nominal_limit_seats{priority_level=<name>}` from a
 /// PriorityLevelConfiguration's own declared `nominalConcurrencyShares` (`spec.limited.*` for
@@ -5694,7 +5433,7 @@ fn record_priority_level_metric(body: &serde_json::Value) {
 /// After a FlowSchema write, set `status.conditions[type=Dangling]` by checking whether the
 /// referenced PriorityLevelConfiguration actually exists in the store. Real kube-apiserver
 /// computes this via the `priority-and-fairness-config-consumer` controller loop; u7s has no
-/// controller loop, so — like `write_vap_status` — it is set synchronously right after create.
+/// controller loop, so it is set synchronously right after create.
 /// Without this, a user-created FlowSchema never gets `status.conditions` at all, and the
 /// upstream e2e conformance test polling for `Dangling: False` times out after 30s. Store
 /// errors are silenced with `let _ =`/early return so a status write failure never breaks the
@@ -15630,6 +15369,48 @@ mod tests {
         }
     }
 
+    /// Upstream's Service PrepareForCreate zeroes status, so a ClusterIP Service POSTed with
+    /// status.loadBalancer must not store it.
+    #[tokio::test]
+    async fn service_post_create_drops_client_status() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+
+        let state = make_state();
+        let svc = serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "forged", "namespace": "default" },
+            "spec": { "ports": [{ "port": 80 }] },
+            "status": { "loadBalancer": { "ingress": [{ "ip": "1.2.3.4" }] } }
+        });
+        let resp = create_namespaced_resource(
+            State(state.clone()),
+            Path(("".into(), "v1".into(), "default".into(), "services".into())),
+            axum::extract::Query(CreateQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&svc).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("Service create must succeed"))
+        .into_response();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["status"]["loadBalancer"]["ingress"].is_null(),
+            "create must discard client status.loadBalancer: {v}"
+        );
+        let key = crate::keys::group_object_key("", "services", Some("default"), "forged");
+        let stored = state.store.get(&key).await.unwrap().expect("stored");
+        let stored: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            stored["status"]["loadBalancer"]["ingress"].is_null(),
+            "stored object must not carry the forged status: {stored}"
+        );
+    }
+
     /// POSTing a Service with only spec.clusterIP must cause the GET response to include
     /// ipFamilies, ipFamilyPolicy, and clusterIPs.
     ///
@@ -21912,330 +21693,60 @@ mod tests {
         );
     }
 
-    /// VAP observedGeneration must be set so conformance test framework does not hang
-    /// waiting for policy readiness.
-    ///
-    /// The Kubernetes conformance e2e framework polls
-    ///   GET /apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/<name>
-    /// and waits until status.observedGeneration == metadata.generation before proceeding.
-    /// Without this field the poll never resolves and every VAP conformance test hangs
-    /// until the global Ginkgo suite timeout (~30 min).
+    /// VAP status belongs to the validatingadmissionpolicy-status controller in the KCM. An
+    /// apiserver-written status would race that controller's apply and report type checking
+    /// even where no controller ran, which upstream never does.
     #[tokio::test]
-    async fn vap_create_sets_observed_generation_and_ready_condition() {
+    async fn vap_and_vapb_create_leave_status_to_the_kcm_controller() {
         use axum::body::to_bytes;
         use axum::response::IntoResponse;
 
         let state = make_state();
-
-        let vap = serde_json::json!({
-            "apiVersion": "admissionregistration.k8s.io/v1",
-            "kind": "ValidatingAdmissionPolicy",
-            "metadata": { "name": "test-vap" },
-            "spec": {
-                "matchConstraints": {
-                    "resourceRules": [{ "apiGroups": [""], "apiVersions": ["v1"],
-                                        "operations": ["CREATE"], "resources": ["pods"] }]
-                },
-                "validations": [{ "expression": "true" }]
-            }
-        });
-        let body = bytes::Bytes::from(serde_json::to_vec(&vap).unwrap());
-
-        let resp = create_resource(
-            State(state.clone()),
-            axum::extract::Path((
-                "admissionregistration.k8s.io".to_string(),
-                "v1".to_string(),
-                "validatingadmissionpolicies".to_string(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            test_user(),
-            axum::http::HeaderMap::new(),
-            body,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("VAP create must succeed: {e:?}"))
-        .into_response();
-
-        let resp_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
-
-        let observed_gen = body["status"]["observedGeneration"].as_i64();
-        assert!(
-            observed_gen.is_some() && observed_gen.unwrap() >= 1,
-            "status.observedGeneration must be set after VAP create — conformance framework \
-             polls observedGeneration == metadata.generation and hangs forever if absent; got {:?}",
-            body["status"]
-        );
-
-        let conditions = body["status"]["conditions"].as_array();
-        assert!(
-            conditions.is_some() && !conditions.unwrap().is_empty(),
-            "status.conditions must be set after VAP create — conformance test checks for \
-             Ready condition before proceeding; got {:?}",
-            body["status"]
-        );
-
-        let ready = conditions
-            .unwrap()
-            .iter()
-            .find(|c| c["type"].as_str() == Some("Ready") && c["status"].as_str() == Some("True"));
-        assert!(
-            ready.is_some(),
-            "status.conditions must contain Ready=True after VAP create — conformance framework \
-             waits for policy readiness before running admission tests; got {:?}",
-            body["status"]["conditions"]
-        );
-    }
-
-    /// VAPB (ValidatingAdmissionPolicyBinding) observedGeneration must be set on create
-    /// so the conformance framework does not hang waiting for binding readiness.
-    #[tokio::test]
-    async fn vapb_create_sets_observed_generation_and_ready_condition() {
-        use axum::body::to_bytes;
-        use axum::response::IntoResponse;
-
-        let state = make_state();
-
-        let vapb = serde_json::json!({
-            "apiVersion": "admissionregistration.k8s.io/v1",
-            "kind": "ValidatingAdmissionPolicyBinding",
-            "metadata": { "name": "test-vapb" },
-            "spec": {
-                "policyName": "test-vap",
-                "validationActions": ["Deny"]
-            }
-        });
-        let body = bytes::Bytes::from(serde_json::to_vec(&vapb).unwrap());
-
-        let resp = create_resource(
-            State(state.clone()),
-            axum::extract::Path((
-                "admissionregistration.k8s.io".to_string(),
-                "v1".to_string(),
-                "validatingadmissionpolicybindings".to_string(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            test_user(),
-            axum::http::HeaderMap::new(),
-            body,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("VAPB create must succeed: {e:?}"))
-        .into_response();
-
-        let resp_bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
-
-        let observed_gen = body["status"]["observedGeneration"].as_i64();
-        assert!(
-            observed_gen.is_some() && observed_gen.unwrap() >= 1,
-            "status.observedGeneration must be set after VAPB create — conformance framework \
-             polls observedGeneration == metadata.generation and hangs forever if absent; got {:?}",
-            body["status"]
-        );
-    }
-
-    /// VAP GET after create must return the same status.observedGeneration that was set
-    /// on create — proving the status was persisted to the store, not just in the response.
-    #[tokio::test]
-    async fn vap_get_after_create_returns_persisted_observed_generation() {
-        use axum::body::to_bytes;
-
-        let state = make_state();
-
-        let vap = serde_json::json!({
-            "apiVersion": "admissionregistration.k8s.io/v1",
-            "kind": "ValidatingAdmissionPolicy",
-            "metadata": { "name": "test-vap-persist" },
-            "spec": {
-                "matchConstraints": {
-                    "resourceRules": [{ "apiGroups": [""], "apiVersions": ["v1"],
-                                        "operations": ["CREATE"], "resources": ["pods"] }]
-                },
-                "validations": [{ "expression": "true" }]
-            }
-        });
-        let body = bytes::Bytes::from(serde_json::to_vec(&vap).unwrap());
-
-        create_resource(
-            State(state.clone()),
-            axum::extract::Path((
-                "admissionregistration.k8s.io".to_string(),
-                "v1".to_string(),
-                "validatingadmissionpolicies".to_string(),
-            )),
-            axum::extract::Query(CreateQuery::default()),
-            test_user(),
-            axum::http::HeaderMap::new(),
-            body,
-        )
-        .await
-        .unwrap_or_else(|e| panic!("VAP create must succeed: {e:?}"));
-
-        let get_resp = get_resource(
-            State(state.clone()),
-            axum::extract::Path((
-                "admissionregistration.k8s.io".to_string(),
-                "v1".to_string(),
-                "validatingadmissionpolicies".to_string(),
-                "test-vap-persist".to_string(),
-            )),
-            axum::http::HeaderMap::new(),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("VAP get must succeed: {e:?}"));
-
-        let resp_bytes = to_bytes(get_resp.into_body(), usize::MAX).await.unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
-
-        let observed_gen = body["status"]["observedGeneration"].as_i64();
-        assert!(
-            observed_gen.is_some() && observed_gen.unwrap() >= 1,
-            "GET must return persisted status.observedGeneration — if only set in the create \
-             response but not stored, the conformance framework's poll loop will never see it \
-             and will hang; got {:?}",
-            body["status"]
-        );
-    }
-
-    fn builtin_match_constraints() -> serde_json::Value {
-        serde_json::json!({
-            "resourceRules": [{
-                "apiGroups": ["apps"],
-                "apiVersions": ["v1"],
-                "operations": ["CREATE", "UPDATE"],
-                "resources": ["deployments"]
-            }]
-        })
-    }
-
-    fn crd_match_constraints() -> serde_json::Value {
-        serde_json::json!({
-            "resourceRules": [{
-                "apiGroups": ["example.io"],
-                "apiVersions": ["v1"],
-                "operations": ["CREATE", "UPDATE"],
-                "resources": ["foos"]
-            }]
-        })
-    }
-
-    /// A valid expression must produce no warnings — the conformance test polls
-    /// status.typeChecking and asserts expressionWarnings is empty.  If we emit
-    /// spurious warnings here the test fails asserting len == 0.
-    #[test]
-    fn cel_type_warnings_valid_expression_returns_empty() {
-        let validations = serde_json::json!([
-            { "expression": "object.spec.replicas > 1" }
-        ]);
-        let warnings = cel_type_warnings(&validations, &builtin_match_constraints());
-        assert_eq!(
-            warnings.as_array().unwrap().len(),
-            0,
-            "valid expression must produce no warnings; conformance test polls until \
-             typeChecking is set then asserts expressionWarnings is empty"
-        );
-    }
-
-    /// Comparing an int field with a string literal using > must warn — the
-    /// conformance test asserts a warning with overload text for (int, string).
-    #[test]
-    fn cel_type_warnings_int_vs_string_gt_produces_warning() {
-        let validations = serde_json::json!([
-            { "expression": "object.spec.replicas > '1'" }
-        ]);
-        let warnings = cel_type_warnings(&validations, &builtin_match_constraints());
-        let arr = warnings.as_array().unwrap();
-        assert_eq!(
-            arr.len(),
-            1,
-            "int-vs-string > must produce exactly one warning; \
-             conformance test asserts expressionWarnings has specific entries"
-        );
-        assert_eq!(
-            arr[0]["fieldRef"], "spec.validations[0].expression",
-            "fieldRef must point to the validation expression index"
-        );
-        let warning = arr[0]["warning"].as_str().unwrap();
-        assert!(
-            warning.contains("_>_") && warning.contains("(int, string)"),
-            "warning must name the operator and type pair so conformance test substring match passes; got: {warning}"
-        );
-    }
-
-    /// String concatenation with an int via + must warn — the conformance test
-    /// asserts a warning with overload text for (string, int) in messageExpression.
-    #[test]
-    fn cel_type_warnings_string_plus_int_in_message_expression_produces_warning() {
-        let validations = serde_json::json!([
-            {
-                "expression": "object.spec.replicas > '1'",
-                "messageExpression": "'wants replicas > 1, got ' + object.spec.replicas"
-            }
-        ]);
-        let warnings = cel_type_warnings(&validations, &builtin_match_constraints());
-        let arr = warnings.as_array().unwrap();
-        assert_eq!(
-            arr.len(),
-            2,
-            "both expression and messageExpression must produce warnings; \
-             conformance test asserts exactly 2 entries"
-        );
-        let msg_warning = arr.iter().find(|w| {
-            w["fieldRef"]
-                .as_str()
-                .is_some_and(|r| r.contains("messageExpression"))
-        });
-        assert!(
-            msg_warning.is_some(),
-            "one warning must reference messageExpression fieldRef"
-        );
-        let w_text = msg_warning.unwrap()["warning"].as_str().unwrap();
-        assert!(
-            w_text.contains("_+_") && w_text.contains("(string, int)"),
-            "messageExpression warning must name _+_ and (string, int); got: {w_text}"
-        );
-    }
-
-    /// For a CRD-targeting VAP, object.spec.<unknown-field> must warn about
-    /// undefined field — the conformance test polls until expressionWarnings is
-    /// non-empty and asserts the undefined-field warning exists.
-    #[test]
-    fn cel_type_warnings_undefined_crd_field_produces_warning() {
-        let validations = serde_json::json!([
-            { "expression": "object.spec.maxRetries < 10" }
-        ]);
-        let warnings = cel_type_warnings(&validations, &crd_match_constraints());
-        let arr = warnings.as_array().unwrap();
-        assert_eq!(
-            arr.len(),
-            1,
-            "object.spec.<unknown-field> on a CRD-targeting VAP must warn; \
-             conformance test polls until expressionWarnings is non-empty"
-        );
-        let w_text = arr[0]["warning"].as_str().unwrap();
-        assert!(
-            w_text.contains("maxRetries"),
-            "warning must name the unknown field; got: {w_text}"
-        );
-    }
-
-    /// For a CRD-targeting VAP, object.spec.replicas must NOT warn — it is in
-    /// the built-in-field whitelist.  The conformance test's first (valid) VAP
-    /// asserts expressionWarnings is empty; a false positive here would fail it.
-    #[test]
-    fn cel_type_warnings_known_field_on_crd_is_not_flagged() {
-        let validations = serde_json::json!([
-            { "expression": "object.spec.replicas > 1" }
-        ]);
-        let warnings = cel_type_warnings(&validations, &crd_match_constraints());
-        assert_eq!(
-            warnings.as_array().unwrap().len(),
-            0,
-            "object.spec.replicas is a known field and must not produce warnings \
-             even when targeting a CRD group"
-        );
+        for (plural, kind, spec) in [
+            (
+                "validatingadmissionpolicies",
+                "ValidatingAdmissionPolicy",
+                serde_json::json!({"validations": [{"expression": "object.spec.replicas > '1'"}]}),
+            ),
+            (
+                "validatingadmissionpolicybindings",
+                "ValidatingAdmissionPolicyBinding",
+                serde_json::json!({"policyName": "p", "validationActions": ["Deny"]}),
+            ),
+        ] {
+            let vap = serde_json::json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": kind,
+                "metadata": { "name": "no-status" },
+                "spec": spec,
+            });
+            let resp = create_resource(
+                State(state.clone()),
+                axum::extract::Path((
+                    "admissionregistration.k8s.io".to_string(),
+                    "v1".to_string(),
+                    plural.to_string(),
+                )),
+                axum::extract::Query(CreateQuery::default()),
+                test_user(),
+                axum::http::HeaderMap::new(),
+                bytes::Bytes::from(serde_json::to_vec(&vap).unwrap()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{kind} create must succeed: {e:?}"))
+            .into_response();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(
+                body["status"].is_null(),
+                "{kind} create must not write status; got {:?}",
+                body["status"]
+            );
+            assert_eq!(
+                body["metadata"]["generation"], 1,
+                "the KCM controller compares generation with observedGeneration, so create must still set generation 1"
+            );
+        }
     }
 
     /// PATCH on the collection endpoint must apply the patch body to every
@@ -33257,10 +32768,10 @@ mod tests {
         );
     }
 
-    /// SSA-create must run the same post-persist effects as POST: a created ValidatingAdmissionPolicy
-    /// gets its synthetic status, which conformance pollers wait for.
+    /// SSA-create of a ValidatingAdmissionPolicy must, like POST, leave status to the KCM
+    /// controller: an apiserver-written status would be owned by no field manager.
     #[tokio::test]
-    async fn ssa_create_of_a_validatingadmissionpolicy_gets_its_status_like_post() {
+    async fn ssa_create_of_a_validatingadmissionpolicy_leaves_status_to_the_kcm_like_post() {
         let state = make_state();
         let vap = serde_json::json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
@@ -33292,10 +32803,11 @@ mod tests {
         let stored: serde_json::Value =
             serde_json::from_slice(&state.store.get(&key).await.unwrap().unwrap().value).unwrap();
         assert!(
-            stored["status"]["observedGeneration"].as_i64().unwrap_or(0) >= 1,
-            "SSA-created VAP must get status.observedGeneration like POST: {:?}",
+            stored["status"].is_null(),
+            "SSA-created VAP must not get an apiserver-written status: {:?}",
             stored["status"]
         );
+        assert_eq!(stored["metadata"]["generation"], 1);
     }
 
     /// SSA-create of a Namespace must stamp kubernetes.io/metadata.name and seed

@@ -316,27 +316,6 @@ impl<S: Store> Reserver<'_, S> {
     }
 }
 
-/// Drop fields that are meaningless for the Service's type, as upstream's
-/// `dropTypeDependentFields` does, so a type change away from NodePort/LoadBalancer frees
-/// the node ports.
-fn drop_type_dependent_fields(spec: &mut Value) {
-    let svc_type = spec["type"].as_str().unwrap_or("ClusterIP").to_string();
-    if svc_type != "NodePort" && svc_type != "LoadBalancer" {
-        for p in crate::util::array_mut(spec, "ports").into_iter().flatten() {
-            if let Some(o) = p.as_object_mut() {
-                o.remove("nodePort");
-            }
-        }
-    }
-    let needs_health_check =
-        svc_type == "LoadBalancer" && spec["externalTrafficPolicy"].as_str() == Some("Local");
-    if !needs_health_check {
-        if let Some(o) = spec.as_object_mut() {
-            o.remove("healthCheckNodePort");
-        }
-    }
-}
-
 /// Reserve what `body` (a defaulted Service about to be persisted) needs beyond what
 /// `old_spec` (the stored spec, `None` on create) already holds, auto-assigning node ports
 /// that are unset. `auto_ip` is a clusterIP the caller already allocated for this write.
@@ -376,7 +355,6 @@ async fn reserve_all<S: Store>(
     let old_spec = old_spec.unwrap_or(&null);
     let mut absent = Value::Null;
     let spec = body.get_mut("spec").unwrap_or(&mut absent);
-    drop_type_dependent_fields(spec);
     let mut stale = Vec::new();
 
     if let Some(primary) = r.state.service_ip_allocator.clone() {

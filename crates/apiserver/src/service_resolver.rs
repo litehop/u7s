@@ -196,7 +196,7 @@ pub(crate) mod test_support {
         rustls_post_quantum::provider().install_default().ok();
         let cert = rcgen::generate_simple_self_signed(vec![dns_name.to_owned()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(cert_der.clone())],

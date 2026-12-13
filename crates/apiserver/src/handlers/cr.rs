@@ -20527,7 +20527,6 @@ mod tests {
     async fn call_conversion_webhook_trusts_webhook_ca_bundle_over_cluster_ca() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -20548,7 +20547,7 @@ mod tests {
             .expect("generate stand-in cluster CA cert");
         let cluster_ca_der = cluster_cert.cert.der().to_vec();
 
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(webhook_cert_der.clone())],

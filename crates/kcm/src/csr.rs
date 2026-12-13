@@ -32,6 +32,14 @@ pub struct CsrMeta {
     pub name: String,
     #[serde(default)]
     pub uid: String,
+    /// Epoch seconds; `None` when absent or unparseable.
+    #[serde(default, rename = "creationTimestamp", deserialize_with = "opt_time")]
+    pub creation_timestamp: Option<i64>,
+}
+
+fn opt_time<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    let s: Option<String> = Deserialize::deserialize(d)?;
+    Ok(s.as_deref().and_then(crate::time::parse_time))
 }
 
 /// True when `live` is the very object (by UID) that was judged, not a same-named recreation.
@@ -60,12 +68,15 @@ pub struct CsrSpec {
     pub expiration_seconds: Option<i32>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct CsrCondition {
     #[serde(rename = "type")]
     pub type_: String,
     #[serde(default)]
     pub status: String,
+    /// Epoch seconds; `None` when absent or unparseable.
+    #[serde(default, rename = "lastUpdateTime", deserialize_with = "opt_time")]
+    pub last_update_time: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -160,7 +171,7 @@ pub fn parse_spec_request(request: &str) -> Result<Parsed, String> {
     parse_csr_pem(&pem)
 }
 
-fn atv_string(value: &Any) -> Option<String> {
+pub(crate) fn atv_string(value: &Any) -> Option<String> {
     use x509_cert::der::asn1::{Ia5StringRef, PrintableStringRef, Utf8StringRef};
     match value.tag() {
         Tag::Utf8String => value
@@ -179,8 +190,8 @@ fn atv_string(value: &Any) -> Option<String> {
     }
 }
 
-const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
-const OID_ORG: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
+pub(crate) const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+pub(crate) const OID_ORG: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.10");
 
 /// Fails closed on a CN or O in a string type this parser cannot read: it decides identity, so
 /// skipping it could hide an organization the signer later copies verbatim.

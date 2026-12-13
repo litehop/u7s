@@ -3697,10 +3697,10 @@ assert "the unit passes exactly the controller list, and no '*' default (u7s-kcm
   "$([ "$(grep -o -e '--controllers=[^ ]*' <<<"$rendered_kcm")" = "--controllers=$KCM_CONTROLLERS" ] && echo 1 || echo 0)"
 # Every flag in the unit must be one u7s-kcm parses: an unknown flag exits 2 and Restart=always
 # loops it forever, so a flag carried over from the upstream binary would ship a dead control plane.
-kcm_main="$ROOT_DIR/crates/kcm/src/main.rs"
+kcm_main="$ROOT_DIR/crates/kcm/src/main.rs $ROOT_DIR/crates/kcm/src/serving/mod.rs"
 for flag in $(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' '); do
   assert "u7s-kcm parses $flag, a flag in the shipped unit, via a real match arm in the CLI parser (an unknown flag crash-loops it)" \
-    "$(grep -qE "^[[:space:]]*\"$flag\" =>" "$kcm_main" && echo 1 || echo 0)"
+    "$(grep -qE "^[[:space:]]*\"$flag\" =>" $kcm_main && echo 1 || echo 0)"
 done
 dup_flags="$(grep -oE -e '(^| )--[a-z0-9-]+' <<<"$rendered_kcm" | tr -d ' ' | sort | uniq -d)"
 assert "no flag appears twice in the u7s-kcm ExecStart (a re-run rewrites the unit from scratch; a duplicate would mean it appends to the old one)" \
@@ -3708,10 +3708,10 @@ assert "no flag appears twice in the u7s-kcm ExecStart (a re-run rewrites the un
 upstream_names="$ROOT_DIR/scripts/testdata/kcm-controller-names.txt"
 assert "the upstream names fixture is non-empty (if this fails the next check tests nothing)" \
   "$([ "$(grep -vc '^#' "$upstream_names")" -gt 40 ] && echo 1 || echo 0)"
-# Upstream controllers left out on purpose: 12 u7s disabled, two with no object to act on, two off
+# Upstream controllers left out on purpose: 7 u7s disabled, two with no object to act on, two off
 # by default/alpha upstream, and the token controller (inert without a signing key). Any other
 # upstream controller missing from KCM_CONTROLLERS would silently stop reconciling.
-left_out="certificatesigningrequest-cleaner persistentvolume-expander resourceclaim device-taint-eviction ttl legacy-serviceaccount-token-cleaner validatingadmissionpolicy-status storage-version-migrator storageversion-garbage-collector kube-apiserver-serving-clustertrustbundle-publisher podcertificaterequest-cleaner podgroup-protection clusterrole-aggregation service-cidr resourcepoolstatusrequest selinux-warning serviceaccount-token"
+left_out="persistentvolume-expander device-taint-eviction ttl legacy-serviceaccount-token-cleaner storage-version-migrator storageversion-garbage-collector podgroup-protection clusterrole-aggregation service-cidr resourcepoolstatusrequest selinux-warning serviceaccount-token"
 unaccounted="$({ grep -v '^#' "$upstream_names" | grep -v '^$'; tr ',' '\n' <<<"$KCM_CONTROLLERS"; for d in $left_out; do echo "$d-controller"; done; } | sort | uniq -c | awk '$1 == 1 {print $2}')"
 assert "every upstream 1.37 controller is either run by u7s-kcm or deliberately left out (unaccounted: ${unaccounted:-none})" \
   "$([ -z "$unaccounted" ] && echo 1 || echo 0)"

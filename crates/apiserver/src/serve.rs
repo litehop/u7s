@@ -452,14 +452,14 @@ pub(crate) mod tests {
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(key.signing_key.serialize_der()),
         );
-        let mut server = rustls::ServerConfig::builder()
+        let mut server = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key_der)
             .unwrap();
         server.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut client = rustls::ClientConfig::builder()
+        let mut client = crate::test_tls::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         client.alpn_protocols = vec![b"http/1.1".to_vec()];

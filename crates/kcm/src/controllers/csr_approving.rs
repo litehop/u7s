@@ -287,6 +287,7 @@ mod tests {
         c.status.conditions = vec![csr::CsrCondition {
             type_: "Denied".into(),
             status: "True".into(),
+            ..Default::default()
         }];
         assert!(settled(&c), "an operator's denial must not be overridden");
     }

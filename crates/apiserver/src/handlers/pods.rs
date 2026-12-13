@@ -396,7 +396,7 @@ async fn create_pod_from_object<S: Store>(
     // full apply_pod_create_defaults (not just apply_pod_spec_defaults) also
     // re-establishes status.phase/conditions the clear_create_status call just wiped.
     apply_pod_create_defaults(&mut obj.body);
-    super::pod_validation::validate_pod_or_invalid(&obj.body)?;
+    super::pod_validation::validate_pod_or_invalid(None, &obj.body)?;
     validate_pod_sysctls(&obj.body).map_err(Status::unprocessable_entity)?;
     super::defaults::validate_pod_certificate_projections(&obj.body)
         .map_err(Status::unprocessable_entity)?;
@@ -742,7 +742,7 @@ pub(crate) async fn replace_pod<S: Store>(
             "",
             "Pod",
         )?;
-        super::pod_validation::validate_pod_or_invalid(&obj.body)?;
+        super::pod_validation::validate_pod_or_invalid(Some(&spec_before), &obj.body)?;
         validate_pod_spec_immutable(&spec_before, &obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(&state, &obj.body, Some(&stored_obj.body), &admission_ctx).await?;
@@ -1641,7 +1641,7 @@ pub(crate) async fn patch_pod<S: Store>(
         // without this, a caller holding only `patch pods` (not `pods/binding`) could set
         // spec.nodeName directly, bypassing the scheduler entirely, or rewrite containers/
         // resources/tolerations on an already-running pod a live kubelet is watching.
-        super::pod_validation::validate_pod_or_invalid(&current_obj.body)?;
+        super::pod_validation::validate_pod_or_invalid(Some(&spec_before), &current_obj.body)?;
         validate_pod_spec_immutable(&spec_before, &current_obj.body["spec"])
             .map_err(Status::unprocessable_entity)?;
         run_validating_webhooks(
@@ -6171,8 +6171,8 @@ pub(crate) fn validate_pod_spec_immutable(
         );
     }
 
-    // Container/init-container count changes are rejected up front: the by-index munge
-    // below assumes both arrays already have matching lengths.
+    // Callers validate the container set first, so both arrays have equal lengths for the
+    // by-index munge below.
     let old_containers = old_spec["containers"]
         .as_array()
         .cloned()
@@ -6181,11 +6181,6 @@ pub(crate) fn validate_pod_spec_immutable(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if old_containers.len() != new_containers.len() {
-        return Err(
-            "spec.containers: Forbidden: pod updates may not add or remove containers".into(),
-        );
-    }
     let old_init = old_spec["initContainers"]
         .as_array()
         .cloned()
@@ -6194,11 +6189,6 @@ pub(crate) fn validate_pod_spec_immutable(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if old_init.len() != new_init.len() {
-        return Err(
-            "spec.initContainers: Forbidden: pod updates may not add or remove containers".into(),
-        );
-    }
 
     // activeDeadlineSeconds: may be set from unset, decreased, or cleared back to unset
     // (a controller may clear it once it has already acted on the deadline); may never

@@ -224,7 +224,7 @@ ALLOW_SERVICE_EXTERNAL_IPS=0
 # a service-account signing key. An unknown name is fatal to u7s-kcm, so every
 # name must be in its registry (scripts/conformance/kcm-ported-controllers.txt
 # lists the same set; test-install-logic.sh keeps them equal).
-KCM_CONTROLLERS="endpoints-controller,endpointslice-controller,pod-garbage-collector-controller,root-ca-certificate-publisher-controller,serviceaccount-controller,ttl-after-finished-controller,endpointslice-mirroring-controller,replicaset-controller,replicationcontroller-controller,deployment-controller,cronjob-controller,daemonset-controller,job-controller,statefulset-controller,node-ipam-controller,disruption-controller,resourcequota-controller,garbage-collector-controller,namespace-controller,node-lifecycle-controller,taint-eviction-controller,persistentvolume-protection-controller,persistentvolumeclaim-protection-controller,volumeattributesclass-protection-controller,ephemeral-volume-controller,persistentvolume-binder-controller,persistentvolume-attach-detach-controller,bootstrap-signer-controller,token-cleaner-controller,certificatesigningrequest-approving-controller,certificatesigningrequest-signing-controller,horizontal-pod-autoscaler-controller"
+KCM_CONTROLLERS="endpoints-controller,endpointslice-controller,pod-garbage-collector-controller,root-ca-certificate-publisher-controller,serviceaccount-controller,ttl-after-finished-controller,endpointslice-mirroring-controller,replicaset-controller,replicationcontroller-controller,deployment-controller,cronjob-controller,daemonset-controller,job-controller,statefulset-controller,node-ipam-controller,disruption-controller,resourcequota-controller,garbage-collector-controller,namespace-controller,node-lifecycle-controller,taint-eviction-controller,persistentvolume-protection-controller,persistentvolumeclaim-protection-controller,volumeattributesclass-protection-controller,ephemeral-volume-controller,persistentvolume-binder-controller,persistentvolume-attach-detach-controller,bootstrap-signer-controller,token-cleaner-controller,certificatesigningrequest-approving-controller,certificatesigningrequest-signing-controller,horizontal-pod-autoscaler-controller,kube-apiserver-serving-clustertrustbundle-publisher-controller,certificatesigningrequest-cleaner-controller,podcertificaterequest-cleaner-controller,validatingadmissionpolicy-status-controller,resourceclaim-controller"
 JOIN_SERVER=""
 JOIN_TOKEN=""
 CA_CERT_HASH=""
@@ -2811,15 +2811,16 @@ WorkingDirectory=$STATE_DIR
 # service-account token Secrets, so the token controller stays off.
 # kcm-kubeconfig references files, so u7s-kcm (via politeia) reloads a re-issued client cert and
 # CA; --root-ca-file is read once, hence the restart hook below.
-# u7s-kcm takes explicit controller names (no "*" default), serves no HTTP port and does
-# not leader-elect, so the Go flags --authentication-kubeconfig, --authorization-kubeconfig,
-# --bind-address, --leader-elect and --kube-api-content-type have no counterpart.
+# u7s-kcm takes explicit controller names (no "*" default) and does not leader-elect, so
+# --leader-elect and --kube-api-content-type have no counterpart. :10257 serves
+# /healthz,/readyz,/livez,/metrics on loopback; --authentication/authorization-kubeconfig
+# delegate its authn/authz to the apiserver.
 # RuntimeDirectory is where --use-service-account-credentials keeps its per-controller
 # bearer tokens; systemd removes it when the unit stops.
 ExecStartPre=/usr/bin/openssl x509 -inform DER -in $STATE_DIR/ca.crt -out $STATE_DIR/ca.pem
 RuntimeDirectory=u7s-kcm
 RuntimeDirectoryMode=0700
-ExecStart=$BIN_DIR/u7s-kcm --kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$KCM_CONTROLLERS --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true
+ExecStart=$BIN_DIR/u7s-kcm --kubeconfig=$STATE_DIR/kcm-kubeconfig --cluster-signing-cert-file=$STATE_DIR/intermediate-cert.pem --cluster-signing-key-file=$STATE_DIR/intermediate.key --cluster-signing-duration=8760h --root-ca-file=$STATE_DIR/ca-bundle.pem --controllers=$KCM_CONTROLLERS --allocate-node-cidrs=true --cluster-cidr=$POD_CLUSTER_CIDR --service-cluster-ip-range=$SERVICE_CIDR $KCM_NODE_CIDR_MASK_FLAGS --use-service-account-credentials=true --bind-address=127.0.0.1 --authentication-kubeconfig=$STATE_DIR/kcm-kubeconfig --authorization-kubeconfig=$STATE_DIR/kcm-kubeconfig
 # system-node-critical equivalent: kubelet gives kubeadm's static control-plane pods -997
 OOMScoreAdjust=-997
 Restart=always

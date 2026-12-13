@@ -31,7 +31,7 @@ body="$(awk -v want="## [$version]" '
 ' "$file")" || rc=$?
 
 if [ "${rc:-0}" -eq 3 ]; then
-  echo "error: $file has no '## [$version]' section -- rename '## [Unreleased]' to '## [$version] - <date>' before tagging" >&2
+  echo "error: $file has no '## [$version]' section -- run scripts/changelog-assemble.sh $version before tagging" >&2
   exit 1
 fi
 

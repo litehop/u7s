@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - 'v*'
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version to build and publish (e.g. v0.1.0-SNAPSHOT.1)'
-        required: true
-        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -46,14 +40,8 @@ jobs:
 
       - name: Determine version and release kind
         id: version
-        env:
-          INPUT_VERSION: ${{ inputs.version }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            V="${INPUT_VERSION}"
-          else
-            V="${GITHUB_REF_NAME}"
-          fi
+          V="${GITHUB_REF_NAME}"
           if ! printf '%s' "$V" | grep -Eq '^[0-9A-Za-z.-]+$'; then
             echo "error: version must match [0-9A-Za-z.-] (letters, digits, '.' and '-' only; '+' is rejected; got: '$V')" >&2
             exit 1
@@ -252,7 +240,9 @@ jobs:
             notes=(--notes-file release-notes/notes.md)
           fi
           # See docs/decisions/distribution-hosting-shape.md.
+          # No --target: the pushed tag already pins the commit. --target likely
+          # 403s under GITHUB_TOKEN when the tagged commit's workflows differ from main's.
           gh release create "$VERSION" dist/* \
-            --target "$GITHUB_SHA" \
+            --verify-tag \
             --title "$VERSION" \
             "${notes[@]}"
