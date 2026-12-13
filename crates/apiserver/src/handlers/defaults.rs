@@ -1559,7 +1559,9 @@ fn update_validator(group: &str, plural: &str) -> Option<UpdateValidator> {
         }),
         ("", "services" | "persistentvolumes" | "persistentvolumeclaims")
         | ("networking.k8s.io", "ingresses")
-        | ("apps", "daemonsets") => Some(|group, plural, old, new| {
+        | ("apps", "daemonsets")
+        | ("", "endpoints")
+        | ("discovery.k8s.io", "endpointslices") => Some(|group, plural, old, new| {
             validate_resource_or_invalid_against(group, plural, Some(old), new)
         }),
         _ => None,

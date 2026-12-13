@@ -180,7 +180,7 @@ pub(super) fn endpoint_ip_errors(path: &str, value: &str) -> Vec<FieldError> {
         IpAddr::V4(v4) => (v4.is_link_local(), v4.octets()[..3] == [224, 0, 0]),
         IpAddr::V6(v6) => (
             v6.segments()[0] & 0xffc0 == 0xfe80,
-            v6.segments()[0] == 0xff02,
+            v6.segments()[0] & 0xff0f == 0xff02,
         ),
     };
     if link_local {
