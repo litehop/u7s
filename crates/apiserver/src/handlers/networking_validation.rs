@@ -10,7 +10,7 @@ use super::networking_validation_format::{
     is_valid_port_num, is_wildcard_dns1123_subdomain, legacy_cidr_errors, legacy_ip_errors,
     parse_ip_sloppy,
 };
-use crate::cel_runtime::format::{is_dns1123_label, is_dns1123_subdomain};
+use crate::cel_runtime::format::{is_dns1123_label, is_dns1123_subdomain, is_qualified_name};
 use crate::field_manager::go_quote;
 use crate::status::FieldError;
 use serde_json::Value;
@@ -182,6 +182,15 @@ fn validate_service(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
             load_balancer_class.as_str().map_or("null".into(), go_quote),
             "may not change once set",
         ));
+    }
+    if ty == "LoadBalancer" {
+        if let Some(class) = load_balancer_class.as_str() {
+            errs.extend(
+                is_qualified_name(class)
+                    .into_iter()
+                    .map(|m| FieldError::invalid("spec.loadBalancerClass", go_quote(class), m)),
+            );
+        }
     }
     let externally_accessible = matches!(ty, "LoadBalancer" | "NodePort")
         || (ty == "ClusterIP" && len(&spec["externalIPs"]) > 0);

@@ -12,9 +12,22 @@ release ends with a `### Benchmark` line linking its stamped
 - `u7s-kcm` runs `certificatesigningrequest-cleaner-controller` and
   `podcertificaterequest-cleaner-controller`, as upstream: finished or abandoned
   CertificateSigningRequests and stale PodCertificateRequests are deleted.
+- `u7s-kcm` serves the kube-controller-manager secure port (`--secure-port`, default 10257):
+  `/healthz` open, `/metrics` behind delegated authentication and authorization
+  (`--authentication-kubeconfig`, `--authorization-kubeconfig`, the
+  `extension-apiserver-authentication` ConfigMap), with the HPA controller's seven
+  `horizontal_pod_autoscaler_controller_*` metrics.
+- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
+  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
+  stale bundles of that signer.
 
 ### Breaking
 
+- PersistentVolume, PersistentVolumeClaim and VolumeAttachment objects are
+  now validated like upstream: unknown access modes, reclaim policies and
+  volume modes, capacity keys other than `storage`, non-positive quantities,
+  malformed names, class names and selectors, and invalid volume source
+  fields are rejected with 422 instead of being stored.
 - FlowSchema, PriorityLevelConfiguration and APIService writes that upstream rejects
   with a 422 are refused: bad `matchingPrecedence`, missing priority level, malformed
   rules and subjects, impossible queuing, edits to the mandatory `exempt` and
@@ -28,15 +41,21 @@ release ends with a `### Benchmark` line linking its stamped
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
-
-### Added
-
-- `u7s-kcm` runs `kube-apiserver-serving-clustertrustbundle-publisher-controller`, publishing
-  the root CA as the `kubernetes.io/kube-apiserver-serving` ClusterTrustBundle and removing
-  stale bundles of that signer.
+- Creating or updating a `LoadBalancer` Service whose `spec.loadBalancerClass` is not a qualified
+  name (e.g. contains spaces or more than one `/`) now fails with 422, matching upstream.
+- A Service's `status` written through PUT, PATCH or server-side apply on the main resource,
+  which worked in v0.5.0, is now ignored; write it through `services/status`.
 
 ### Fixed
 
+- Service now has a `status` subresource: PUT, PATCH and server-side apply of a Service keep
+  the stored `status` (e.g. a load balancer's `status.loadBalancer.ingress`), and only
+  `services/status` writes change it, as upstream.
+- Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
+  upstream does; previously a `status.loadBalancer` was persisted.
+- The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
+  response header, as client-go does, instead of reading the delay from the
+  Status body.
 - Server-side apply drops a manager whose fieldset becomes empty (an applier that
   omits its last field, or an Update that empties a map), and a non-apply write
   that sets an empty `data`, `labels`, `annotations` or `nodeSelector` map stores

@@ -81,6 +81,8 @@ pub mod scale;
 #[cfg(test)]
 mod server_owned_metadata_admission_tests;
 #[cfg(test)]
+mod service_status_tests;
+#[cfg(test)]
 mod stack_budget_tests;
 pub mod status;
 mod status_validation;
@@ -89,6 +91,7 @@ mod status_validation_kind_tests;
 #[cfg(test)]
 mod status_validation_tests;
 pub mod storage_validation;
+mod storage_validation_sources;
 #[cfg(test)]
 mod storage_validation_tests;
 pub mod storage_versions;

@@ -74,6 +74,8 @@ pub async fn run(ctx: Ctx) -> Result<(), String> {
     tracing::info!("{NAME} started");
 
     let (a, b) = (c.clone(), c.clone());
+    c.queue.instrument(NAME);
+    c.orphans.instrument("job-controller orphan pods");
     let syncs = workqueue::run(c.queue.clone(), WORKERS, RETRY, move |key| {
         let c = a.clone();
         async move { c.sync(&key).await }
