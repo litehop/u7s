@@ -590,17 +590,34 @@ pub(crate) async fn get_pod<S: Store>(
 /// per-namespace lock the create/delete/resize paths hold across their own read-modify-
 /// write of `status.used`. Both write paths call this one function from their own
 /// store.put success arm so the recount cannot cover one and silently miss the other.
+///
+/// The lock comes from `lock_if_spec_changed` and must already be held across the commit:
+/// a ResourceQuota controller status write between the commit and the adjustment would
+/// measure the new scope itself, and the adjustment would then count the pod twice.
 async fn record_scope_change_if_spec_changed<S: Store>(
     state: &AppState<S>,
     ns: &str,
     spec_before: &serde_json::Value,
     new_pod: &serde_json::Value,
+    quota_lock: &Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
-    if spec_before == &new_pod["spec"] {
-        return;
+    if quota_lock.is_some() {
+        crate::quota::record_pod_scope_changed(state, ns, spec_before, new_pod).await;
     }
-    let _quota_lock = state.quota_admission_locks.lock(ns).await;
-    crate::quota::record_pod_scope_changed(state, ns, spec_before, new_pod).await;
+}
+
+/// Take the namespace quota lock for a pod write whose spec changed. Call only when no other
+/// quota lock is held by this task: the permit is not re-entrant.
+async fn lock_if_spec_changed<S: Store>(
+    state: &AppState<S>,
+    ns: &str,
+    spec_before: &serde_json::Value,
+    new_spec: &serde_json::Value,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if spec_before == new_spec {
+        return None;
+    }
+    Some(state.quota_admission_locks.lock(ns).await)
 }
 
 pub(crate) async fn replace_pod<S: Store>(
@@ -643,7 +660,7 @@ pub(crate) async fn replace_pod<S: Store>(
         expected_revision,
         ("", "pods", &name, "Pod"),
     );
-    let (mut obj, new_rv, spec_before) = loop {
+    let (mut obj, new_rv, spec_before, quota_lock) = loop {
         let mut obj = incoming_obj.clone();
         let stored = gu.read_existing().await?;
 
@@ -783,14 +800,17 @@ pub(crate) async fn replace_pod<S: Store>(
             return Ok(Json(obj.body));
         }
 
+        let quota_lock =
+            lock_if_spec_changed(&state, ns.as_str(), &spec_before, &obj.body["spec"]).await;
         if let Some(rv) = gu.commit(obj.to_bytes()).await? {
-            break (obj, rv, spec_before);
+            break (obj, rv, spec_before, quota_lock);
         }
     };
 
     obj.set_resource_version(new_rv);
 
-    record_scope_change_if_spec_changed(&state, ns.as_str(), &spec_before, &obj.body).await;
+    record_scope_change_if_spec_changed(&state, ns.as_str(), &spec_before, &obj.body, &quota_lock)
+        .await;
 
     Ok(Json(obj.body))
 }
@@ -1705,6 +1725,9 @@ pub(crate) async fn patch_pod<S: Store>(
             return Ok(Json(current_obj.body).into_response());
         }
 
+        let quota_lock =
+            lock_if_spec_changed(&state, ns.as_str(), &spec_before, &current_obj.body["spec"])
+                .await;
         if let Some(new_rv) = gu.commit(current_obj.to_bytes()).await? {
             current_obj.set_resource_version(new_rv);
             // Every patch content-type (strategic-merge, merge, JSON Patch, SSA) has
@@ -1716,6 +1739,7 @@ pub(crate) async fn patch_pod<S: Store>(
                 ns.as_str(),
                 &spec_before,
                 &current_obj.body,
+                &quota_lock,
             )
             .await;
             return Ok(Json(current_obj.body).into_response());
@@ -26073,6 +26097,196 @@ mod admission_tests {
              its hard limit of 1 — an under-counted quota (stuck at 0, because the PUT path \
              never recounted it) would wrongly admit it"
         );
+    }
+
+    async fn seed_terminating_scope_fixture(store: &Arc<SqliteStore>, pod_name: &str) -> u64 {
+        let pod = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": pod_name, "namespace": "default"},
+            "spec": {"containers": [{"name": "app", "image": "nginx"}]},
+        });
+        let key = format!("/registry/pods/default/{pod_name}");
+        store
+            .put(&key, Bytes::from(serde_json::to_vec(&pod).unwrap()), None)
+            .await
+            .unwrap();
+        let quota = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": {"name": "term-quota", "namespace": "default"},
+            "spec": {"hard": {"pods": "1"}, "scopes": ["Terminating"]},
+            "status": {"used": {"pods": "0"}}
+        });
+        store
+            .put(
+                "/registry/resourcequotas/default/term-quota",
+                Bytes::from(serde_json::to_vec(&quota).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        store.get(&key).await.unwrap().unwrap().revision
+    }
+
+    async fn stored_active_deadline(store: &Arc<SqliteStore>, pod_name: &str) -> serde_json::Value {
+        let stored = store
+            .get(&format!("/registry/pods/default/{pod_name}"))
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        v["spec"]["activeDeadlineSeconds"].clone()
+    }
+
+    /// Asserts the write has not been persisted while another task holds the namespace quota
+    /// lock, i.e. the lock covers the persist and not just the adjustment after it.
+    async fn assert_blocked_until_released<F, T>(
+        fut: F,
+        held: tokio::sync::OwnedSemaphorePermit,
+        store: &Arc<SqliteStore>,
+        pod_name: &str,
+        what: &str,
+    ) where
+        F: std::future::Future<Output = T>,
+    {
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut fut)
+                .await
+                .is_err(),
+            "{what} completed while the namespace quota lock was held"
+        );
+        assert!(
+            stored_active_deadline(store, pod_name).await.is_null(),
+            "{what} persisted the pod while a quota controller held the namespace lock: the \
+             controller's status write can then measure the pod and the scope adjustment counts \
+             it a second time, blocking the next create with a 403"
+        );
+        drop(held);
+        fut.await;
+    }
+
+    /// A PUT that moves a pod into the Terminating scope must persist and adjust under one
+    /// hold of the namespace quota lock; otherwise a concurrent quota status write double
+    /// counts the pod and the next Terminating create is refused with 403 despite free room.
+    #[tokio::test]
+    async fn replace_pod_scope_change_is_persisted_under_the_quota_lock() {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = make_state(store.clone());
+        seed_namespace(&store, "default").await;
+        let rv = seed_terminating_scope_fixture(&store, "lock-put").await;
+        let put_body = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "lock-put", "namespace": "default", "resourceVersion": rv.to_string()},
+            "spec": {"containers": [{"name": "app", "image": "nginx"}], "activeDeadlineSeconds": 30}
+        });
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/json".parse().unwrap(),
+        );
+        let held = state.quota_admission_locks.lock("default").await;
+        let fut = replace_pod(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("default".to_string(), "lock-put".to_string())),
+            axum::extract::Query(crate::handlers::json_patch::ReplaceQuery::default()),
+            test_user(),
+            headers,
+            Bytes::from(put_body.to_string()),
+        );
+        assert_blocked_until_released(fut, held, &store, "lock-put", "a scope-changing PUT").await;
+        assert_eq!(
+            quota_used_pods(&store, "term-quota").await,
+            Some("1".into())
+        );
+    }
+
+    /// Same guarantee as the PUT test for every PATCH content type, which share one path.
+    #[tokio::test]
+    async fn patch_pod_scope_change_is_persisted_under_the_quota_lock() {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = make_state(store.clone());
+        seed_namespace(&store, "default").await;
+        seed_terminating_scope_fixture(&store, "lock-patch").await;
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/merge-patch+json".parse().unwrap(),
+        );
+        let held = state.quota_admission_locks.lock("default").await;
+        let fut = patch_pod(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("default".to_string(), "lock-patch".to_string())),
+            axum::extract::Query(crate::handlers::json_patch::PatchQuery::default()),
+            test_user(),
+            headers,
+            Bytes::from(r#"{"spec":{"activeDeadlineSeconds":30}}"#),
+        );
+        assert_blocked_until_released(fut, held, &store, "lock-patch", "a scope-changing PATCH")
+            .await;
+        assert_eq!(
+            quota_used_pods(&store, "term-quota").await,
+            Some("1".into())
+        );
+    }
+
+    /// The resize path already holds the lock from the quota check through the adjustment;
+    /// this pins it so a resized pod can never be charged twice by a racing controller write.
+    #[tokio::test]
+    async fn resize_pod_is_persisted_under_the_quota_lock() {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let state = make_state(store.clone());
+        seed_namespace(&store, "default").await;
+        let pod = serde_json::json!({
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": {"name": "lock-resize", "namespace": "default"},
+            "spec": {"containers": [{"name": "app", "image": "nginx",
+                "resources": {"requests": {"cpu": "100m"}, "limits": {"cpu": "200m"}}}]},
+        });
+        store
+            .put(
+                "/registry/pods/default/lock-resize",
+                Bytes::from(serde_json::to_vec(&pod).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            "application/merge-patch+json".parse().unwrap(),
+        );
+        let held = state.quota_admission_locks.lock("default").await;
+        let fut = patch_pod_resize(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(("default".to_string(), "lock-resize".to_string())),
+            None,
+            headers,
+            Bytes::from(
+                r#"{"spec":{"containers":[{"name":"app","resources":{"requests":{"cpu":"150m"},"limits":{"cpu":"300m"}}}]}}"#,
+            ),
+        );
+        tokio::pin!(fut);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut fut)
+                .await
+                .is_err(),
+            "a resize completed while the namespace quota lock was held"
+        );
+        let stored = store
+            .get("/registry/pods/default/lock-resize")
+            .await
+            .unwrap()
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert_eq!(
+            v["spec"]["containers"][0]["resources"]["requests"]["cpu"], "100m",
+            "the resize was persisted while a quota controller held the namespace lock: a \
+             resized pod would be charged twice and block the next create with a 403"
+        );
+        drop(held);
+        fut.await.expect("resize proceeds once the lock is free");
     }
 
     /// `write_quota_used_updates` is a plain get-then-put with no CAS: only the create path
