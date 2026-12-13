@@ -6362,7 +6362,6 @@ mod tests {
     async fn is_connect_refused_or_reset_false_for_tls_handshake_failure() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -6379,7 +6378,7 @@ mod tests {
             .expect("generate stand-in wrong CA cert");
         let wrong_ca_der = wrong_ca.cert.der().to_vec();
 
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(server_cert_der)],
@@ -9329,7 +9328,7 @@ mod tests {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use rustls::server::WebPkiClientVerifier;
-        use rustls::{RootCertStore, ServerConfig};
+        use rustls::RootCertStore;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -9347,11 +9346,12 @@ mod tests {
         roots
             .add(CertificateDer::from(server_cert_der.clone()))
             .expect("add root");
-        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
-            .allow_unauthenticated()
-            .build()
-            .expect("client verifier");
-        let server_config = ServerConfig::builder()
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crate::tls::pq_provider())
+                .allow_unauthenticated()
+                .build()
+                .expect("client verifier");
+        let server_config = crate::test_tls::server_builder()
             .with_client_cert_verifier(verifier)
             .with_single_cert(
                 vec![CertificateDer::from(server_cert_der.clone())],

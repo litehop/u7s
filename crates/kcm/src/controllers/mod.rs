@@ -74,6 +74,7 @@ controllers![
     podcertificaterequest_cleaner,
     replicaset,
     replicationcontroller,
+    resourceclaim,
     resourcequota,
     root_ca_cert_publisher,
     serviceaccount,

@@ -34,3 +34,4 @@ kube-apiserver-serving-clustertrustbundle-publisher-controller
 certificatesigningrequest-cleaner-controller
 podcertificaterequest-cleaner-controller
 validatingadmissionpolicy-status-controller
+resourceclaim-controller

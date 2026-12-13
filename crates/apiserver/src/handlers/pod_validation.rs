@@ -8,6 +8,10 @@ use crate::admission::{label_selector_matches, LabelSelector};
 use crate::status::FieldError;
 use serde_json::Value;
 
+use super::storage_validation_sources::{
+    label_selector_errors, label_selector_has_invalid_label_value,
+};
+
 fn is_blank(v: &Value) -> bool {
     v.as_str().is_none_or(str::is_empty)
 }
@@ -64,10 +68,19 @@ fn validate_replication_controller(obj: &Value) -> Vec<FieldError> {
 /// `ValidateDaemonSetSpec`: with no selector `LabelSelectorAsSelector(nil)` matches nothing, so
 /// the template labels never satisfy it; a non-null selector must match the template labels and
 /// must not be empty.
-fn validate_daemon_set(obj: &Value) -> Vec<FieldError> {
+fn validate_daemon_set(old: Option<&Value>, obj: &Value) -> Vec<FieldError> {
     let spec = &obj["spec"];
     let selector = &spec["selector"];
+    let allow_invalid_value =
+        old.is_some_and(|o| label_selector_has_invalid_label_value(&o["spec"]["selector"]));
     let mut errs = Vec::new();
+    if selector.is_object() {
+        errs.extend(label_selector_errors(
+            selector,
+            allow_invalid_value,
+            "spec.selector",
+        ));
+    }
     let template_labels = &spec["template"]["metadata"]["labels"];
     let matches = if selector.is_null() {
         false
@@ -114,6 +127,7 @@ fn validate_daemon_set(obj: &Value) -> Vec<FieldError> {
 pub(crate) fn validate_embedded_pod_spec(
     group: &str,
     plural: &str,
+    old: Option<&Value>,
     obj: &Value,
 ) -> Option<(&'static str, Vec<FieldError>)> {
     Some(match (group, plural) {
@@ -126,7 +140,7 @@ pub(crate) fn validate_embedded_pod_spec(
             validate_pod_spec_required(&obj["template"]["spec"], "template.spec", &mut errs);
             ("PodTemplate", errs)
         }
-        ("apps", "daemonsets") => ("DaemonSet", validate_daemon_set(obj)),
+        ("apps", "daemonsets") => ("DaemonSet", validate_daemon_set(old, obj)),
         ("apps", "deployments" | "replicasets" | "statefulsets") => {
             let mut errs = Vec::new();
             validate_pod_spec_required(

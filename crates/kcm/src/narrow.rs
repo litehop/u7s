@@ -527,6 +527,107 @@ struct RawPodSpec {
     affinity: Option<RawAffinity>,
     tolerations: Option<Vec<Toleration>>,
     volumes: Option<Vec<RawVolume>>,
+    resource_claims: Option<Vec<RawPodClaim>>,
+    scheduling_group: Option<RawSchedulingGroup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPodClaim {
+    name: Box<str>,
+    resource_claim_name: Option<Box<str>>,
+    resource_claim_template_name: Option<Box<str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSchedulingGroup {
+    pod_group_name: Option<Box<str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawExtendedStatus {
+    #[serde(default)]
+    resource_claim_name: Box<str>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawClaimStatus {
+    name: Box<str>,
+    resource_claim_name: Option<Box<str>>,
+}
+
+/// One `spec.resourceClaims` entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodClaim {
+    pub name: Box<str>,
+    /// `resourceClaimName`: a claim the user created.
+    pub claim_name: Option<Box<str>>,
+    pub template_name: Option<Box<str>>,
+}
+
+/// One `status.resourceClaimStatuses` entry: the generated claim of a pod claim, `None` when the
+/// claim was deliberately not generated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodClaimStatus {
+    pub name: Box<str>,
+    pub claim: Option<Box<str>>,
+}
+
+/// What the ResourceClaim controller reads of a pod; present only on pods that use DRA.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PodClaims {
+    pub claims: Box<[PodClaim]>,
+    pub statuses: Box<[PodClaimStatus]>,
+    /// `status.extendedResourceClaimStatus.resourceClaimName`; `Some` once the status is set,
+    /// empty if it names no claim.
+    pub extended: Option<Box<str>>,
+    /// `spec.schedulingGroup.podGroupName`.
+    pub in_pod_group: Option<Box<str>>,
+}
+
+impl PodClaims {
+    fn from_raw(spec: Option<&RawPodSpec>, status: Option<&RawPodStatus>) -> Option<Box<Self>> {
+        let claims: Box<[PodClaim]> = spec
+            .and_then(|s| s.resource_claims.as_deref())
+            .into_iter()
+            .flatten()
+            .map(|c| PodClaim {
+                name: c.name.clone(),
+                claim_name: c.resource_claim_name.clone(),
+                template_name: c.resource_claim_template_name.clone(),
+            })
+            .collect();
+        let extended = status
+            .and_then(|s| s.extended_resource_claim_status.as_ref())
+            .map(|e| e.resource_claim_name.clone());
+        if claims.is_empty() && extended.is_none() {
+            return None;
+        }
+        Some(Box::new(PodClaims {
+            claims,
+            statuses: status
+                .and_then(|s| s.resource_claim_statuses.as_deref())
+                .into_iter()
+                .flatten()
+                .map(|s| PodClaimStatus {
+                    name: s.name.clone(),
+                    claim: s.resource_claim_name.clone(),
+                })
+                .collect(),
+            extended,
+            in_pod_group: spec
+                .and_then(|s| s.scheduling_group.as_ref())
+                .and_then(|g| g.pod_group_name.clone()),
+        }))
+    }
+
+    /// The generated claim for pod claim `name` in `status.resourceClaimStatuses`.
+    pub fn status(&self, name: &str) -> Option<&PodClaimStatus> {
+        self.statuses.iter().find(|s| &*s.name == name)
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -749,6 +850,8 @@ struct RawPodStatus {
     pod_ips: Option<Vec<RawPodIp>>,
     container_statuses: Option<Vec<RawContainerStatus>>,
     init_container_statuses: Option<Vec<RawContainerStatus>>,
+    resource_claim_statuses: Option<Vec<RawClaimStatus>>,
+    extended_resource_claim_status: Option<RawExtendedStatus>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -909,10 +1012,12 @@ pub struct Pod {
     pub metadata: PodMeta,
     pub spec: Option<PodSpec>,
     pub status: Option<PodStatus>,
+    pub dra: Option<Box<PodClaims>>,
 }
 
 impl From<RawPod> for Pod {
     fn from(r: RawPod) -> Self {
+        let dra = PodClaims::from_raw(r.spec.as_ref(), r.status.as_ref());
         let sidecars: HashSet<String> = r
             .spec
             .iter()
@@ -932,6 +1037,7 @@ impl From<RawPod> for Pod {
             metadata,
             spec: r.spec.map(PodSpec::from),
             status,
+            dra,
         }
     }
 }
