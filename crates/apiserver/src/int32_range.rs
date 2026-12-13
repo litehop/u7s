@@ -111,6 +111,11 @@ fn has_out_of_range_number(v: &Value) -> bool {
 /// Built-in groups are either dotless (`apps`, `batch`) or end in `.k8s.io`; CRD groups must
 /// contain a dot and are never built-in unless they sit under `.k8s.io`.
 fn message_name(group: &str, version: &str, kind: &str) -> Option<String> {
+    if group == "apiregistration.k8s.io" {
+        return Some(format!(
+            ".k8s.io.kube_aggregator.pkg.apis.apiregistration.{version}.{kind}"
+        ));
+    }
     let package = if group.is_empty() {
         "core"
     } else if let Some(prefix) = group.strip_suffix(".k8s.io") {
@@ -139,16 +144,22 @@ pub(crate) fn find_int32_violation(
     walk_message(&name, object, &mut Vec::new())
 }
 
-/// True when the body names its own kind and carries a number its typed decode would refuse.
-/// Defaulters round-trip `spec` through typed structs and replace it with an empty one on a
-/// decode failure, so they must leave such a body for `validate_write` to reject with 400.
-pub(crate) fn fails_typed_decode(group: &str, object: &Value) -> bool {
+/// The 400 message for a body that names its own kind and carries a number its typed decode
+/// would refuse.
+pub(crate) fn typed_decode_error(group: &str, object: &Value) -> Option<String> {
     let (Some(api_version), Some(kind)) = (object["apiVersion"].as_str(), object["kind"].as_str())
     else {
-        return false;
+        return None;
     };
     let version = api_version.rsplit('/').next().unwrap_or(api_version);
-    find_int32_violation(group, version, kind, object).is_some()
+    find_int32_violation(group, version, kind, object).map(|v| v.message(kind, api_version))
+}
+
+/// True when `typed_decode_error` has a message. Defaulters round-trip `spec` through typed
+/// structs and replace it with an empty one on a decode failure, so they must leave such a body
+/// for the write path to reject with 400.
+pub(crate) fn fails_typed_decode(group: &str, object: &Value) -> bool {
+    typed_decode_error(group, object).is_some()
 }
 
 fn violation(n: &Value, owner: &str, keys: &[String], key: &str) -> Option<Int32Violation> {

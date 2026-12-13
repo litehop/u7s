@@ -59,7 +59,9 @@ fn valid_plc(name: &str) -> Value {
 type Err3 = (String, &'static str, String);
 
 fn errs(plural: &str, obj: &Value) -> Vec<Err3> {
-    super::flowcontrol_validation::validate("flowcontrol.apiserver.k8s.io", plural, obj)
+    let mut obj = obj.clone();
+    super::defaults::apply_defaults("flowcontrol.apiserver.k8s.io", plural, &mut obj);
+    super::flowcontrol_validation::validate("flowcontrol.apiserver.k8s.io", plural, &obj)
         .unwrap()
         .1
         .into_iter()
@@ -1036,4 +1038,105 @@ fn spec_less_flow_schema_reports_only_the_missing_priority_level() {
             "Required value: must reference a priority level".to_string()
         )]
     );
+}
+
+async fn create_and_read(router: &axum::Router, base: &str, name: &str, body: &Value) -> Value {
+    let (s, created) = call(router, "POST", base, "application/json", body).await;
+    assert_eq!(s, StatusCode::CREATED, "create {name}: {created}");
+    let (s, got) = call(
+        router,
+        "GET",
+        &format!("{base}/{name}"),
+        "application/json",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "get {name}: {got}");
+    got
+}
+
+/// A client reading back a FlowSchema it created without `matchingPrecedence` must see 1000,
+/// as it does against upstream, or a PUT of the read-back object diverges from what was stored.
+#[tokio::test]
+async fn flow_schema_read_back_carries_upstream_default_precedence() {
+    let got = create_and_read(
+        &router(),
+        FS,
+        "fs",
+        &flow_schema("fs", json!({"priorityLevelConfiguration": {"name": "pl"}})),
+    )
+    .await;
+    assert_eq!(got["spec"]["matchingPrecedence"], 1000, "{got}");
+}
+
+/// Upstream persists queue shape and share defaults on a Limited level, with an explicit 0
+/// share kept (pointer field), so a client reading it back sees the effective configuration.
+#[tokio::test]
+async fn limited_plc_read_back_carries_upstream_queue_and_share_defaults() {
+    let router = router();
+    let got = create_and_read(
+        &router,
+        PLC,
+        "lim",
+        &plc(
+            "lim",
+            limited(json!({"limitResponse": {"type": "Queue", "queuing": {}}})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        got["spec"]["limited"],
+        json!({"nominalConcurrencyShares": 30, "lendablePercent": 0,
+            "limitResponse": {"type": "Queue",
+                "queuing": {"queues": 64, "handSize": 8, "queueLengthLimit": 50}}}),
+        "{got}"
+    );
+    let zero = create_and_read(
+        &router,
+        PLC,
+        "zero",
+        &plc(
+            "zero",
+            limited(json!({"nominalConcurrencyShares": 0, "limitResponse": {"type": "Reject"}})),
+        ),
+    )
+    .await;
+    assert_eq!(
+        zero["spec"]["limited"]["nominalConcurrencyShares"], 0,
+        "an explicit 0 share is persisted as 0 in v1: {zero}"
+    );
+}
+
+/// The exempt level's share and lendable fields default to 0 (not the limited level's 30).
+#[test]
+fn exempt_plc_defaults_shares_to_zero_not_thirty() {
+    let mut obj = plc("exempt", json!({"type": "Exempt", "exempt": {}}));
+    super::defaults::apply_defaults(
+        "flowcontrol.apiserver.k8s.io",
+        "prioritylevelconfigurations",
+        &mut obj,
+    );
+    assert_eq!(
+        obj["spec"]["exempt"],
+        json!({"nominalConcurrencyShares": 0, "lendablePercent": 0})
+    );
+}
+
+/// Upstream's typed decode rejects an int32 field above 2^31-1 with 400; accepting it would
+/// store a precedence that a protobuf client reads back as a different number.
+#[tokio::test]
+async fn flow_schema_with_out_of_range_int32_is_a_400() {
+    let (s, resp) = call(
+        &router(),
+        "POST",
+        FS,
+        "application/json",
+        &flow_schema(
+            "fs",
+            json!({"matchingPrecedence": 4294967297u64,
+                "priorityLevelConfiguration": {"name": "pl"}}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{resp}");
 }

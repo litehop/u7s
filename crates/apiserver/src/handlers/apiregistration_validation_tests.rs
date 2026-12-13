@@ -36,7 +36,9 @@ fn valid_spec() -> Value {
 }
 
 fn errs(obj: &Value) -> Vec<(String, &'static str, String)> {
-    super::apiregistration_validation::validate("apiregistration.k8s.io", "apiservices", obj)
+    let mut obj = obj.clone();
+    super::defaults::apply_defaults("apiregistration.k8s.io", "apiservices", &mut obj);
+    super::apiregistration_validation::validate("apiregistration.k8s.io", "apiservices", &obj)
         .unwrap()
         .1
         .into_iter()
@@ -464,4 +466,34 @@ async fn status_condition_status_is_enumerated() {
         "Unsupported value: \"Maybe\": supported values: \"True\", \"False\", \"Unknown\"",
         "status PUT",
     );
+}
+
+/// A client reading back an APIService created without `service.port` must see 443, as upstream
+/// persists it.
+#[tokio::test]
+async fn api_service_read_back_carries_upstream_default_port() {
+    let router = router();
+    let mut spec = valid_spec();
+    spec["service"].as_object_mut().unwrap().remove("port");
+    let obj = api_service(spec);
+    let (s, created) = call(&router, "POST", BASE, "application/json", &obj).await;
+    assert_eq!(s, StatusCode::CREATED, "{created}");
+    let (_, got) = call(&router, "GET", &uri(), "application/json", &Value::Null).await;
+    assert_eq!(got["spec"]["service"]["port"], 443, "{got}");
+}
+
+/// Upstream's typed decode rejects an int32 field above 2^31-1 with 400.
+#[tokio::test]
+async fn api_service_with_out_of_range_int32_is_a_400() {
+    let mut spec = valid_spec();
+    spec["groupPriorityMinimum"] = json!(4294967297u64);
+    let (s, resp) = call(
+        &router(),
+        "POST",
+        BASE,
+        "application/json",
+        &api_service(spec),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{resp}");
 }

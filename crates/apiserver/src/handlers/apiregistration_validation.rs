@@ -1,7 +1,6 @@
 //! Validation for APIService, mirroring upstream release-1.37 kube-aggregator
 //! `apiregistration/validation` (`ValidateAPIService`; `ValidateAPIServiceUpdate` re-runs it).
-//! Returns every error, like a `field.ErrorList`. An omitted `service.port` is 443, as v1
-//! defaulting makes it upstream.
+//! Returns every error, like a `field.ErrorList`. Runs on the object after v1 defaulting.
 
 use super::networking_validation_format::{is_path_segment_name, is_valid_port_num};
 use crate::cel_runtime::format::{is_dns1035_label, is_dns1123_subdomain};
@@ -104,7 +103,7 @@ fn validate_api_service(obj: &Value) -> Vec<FieldError> {
     if text(&service["name"]).is_empty() {
         errs.push(FieldError::required("spec.service.name", ""));
     }
-    let port = service["port"].as_i64().unwrap_or(443);
+    let port = service["port"].as_i64().unwrap_or(0);
     let port_errs = is_valid_port_num(port);
     if !port_errs.is_empty() {
         errs.push(FieldError::invalid(

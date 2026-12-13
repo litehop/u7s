@@ -104,6 +104,21 @@ pub fn apply_defaults(group: &str, plural: &str, obj: &mut serde_json::Value) {
     if let ("resource.k8s.io", "resourceclaimtemplates") = (group, plural) {
         default_resourceclaimtemplate(obj);
     }
+    if let ("flowcontrol.apiserver.k8s.io", "flowschemas") = (group, plural) {
+        if obj["spec"].is_null() {
+            obj["spec"] = serde_json::json!({});
+        }
+        default_flow_schema_spec(&mut obj["spec"]);
+    }
+    if let ("flowcontrol.apiserver.k8s.io", "prioritylevelconfigurations") = (group, plural) {
+        default_priority_level_spec(&mut obj["spec"]);
+    }
+    if let ("apiregistration.k8s.io", "apiservices") = (group, plural) {
+        let service = &mut obj["spec"]["service"];
+        if service.is_object() && service["port"].is_null() {
+            service["port"] = 443.into();
+        }
+    }
 
     if is_workload_resource(group, plural)
         || is_endpointslice(group, plural)
@@ -162,6 +177,12 @@ pub fn defaults_apply(group: &str, plural: &str) -> bool {
                 | ("resource.k8s.io", "resourceclaims")
                 | ("resource.k8s.io", "resourceclaimtemplates")
                 | ("resource.k8s.io", "devicetaintrules")
+                | ("flowcontrol.apiserver.k8s.io", "flowschemas")
+                | (
+                    "flowcontrol.apiserver.k8s.io",
+                    "prioritylevelconfigurations"
+                )
+                | ("apiregistration.k8s.io", "apiservices")
         )
         || crate::convert::is_hub_resource(group, plural)
         || (plural == "events" && (group.is_empty() || group == "events.k8s.io"))
@@ -821,6 +842,47 @@ fn default_replicationcontroller(obj: &mut serde_json::Value) {
     }
 }
 
+fn set_if_null(map: &mut serde_json::Value, key: &str, default: i64) {
+    if map[key].is_null() {
+        map[key] = default.into();
+    }
+}
+
+fn set_if_zero(map: &mut serde_json::Value, key: &str, default: i64) {
+    if map[key].as_i64().unwrap_or(0) == 0 {
+        map[key] = default.into();
+    }
+}
+
+/// `SetDefaults_FlowSchemaSpec` (pkg/apis/flowcontrol/v1/defaults.go): a zero precedence is 1000.
+pub(super) fn default_flow_schema_spec(spec: &mut serde_json::Value) {
+    if spec.is_object() {
+        set_if_zero(spec, "matchingPrecedence", 1000);
+    }
+}
+
+/// `SetDefaults_{Exempt,Limited}PriorityLevelConfiguration` and `SetDefaults_QueuingConfiguration`.
+/// The share and lendable fields are pointers upstream, so only an absent value defaults and an
+/// explicit 0 is kept; the queuing fields are plain ints, so 0 defaults.
+pub(super) fn default_priority_level_spec(spec: &mut serde_json::Value) {
+    if spec["limited"].is_object() {
+        let limited = &mut spec["limited"];
+        set_if_null(limited, "nominalConcurrencyShares", 30);
+        set_if_null(limited, "lendablePercent", 0);
+        if limited["limitResponse"]["queuing"].is_object() {
+            let queuing = &mut limited["limitResponse"]["queuing"];
+            set_if_zero(queuing, "handSize", 8);
+            set_if_zero(queuing, "queues", 64);
+            set_if_zero(queuing, "queueLengthLimit", 50);
+        }
+    }
+    if spec["exempt"].is_object() {
+        let exempt = &mut spec["exempt"];
+        set_if_null(exempt, "nominalConcurrencyShares", 0);
+        set_if_null(exempt, "lendablePercent", 0);
+    }
+}
+
 /// Default `spec.leaseTransitions` to `0` on a Lease when absent.
 ///
 /// Real Kubernetes represents leaseTransitions as `*int32` (pointer-to-zero).
@@ -1426,6 +1488,9 @@ fn validate_resource_or_invalid_against(
     old: Option<&serde_json::Value>,
     obj: &serde_json::Value,
 ) -> Result<(), crate::status::StatusError> {
+    if let Some(message) = crate::int32_range::typed_decode_error(group, obj) {
+        return Err(crate::status::Status::bad_request(message));
+    }
     if (group, plural) == ("batch", "jobs") {
         return job_invalid(obj, &super::job_validation::validate_job(obj));
     }
