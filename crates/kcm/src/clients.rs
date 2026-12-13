@@ -69,6 +69,9 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
         "statefulset-controller" => "statefulset-controller",
         "token-cleaner-controller" => "token-cleaner",
         "ttl-after-finished-controller" => "ttl-after-finished-controller",
+        "validatingadmissionpolicy-status-controller" => {
+            "validatingadmissionpolicy-status-controller"
+        }
         "volumeattributesclass-protection-controller" => {
             "volumeattributesclass-protection-controller"
         }

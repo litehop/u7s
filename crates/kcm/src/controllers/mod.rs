@@ -81,6 +81,7 @@ controllers![
     taint_eviction,
     token_cleaner,
     ttl_after_finished,
+    validatingadmissionpolicy_status,
     volumeattributesclass_protection,
 ];
 

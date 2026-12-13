@@ -87,7 +87,7 @@ reconciliation loop is missing.
 
 | Controller (`--enable-controller` name) | What stops working while it is off |
 | --- | --- |
-| `validatingadmissionpolicy-status` | `ValidatingAdmissionPolicy` `status.typeChecking` stays empty |
+| `validatingadmissionpolicy-status` | `ValidatingAdmissionPolicy` `status.observedGeneration` is not set by the controller (the Rust KCM's version writes only that field, never `status.typeChecking`: no CEL type checker, tracked in `mayor-cpp8e`) |
 | `storage-version-migrator` | `StorageVersionMigration` objects are accepted but never migrate anything |
 | `storageversion-garbage-collector` | stale `StorageVersion` objects are not garbage-collected |
 | `kube-apiserver-serving-clustertrustbundle-publisher` | no `kubernetes.io/kube-apiserver-serving` `ClusterTrustBundle` is published |
