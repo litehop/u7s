@@ -1658,3 +1658,72 @@ fn endpoint_ip_rule_applies_on_create_and_update_alike() {
     );
     assert!(update("", "endpoints", Some(&good), &good).is_ok());
 }
+
+#[test]
+fn endpoints_ratchet_keeps_unchanged_stored_loopback_updatable() {
+    use super::defaults::{
+        validate_resource_or_invalid as create, validate_resource_update_or_invalid as update,
+    };
+    let ep = |labels: Value, ip: &str, port: i64| {
+        json!({"metadata": {"name": "kubernetes", "labels": labels},
+            "subsets": [{"addresses": [{"ip": ip}], "ports": [{"port": port}]}]})
+    };
+    let stored = ep(json!({}), "127.0.0.1", 6443);
+    assert!(
+        update("", "endpoints", Some(&stored), &ep(json!({"a": "b"}), "127.0.0.1", 6443)).is_ok(),
+        "a metadata-only update of a stored loopback Endpoints must pass: upstream ignores subset errors when Subsets is unchanged"
+    );
+    assert!(
+        update(
+            "",
+            "endpoints",
+            Some(&stored),
+            &ep(json!({}), "169.254.169.254", 6443)
+        )
+        .is_err(),
+        "changing the address to another node-local IP must still be refused"
+    );
+    assert!(
+        update("", "endpoints", Some(&stored), &ep(json!({}), "127.0.0.1", 6444)).is_err(),
+        "upstream deep-equals the whole Subsets, so any subset change re-validates the loopback address"
+    );
+    assert!(
+        create("", "endpoints", &stored).is_err(),
+        "create never ratchets"
+    );
+}
+
+#[test]
+fn endpoint_slice_ratchet_keeps_unchanged_stored_loopback_updatable() {
+    use super::defaults::{
+        validate_resource_or_invalid as create, validate_resource_update_or_invalid as update,
+    };
+    let es = |labels: Value, ip: &str, port: i64| {
+        json!({"metadata": {"name": "kubernetes", "labels": labels}, "addressType": "IPv4",
+            "endpoints": [{"addresses": [ip]}], "ports": [{"port": port}]})
+    };
+    let stored = es(json!({}), "127.0.0.1", 6443);
+    let gr = ("discovery.k8s.io", "endpointslices");
+    assert!(
+        update(gr.0, gr.1, Some(&stored), &es(json!({"a": "b"}), "127.0.0.1", 6443)).is_ok(),
+        "a metadata-only update of a stored loopback EndpointSlice must pass: upstream ignores endpoints errors when Endpoints is unchanged"
+    );
+    assert!(
+        update(
+            gr.0,
+            gr.1,
+            Some(&stored),
+            &es(json!({}), "169.254.169.254", 6443)
+        )
+        .is_err(),
+        "changing the address to another node-local IP must still be refused"
+    );
+    assert!(
+        update(gr.0, gr.1, Some(&stored), &es(json!({}), "127.0.0.1", 6444)).is_ok(),
+        "upstream compares only Endpoints for slices, so a ports change keeps the ratchet"
+    );
+    assert!(
+        create(gr.0, gr.1, &stored).is_err(),
+        "create never ratchets"
+    );
+}

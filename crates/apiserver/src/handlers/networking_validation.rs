@@ -725,7 +725,7 @@ fn validate_ip_address(obj: &Value) -> Vec<FieldError> {
 
 /// `validateEndpointSubsets` address checks: `validateEndpointAddress` runs the legacy IP check
 /// and `ValidateEndpointIP` unconditionally.
-fn validate_endpoints(obj: &Value) -> Vec<FieldError> {
+fn validate_endpoints(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
     let mut errs = Vec::new();
     let subsets = obj["subsets"].as_array().map_or(&[][..], Vec::as_slice);
     for (i, subset) in subsets.iter().enumerate() {
@@ -739,11 +739,14 @@ fn validate_endpoints(obj: &Value) -> Vec<FieldError> {
             }
         }
     }
+    if old.is_some_and(|o| o["subsets"] == obj["subsets"]) {
+        errs.clear();
+    }
     errs
 }
 
 /// `validateEndpoints` address checks; FQDN and unknown address types are not IP-checked.
-fn validate_endpoint_slice(obj: &Value) -> Vec<FieldError> {
+fn validate_endpoint_slice(obj: &Value, old: Option<&Value>) -> Vec<FieldError> {
     let mut errs = Vec::new();
     let want_v4 = match obj["addressType"].as_str() {
         Some("IPv4") => true,
@@ -776,6 +779,9 @@ fn validate_endpoint_slice(obj: &Value) -> Vec<FieldError> {
             errs.extend(endpoint_ip_errors(&at, addr));
         }
     }
+    if old.is_some_and(|o| o["endpoints"] == obj["endpoints"]) {
+        errs.clear();
+    }
     errs
 }
 
@@ -791,8 +797,10 @@ pub(crate) fn validate(
         ("networking.k8s.io", "ingresses") => ("Ingress", validate_ingress(obj, old)),
         ("networking.k8s.io", "ingressclasses") => ("IngressClass", validate_ingress_class(obj)),
         ("networking.k8s.io", "ipaddresses") => ("IPAddress", validate_ip_address(obj)),
-        ("", "endpoints") => ("Endpoints", validate_endpoints(obj)),
-        ("discovery.k8s.io", "endpointslices") => ("EndpointSlice", validate_endpoint_slice(obj)),
+        ("", "endpoints") => ("Endpoints", validate_endpoints(obj, old)),
+        ("discovery.k8s.io", "endpointslices") => {
+            ("EndpointSlice", validate_endpoint_slice(obj, old))
+        }
         _ => return None,
     })
 }
