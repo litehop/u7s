@@ -41,13 +41,18 @@ release ends with a `### Benchmark` line linking its stamped
   without a `name` or `image`, DaemonSets whose selector is empty or does not match the template
   labels, and pod updates that add or remove containers are now rejected with 422, matching
   upstream.
+- Creating or updating a `LoadBalancer` Service whose `spec.loadBalancerClass` is not a qualified
+  name (e.g. contains spaces or more than one `/`) now fails with 422, matching upstream.
+- A Service's `status` written through PUT, PATCH or server-side apply on the main resource,
+  which worked in v0.5.0, is now ignored; write it through `services/status`.
 
 ### Fixed
 
-- A ResourceQuota status write (PUT or PATCH `/status`) now waits for an in-flight pod
-  create in the namespace, so a controller can no longer record a just-created pod in
-  `status.used` before the apiserver does and make the next create fail with a spurious
-  `exceeded quota` 403.
+- Service now has a `status` subresource: PUT, PATCH and server-side apply of a Service keep
+  the stored `status` (e.g. a load balancer's `status.loadBalancer.ingress`), and only
+  `services/status` writes change it, as upstream.
+- Creating a Service (POST or server-side apply) now discards any client-supplied `status`, as
+  upstream does; previously a `status.loadBalancer` was persisted.
 - The Rust kube-controller-manager replays a 429 or 5xx after the `Retry-After`
   response header, as client-go does, instead of reading the delay from the
   Status body.
