@@ -1103,11 +1103,25 @@ impl Kubeconfig {
 }
 
 /// Server URL embedded in every kubeconfig this module writes — see [`write_kubeconfig`]'s
-/// doc for the parallel-worker rationale.
-fn kubeconfig_server_url(args: &Args) -> &str {
-    args.advertise_address
-        .as_deref()
-        .unwrap_or("https://127.0.0.1:6443")
+/// doc for the parallel-worker rationale. Without `--advertise-address` the URL is the listen
+/// address with a wildcard replaced by loopback: the kubeconfig is a client-side dial target,
+/// independent of the address published as the `kubernetes` Service endpoint.
+fn kubeconfig_server_url(args: &Args) -> String {
+    if let Some(addr) = &args.advertise_address {
+        return addr.clone();
+    }
+    let listen = args.primary_listen();
+    match listen.parse::<std::net::SocketAddr>() {
+        Ok(mut sock) if sock.ip().is_unspecified() => {
+            sock.set_ip(if sock.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+            format!("https://{sock}")
+        }
+        _ => format!("https://{listen}"),
+    }
 }
 
 /// Where the cluster CA is published as PEM for kubeconfigs and components that read the
@@ -1302,7 +1316,7 @@ pub fn write_component_kubeconfig(
 ) -> anyhow::Result<()> {
     write_identity_kubeconfig(
         path,
-        kubeconfig_server_url(args),
+        &kubeconfig_server_url(args),
         &KubeconfigCreds::Files {
             ca: &ca_bundle_path(&args.ca_cert),
             identity: &leaf_files(args, stem).pem(),
@@ -1411,6 +1425,25 @@ mod tests {
             advertise_host(Some("https://192.168.1.10:6443")).unwrap(),
             Some("192.168.1.10".into())
         );
+    }
+
+    #[test]
+    fn kubeconfig_dials_the_listen_port_on_loopback_when_nothing_is_advertised() {
+        let mut args = args_with(None);
+        assert_eq!(kubeconfig_server_url(&args), "https://127.0.0.1:6443");
+        args.listen = vec!["0.0.0.0:6448".into()];
+        assert_eq!(
+            kubeconfig_server_url(&args),
+            "https://127.0.0.1:6448",
+            "a parallel worker's kubeconfig must dial its own port; the advertised endpoint IP \
+             is a separate, non-loopback address"
+        );
+        args.listen = vec!["[::]:6448".into()];
+        assert_eq!(kubeconfig_server_url(&args), "https://[::1]:6448");
+        args.listen = vec!["10.0.0.5:6448".into()];
+        assert_eq!(kubeconfig_server_url(&args), "https://10.0.0.5:6448");
+        args.advertise_address = Some("https://192.168.1.10:6443".into());
+        assert_eq!(kubeconfig_server_url(&args), "https://192.168.1.10:6443");
     }
 
     #[test]

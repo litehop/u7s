@@ -52,7 +52,7 @@
 #                 here without also running scripts/conformance/05-start-scheduler.sh.
 #
 # Environment variables:
-#   U7S_HOST_IP   IP to bind and advertise (default: 127.0.0.1).
+#   U7S_HOST_IP   IP to bind (default: 127.0.0.1); the apiserver advertises the default-route IP.
 #                 The apiserver, konnectivity-server, and readiness checks all use this address.
 #   U7S_DHAT_HEAP_FILE  Path for a --features dhat apiserver's heap profile (see
 #                 crates/apiserver/src/main.rs). On a fresh --reset, --background
@@ -308,7 +308,6 @@ if [ -f "$WORKDIR/ca.crt" ]; then
   PROXY_ARG="--konnectivity-proxy-addr $HOST_IP:$KONNECTIVITY_PROXY_PORT"
 fi
 
-ADVERTISE_ARG="--advertise-address https://$HOST_IP:$PORT"
 # Rig-only: the Lima guest dials the host apiserver as host.lima.internal; a real install has
 # no such host and its cert must not carry the name.
 RIG_SAN_ARG="--apiserver-cert-extra-sans host.lima.internal"
@@ -349,7 +348,7 @@ if [ "$BACKGROUND" -eq 1 ]; then
     --service-cluster-ip-range "$SERVICE_CIDR" \
     --manifest-dir "$MANIFEST_DIR" \
     $PROXY_ARG \
-    $ADVERTISE_ARG $RIG_SAN_ARG \
+    $RIG_SAN_ARG \
     $INSTALL_PARITY_ARGS \
     $EMBEDDED_SCHEDULER_ARG \
     > "$LOG" 2>&1 &
@@ -373,7 +372,7 @@ else
     --service-cluster-ip-range "$SERVICE_CIDR" \
     --manifest-dir "$MANIFEST_DIR" \
     $PROXY_ARG \
-    $ADVERTISE_ARG $RIG_SAN_ARG \
+    $RIG_SAN_ARG \
     $INSTALL_PARITY_ARGS \
     $EMBEDDED_SCHEDULER_ARG \
     &
@@ -504,7 +503,7 @@ EXTEOF
       --service-cluster-ip-range "$SERVICE_CIDR" \
       --manifest-dir "$MANIFEST_DIR" \
       --konnectivity-proxy-addr "$HOST_IP:$KONNECTIVITY_PROXY_PORT" \
-      $ADVERTISE_ARG $RIG_SAN_ARG \
+      $RIG_SAN_ARG \
       $INSTALL_PARITY_ARGS \
       $EMBEDDED_SCHEDULER_ARG \
       > "$LOG" 2>&1 &

@@ -30,7 +30,6 @@ W="$(mkdir -p "$WORKDIR/manifests" && cd "$WORKDIR" && pwd)"
   --sa-key "$W/sa.key" --sa-pub "$W/sa.pub" \
   --ca-key "$W/ca.key" --ca-cert "$W/ca.crt" \
   --proxy-client-ca-key "$W/proxy-client-ca.key" --proxy-client-ca-cert "$W/proxy-client-ca.crt" \
-  --advertise-address https://127.0.0.1:6443 \
   --manifest-dir "$W/manifests" >"$W/apiserver.log" 2>&1 &
 for _ in $(seq 1 30); do
   nc -z 127.0.0.1 6443 2>/dev/null && break

@@ -38,7 +38,6 @@ echo "$BENCH_TOKEN,bench-admin,uid0,system:masters" > "$TMPDIR/token-auth.csv"
     --ca-key "$TMPDIR/ca.key" \
     --ca-cert "$TMPDIR/ca.crt" \
     --token-auth-file "$TMPDIR/token-auth.csv" \
-    --advertise-address "https://127.0.0.1:$PORT" \
     --service-cluster-ip-range "10.96.0.0/12" \
     >"$TMPDIR/server.log" 2>&1 &
 SERVER_PID=$!

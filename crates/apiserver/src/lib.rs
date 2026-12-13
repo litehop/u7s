@@ -31,6 +31,7 @@ mod go_unicode;
 mod guaranteed_update;
 pub mod handlers;
 mod health;
+mod host_addr;
 mod inflight;
 mod int32_range;
 mod keys;
@@ -234,7 +235,7 @@ fn backlog_clamp_warning(requested: i32, ceiling: Option<i32>) -> Option<String>
     })
 }
 
-pub async fn run(args: Args) -> anyhow::Result<()> {
+pub async fn run(mut args: Args) -> anyhow::Result<()> {
     tls::install_pq_provider()?;
     // 2. Init tracing. try_init() rather than init(): idempotent if a global subscriber is
     // already installed (e.g. this crate's own test_utils::tracing_capture, shared by several
@@ -253,21 +254,18 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     raise_fd_limit();
     handlers::proxy::warn_rig_test_knobs();
 
-    // 3. Compute advertised server address early — needed for endpoint seeding below.
-    // Identical logic to step 8; kept here so seed_services gets the right IP before TLS init.
-    let server_address_early = match args.advertise_address.as_deref() {
-        Some(addr) => addr.to_owned(),
-        None => {
-            if args.primary_listen().starts_with("0.0.0.0:") {
-                let port = &args.primary_listen()["0.0.0.0:".len()..];
-                format!("https://127.0.0.1:{port}")
-            } else {
-                format!("https://{}", args.primary_listen())
-            }
-        }
-    };
+    // 3. Compute the advertised server address — needed for endpoint seeding below. Unset
+    // follows upstream: a wildcard or loopback bind resolves to the default-route interface IP.
+    // That IP goes into the serving certificate's SANs because clients are told to dial it.
+    let listen = args.primary_listen().to_owned();
+    let server_address = host_addr::resolve_server_address(
+        args.advertise_address.as_deref(),
+        &listen,
+        &mut args.apiserver_cert_extra_sans,
+        host_addr::HostNet::probe,
+    )?;
     // Parse "https://HOST:PORT" → (host, port). Fall back to defaults on malformed input.
-    let (apiserver_ip, apiserver_port) = parse_advertise_address(&server_address_early);
+    let (apiserver_ip, apiserver_port) = parse_advertise_address(&server_address);
 
     // Open store.
     let store = Arc::new(SqliteStore::new(&args.db)?);
@@ -312,7 +310,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     // at boot. KCM's publisher still POSTs its own copy later — that becomes a 409 which
     // the generic create-conflict path already handles.
     seed_kube_root_ca(&store, &tls_material.ca_bundle_ders).await?;
-    seed_cluster_info(&store, &server_address_early, &tls_material.ca_bundle_ders).await?;
+    seed_cluster_info(&store, &server_address, &tls_material.ca_bundle_ders).await?;
 
     // 5. Write kubeconfig.
     write_kubeconfig(&args.kubeconfig, &args)?;
@@ -387,19 +385,7 @@ pub async fn run(args: Args) -> anyhow::Result<()> {
     )?;
     tokio::spawn(sa_keys.clone().run(sa_tick));
 
-    // 8. Compute advertised server address.
-    let server_address = match args.advertise_address {
-        Some(addr) => addr,
-        None => {
-            // When listening on 0.0.0.0, default to loopback so local kubectl works.
-            if args.primary_listen().starts_with("0.0.0.0:") {
-                let port = &args.primary_listen()["0.0.0.0:".len()..];
-                format!("https://127.0.0.1:{port}")
-            } else {
-                format!("https://{}", args.primary_listen())
-            }
-        }
-    };
+    // 8. Advertised server address (computed in step 3).
     tracing::info!("advertised server address: {server_address}");
 
     // 9. Build the per-family service IP allocators from the configured CIDR(s).
@@ -3127,13 +3113,17 @@ async fn seed_services(
             "ports": [{ "name": "https", "port": 443, "protocol": "TCP" }]
         }]
     });
-    match store
-        .put(&ep_key, Bytes::from(ep_body.to_string()), Some(0))
-        .await
-    {
-        Ok(_) => tracing::info!("seeded Endpoints: default/kubernetes"),
-        Err(u7s_store::StoreError::AlreadyExists { .. }) => {}
-        Err(e) => return Err(anyhow::anyhow!("seed Endpoints default/kubernetes: {e}")),
+    if let Some(msg) = kubernetes_endpoint_rejection("", "endpoints", None, &ep_body) {
+        tracing::error!("unable to sync kubernetes service: {msg}");
+    } else {
+        match store
+            .put(&ep_key, Bytes::from(ep_body.to_string()), Some(0))
+            .await
+        {
+            Ok(_) => tracing::info!("seeded Endpoints: default/kubernetes"),
+            Err(u7s_store::StoreError::AlreadyExists { .. }) => {}
+            Err(e) => return Err(anyhow::anyhow!("seed Endpoints default/kubernetes: {e}")),
+        }
     }
 
     // default/kubernetes EndpointSlice — kube-proxy (added in k8s 1.34+) uses EndpointSlices
@@ -3172,20 +3162,40 @@ async fn seed_services(
         }],
         "ports": [{ "name": "https", "port": apiserver_port, "protocol": "TCP" }]
     });
-    match store
-        .put(&eps_key, Bytes::from(eps_body.to_string()), Some(0))
-        .await
+    if let Some(msg) =
+        kubernetes_endpoint_rejection("discovery.k8s.io", "endpointslices", None, &eps_body)
     {
-        Ok(_) => tracing::info!("seeded EndpointSlice: default/kubernetes"),
-        Err(u7s_store::StoreError::AlreadyExists { .. }) => {}
-        Err(e) => {
-            return Err(anyhow::anyhow!(
-                "seed EndpointSlice default/kubernetes: {e}"
-            ))
+        tracing::error!("unable to sync kubernetes service: {msg}");
+    } else {
+        match store
+            .put(&eps_key, Bytes::from(eps_body.to_string()), Some(0))
+            .await
+        {
+            Ok(_) => tracing::info!("seeded EndpointSlice: default/kubernetes"),
+            Err(u7s_store::StoreError::AlreadyExists { .. }) => {}
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "seed EndpointSlice default/kubernetes: {e}"
+                ))
+            }
         }
     }
 
     Ok(())
+}
+
+/// The message the REST registry would 422 a `kubernetes` Endpoints/EndpointSlice write with.
+/// Upstream's reconciler writes through the registry, so an advertise address like loopback is
+/// refused there and logged, not stored.
+fn kubernetes_endpoint_rejection(
+    group: &str,
+    plural: &str,
+    old: Option<&serde_json::Value>,
+    obj: &serde_json::Value,
+) -> Option<String> {
+    handlers::defaults::validate_resource_update_or_invalid(group, plural, old, obj)
+        .err()
+        .map(|e| e.1.message)
 }
 
 /// Extract all IP addresses from the kubernetes Endpoints subsets.
@@ -3293,6 +3303,7 @@ pub async fn reconcile_kubernetes_endpointslice(store: &SqliteStore) -> bool {
     if labelled && ep_addrs == eps_addrs && ep_port_nums == eps_port_nums {
         return true;
     }
+    let stored_ep = ep.clone();
     ep["metadata"]["labels"][SKIP_MIRROR] = "true".into();
 
     // Update Endpoints subsets to match EndpointSlice addresses and ports.
@@ -3305,6 +3316,11 @@ pub async fn reconcile_kubernetes_endpointslice(store: &SqliteStore) -> bool {
         "addresses": target_addr_objects,
         "ports": eps_ports
     }]);
+
+    if let Some(msg) = kubernetes_endpoint_rejection("", "endpoints", Some(&stored_ep), &ep) {
+        tracing::error!("unable to sync kubernetes service: {msg}");
+        return false;
+    }
 
     store
         .put(&ep_key, Bytes::from(ep.to_string()), Some(ep_revision))
@@ -7998,7 +8014,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed must not fail");
 
@@ -8050,7 +8066,7 @@ mod tests {
         seed_namespaces(&store).await.expect("namespaces first");
         seed_services(
             &store,
-            "127.0.0.1",
+            "192.168.5.2",
             6443,
             "10.43.0.0/16",
             Some("10.43.0.53"),
@@ -8080,7 +8096,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "172.20.0.0/16", None)
+        seed_services(&store, "192.168.5.2", 6443, "172.20.0.0/16", None)
             .await
             .expect("seed must not fail");
 
@@ -8130,7 +8146,7 @@ mod tests {
             state::ServiceIpAllocator::from_cidr("fd00:96::/124").expect("valid CIDR"),
         ));
         seed_namespaces(&state.store).await.expect("namespaces");
-        seed_services(&state.store, "127.0.0.1", 6443, RANGE, None)
+        seed_services(&state.store, "192.168.5.2", 6443, RANGE, None)
             .await
             .expect("seed");
 
@@ -8224,7 +8240,7 @@ mod tests {
                 )
                 .await
                 .expect("sentinel");
-            let err = seed_services(&store, "127.0.0.1", 6443, RANGE, None)
+            let err = seed_services(&store, "192.168.5.2", 6443, RANGE, None)
                 .await
                 .expect_err("seed must refuse a held kube-dns VIP")
                 .to_string();
@@ -8237,7 +8253,7 @@ mod tests {
         let store = make_store();
         seed_namespaces(&store).await.expect("namespaces");
         for _ in 0..2 {
-            seed_services(&store, "127.0.0.1", 6443, RANGE, None)
+            seed_services(&store, "192.168.5.2", 6443, RANGE, None)
                 .await
                 .expect("re-seeding its own reservations is idempotent");
         }
@@ -8272,7 +8288,7 @@ mod tests {
             )
             .await
             .expect("sentinel");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("legacy-shaped DB must boot");
     }
@@ -8301,7 +8317,7 @@ mod tests {
                 .expect("an orphan must not be an error"),
             "an unlisted plain sentinel is reported as an orphan so seeding warns"
         );
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("an orphan sentinel must not block boot");
         let own = format!("{}10.96.0.1", state::SERVICE_IP_PREFIX);
@@ -8328,7 +8344,7 @@ mod tests {
         seed_namespaces(&store).await.expect("namespaces");
         seed_services(
             &store,
-            "127.0.0.1",
+            "192.168.5.2",
             6443,
             "10.96.0.0/24,fd00:96::/124",
             Some("fd00:96::5"),
@@ -8358,7 +8374,7 @@ mod tests {
         use u7s_store::ListOptions;
         let store = make_store();
         seed_namespaces(&store).await.expect("namespaces first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed");
         let mut keys: Vec<String> = store
@@ -8387,10 +8403,10 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("first seed must not fail");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("second seed must not fail");
 
@@ -8424,7 +8440,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed must not fail");
 
@@ -8550,7 +8566,6 @@ mod tests {
             ("fd00::2", "fd00:96::/108", "IPv6"),
             ("fd00::2", "fd00:96::/108,10.96.0.0/12", "IPv6"),
             ("192.168.5.2", "10.96.0.0/12", "IPv4"),
-            ("cp.example.com", "fd00:96::/108", "IPv6"),
         ] {
             let store = make_store();
             seed_namespaces(&store).await.unwrap();
@@ -8606,7 +8621,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed must not fail");
 
@@ -8628,7 +8643,7 @@ mod tests {
         let mut eps: serde_json::Value =
             serde_json::from_slice(&eps_obj.value).expect("valid json");
         eps["endpoints"] = serde_json::json!([{
-            "addresses": ["127.0.0.1", "192.168.5.2"],
+            "addresses": ["192.168.5.2", "192.168.5.3"],
             "conditions": { "ready": true, "serving": true, "terminating": false }
         }]);
         // KCM also sets the port to the actual apiserver port.
@@ -8659,7 +8674,7 @@ mod tests {
         eps_addrs.sort();
         assert_eq!(
             eps_addrs,
-            vec!["127.0.0.1", "192.168.5.2"],
+            vec!["192.168.5.2", "192.168.5.3"],
             "EndpointSlice must retain 192.168.5.2 so kube-proxy programs a reachable IPVS \
              backend; removing it would route pod→kubernetes traffic to 127.0.0.1 (VM loopback)"
         );
@@ -8687,7 +8702,7 @@ mod tests {
         ep_addrs.sort();
         assert_eq!(
             ep_addrs,
-            vec!["127.0.0.1", "192.168.5.2"],
+            vec!["192.168.5.2", "192.168.5.3"],
             "Endpoints must be updated to match EndpointSlice addresses — the conformance test \
              'should have Endpoints and EndpointSlices pointing to API Server' requires them equal"
         );
@@ -8712,7 +8727,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed must not fail");
 
@@ -8766,6 +8781,104 @@ mod tests {
         );
     }
 
+    /// An explicit loopback advertise address is kept (as upstream keeps it) and the endpoint
+    /// write is then refused by validation: nothing loopback may be published as the
+    /// kubernetes endpoint, and the apiserver must still come up with its Service.
+    #[tokio::test]
+    async fn loopback_advertise_address_leaves_the_kubernetes_endpoint_unpublished_without_failing_startup(
+    ) {
+        let store = make_store();
+        seed_namespaces(&store).await.unwrap();
+        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+            .await
+            .expect("a rejected endpoint must be logged, not abort apiserver startup");
+
+        let svc = store
+            .get(&keys::object_key("services", "default", "kubernetes"))
+            .await
+            .unwrap();
+        assert!(svc.is_some(), "the kubernetes Service must still be seeded");
+        let ep = store
+            .get(&keys::object_key("endpoints", "default", "kubernetes"))
+            .await
+            .unwrap();
+        assert!(
+            ep.is_none(),
+            "a loopback kubernetes Endpoints would point every pod at its own node's loopback; \
+             the seed must go through validation like upstream's reconciler"
+        );
+        let eps = store
+            .get(&keys::group_object_key(
+                "discovery.k8s.io",
+                "endpointslices",
+                Some("default"),
+                "kubernetes",
+            ))
+            .await
+            .unwrap();
+        assert!(eps.is_none(), "a loopback EndpointSlice must not be seeded");
+    }
+
+    #[tokio::test]
+    async fn routable_advertise_address_publishes_a_kubernetes_endpoint_pods_can_reach() {
+        let store = make_store();
+        seed_namespaces(&store).await.unwrap();
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
+            .await
+            .unwrap();
+        for key in [
+            keys::object_key("endpoints", "default", "kubernetes"),
+            keys::group_object_key(
+                "discovery.k8s.io",
+                "endpointslices",
+                Some("default"),
+                "kubernetes",
+            ),
+        ] {
+            let obj = store.get(&key).await.unwrap();
+            assert!(
+                obj.is_some_and(|o| String::from_utf8_lossy(&o.value).contains("192.168.5.2")),
+                "{key}: a single-node cluster must publish its routable address"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_refuses_to_copy_a_loopback_slice_address_into_the_kubernetes_endpoints() {
+        use bytes::Bytes;
+        use u7s_store::Store;
+
+        let store = make_store();
+        seed_namespaces(&store).await.unwrap();
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
+            .await
+            .unwrap();
+        let eps_key = keys::group_object_key(
+            "discovery.k8s.io",
+            "endpointslices",
+            Some("default"),
+            "kubernetes",
+        );
+        let ep_key = keys::object_key("endpoints", "default", "kubernetes");
+        let mut eps: serde_json::Value =
+            serde_json::from_slice(&store.get(&eps_key).await.unwrap().unwrap().value).unwrap();
+        eps["endpoints"][0]["addresses"] = serde_json::json!(["127.0.0.1"]);
+        store
+            .put(&eps_key, Bytes::from(eps.to_string()), None)
+            .await
+            .unwrap();
+
+        assert!(
+            !reconcile_kubernetes_endpointslice(&store).await,
+            "a refused write must report failure so the reconciler backs off and logs"
+        );
+        let ep = store.get(&ep_key).await.unwrap().unwrap();
+        assert!(
+            String::from_utf8_lossy(&ep.value).contains("192.168.5.2"),
+            "the stored Endpoints must keep the routable address"
+        );
+    }
+
     /// A store seeded before the skip-mirror label existed has addresses already in sync, so only
     /// the label check can trigger the write; without it the mirroring controller would create a
     /// second slice for default/kubernetes alongside the apiserver-managed one.
@@ -8778,7 +8891,7 @@ mod tests {
         seed_namespaces(&store)
             .await
             .expect("namespaces must be seeded first");
-        seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/12", None)
+        seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/12", None)
             .await
             .expect("seed must not fail");
         let ep_key = keys::object_key("endpoints", "default", "kubernetes");
