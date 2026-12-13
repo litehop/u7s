@@ -528,10 +528,9 @@ impl State {
             if !(200..300).contains(&st) {
                 return Err(failed("PUT", &spath, st, &resp));
             }
-            live = resp;
-        }
-        if has_finalizer(&live) && live["status"]["allocation"].is_null() {
-            self.remove_finalizer(&path, live).await?;
+            if has_finalizer(&resp) && resp["status"]["allocation"].is_null() {
+                self.remove_finalizer(&path, resp).await?;
+            }
         }
         Ok(())
     }
