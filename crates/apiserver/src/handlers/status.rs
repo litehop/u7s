@@ -797,6 +797,24 @@ pub(crate) type StatusWriteGuard<'a> = dyn Fn(&serde_json::Value, &serde_json::V
     + Sync
     + 'a;
 
+/// A ResourceQuota status write must not land between a pod being persisted and its
+/// `record_pod_created`/`record_pod_removed`: a controller that measured the persisted pod
+/// would write it into `status.used`, and the incremental adjustment would then count it
+/// again. Taking the namespace's admission lock makes that write wait for the adjustment, and
+/// its resourceVersion pin then fails it so the writer measures again.
+async fn quota_status_lock<S: Store>(
+    state: &AppState<S>,
+    group: &str,
+    plural: &str,
+    ns: &str,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    if group.is_empty() && plural == "resourcequotas" {
+        Some(state.quota_admission_locks.lock(ns).await)
+    } else {
+        None
+    }
+}
+
 pub async fn put_namespaced_resource_status<S: Store>(
     State(state): State<AppState<S>>,
     Path(path): Path<(String, String, String, String, String)>,
@@ -830,6 +848,7 @@ pub(crate) async fn put_namespaced_resource_status_guarded<S: Store>(
     let body = extract_body(&body, content_type(&headers))?;
     let incoming =
         Object::from_bytes(&body).map_err(|e| Status::bad_request(format!("invalid JSON: {e}")))?;
+    let _quota_lock = quota_status_lock(&state, &group, &plural, &ns).await;
 
     // CR fallback: if the resource is not in the registry (e.g. Gateway API CRDs), fall back
     // to the CR storage key. This allows Gateway/GatewayClass controllers to PUT status on
@@ -1006,6 +1025,7 @@ pub(crate) async fn patch_namespaced_resource_status_guarded<S: Store>(
     validate_path_segment("name", &name)?;
     let patch_type = detect_patch_type(&headers)?;
     let is_ssa = content_type(&headers).contains("apply-patch+yaml");
+    let _quota_lock = quota_status_lock(&state, &group, &plural, &ns).await;
 
     let (key, kind_fallback, cr_ctx) = match lookup(&state, &group, &version, &plural) {
         Ok(meta) => (
@@ -7743,5 +7763,106 @@ mod tests {
             "wrong error: {}",
             err.1.message
         );
+    }
+
+    async fn quota_state() -> AppState<SqliteStore> {
+        let store = Arc::new(SqliteStore::new(":memory:").expect("in-memory store"));
+        let quota = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "ns" },
+            "spec": { "hard": { "pods": "2" } }
+        });
+        store
+            .put(
+                "/registry/resourcequotas/ns/q",
+                bytes::Bytes::from(serde_json::to_vec(&quota).unwrap()),
+                None,
+            )
+            .await
+            .unwrap();
+        AppState::new(
+            store,
+            None,
+            std::collections::HashMap::new(),
+            "https://localhost:6443".into(),
+        )
+    }
+
+    fn quota_path() -> axum::extract::Path<(String, String, String, String, String)> {
+        axum::extract::Path((
+            "".into(),
+            "v1".into(),
+            "ns".into(),
+            "resourcequotas".into(),
+            "q".into(),
+        ))
+    }
+
+    /// A pod create persists the pod and only then adds it to `status.used`, all under the
+    /// namespace's quota lock. A controller status write that landed in between would carry the
+    /// persisted pod, and the adjustment would count it a second time: the next create is
+    /// refused for a quota that still has room.
+    #[tokio::test]
+    async fn quota_status_put_waits_for_the_namespace_quota_lock() {
+        let state = quota_state().await;
+        let held = state.quota_admission_locks.lock("ns").await;
+        let body = serde_json::json!({
+            "apiVersion": "v1", "kind": "ResourceQuota",
+            "metadata": { "name": "q", "namespace": "ns" },
+            "status": { "used": { "pods": "1" } }
+        });
+        let put = put_namespaced_resource_status(
+            axum::extract::State(state.clone()),
+            quota_path(),
+            None,
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&body).unwrap()),
+        );
+        tokio::pin!(put);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut put)
+                .await
+                .is_err(),
+            "a ResourceQuota status PUT completed while a pod create held the namespace lock"
+        );
+        drop(held);
+        assert!(
+            put.await.is_ok(),
+            "the PUT must proceed once the lock is free"
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_status_patch_waits_for_the_namespace_quota_lock() {
+        let state = quota_state().await;
+        let held = state.quota_admission_locks.lock("ns").await;
+        let patch = serde_json::json!({ "status": { "used": { "pods": "1" } } });
+        let patch = patch_namespaced_resource_status(
+            axum::extract::State(state.clone()),
+            quota_path(),
+            None,
+            merge_patch_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&patch).unwrap()),
+        );
+        tokio::pin!(patch);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), &mut patch)
+                .await
+                .is_err(),
+            "a ResourceQuota status PATCH completed while a pod create held the namespace lock"
+        );
+        drop(held);
+        assert!(
+            patch.await.is_ok(),
+            "the PATCH must proceed once the lock is free"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_write_to_other_kinds_ignores_the_quota_lock() {
+        let state = quota_state().await;
+        let _held = state.quota_admission_locks.lock("ns").await;
+        assert!(quota_status_lock(&state, "", "pods", "ns").await.is_none());
     }
 }
