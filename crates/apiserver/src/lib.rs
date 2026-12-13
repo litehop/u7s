@@ -14329,7 +14329,7 @@ mod tests {
         use http_body_util::Empty;
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use rustls::pki_types::CertificateDer;
-        use rustls::{ClientConfig, RootCertStore};
+        use rustls::RootCertStore;
         use std::time::Duration;
         use tokio::net::{TcpListener, TcpStream};
         use tokio::sync::Barrier;
@@ -14416,7 +14416,7 @@ mod tests {
         root_store
             .add(CertificateDer::from(tls.ca_cert_der.clone()))
             .expect("add CA cert to root store");
-        let mut client_config = ClientConfig::builder()
+        let mut client_config = crate::test_tls::client_builder()
             .with_root_certificates(root_store)
             .with_no_client_auth();
         client_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];

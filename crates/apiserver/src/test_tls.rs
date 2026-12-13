@@ -2,6 +2,22 @@
 
 use std::sync::Arc;
 
+use rustls::{ClientConfig, ConfigBuilder, ServerConfig, WantsVerifier};
+
+/// A `ServerConfig` builder on the production hybrid provider with rustls' default protocol versions.
+pub(crate) fn server_builder() -> ConfigBuilder<ServerConfig, WantsVerifier> {
+    ServerConfig::builder_with_provider(crate::tls::pq_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .unwrap()
+}
+
+/// A `ClientConfig` builder on the production hybrid provider with rustls' default protocol versions.
+pub(crate) fn client_builder() -> ConfigBuilder<ClientConfig, WantsVerifier> {
+    ClientConfig::builder_with_provider(crate::tls::pq_provider())
+        .with_protocol_versions(rustls::DEFAULT_VERSIONS)
+        .unwrap()
+}
+
 /// True if a client using `client` and a server using `server` complete a handshake.
 pub(crate) fn handshake_completes(
     client: Arc<rustls::ClientConfig>,

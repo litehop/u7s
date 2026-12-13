@@ -47,13 +47,17 @@ async fn scheduler_get_reaches_apiserver_at_ipv6_literal_with_ip_san_cert() {
         client_key: PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
     })
     .unwrap();
-    let server_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![server_cert.der().clone()],
-            PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
-        )
-        .unwrap();
+    let server_cfg = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![server_cert.der().clone()],
+        PrivateKeyDer::Pkcs8(server_key.serialize_der().into()),
+    )
+    .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
     let listener = tokio::net::TcpListener::bind("[::1]:0")
         .await
