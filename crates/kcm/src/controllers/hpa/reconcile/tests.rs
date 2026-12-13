@@ -1151,3 +1151,154 @@ async fn one_failing_metric_blocks_a_scale_down_the_working_ones_ask_for() {
     assert_eq!(s["currentMetrics"][0], json!({"type": ""}));
     assert_eq!(s["currentMetrics"][1]["resource"]["name"], "cpu");
 }
+
+/// The sum of the samples of `name` whose labels include every pair in `labels`. The registry is
+/// process-wide and tests run in parallel, so a test reads it as before/after.
+fn sample(name: &str, labels: &[(&str, &str)]) -> f64 {
+    prometheus::gather()
+        .iter()
+        .filter(|f| f.name() == name)
+        .flat_map(|f| {
+            let kind = f.get_field_type();
+            f.get_metric().iter().map(move |m| (kind, m))
+        })
+        .filter(|(_, m)| {
+            labels.iter().all(|(k, v)| {
+                m.get_label()
+                    .iter()
+                    .any(|l| l.name() == *k && l.value() == *v)
+            })
+        })
+        .map(|(kind, m)| match kind {
+            prometheus::proto::MetricType::HISTOGRAM => m.get_histogram().get_sample_count() as f64,
+            prometheus::proto::MetricType::GAUGE => m.get_gauge().get_value(),
+            _ => m.get_counter().get_value(),
+        })
+        .sum()
+}
+
+const RECONCILIATIONS: &str = "horizontal_pod_autoscaler_controller_reconciliations_total";
+const RECONCILIATION_SECONDS: &str =
+    "horizontal_pod_autoscaler_controller_reconciliation_duration_seconds";
+const COMPUTATIONS: &str = "horizontal_pod_autoscaler_controller_metric_computation_total";
+const COMPUTATION_SECONDS: &str =
+    "horizontal_pod_autoscaler_controller_metric_computation_duration_seconds";
+
+#[tokio::test]
+async fn a_rescale_is_counted_as_the_action_it_took_with_no_error() {
+    let api = cluster(2, "1500m");
+    let (r, _) = reconciler(&api);
+    let hpa = cpu_hpa(50);
+    r.register(&hpa);
+    let up = [("action", "scale_up"), ("error", "none")];
+    let by_type = [("action", "scale_up"), ("error", "none"), ("metric_type", "Resource")];
+    let before = [
+        sample(RECONCILIATIONS, &up),
+        sample(RECONCILIATION_SECONDS, &up),
+        sample(COMPUTATIONS, &by_type),
+        sample(COMPUTATION_SECONDS, &by_type),
+    ];
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap();
+
+    let after = [
+        sample(RECONCILIATIONS, &up),
+        sample(RECONCILIATION_SECONDS, &up),
+        sample(COMPUTATIONS, &by_type),
+        sample(COMPUTATION_SECONDS, &by_type),
+    ];
+    for (i, what) in [
+        "reconciliations_total",
+        "reconciliation_duration_seconds",
+        "metric_computation_total",
+        "metric_computation_duration_seconds",
+    ]
+    .iter()
+    .enumerate()
+    {
+        assert!(
+            after[i] > before[i],
+            "{what}{{action=scale_up,error=none}} must move on a scale-up: an alert on autoscaling activity reads it"
+        );
+    }
+    assert!(
+        prometheus::gather().iter().any(|f| {
+            f.name() == "horizontal_pod_autoscaler_controller_desired_replicas"
+                && f.get_metric().iter().any(|m| {
+                    let has = |k: &str, v: &str| {
+                        m.get_label()
+                            .iter()
+                            .any(|l| l.name() == k && l.value() == v)
+                    };
+                    has("namespace", "ns") && has("hpa_name", "web")
+                })
+        }),
+        "desired_replicas is the per-HPA series dashboards plot against current replicas"
+    );
+}
+
+#[tokio::test]
+async fn an_unparseable_target_is_the_hpas_own_fault_not_an_internal_error() {
+    let api = cluster(2, "1");
+    let (r, _) = reconciler(&api);
+    let mut hpa = cpu_hpa(50);
+    hpa.spec.scale_target_ref.api_version = "a/b/c".into();
+    let spec = [("action", "none"), ("error", "spec")];
+    let before = sample(RECONCILIATIONS, &spec);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap_err();
+
+    assert!(
+        sample(RECONCILIATIONS, &spec) > before,
+        "error=spec tells the HPA's author the fix is in its manifest; error=internal would page the operator"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_scale_read_is_an_internal_error() {
+    let api = cluster(2, "1");
+    api.replace(&format!("GET {SCALE}"), 500, json!({"message": "boom"}));
+    let (r, _) = reconciler(&api);
+    let hpa = cpu_hpa(50);
+    let internal = [("action", "none"), ("error", "internal")];
+    let before = sample(RECONCILIATIONS, &internal);
+
+    r.reconcile_autoscaler(&hpa, "ns/web", now_ms())
+        .await
+        .unwrap_err();
+
+    assert!(sample(RECONCILIATIONS, &internal) > before);
+}
+
+#[tokio::test]
+async fn a_stale_cache_skip_is_counted_by_group_and_resource() {
+    let api = cluster(2, "520m");
+    let (r, _) = reconciler(&api);
+    let hpa = cpu_hpa(50);
+    r.register(&hpa);
+    let _ = r
+        .reconcile_key("ns/web", Some(&hpa), "100", now_ms())
+        .await;
+    let skips = [("group", "autoscaling"), ("resource", "horizontalpodautoscalers")];
+    let before = sample(
+        "horizontal_pod_autoscaler_controller_stale_sync_skips_total",
+        &skips,
+    );
+
+    let _ = r
+        .reconcile_key("ns/web", Some(&hpa), "150", now_ms())
+        .await;
+
+    assert!(
+        sample(
+            "horizontal_pod_autoscaler_controller_stale_sync_skips_total",
+            &skips
+        ) > before,
+        "skips are the only signal that the watch cache is lagging our own writes"
+    );
+}
+

@@ -254,6 +254,7 @@ if [ -n "$RUST_KCM_BINARY" ]; then
     $KCM_SERVICE_CIDR_FLAG \\
     --allocate-node-cidrs=true \\
     --use-service-account-credentials=true \\
+    --secure-port=0 \\
     > /tmp/u7s-kcm-supervisor.log 2>&1 &
   echo "u7s-kcm supervisor running (PID \$!, log: /tmp/u7s-kcm.log) owning: ${KCM_PORTED}"
 fi
