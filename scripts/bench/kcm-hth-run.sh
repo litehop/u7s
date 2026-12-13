@@ -12,7 +12,8 @@
 # The node runs ~110 pods; the rest stay Pending, which the KCM side does not care about.
 # Writes <out>/hth.json and <out>/run-meta.env. The cluster is left running.
 #
-# Usage: scripts/bench/kcm-hth-run.sh --vm <name> --mode R|H --out <dir> [--workdir <dir>]
+# Mode U: the installed u7s-kcm alone (what install.sh ships); no mode switch, one process measured.
+# Usage: scripts/bench/kcm-hth-run.sh --vm <name> --mode R|H|U --out <dir> [--workdir <dir>]
 #          [--settle <secs>] [--rust-kcm-binary <u7s-kcm>]
 set -euo pipefail
 
@@ -33,6 +34,7 @@ done
 [ -n "$VM" ] && [ -n "$OUT" ] || { echo "usage: $0 --vm <name> --mode R|H --out <dir>" >&2; exit 2; }
 case "$MODE" in
   R) ;;
+  U) ;;
   H) [ -x "$RUST_KCM_BINARY" ] || { echo "mode H needs --rust-kcm-binary <executable u7s-kcm>" >&2; exit 2; } ;;
   *) echo "--mode must be R or H, got '$MODE'" >&2; exit 2 ;;
 esac
@@ -61,10 +63,16 @@ echo never | limactl shell "$VM" sudo tee /sys/kernel/mm/transparent_hugepage/en
 thp="$(vsh cat /sys/kernel/mm/transparent_hugepage/enabled | tr -d '\r')"
 kcm_thp_is_off "$thp" || { echo "kcm-hth: THP is not off: $thp" >&2; exit 1; }
 
-flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode R)"
+if [ "$MODE" = U ]; then
+  flag="$(vsh systemctl show -p ExecStart --value u7s-kcm.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
+else
+  flag="$("$ROOT/scripts/conformance/kcm-mode.sh" --vm "$VM" --mode R)"
+fi
 [ -n "$flag" ] || { echo "kcm-hth: could not read the effective --controllers of u7s-kcm" >&2; exit 1; }
 rust_flag=""; ROLES="go apiserver"; UNITS="u7s-kcm.service"
-if [ "$MODE" = H ]; then
+if [ "$MODE" = U ]; then
+  ROLES="rust apiserver"
+elif [ "$MODE" = H ]; then
   vsh "$ROOT/scripts/conformance/install-rust-kcm.sh" --binary "$RUST_KCM_BINARY" --admin-kubeconfig /var/lib/u7s/kubeconfig
   flag="$(vsh systemctl show -p ExecStart --value u7s-kcm.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
   rust_flag="$(vsh systemctl show -p ExecStart --value u7s-kcm-rust.service | grep -oE -- '--controllers=[^ ;]+' | sed -n 1p)"
