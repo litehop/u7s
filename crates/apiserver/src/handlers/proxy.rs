@@ -854,9 +854,12 @@ pub(crate) fn build_kubelet_tls_config_for(
             .add(CertificateDer::from(der.clone()))
             .map_err(|e| anyhow::anyhow!("add kubelet CA to root store: {e}"))?;
     }
-    let verifier = rustls::client::WebPkiServerVerifier::builder(std::sync::Arc::new(root_store))
-        .build()
-        .map_err(|e| anyhow::anyhow!("build kubelet server verifier: {e}"))?;
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        std::sync::Arc::new(root_store),
+        crate::tls::pq_provider(),
+    )
+    .build()
+    .map_err(|e| anyhow::anyhow!("build kubelet server verifier: {e}"))?;
     let versions = rustls::ClientConfig::builder_with_provider(crate::tls::pq_provider())
         .with_safe_default_protocol_versions()?;
     let builder = match verify_name {
@@ -4810,7 +4813,7 @@ mod tests {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         let cert = rcgen::generate_simple_self_signed(vec!["::1".to_string()]).unwrap();
         let der = cert.cert.der().to_vec();
-        let cfg = rustls::ServerConfig::builder()
+        let cfg = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(der.clone())],
@@ -6650,7 +6653,6 @@ mod tests {
     async fn portforward_client_leg_byte_pump_forwards_verbatim() {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -6664,7 +6666,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -6775,7 +6777,6 @@ mod tests {
     async fn portforward_v4_channel_encodes_port_preamble_as_little_endian_uint16() {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -6788,7 +6789,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -6890,7 +6891,6 @@ mod tests {
     async fn portforward_v4_channel_pairs_data_and_error_streams_per_port() {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -6903,7 +6903,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -7043,7 +7043,6 @@ mod tests {
     #[allow(clippy::result_large_err)] // tungstenite's Callback trait signature
     async fn portforward_v4_kubelet_dial_uses_port_not_ports_query_param() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
 
@@ -7052,7 +7051,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -7118,7 +7117,6 @@ mod tests {
     #[tokio::test]
     async fn portforward_kubelet_leg_uses_raw_spdy_upgrade() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -7128,7 +7126,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -7214,7 +7212,7 @@ mod tests {
 
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(cert_der.clone())],
@@ -9025,7 +9023,6 @@ mod tests {
     async fn exec_round_trip(kubelet_frames: Vec<(u8, Vec<u8>)>) -> Vec<Vec<u8>> {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -9036,7 +9033,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -9228,7 +9225,6 @@ mod tests {
     async fn exec_proxy_falls_back_to_v4_when_kubelet_rejects_v5() {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -9239,7 +9235,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -9416,7 +9412,6 @@ mod tests {
     async fn attach_proxy_falls_back_to_v4_when_kubelet_rejects_v5() {
         use futures_util::{SinkExt as _, StreamExt as _};
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
         use tokio_tungstenite::tungstenite::Message;
@@ -9427,7 +9422,7 @@ mod tests {
         let key_der = cert.signing_key.serialize_der();
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -9558,7 +9553,7 @@ mod tests {
     ) -> std::sync::Arc<rustls::ServerConfig> {
         rustls_post_quantum::provider().install_default().ok();
         std::sync::Arc::new(
-            rustls::ServerConfig::builder()
+            crate::test_tls::server_builder()
                 .with_no_client_auth()
                 .with_single_cert(
                     vec![cert.cert.der().clone()],
@@ -9676,7 +9671,7 @@ mod tests {
 
         let cert = rcgen::generate_simple_self_signed(vec!["10.0.0.9".to_string()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(cert_der.clone())],
@@ -10264,7 +10259,6 @@ mod tests {
     #[tokio::test]
     async fn build_pod_proxy_client_insecure_https_skips_cert_verification() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
         use tokio_rustls::TlsAcceptor;
@@ -10275,7 +10269,7 @@ mod tests {
 
         let server_cert = CertificateDer::from(cert_der);
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -10341,7 +10335,6 @@ mod tests {
     async fn pod_proxy_via_connect_tunnel_sends_connect_not_forward_proxy_get() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use std::sync::Arc;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -10355,7 +10348,7 @@ mod tests {
         // Build a TLS acceptor for the mock server.
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -10452,7 +10445,6 @@ mod tests {
     async fn pod_proxy_via_connect_tunnel_is_https_dials_tls_to_pod_over_tunnel() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use std::sync::Arc;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -10462,7 +10454,7 @@ mod tests {
         // stays fully verified, exactly like the plain-HTTP tunnel case above.
         let outer_cert = generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let outer_cert_der = outer_cert.cert.der().to_vec();
-        let outer_config = ServerConfig::builder()
+        let outer_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(outer_cert_der.clone())],
@@ -10474,7 +10466,7 @@ mod tests {
         // Inner cert: the pod leg. Deliberately a DIFFERENT, untrusted cert — is_https=true
         // must still complete this handshake by skipping verification.
         let inner_cert = generate_simple_self_signed(vec!["10.0.0.1".to_string()]).unwrap();
-        let inner_config = ServerConfig::builder()
+        let inner_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(inner_cert.cert.der().to_vec())],
@@ -10830,7 +10822,6 @@ mod tests {
     async fn pod_proxy_via_connect_tunnel_rewrites_relative_html_links() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use std::sync::Arc;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -10842,7 +10833,7 @@ mod tests {
 
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();
@@ -11343,7 +11334,7 @@ mod tests {
 
         let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()]).unwrap();
         let cert_der = cert.cert.der().to_vec();
-        let server_config = rustls::ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(cert_der.clone())],
@@ -12784,7 +12775,6 @@ mod tests {
     async fn pod_proxy_via_connect_tunnel_forwards_query_string() {
         use rcgen::generate_simple_self_signed;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-        use rustls::ServerConfig;
         use std::sync::Arc;
         use tokio::io::AsyncReadExt;
         use tokio::net::TcpListener;
@@ -12796,7 +12786,7 @@ mod tests {
 
         let server_cert = CertificateDer::from(cert_der.clone());
         let server_key = PrivateKeyDer::try_from(key_der).unwrap();
-        let server_config = ServerConfig::builder()
+        let server_config = crate::test_tls::server_builder()
             .with_no_client_auth()
             .with_single_cert(vec![server_cert], server_key)
             .unwrap();

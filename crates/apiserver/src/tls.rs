@@ -300,9 +300,10 @@ pub(crate) fn leaf_cert_chain_validates_at(
     {
         return false;
     }
-    let Ok(verifier) = WebPkiClientVerifier::builder(Arc::new(root_store))
-        .allow_unauthenticated()
-        .build()
+    let Ok(verifier) =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), pq_provider())
+            .allow_unauthenticated()
+            .build()
     else {
         return false;
     };
@@ -764,10 +765,11 @@ pub(crate) fn build_server_config(
             "TLS trust store is empty: cluster CA cert must be present to enable mTLS client authentication"
         ));
     }
-    let client_verifier = WebPkiClientVerifier::builder(Arc::new(root_store))
-        .allow_unauthenticated()
-        .build()
-        .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), pq_provider())
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| anyhow::anyhow!("client verifier: {e}"))?;
     let client_verifier = Arc::new(ChainCompletingVerifier {
         inner: client_verifier,
         known_intermediates,
@@ -2729,7 +2731,7 @@ mod tests {
             .add(CertificateDer::from(trusted_server_ca.to_vec()))
             .unwrap();
         Arc::new(
-            rustls::ClientConfig::builder()
+            crate::test_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_client_auth_cert(
                     vec![leaf.der().clone()],
@@ -3194,7 +3196,7 @@ mod tests {
                 tls.ca_cert_der.clone(),
             ))
             .unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::test_tls::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
@@ -3223,7 +3225,7 @@ mod tests {
                 tls.ca_cert_der.clone(),
             ))
             .unwrap();
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = crate::test_tls::client_builder()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
@@ -3429,7 +3431,7 @@ mod tests {
             .add(CertificateDer::from(tls.ca_cert_der.clone()))
             .unwrap();
         let client = Arc::new(
-            rustls::ClientConfig::builder()
+            crate::test_tls::client_builder()
                 .with_root_certificates(roots)
                 .with_no_client_auth(),
         );

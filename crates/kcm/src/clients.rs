@@ -63,6 +63,7 @@ pub fn service_account(controller: &str) -> Option<&'static str> {
         "podcertificaterequest-cleaner-controller" => "podcertificaterequestcleaner",
         "replicaset-controller" => "replicaset-controller",
         "replicationcontroller-controller" => "replication-controller",
+        "resourceclaim-controller" => "resource-claim-controller",
         "resourcequota-controller" => "resourcequota-controller",
         "root-ca-certificate-publisher-controller" => "root-ca-cert-publisher",
         "serviceaccount-controller" => "service-account-controller",

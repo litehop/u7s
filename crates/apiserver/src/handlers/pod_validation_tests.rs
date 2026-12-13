@@ -553,3 +553,124 @@ async fn pod_update_emptying_containers_reports_required_and_forbidden() {
         what,
     );
 }
+
+const LABEL_VALUE_FMT: &str = "a valid label must be an empty string or consist of alphanumeric characters, '-', '_' or '.', and must start and end with an alphanumeric character (e.g. 'MyValue',  or 'my_value',  or '12345', regex used for validation is '(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?')";
+
+fn in_expr(value: &str) -> Value {
+    json!({"matchExpressions": [{"key": "k", "operator": "In", "values": [value]}]})
+}
+
+/// A selector the label parser rejects can never match pods; refusing it at create time is what
+/// keeps the DaemonSet controller from looping on an unparseable selector.
+#[tokio::test]
+async fn daemonset_create_rejects_invalid_selector_with_upstream_field_errors() {
+    let router = workload_router().await;
+    let bad_value = format!("Invalid value: \"bad value\": {LABEL_VALUE_FMT}");
+    let cases = [
+        (
+            json!({"matchLabels": {"a": "bad value"}}),
+            "spec.selector.matchLabels",
+            "FieldValueInvalid",
+            bad_value.clone(),
+        ),
+        (
+            in_expr("bad value"),
+            "spec.selector.matchExpressions[0].values[0]",
+            "FieldValueInvalid",
+            bad_value,
+        ),
+        (
+            json!({"matchExpressions": [{"key": "k", "operator": "In", "values": []}]}),
+            "spec.selector.matchExpressions[0].values",
+            "FieldValueRequired",
+            "Required value: must be specified when `operator` is 'In' or 'NotIn'".to_owned(),
+        ),
+        (
+            json!({"matchExpressions": [{"key": "k", "operator": "Exists", "values": ["x"]}]}),
+            "spec.selector.matchExpressions[0].values",
+            "FieldValueForbidden",
+            "Forbidden: may not be specified when `operator` is 'Exists' or 'DoesNotExist'"
+                .to_owned(),
+        ),
+        (
+            json!({"matchExpressions": [{"key": "k", "operator": "Bogus"}]}),
+            "spec.selector.matchExpressions[0].operator",
+            "FieldValueInvalid",
+            "Invalid value: \"Bogus\": not a valid selector operator".to_owned(),
+        ),
+    ];
+    for (selector, field, reason, message) in cases {
+        let body = daemonset(selector.clone(), json!({"a": "b"}));
+        let (s, r) = call(&router, "POST", DS, "application/json", &body).await;
+        assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{selector}: {r}");
+        assert_cause(&r, field, reason, &message, &selector.to_string());
+    }
+}
+
+async fn store_legacy_daemonset(state: &crate::AppState, name: &str, selector: Value) {
+    use u7s_store::Store as _;
+    let mut ds = daemonset(selector, json!({}));
+    ds["metadata"] = json!({"name": name, "namespace": "ns", "uid": format!("uid-{name}")});
+    ds["spec"]["template"]["metadata"]["labels"] = json!({"k": "good"});
+    state
+        .store
+        .put(
+            &crate::keys::group_object_key("apps", "daemonsets", Some("ns"), name),
+            bytes::Bytes::from(ds.to_string()),
+            Some(0),
+        )
+        .await
+        .unwrap();
+}
+
+/// Stored DaemonSets created before label-value validation hold selector values the parser now
+/// rejects; refusing every later update would leave them unmanageable (no relabel, no delete
+/// finalizers), so upstream ratchets on the stored selector. A new invalid value stays refused.
+#[tokio::test]
+async fn daemonset_update_keeps_stored_invalid_selector_value_but_rejects_new_ones() {
+    let store = std::sync::Arc::new(u7s_store::SqliteStore::new(":memory:").unwrap());
+    let state = make_state_with_store(store);
+    seed_namespace(&state, "ns").await;
+    let legacy = json!({"matchExpressions": [
+        {"key": "k", "operator": "NotIn", "values": ["bad value"]}]});
+    store_legacy_daemonset(&state, "legacy", legacy).await;
+    store_legacy_daemonset(&state, "clean", in_expr("good")).await;
+    let router = crate::build_router(state);
+
+    let (s, r) = call(
+        &router,
+        "PATCH",
+        &format!("{DS}/legacy"),
+        "application/merge-patch+json",
+        &json!({"metadata": {"labels": {"x": "y"}}}),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "label-only update of legacy DaemonSet: {r}"
+    );
+
+    let mut clean = daemonset(in_expr("good"), json!({"k": "good"}));
+    let mut dirty = clean.clone();
+    dirty["spec"]["selector"] = json!({"matchExpressions": [
+        {"key": "k", "operator": "NotIn", "values": ["bad value"]}]});
+    let errs = |old: &Value, new: &Value| {
+        super::pod_validation::validate_embedded_pod_spec("apps", "daemonsets", Some(old), new)
+            .unwrap()
+            .1
+    };
+    let want = format!("Invalid value: \"bad value\": {LABEL_VALUE_FMT}");
+    let got = errs(&clean, &dirty);
+    assert!(
+        got.iter()
+            .any(|e| e.to_string().contains("matchExpressions[0].values[0]")
+                && e.to_string().contains(&want)),
+        "a new invalid value over a clean stored selector must be refused: {got:?}"
+    );
+    clean["spec"]["selector"] = dirty["spec"]["selector"].clone();
+    assert!(
+        errs(&clean, &dirty).is_empty(),
+        "an already-stored invalid value must be tolerated"
+    );
+}
