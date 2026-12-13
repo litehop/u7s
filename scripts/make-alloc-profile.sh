@@ -65,7 +65,6 @@ echo "$ALLOC_TOKEN,alloc-admin,uid0,system:masters" > "$PROFILE_DIR/token-auth.c
         --ca-key "$PROFILE_DIR/ca.key" \
         --ca-cert "$PROFILE_DIR/ca.crt" \
         --token-auth-file "$PROFILE_DIR/token-auth.csv" \
-        --advertise-address "https://127.0.0.1:$PORT" \
         --service-cluster-ip-range "10.96.0.0/12" \
         >"$PROFILE_DIR/server.log" 2>&1
 ) &

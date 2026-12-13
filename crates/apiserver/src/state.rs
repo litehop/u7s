@@ -3382,7 +3382,7 @@ mod tests {
     #[tokio::test]
     async fn dot_ten_reserved_for_kube_dns() {
         let store = SqliteStore::new(":memory:").expect("in-memory store");
-        crate::seed_services(&store, "127.0.0.1", 6443, "10.96.0.0/28", None)
+        crate::seed_services(&store, "192.168.5.2", 6443, "10.96.0.0/28", None)
             .await
             .expect("seed_services must not fail");
 

@@ -85,7 +85,10 @@ assert_install_flags_passed() { # <name> <install flags> <rig flags>
 }
 INSTALL_SH="$REPO/scripts/install.sh"
 
-install_api=$(grep -E '^ExecStart=\$BIN_DIR/u7s-apiserver ' "$INSTALL_SH" | flags_of)
+# Rig-only difference: the rig's kubeconfigs must dial the loopback listener, and an explicit
+# loopback --advertise-address would be refused as the kubernetes endpoint. The rig leaves it
+# unset so the apiserver publishes its default-route IP, as upstream does.
+install_api=$(grep -E '^ExecStart=\$BIN_DIR/u7s-apiserver ' "$INSTALL_SH" | flags_of | grep -vx -- '--advertise-address')
 [ -n "$install_api" ] || { echo "FAIL: no u7s-apiserver ExecStart found in install.sh"; exit 1; }
 rig_api=$({
   awk '/^ *"\$BINARY" \\$/ { on = 1; next } on { print } on && !/\\$/ { on = 0 }' "$REPO/scripts/u7s-start.sh"
