@@ -257,17 +257,13 @@ pub async fn run(mut args: Args) -> anyhow::Result<()> {
     // 3. Compute the advertised server address — needed for endpoint seeding below. Unset
     // follows upstream: a wildcard or loopback bind resolves to the default-route interface IP.
     // That IP goes into the serving certificate's SANs because clients are told to dial it.
-    let server_address = match args.advertise_address.clone() {
-        Some(addr) => addr,
-        None => {
-            let sock = host_addr::default_advertise_address(
-                args.primary_listen(),
-                host_addr::HostNet::probe,
-            )?;
-            args.apiserver_cert_extra_sans.push(sock.ip().to_string());
-            format!("https://{sock}")
-        }
-    };
+    let listen = args.primary_listen().to_owned();
+    let server_address = host_addr::resolve_server_address(
+        args.advertise_address.as_deref(),
+        &listen,
+        &mut args.apiserver_cert_extra_sans,
+        host_addr::HostNet::probe,
+    )?;
     // Parse "https://HOST:PORT" → (host, port). Fall back to defaults on malformed input.
     let (apiserver_ip, apiserver_port) = parse_advertise_address(&server_address);
 

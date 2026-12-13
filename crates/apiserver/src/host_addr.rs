@@ -297,14 +297,39 @@ pub(crate) fn default_advertise_address(
     listen: &str,
     probe: impl FnOnce() -> std::io::Result<HostNet>,
 ) -> anyhow::Result<SocketAddr> {
-    let sock = listen.parse::<SocketAddr>().ok();
-    let ip = resolve_bind_address(sock.map(|s| s.ip()), probe).map_err(|e| {
+    let sock = listen
+        .parse::<SocketAddr>()
+        .map_err(|e| anyhow!("--listen {listen:?} is not an IP:port socket address: {e}"))?;
+    let ip = resolve_bind_address(Some(sock.ip()), probe).map_err(|e| {
         anyhow!(
             "Unable to find suitable network address.error='{e}'. Try to set the \
              AdvertiseAddress directly or provide a valid BindAddress to fix this."
         )
     })?;
-    Ok(SocketAddr::new(ip, sock.map_or(6443, |s| s.port())))
+    Ok(SocketAddr::new(ip, sock.port()))
+}
+
+/// An unset or unspecified (`0.0.0.0` / `::`) advertise host is resolved like upstream's
+/// `DefaultAdvertiseAddress`, on the secure (`--listen`) port; the resolved IP is added to
+/// the serving certificate SANs because clients are told to dial it.
+pub(crate) fn resolve_server_address(
+    advertise: Option<&str>,
+    listen: &str,
+    cert_sans: &mut Vec<String>,
+    probe: impl FnOnce() -> std::io::Result<HostNet>,
+) -> anyhow::Result<String> {
+    if let Some(addr) = advertise {
+        let unspecified = matches!(
+            crate::tls::parse_advertise(addr),
+            Ok(Some((host, _))) if host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified())
+        );
+        if !unspecified {
+            return Ok(addr.to_owned());
+        }
+    }
+    let sock = default_advertise_address(listen, probe)?;
+    cert_sans.push(sock.ip().to_string());
+    Ok(format!("https://{sock}"))
 }
 
 #[cfg(test)]
@@ -542,6 +567,60 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "10.0.0.5:6448"
+        );
+    }
+
+    fn eth0_host() -> std::io::Result<HostNet> {
+        Ok(host(
+            Some(v4_table()),
+            None,
+            vec![lo(), iface("eth0", &["up"], &["192.168.0.50"])],
+        ))
+    }
+
+    #[test]
+    fn unset_and_unspecified_advertise_resolve_identically_and_land_in_the_cert_sans() {
+        let mut results = vec![];
+        for advertise in [None, Some("https://0.0.0.0:7000"), Some("[::]:7000")] {
+            let mut sans = vec!["extra.example".to_owned()];
+            let addr =
+                resolve_server_address(advertise, "0.0.0.0:6448", &mut sans, eth0_host).unwrap();
+            assert_eq!(
+                sans,
+                ["extra.example", "192.168.0.50"],
+                "{advertise:?}: clients dial the resolved IP, so the serving cert must cover it"
+            );
+            results.push(addr);
+        }
+        assert_eq!(
+            results, ["https://192.168.0.50:6448"; 3],
+            "an explicit unspecified host must behave as unset (upstream IsUnspecified), \
+             on the secure port, or no kubernetes endpoint is published"
+        );
+    }
+
+    #[test]
+    fn specified_advertise_is_kept_verbatim_and_adds_no_san() {
+        let mut sans = vec![];
+        let addr = resolve_server_address(
+            Some("https://10.1.2.3:7000"),
+            "0.0.0.0:6448",
+            &mut sans,
+            eth0_host,
+        )
+        .unwrap();
+        assert_eq!(addr, "https://10.1.2.3:7000");
+        assert!(sans.is_empty());
+    }
+
+    #[test]
+    fn default_advertise_address_rejects_an_unparsable_listen_instead_of_guessing_a_port() {
+        let err = default_advertise_address("myhost:6448", || Ok(host(None, None, vec![lo()])))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--listen"),
+            "a guessed 6443 would publish an endpoint nothing listens on: {err}"
         );
     }
 
