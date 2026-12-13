@@ -1,4 +1,5 @@
-//! Field validation for Service, Ingress, IngressClass and IPAddress, mirroring upstream
+//! Field validation for Service, Ingress, IngressClass, IPAddress and the address fields of
+//! Endpoints and EndpointSlice, mirroring upstream
 //! release-1.37 `pkg/apis/core/validation` (`validateService`) and
 //! `pkg/apis/networking/validation` (`ValidateIngressSpec`, `validateIngressClassSpec`,
 //! `ValidateIPAddress`). Each returns every error, like a `field.ErrorList`. On update, values
@@ -722,6 +723,62 @@ fn validate_ip_address(obj: &Value) -> Vec<FieldError> {
     errs
 }
 
+/// `validateEndpointSubsets` address checks: `validateEndpointAddress` runs the legacy IP check
+/// and `ValidateEndpointIP` unconditionally.
+fn validate_endpoints(obj: &Value) -> Vec<FieldError> {
+    let mut errs = Vec::new();
+    let subsets = obj["subsets"].as_array().map_or(&[][..], Vec::as_slice);
+    for (i, subset) in subsets.iter().enumerate() {
+        for list in ["addresses", "notReadyAddresses"] {
+            let addrs = subset[list].as_array().map_or(&[][..], Vec::as_slice);
+            for (j, addr) in addrs.iter().enumerate() {
+                let at = format!("subsets[{i}].{list}[{j}].ip");
+                let ip = addr["ip"].as_str().unwrap_or_default();
+                errs.extend(legacy_ip_errors(&at, ip, &[]));
+                errs.extend(endpoint_ip_errors(&at, ip));
+            }
+        }
+    }
+    errs
+}
+
+/// `validateEndpoints` address checks; FQDN and unknown address types are not IP-checked.
+fn validate_endpoint_slice(obj: &Value) -> Vec<FieldError> {
+    let mut errs = Vec::new();
+    let want_v4 = match obj["addressType"].as_str() {
+        Some("IPv4") => true,
+        Some("IPv6") => false,
+        _ => return errs,
+    };
+    let endpoints = obj["endpoints"].as_array().map_or(&[][..], Vec::as_slice);
+    for (i, endpoint) in endpoints.iter().enumerate() {
+        let list_path = format!("endpoints[{i}].addresses");
+        let addrs = endpoint["addresses"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        for (j, addr) in addrs.iter().enumerate() {
+            let at = format!("{list_path}[{j}]");
+            let addr = addr.as_str().unwrap_or_default();
+            let legacy = legacy_ip_errors(&at, addr, &[]);
+            if !legacy.is_empty() {
+                errs.extend(legacy);
+                continue;
+            }
+            let is_v4 = parse_ip_sloppy(addr).is_some_and(|ip| ip.is_ipv4());
+            if is_v4 != want_v4 {
+                let family = if want_v4 { "IPv4" } else { "IPv6" };
+                errs.push(FieldError::invalid(
+                    &list_path,
+                    go_quote(addr),
+                    format!("must be an {family} address"),
+                ));
+            }
+            errs.extend(endpoint_ip_errors(&at, addr));
+        }
+    }
+    errs
+}
+
 /// Field errors for the kinds validated here; `None` when `(group, plural)` is not one.
 pub(crate) fn validate(
     group: &str,
@@ -734,6 +791,8 @@ pub(crate) fn validate(
         ("networking.k8s.io", "ingresses") => ("Ingress", validate_ingress(obj, old)),
         ("networking.k8s.io", "ingressclasses") => ("IngressClass", validate_ingress_class(obj)),
         ("networking.k8s.io", "ipaddresses") => ("IPAddress", validate_ip_address(obj)),
+        ("", "endpoints") => ("Endpoints", validate_endpoints(obj)),
+        ("discovery.k8s.io", "endpointslices") => ("EndpointSlice", validate_endpoint_slice(obj)),
         _ => return None,
     })
 }
