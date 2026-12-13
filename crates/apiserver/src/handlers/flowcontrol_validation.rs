@@ -4,8 +4,7 @@
 //! `field.ErrorList`. Status is cleared on create and checked on the status path, so it is not
 //! validated here.
 //!
-//! Validation sees the object as upstream does after v1 defaulting, which this server does not
-//! store: an omitted `matchingPrecedence` is 1000, an omitted queue size or share is its default.
+//! Validation runs on the object after v1 defaulting, as upstream does.
 
 use crate::cel_runtime::format::{is_dns1123_label, is_dns1123_subdomain};
 use crate::field_manager::go_quote;
@@ -56,51 +55,6 @@ fn invalid_each(errs: &mut Vec<FieldError>, path: &str, value: &str, msgs: Vec<S
         msgs.into_iter()
             .map(|m| FieldError::invalid(path, go_quote(value), m)),
     );
-}
-
-fn with_default(spec: &mut Value, key: &str, default: i64) {
-    if spec[key].is_null() {
-        spec[key] = default.into();
-    }
-}
-
-fn with_default_if_zero(spec: &mut Value, key: &str, default: i64) {
-    if spec[key].as_i64().unwrap_or(0) == 0 {
-        spec[key] = default.into();
-    }
-}
-
-fn defaulted_flow_schema_spec(spec: &Value) -> Value {
-    let mut spec = if spec.is_null() {
-        Value::Object(Default::default())
-    } else {
-        spec.clone()
-    };
-    if spec.is_object() {
-        with_default_if_zero(&mut spec, "matchingPrecedence", 1000);
-    }
-    spec
-}
-
-fn defaulted_priority_level_spec(spec: &Value) -> Value {
-    let mut spec = spec.clone();
-    if spec["limited"].is_object() {
-        let limited = &mut spec["limited"];
-        with_default(limited, "nominalConcurrencyShares", 30);
-        with_default(limited, "lendablePercent", 0);
-        if limited["limitResponse"]["queuing"].is_object() {
-            let queuing = &mut limited["limitResponse"]["queuing"];
-            with_default_if_zero(queuing, "handSize", 8);
-            with_default_if_zero(queuing, "queues", 64);
-            with_default_if_zero(queuing, "queueLengthLimit", 50);
-        }
-    }
-    if spec["exempt"].is_object() {
-        let exempt = &mut spec["exempt"];
-        with_default(exempt, "nominalConcurrencyShares", 0);
-        with_default(exempt, "lendablePercent", 0);
-    }
-    spec
 }
 
 fn validate_service_account_subject(sa: &Value, path: &str, errs: &mut Vec<FieldError>) {
@@ -338,7 +292,7 @@ fn validate_rule(rule: &Value, path: &str, errs: &mut Vec<FieldError>) {
 
 fn validate_flow_schema(obj: &Value) -> Vec<FieldError> {
     let name = text(&obj["metadata"]["name"]);
-    let spec = defaulted_flow_schema_spec(&obj["spec"]);
+    let spec = &obj["spec"];
     let mut errs = Vec::new();
     let precedence = spec["matchingPrecedence"].as_i64().unwrap_or(0);
     let at = "spec.matchingPrecedence";
@@ -385,7 +339,8 @@ fn validate_flow_schema(obj: &Value) -> Vec<FieldError> {
         validate_rule(rule, &format!("spec.rules[{i}]"), &mut errs);
     }
     if let Some(mandatory) = mandatory_spec("flowschemas", name) {
-        let mandatory = defaulted_flow_schema_spec(mandatory);
+        let mut mandatory = mandatory.clone();
+        super::defaults::default_flow_schema_spec(&mut mandatory);
         if normalized(&spec) != normalized(&mandatory) {
             errs.push(FieldError::invalid(
                 "spec",
@@ -520,7 +475,7 @@ fn validate_exempt(exempt: &Value, path: &str, errs: &mut Vec<FieldError>) {
 
 fn validate_priority_level_configuration(obj: &Value) -> Vec<FieldError> {
     let name = text(&obj["metadata"]["name"]);
-    let spec = defaulted_priority_level_spec(&obj["spec"]);
+    let spec = &obj["spec"];
     let mut errs = Vec::new();
     if obj["metadata"]["annotations"]
         .get(PRESERVE_ZERO_SHARES_ANNOTATION)
@@ -575,7 +530,8 @@ fn validate_priority_level_configuration(obj: &Value) -> Vec<FieldError> {
         )),
     }
     if let Some(mandatory) = mandatory_spec("prioritylevelconfigurations", name) {
-        let want = defaulted_priority_level_spec(mandatory);
+        let mut want = mandatory.clone();
+        super::defaults::default_priority_level_spec(&mut want);
         let mut have = spec.clone();
         let exempt_name = name == "exempt";
         if exempt_name {
