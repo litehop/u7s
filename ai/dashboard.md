@@ -1,37 +1,46 @@
 ---
-updated: 2026-12-12T04:36 JST
+updated: 2026-12-13T18:21 JST
 ---
-# Dashboard — 2026-12-12 (handoff snapshot)
+# Dashboard — 2026-12-13 (handoff snapshot)
 **Stance:** alpha; correctness > security > perf > features; match upstream unless a significant security/perf gain keeps API compat; timeouts minimal and measured; pre-existing is no mitigation; queue on green, never `--admin`; to operator: divergences, security, component-fit changes. HPA and the KCM port first.
-**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-11` (and `-2026-12-10b`), `hold-pr-by-draft-mayor-tick-auto-enqueues`, `field-error-values-print-json-first-like-errorbody`, `ssa-expectations-require-real-apiserver-oracle-run`.
+**Resume:** `ai/prompts/mayor-bootstrap.md`; `bd prime`; re-register crons; `bd recall mayor-session-lessons-2026-12-13` (and `-2026-12-10b`), `verify-absence-claims-before-operator-decision`, `hold-pr-by-draft-mayor-tick-auto-enqueues`, `ssa-expectations-require-real-apiserver-oracle-run`.
 
 ## 🎯 Operator
-- Decide `5eqi2`: CHANGELOG `[Unreleased]` conflicts make every merge DIRTY the rest of the queue (fragments / union driver / write at release). Changes the release flow.
+- `m4t4x` chrono: upstream cel-rust#482 open; audit ignores expire 2026-12-18 (`8leyz`).
+- At next ship-gate run: `8c3li` VAP heuristic typeChecking emits false warnings on valid policies (fix narrowly vs accept as best-effort?).
 
-## ▶ Approved, DIRTY: merge main, merge-only review, re-queue
-- #2665 `rq5k7.17` KCM :10257 serving. #2666 `2jqrs`+`smnpk`+`x9q7l` Service status subresource.
+## ▶ Rust KCM switch — #2657 DRAFT, gate NOT met @36faae93
+- Blockers: `04h2m` (P1, HPA `metric_type` label unbounded → KCM OOM crash-loop; fix = upstream HPA v2 type validation in apiserver + bounded label); `ot0br` (P1, namespace-controller saturation → 4 NEW load-dependent failures, full 2-node 456/460).
+- Also before ship: `w7ahn` unescaped resourceclaim request paths; review 6318708701 doc fixes (install.md controller list, changelog fragment, auth-configmap retry check).
+- Passed: perf audit (idle 4 MiB vs Go 35), code-quality audit (ship), :10257 authn/authz live, 37 controllers, no Go KCM.
+- Then: re-run full 2-node gate on the new candidate; close `rq5k7.14`/`.15`/`.16` with #2657.
 
 ## Next
-- **Rust KCM switch** (#2657 `rq5k7.13`, DRAFT on purpose). Remaining blockers: `rq5k7.20` VAP status (k3s oracle for typeChecking text first), `rq5k7.21` resourceclaim. Then #2657: merge main, add the #2665 flags (`--bind-address=127.0.0.1 --authentication-kubeconfig --authorization-kubeconfig`), add controller names for .18/.19/.22, re-review; then delta audits `rq5k7.14`/`.15`/`.16` + full 2-node conformance. Follow-ons: `jdxx6` metric gaps, `rq5k7.23` cleaner black-box test, `vdxcj` stale Go-KCM tooling.
-- **SSA** (oracle `git show 0686d672:ai/findings/2026-12-11-mayor-lzetu-ssa-oracle-wave.md`, serial in field_manager.rs): `409zz` omitempty-driven strip table first, then `4y3by`, `fe7pd`, re-scoped `onz07` and `a6611`.
-- **Validation:** `jabsp` remaining slices (HPA v1/v2, LeaseCandidate, MAP/MAPB, VAP/VAPB, ResourceSlice); `68e0j` persist flowcontrol/APIService defaults; `9l0xt`, `axpfd` storage immutability; `x2gsa` DaemonSet selector values; `mu9le` /scale edges (oracle first).
-- **Bugs:** `hk901` PV/PVC lifecycle conformance spec hangs on main; flakes `87f7g` (apiserver proxy wall-clock tests), `2jl3a` (kcm quota test).
-- Needs split first: `rxse8`. Held: `n6njd`.
+- Renovate #2667 socket2 / #2670 tokio: still retarget windows-sys 0.61→0.52 after rebase — check whether the new versions require it, then review + bare `gh pr merge`.
+- Quota: `640vp` delete-path undercount; `ejuyl` CAS adjustment + terminal-phase check; `8sapr` PVC PATCH ordering test.
+- SSA: `2a3v8` stripped-map conflict semantics; `ln3ns` missing `.` markers; then `4y3by`, `fe7pd`, `onz07`, `a6611`.
+- Validation: `9l0xt`→`axpfd`, `e11kb`, `jabsp` slices (HPA v2 ties into `04h2m`), `mu9le`.
+- Tooling: `pddzp` tick misses bead closes; `dx1ew` stale wait loops; `sxhf8` fragment lint; `s15fb` proxy 504 flake; `vdxcj` stale Go-KCM bench tooling (perf audit added `kcm-hth-run.sh --mode U` on its branch).
+- KCM follow-ons: `40h72` HPA full pod list per HPA, `574iw`, `v00tp`, `jdxx6`, `rq5k7.23`. Held: `n6njd`; needs split: `rxse8`.
 
 ## ✅ Merged this session
-- v0.5.0 released (`a2c3a4c7`); #2650 capacity benchmark; #2654 `--target` dropped + `--verify-tag`, tag-push-only releases.
-- Validation: #2652 Service type-flip drops; #2653 workload templates/DaemonSet selector/pod container set; #2662 FlowSchema/PLC/APIService; #2660 PV/PVC/VolumeAttachment.
-- SSA: #2651 oracle wave findings; #2656 `lzetu`+`wmpve` empty-manager prune.
-- KCM: #2658 Retry-After (politeia v0.7.0); #2661 CSR + PCR cleaners; #2664 CTB publisher.
+- KCM: #2665 :10257 secure serving; #2679 resourceclaim controller; #2680 VAP status owned by KCM.
+- Apiserver: #2666 Service status; #2675 DaemonSet selector; #2676 SSA omitempty; #2677 CR typeless null; #2678/#2682 quota races; #2681 endpoint IP validation (security); #2683 PVC finalizer deadlock; #2684 flowcontrol/APIService defaults; #2685 advertise default-route IP.
+- Process: #2673 changelog fragments (`changelog.d/`); #2674 proxy tests memory-bound. Renovate: #2659, #2668 rustls, #2671, #2672.
 
 <!-- BEGIN AUTO: open-prs -->
+- #2670 chore(deps): update rust crate tokio to v1.54.2 (`renovate/tokio-1.x-lockfile`, CLEAN)
+- #2667 chore(deps): update rust crate socket2 to v0.6.7 (`renovate/socket2-0.x-lockfile`, CLEAN)
+- #2657 feat(install): ship the Rust KCM (u7s-kcm) in install.sh (mayor-rq5k7.13) (`worker/agent-a1a9093cfda31957e`, CLEAN)
 <!-- END AUTO: open-prs -->
 <!-- BEGIN AUTO: worktrees -->
 <!-- END AUTO: worktrees -->
 <!-- BEGIN AUTO: cron-loops -->
-15m mayor tick (`scripts/mayor-tick.sh`) · 60m reread posture · 60m worktree hygiene
+none (session ended)
 <!-- END AUTO: cron-loops -->
 <!-- BEGIN AUTO: repo-state -->
+As of 2026-12-13T09:08:44Z (last tick) — Branch `main` @ `c8416991`.
 <!-- END AUTO: repo-state -->
 <!-- BEGIN AUTO: review-queue -->
+0 pending review-queue entries.
 <!-- END AUTO: review-queue -->
