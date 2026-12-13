@@ -151,7 +151,12 @@ fn tls_config(a: &Args) -> Arc<ClientConfig> {
     for c in CertificateDer::pem_slice_iter(&pem) {
         roots.add(c.unwrap()).unwrap();
     }
-    let b = ClientConfig::builder().with_root_certificates(roots);
+    let b = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(roots);
     let mut cfg = match &a.cert {
         Some((c, k)) => {
             let cp = std::fs::read(c).unwrap();

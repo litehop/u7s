@@ -162,7 +162,7 @@ fn connector(ca_der: &[u8], identity: Option<&Leaf>) -> tokio_rustls::TlsConnect
     roots
         .add(rustls::pki_types::CertificateDer::from(ca_der.to_vec()))
         .unwrap();
-    let builder = rustls::ClientConfig::builder().with_root_certificates(roots);
+    let builder = crate::test_tls::client_builder().with_root_certificates(roots);
     let cfg = match identity {
         None => builder.with_no_client_auth(),
         Some(leaf) => {
