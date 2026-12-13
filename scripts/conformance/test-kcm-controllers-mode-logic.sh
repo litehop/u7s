@@ -53,6 +53,9 @@ for n in ${ported//,/ }; do
   esac
 done
 
+rust_block="$(sed -n '/setsid bash \/tmp\/kcm-supervisor.sh \/tmp\/u7s-kcm-rust/,/u7s-kcm-supervisor.log/p' "$DIR/04-start-kcm.sh")"
+if grep -q -- '--secure-port=0' <<<"$rust_block"; then ok "rig u7s-kcm beside the Go KCM disables its secure port, so it cannot fail binding 10257"; else bad "rig u7s-kcm launch lacks --secure-port=0: it would crash-loop against the Go KCM on 10257"; fi
+
 echo ""
 echo "kcm-controllers-mode logic: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

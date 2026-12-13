@@ -15639,6 +15639,48 @@ mod tests {
         }
     }
 
+    /// Upstream's Service PrepareForCreate zeroes status, so a ClusterIP Service POSTed with
+    /// status.loadBalancer must not store it.
+    #[tokio::test]
+    async fn service_post_create_drops_client_status() {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+
+        let state = make_state();
+        let svc = serde_json::json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": { "name": "forged", "namespace": "default" },
+            "spec": { "ports": [{ "port": 80 }] },
+            "status": { "loadBalancer": { "ingress": [{ "ip": "1.2.3.4" }] } }
+        });
+        let resp = create_namespaced_resource(
+            State(state.clone()),
+            Path(("".into(), "v1".into(), "default".into(), "services".into())),
+            axum::extract::Query(CreateQuery::default()),
+            test_user(),
+            json_headers(),
+            bytes::Bytes::from(serde_json::to_vec(&svc).unwrap()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("Service create must succeed"))
+        .into_response();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            v["status"]["loadBalancer"]["ingress"].is_null(),
+            "create must discard client status.loadBalancer: {v}"
+        );
+        let key = crate::keys::group_object_key("", "services", Some("default"), "forged");
+        let stored = state.store.get(&key).await.unwrap().expect("stored");
+        let stored: serde_json::Value = serde_json::from_slice(&stored.value).unwrap();
+        assert!(
+            stored["status"]["loadBalancer"]["ingress"].is_null(),
+            "stored object must not carry the forged status: {stored}"
+        );
+    }
+
     /// POSTing a Service with only spec.clusterIP must cause the GET response to include
     /// ipFamilies, ipFamilyPolicy, and clusterIPs.
     ///
