@@ -417,8 +417,9 @@ fn validator_options(size_limit: usize) -> jsonschema::ValidationOptions<'static
 }
 
 /// kube-openapi validates a null value against only the type check (which `nullable: true`
-/// waives) and `enum`, skipping every other keyword. JSON Schema has no `nullable`, so each
-/// `nullable: true` schema becomes `if null then {enum} else <schema>`; the else branch keeps
+/// waives, and which only fires when `type` is set) and `enum`, skipping every other
+/// keyword, `anyOf`/`oneOf`/`allOf` included. JSON Schema has no `nullable`, so each
+/// `nullable: true` or typeless schema becomes `if null then {enum} else <schema>`; the else branch keeps
 /// the original error messages for non-null values.
 fn apply_nullable(schema: &mut serde_json::Value) {
     use serde_json::Value;
@@ -441,7 +442,7 @@ fn apply_nullable(schema: &mut serde_json::Value) {
             list.iter_mut().for_each(apply_nullable);
         }
     }
-    if map.get("nullable") != Some(&Value::Bool(true)) {
+    if map.get("nullable") != Some(&Value::Bool(true)) && map.contains_key("type") {
         return;
     }
     let on_null = match map.get("enum") {
