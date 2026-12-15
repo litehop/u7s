@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The kubelet + kube-controller-manager in the release tarball must be the
+# The kubelet + kubectl in the release tarball must be the
 # same Kubernetes patch version conformance (e2e matrix, rig) tests against;
 # otherwise users run a version nobody validated. Grep-based comparison of
 # the pins that define the shipped/primary version.

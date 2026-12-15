@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regression test: the payload the release-gate tarball builders stage must contain every
 # binary and CNI plugin scripts/install.sh requires. When the experiment builder packed only
-# kubelet + kube-controller-manager, install.sh aborted with "tarball is missing required
+# kubelet, install.sh aborted with "tarball is missing required
 # binary: kubectl" and every GCP experiment burst-gate run was INVALID-HARNESS.
 #
 # The expected names are read from install.sh's own stage_binaries calls (never from the
@@ -42,8 +42,8 @@ done < <(grep -E '^ *(BIN_DIR=[^ ]+ )?stage_binaries ' "$INSTALL_SH")
 # Built from this repo's source (cargo) or the checkout's own script, not fetched.
 required="$(echo "$required" | tr ' ' '\n' | grep -v -e '^u7s-' -e '^$' | sort -u | tr '\n' ' ')"
 
-assert "install.sh's stage_binaries calls resolve to kubectl, kubelet, kube-controller-manager and the CNI plugins (sanity check on the parser)" \
-  "$([ "$required" = "bridge host-local kube-controller-manager kubectl kubelet loopback portmap " ] && echo 1 || echo 0)"
+assert "install.sh's stage_binaries calls resolve to kubectl, kubelet and the CNI plugins (sanity check on the parser)" \
+  "$([ "$required" = "bridge host-local kubectl kubelet loopback portmap " ] && echo 1 || echo 0)"
 
 mkdir -p "$WORK/fixture" "$WORK/bin"
 for f in bridge host-local loopback portmap dhcp; do printf 'fake %s\n' "$f" > "$WORK/fixture/$f"; chmod 0755 "$WORK/fixture/$f"; done

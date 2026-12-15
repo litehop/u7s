@@ -213,7 +213,7 @@ watch_saw() { grep -q "configmap/$1" "$TMP/watch.out"; }
 cert_expired() { ! cert_has_life "$1" 0; }
 scheduled() { [ -n "$(k -n "$NS" get pods -l "app=$NAME" -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null)" ]; }
 
-kcm_pid() { limactl shell "$VM" pgrep -x kube-controller 2>/dev/null | sed -n 1p; }
+kcm_pid() { limactl shell "$VM" pgrep -x "u7s-kcm(-rust)?" 2>/dev/null | sed -n 1p; }
 # Kernel start tick (field 22 of /proc/PID/stat): ps lstart is derived from boot time and drifts by a second between calls.
 kcm_start() { stat_start_ticks "$(limactl shell "$VM" cat "/proc/$1/stat" 2>/dev/null)"; }
 sched_pid() { pgrep -f "$(workdir_kill_pattern scheduler "$ABS_WORKDIR")" | sed -n 1p; }
@@ -243,7 +243,7 @@ if [ "$WITH_SCHED" = 1 ]; then
 fi
 if [ -n "$VM" ]; then
   KCM_PID="$(kcm_pid)"
-  [ -n "$KCM_PID" ] || fail "no kube-controller-manager process in $VM"
+  [ -n "$KCM_PID" ] || fail "no u7s-kcm process in $VM"
   KCM_START="$(kcm_start "$KCM_PID")"
   echo "kcm pid $KCM_PID started $KCM_START"
   rust_kcm_snapshot

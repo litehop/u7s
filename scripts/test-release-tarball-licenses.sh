@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regression test for scripts/build-release-tarball.sh's THIRD_PARTY_LICENSES.md
 # staging step: the built tarball must actually contain the Apache-2.0
-# attribution required for the bundled kubelet/kube-controller-manager
+# attribution required for the bundled kubelet/kubectl
 # binaries, not just have the file sitting unshipped in the repo root.
 #
 # The full build (cargo cross-compile + dl.k8s.io fetch) isn't practical to
@@ -68,7 +68,7 @@ STAGE_NAME="u7s-vTEST-x86_64-unknown-linux-gnu"
 WORK_DIR="$WORK/work"
 STAGE_DIR="$WORK_DIR/$STAGE_NAME"
 mkdir -p "$STAGE_DIR" "$OUT_DIR"
-for f in u7s-apiserver u7s-scheduler kubelet kube-controller-manager kubectl; do
+for f in u7s-apiserver u7s-scheduler u7s-kcm kubelet kubectl; do
   printf 'fake %s binary\n' "$f" > "$STAGE_DIR/$f"
 done
 mkdir -p "$STAGE_DIR/cni-plugins"
@@ -83,7 +83,7 @@ write_stage_and_package_runner "$SCRIPT" "$RUNNER"
 # Acceptance criterion this bead exists for: THIRD_PARTY_LICENSES.md must land
 # inside the packaged tarball. Apache-2.0 section 4 requires redistributing
 # license text with unmodified upstream binaries (kubelet,
-# kube-controller-manager); a tarball missing it ships those binaries
+# kubectl); a tarball missing it ships those binaries
 # out of compliance.
 # ---------------------------------------------------------------------------
 status=0
@@ -94,7 +94,7 @@ assert "build-release-tarball.sh's staging/packaging step succeeds against a ful
   "$([ "$status" -eq 0 ] && echo 1 || echo 0)"
 
 TARBALL="$OUT_DIR/${STAGE_NAME}.tar.gz"
-assert "the packaged tarball contains THIRD_PARTY_LICENSES.md (Apache-2.0 attribution for bundled kubelet/kube-controller-manager)" \
+assert "the packaged tarball contains THIRD_PARTY_LICENSES.md (Apache-2.0 attribution for bundled kubelet/kubectl)" \
   "$(tarball_lists "$TARBALL" "${STAGE_NAME}/THIRD_PARTY_LICENSES.md" && echo 1 || echo 0)"
 assert "the packaged tarball lists kubectl, which install.sh no longer gets from apt" \
   "$(tarball_lists "$TARBALL" "${STAGE_NAME}/kubectl$" && echo 1 || echo 0)"
@@ -119,7 +119,7 @@ else
   MUTATED_STAGE_NAME="${STAGE_NAME}-mutated"
   MUTATED_STAGE_DIR="$WORK_DIR/$MUTATED_STAGE_NAME"
   mkdir -p "$MUTATED_STAGE_DIR"
-  for f in u7s-apiserver u7s-scheduler kubelet kube-controller-manager kubectl; do
+  for f in u7s-apiserver u7s-scheduler u7s-kcm kubelet kubectl; do
     printf 'fake %s binary\n' "$f" > "$MUTATED_STAGE_DIR/$f"
   done
 

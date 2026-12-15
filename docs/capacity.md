@@ -71,7 +71,7 @@ Release timing: [releasing.md](releasing.md).
 scripts/bench/kcm-mem-ab.sh --vm <vm> --port <port> --kubelet-port <port>
 ```
 
-Compares the shipped Go KCM (R) with the same KCM minus 10 candidate controllers (T, applied by
+Historical: this harness measured the Go KCM shipped before the Rust KCM, and no longer applies to an installed cluster (kcm-mode T is rejected). It compared the shipped Go KCM (R) with the same KCM minus 10 candidate controllers (T, applied by
 `scripts/conformance/kcm-mode.sh` as a systemd drop-in; install.sh is untouched). Runs R, T, R, T, R, T on
 one VM, each from a fresh `install.sh`, and records `Pss_Anon` of the KCM and apiserver processes at an idle
 and a WordPress + MariaDB stage. Writes `docs/benchmarks/<date>-<sha8>-lima-kcm-mem/` with one `kcm-mem.json`
